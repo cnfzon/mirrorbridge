@@ -10,8 +10,9 @@ use std::pin::pin;
 use std::task::Poll;
 
 use mirrorbridge_contracts::{
-    BackendEvent, BackendEventKind, BackendKind, Capabilities, Clock, CommandAck, ConnectContext,
-    ControlCommand, ControlError, Delivery, DeviceMetrics, ErrorKind, OperationIsolation, Rotation,
+    BackendEvent, BackendEventKind, BackendKind, Capabilities, Clock, CommandAck, CommandIdentity,
+    ConnectContext, ControlCommand, ControlError, Delivery, DeviceMetrics, ErrorKind,
+    OperationIsolation, Rotation,
 };
 use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockBackend, MockHandle, MockScript, Outcome, RemoteBehavior,
@@ -850,4 +851,154 @@ fn the_seed_decides_the_latency() {
     };
     assert_eq!(trace(42), trace(42));
     assert_ne!(trace(42), trace(43));
+}
+
+fn identity(session_id: u128, control_epoch: u64, sequence: u64) -> CommandIdentity {
+    CommandIdentity {
+        session_id,
+        control_epoch,
+        sequence,
+    }
+}
+
+/// CR-08: a late answer proves the end of its own operation and of no other. The
+/// result that the caller got stays `Unknown`.
+#[test]
+fn a_late_answer_proves_only_the_end_of_its_own_command() {
+    let mut script = MockScript::default();
+    for (sequence, delay_us) in [(1, 4_000_000), (2, 2_000_000)] {
+        script.commands.insert(
+            identity(SESSION, 1, sequence),
+            answering(Answer::DelayedUs(delay_us)),
+        );
+    }
+    let (clock, mut backend, handle) = connected(script);
+    let mut receiver = backend.take_events().unwrap();
+    let [first, second] = [1, 2].map(|sequence| identity(SESSION, 1, sequence));
+    for sequence in [1, 2] {
+        let result = clock.block_on(backend.execute(envelope(sequence, None, tap())));
+        assert_eq!(result, Err(unknown(ErrorKind::Timeout)));
+    }
+    // The answer to command 2 comes first.
+    clock.block_on(receiver.changed());
+    let snapshot = receiver.read();
+    assert!(snapshot.proves_end_of(second) && !snapshot.proves_end_of(first));
+    clock.block_on(receiver.changed());
+    let snapshot = receiver.read();
+    assert!(snapshot.proves_end_of(first) && !snapshot.proves_end_of(second));
+
+    let counters = handle.counters();
+    assert_eq!((counters.dispatched, counters.remote_executions), (2, 2));
+    assert_eq!(counters.acknowledgements, 0, "no result was changed");
+}
+
+/// CR-08: the end of an operation and the end of the connection in both orders.
+#[test]
+fn an_end_and_a_disconnect_at_the_same_moment_follow_their_order() {
+    for end_first in [true, false] {
+        let (clock, mut backend, handle) = connected(MockScript::default());
+        let mut receiver = backend.take_events().unwrap();
+        let ended = Fault::OperationEnded {
+            command_sequence: 1,
+        };
+        let mut faults = [ended, Fault::Disconnect];
+        if !end_first {
+            faults.reverse();
+        }
+        let at_us = clock.now_us() + 10;
+        for fault in faults {
+            let handle = handle.clone();
+            clock.schedule(at_us, move |_| handle.inject(fault));
+        }
+        clock.advance_to(at_us);
+        let snapshot = receiver.read();
+        assert!(snapshot.connection_ended());
+        // After the end of the connection, nothing can prove anything.
+        assert_eq!(snapshot.proves_end_of(identity(SESSION, 1, 1)), end_first);
+    }
+}
+
+/// The same epoch and sequence in another session is another command.
+#[test]
+fn a_script_belongs_to_one_session() {
+    let mut script = MockScript::default();
+    script
+        .commands
+        .insert(identity(SESSION, 1, 1), answering(Answer::Lost));
+    let (clock, mut backend, _handle) = connected(script);
+    let result = clock.block_on(backend.execute(envelope(1, None, tap())));
+    assert_eq!(result, Err(unknown(ErrorKind::Timeout)));
+    clock.block_on(backend.disconnect()).unwrap();
+
+    let other = ConnectContext {
+        session_id: SESSION + 1,
+        ..context(1)
+    };
+    clock.block_on(backend.connect(other)).unwrap();
+    let mut command = envelope(1, None, tap());
+    command.session_id = SESSION + 1;
+    clock.block_on(backend.execute(command)).unwrap();
+}
+
+/// Session A, session B, and A again with an epoch that was used before.
+///
+/// Giving every connection a new identity is the task of the orchestrator. The
+/// mock carries the mistake out and shows it as a duplicate dispatch. Like an
+/// adapter whose callbacks hold the channel of their own connection, it still
+/// does not report an old operation to the new connection.
+#[test]
+fn a_repeated_connection_identity_stays_visible_and_gets_no_old_evidence() {
+    let mut script = MockScript::default();
+    script.commands.insert(
+        identity(SESSION, 1, 1),
+        answering(Answer::DelayedUs(10_000_000)),
+    );
+    let (clock, mut backend, handle) = connected(script);
+    let result = clock.block_on(backend.execute(envelope(1, None, tap())));
+    assert_eq!(result, Err(unknown(ErrorKind::Timeout)));
+    for session_id in [SESSION + 1, SESSION] {
+        clock.block_on(backend.disconnect()).unwrap();
+        let again = ConnectContext {
+            session_id,
+            ..context(1)
+        };
+        clock.block_on(backend.connect(again)).unwrap();
+    }
+    let mut receiver = backend.take_events().unwrap();
+    clock.advance_by(20_000_000);
+    assert_eq!(steps(&handle, 1).last(), Some(&TraceStep::StaleAnswer));
+    let snapshot = receiver.read();
+    assert!(!snapshot.proves_end_of(identity(SESSION, 1, 1)));
+    assert_eq!(snapshot.last_sequence, 0);
+
+    let _ = clock.block_on(backend.execute(envelope(1, None, tap())));
+    assert_eq!(handle.counters().duplicate_dispatches, 1);
+}
+
+/// B2: a time limit near the end of the clock saturates and is never short.
+#[test]
+fn time_limits_at_the_boundary_are_never_extended_or_wrapped() {
+    // `u64::MAX` milliseconds do not fit into microseconds.
+    let clock = VirtualClock::new();
+    let script = MockScript {
+        connects: [Outcome::SucceedAfterUs(u64::MAX - 1)].into(),
+        ..MockScript::default()
+    };
+    let (mut backend, _handle) = MockBackend::new(script, &clock);
+    let patient = ConnectContext {
+        timeout_ms: u64::MAX,
+        ..context(1)
+    };
+    clock.block_on(backend.connect(patient)).unwrap();
+    assert_eq!(clock.now_us(), u64::MAX - 1);
+
+    // A deadline counts as expired in its own microsecond, not one later.
+    for (deadline_us, expired) in [(999, 1), (1_000, 1), (1_001, 0), (u64::MAX, 0)] {
+        let (clock, mut backend, handle) = connected(MockScript::default());
+        assert_eq!(clock.now_us(), 1_000);
+        let mut command = envelope(1, None, tap());
+        command.deadline_us = deadline_us;
+        clock.block_on(backend.execute(command)).unwrap();
+        assert_eq!(handle.counters().expired_dispatches, expired);
+    }
 }

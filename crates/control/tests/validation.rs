@@ -340,3 +340,57 @@ fn invalid_arguments_never_reach_the_transport() {
     );
     assert_eq!(s.handle.counters().submitted, 0);
 }
+
+/// Finding B3: a gesture that is sent step by step.
+///
+/// The contract has no ability for `Touch` besides the gesture mode, and ADR-0004
+/// asks for events only for commands with a duration. A caller can therefore build
+/// a swipe from steps although `swipe` is not supported. This test records that
+/// open question (KI-15) and does not call it safe.
+#[test]
+fn single_steps_can_form_a_gesture_that_the_backend_does_not_offer() {
+    for reports_events in [true, false] {
+        let mut s = Session::new(|script| {
+            script.reports_events = reports_events;
+            script.capabilities.gesture_mode = GestureMode::Continuous;
+            script.capabilities.swipe = Support::Unsupported;
+            script.capabilities.long_press = Support::Experimental;
+            script.capabilities.multi_touch = Support::Experimental;
+        });
+        assert_eq!(s.send(Some(1), swipe(100)), UNSUPPORTED);
+        for phase in [Phase::Down, Phase::Move, Phase::Up] {
+            assert_eq!(s.send(Some(1), touch(1, 0, phase)), Ok(()));
+        }
+        // More than one finger needs `multi_touch`, whatever the way.
+        assert_eq!(s.send(Some(2), touch(2, 0, Phase::Down)), Ok(()));
+        assert_eq!(s.send(Some(2), touch(2, 1, Phase::Down)), UNSUPPORTED);
+    }
+}
+
+/// `max_contacts` counts different fingers in a `MultiTouch`, even if they are
+/// never down together. `Touch` counts the fingers that are down.
+#[test]
+fn fingers_are_counted_by_id_in_a_multi_touch() {
+    let one_after_the_other = |second| ControlCommand::MultiTouch {
+        contacts: vec![
+            contact(0, Phase::Down, 0),
+            contact(0, Phase::Up, 10),
+            contact(second, Phase::Down, 20),
+            contact(second, Phase::Up, 30),
+        ],
+    };
+    let mut s = Session::with_capabilities(|c| c.max_contacts = 1);
+    assert_eq!(s.send(Some(1), one_after_the_other(0)), Ok(()));
+    assert_eq!(s.send(Some(1), one_after_the_other(1)), UNSUPPORTED);
+}
+
+/// ASCII text is not replaced by key presses.
+#[test]
+fn ascii_text_also_needs_unicode_text() {
+    for text in ["ascii", "\u{6ce8}\u{97f3}"] {
+        let command = ControlCommand::Text { text: text.into() };
+        let mut s = Session::with_capabilities(|c| c.unicode_text = Support::Unsupported);
+        assert_eq!(s.send(None, command.clone()), UNSUPPORTED);
+        assert_eq!(Session::new(|_| {}).send(None, command), Ok(()));
+    }
+}

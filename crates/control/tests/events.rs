@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
-use mirrorbridge_contracts::{BackendEvent, BackendEventKind};
+use mirrorbridge_contracts::{BackendEvent, BackendEventKind, CommandIdentity};
 use mirrorbridge_control::{backend_events, BackendEventReceiver, EventSnapshot, NOTICE_CAPACITY};
 
 use BackendEventKind::{
@@ -466,4 +466,120 @@ fn events_from_another_thread_arrive_completely() {
     }
     writer.join().unwrap();
     assert_eq!((locks, notices), (LOCKS, LOCKS));
+}
+
+fn command(sequence: u64) -> CommandIdentity {
+    CommandIdentity {
+        session_id: SESSION,
+        control_epoch: EPOCH,
+        sequence,
+    }
+}
+
+fn ended(command_sequence: u64) -> BackendEventKind {
+    OperationEnded { command_sequence }
+}
+
+/// CR-08, cases 1, 4 and 5: only the named command, and no guess about an
+/// overwritten event.
+#[test]
+fn an_overwritten_end_is_missed_and_never_guessed() {
+    let (sender, mut receiver) = backend_events(SESSION, EPOCH);
+    sender.send(ended(7), 1);
+    sender.send(ended(8), 2);
+    let snapshot = receiver.read();
+    assert!(snapshot.proves_end_of(command(8)));
+    assert!(!snapshot.proves_end_of(command(7)), "its event is gone");
+    assert!(!snapshot.proves_end_of(command(9)));
+    assert_eq!(snapshot.operation.new_events, 2, "the loss is visible");
+    assert_eq!(snapshot.lost_events, 0, "and is no sequence gap");
+
+    // A repeated event proves the same and nothing more.
+    sender.send(ended(8), 3);
+    sender.send(ended(8), 4);
+    let snapshot = receiver.read();
+    assert!(snapshot.proves_end_of(command(8)) && !snapshot.proves_end_of(command(7)));
+    assert_eq!(snapshot.operation.new_events, 2);
+}
+
+/// CR-08, cases 6 and 7.
+#[test]
+fn an_end_counts_only_in_the_read_that_first_sees_it() {
+    let (sender, mut receiver) = backend_events(SESSION, EPOCH);
+    assert!(!receiver.read().proves_end_of(command(0)), "nothing sent");
+    sender.send(ended(7), 1);
+    assert!(receiver.read().proves_end_of(command(7)));
+    let second = receiver.read();
+    assert_eq!(kind(second.operation.latest), Some(ended(7)));
+    assert_eq!(second.operation.new_events, 0);
+    assert!(!second.proves_end_of(command(7)));
+    // Another event does not make it new again.
+    sender.send(GeometryChanged, 2);
+    assert!(!receiver.read().proves_end_of(command(7)));
+}
+
+/// CR-08, cases 2 and 3, and the conditions for the slot `stale`.
+#[test]
+fn a_stale_end_proves_nothing_and_changes_nothing() {
+    for (session_id, control_epoch) in [
+        (SESSION, EPOCH - 1),
+        (SESSION, EPOCH + 1),
+        (SESSION + 1, EPOCH),
+    ] {
+        let (sender, mut receiver) = backend_events(SESSION, EPOCH);
+        let old = BackendEvent {
+            session_id,
+            control_epoch,
+            sequence: 1,
+            observed_us: 1,
+            kind: ended(7),
+        };
+        for _ in 0..1_000 {
+            sender.forward_stale(old);
+        }
+        let snapshot = receiver.read();
+        assert!(!snapshot.proves_end_of(command(7)));
+        assert_eq!(snapshot.operation.latest, None);
+        // Overwritten ones stay countable for `REC-002`.
+        assert_eq!(
+            (snapshot.stale.counter, snapshot.stale.new_events),
+            (1_000, 1_000)
+        );
+        assert_eq!(snapshot.last_sequence, 0);
+        assert!(!snapshot.connection_ended());
+
+        // A current end does not count for a command of the other connection.
+        sender.send(ended(7), 2);
+        let snapshot = receiver.read();
+        assert!(snapshot.proves_end_of(command(7)));
+        assert!(!snapshot.proves_end_of(CommandIdentity {
+            session_id,
+            control_epoch,
+            sequence: 7,
+        }));
+    }
+}
+
+/// CR-08, cases 8 and 10: other problems in the same snapshot stay visible.
+#[test]
+fn an_end_does_not_hide_a_gap_or_the_end_of_the_connection() {
+    let (sender, mut receiver) = backend_events(SESSION, EPOCH);
+    sender.report_lost(3);
+    sender.send(ended(7), 1);
+    let snapshot = receiver.read();
+    assert!(snapshot.proves_end_of(command(7)));
+    assert_eq!(snapshot.lost_events, 3);
+
+    // A lost event is never taken for the missing end.
+    sender.report_lost(1);
+    let snapshot = receiver.read();
+    assert!(!snapshot.proves_end_of(command(7)) && !snapshot.proves_end_of(command(8)));
+    assert_eq!(snapshot.lost_events, 1);
+
+    sender.send(ended(9), 2);
+    sender.send(Disconnected, 3);
+    drop(sender);
+    let snapshot = receiver.read();
+    assert!(snapshot.proves_end_of(command(9)) && snapshot.connection_ended());
+    assert!(!receiver.read().proves_end_of(command(9)));
 }

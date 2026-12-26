@@ -19,7 +19,7 @@ use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use mirrorbridge_contracts::{BackendEvent, BackendEventKind, Counter};
+use mirrorbridge_contracts::{BackendEvent, BackendEventKind, CommandIdentity, Counter};
 
 use crate::sync::lock;
 
@@ -392,6 +392,29 @@ impl EventSnapshot {
                     .lock
                     .latest
                     .is_some_and(|event| event.kind == BackendEventKind::DeviceLocked))
+    }
+
+    /// Whether this snapshot newly proves that the remote operation of `command`
+    /// ended (ADR-0004, point 5, path A).
+    ///
+    /// Only a new event counts that names this command and its connection. An event
+    /// that an earlier read has seen, an event of another connection, and an
+    /// overwritten event prove nothing: the contents of an overwritten event are
+    /// gone, and `new_events` shows only that something was missed.
+    ///
+    /// `true` says nothing about the outcome. A command recorded as `Unknown` keeps
+    /// that record, and input stays closed until the rest of path A is done. The
+    /// orchestrator decides that.
+    #[must_use]
+    pub fn proves_end_of(&self, command: CommandIdentity) -> bool {
+        self.operation.new_events > 0
+            && self.operation.latest.is_some_and(|event| {
+                event.belongs_to(command.session_id, command.control_epoch)
+                    && event.kind
+                        == BackendEventKind::OperationEnded {
+                            command_sequence: command.sequence,
+                        }
+            })
     }
 
     /// New events of this connection that were received, overwritten or dropped.

@@ -1,7 +1,9 @@
+use std::fmt;
+
 use crate::ErrorKind;
 
 /// A position inside the mirrored content, with each axis in `[0.0, 1.0]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct NormalizedPoint {
     /// Horizontal position; `0.0` is the left edge.
     pub x: f64,
@@ -31,7 +33,7 @@ impl NormalizedPoint {
 }
 
 /// A position in iOS logical points. Never mix with pixels or HID counts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct DevicePoint {
     /// Horizontal position in points.
     pub x_pt: f64,
@@ -43,13 +45,27 @@ pub struct DevicePoint {
 ///
 /// Counts have no fixed relation to iPhone pixels, because iOS applies its own
 /// tracking speed and acceleration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RelativeMotion {
     /// Horizontal movement; positive is right.
     pub dx_counts: i32,
     /// Vertical movement; positive is down.
     pub dy_counts: i32,
 }
+
+/// Hides the values, because a position on the on-screen keyboard reveals what
+/// was typed. Print the public fields where a test needs them.
+macro_rules! redacted_debug {
+    ($($name:ident),+) => {$(
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
+redacted_debug!(NormalizedPoint, DevicePoint, RelativeMotion);
 
 /// Clockwise rotation from the device control coordinate system to the
 /// displayed coordinate system (spec section 3.9).

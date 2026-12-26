@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::{CoordError, PhysicalPoint};
 
 /// Windows reports 96 DPI at 100% scaling.
@@ -7,12 +9,20 @@ const BASE_DPI: f64 = 96.0;
 ///
 /// Do not use desktop-wide DIP positions: monitors with different scaling have
 /// no common DIP coordinate system.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct DipPoint {
     /// Horizontal position in DIP.
     pub x_dip: f64,
     /// Vertical position in DIP.
     pub y_dip: f64,
+}
+
+/// Hides the values, because a position on the on-screen keyboard reveals what
+/// was typed (ADR-0004, point 8).
+impl fmt::Debug for DipPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DipPoint").finish_non_exhaustive()
+    }
 }
 
 /// The DPI of the monitor that shows the window; 96 means 100% scaling.

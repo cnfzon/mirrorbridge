@@ -1,3 +1,5 @@
+use std::fmt;
+
 use mirrorbridge_contracts::NormalizedPoint;
 
 use crate::error::CoordError;
@@ -25,12 +27,20 @@ const MIN_EXTENT_PX: f64 = 1.0;
 const EDGE_ROUNDING: f64 = 4.0 * f64::EPSILON;
 
 /// A position in physical pixels, relative to the window's client area.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PhysicalPoint {
     /// Horizontal position in physical pixels.
     pub x_px: f64,
     /// Vertical position in physical pixels.
     pub y_px: f64,
+}
+
+/// Hides the values, because a position on the on-screen keyboard reveals what
+/// was typed (ADR-0004, point 8).
+impl fmt::Debug for PhysicalPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalPoint").finish_non_exhaustive()
+    }
 }
 
 impl PhysicalPoint {

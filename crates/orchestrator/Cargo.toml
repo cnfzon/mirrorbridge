@@ -27,5 +27,10 @@ mirrorbridge-orchestrator = { path = ".", features = ["test-fixtures"] }
 # Default features add process forking and timeouts, which these tests do not use.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
+# Prints the CPU time of the reducer. `cargo bench -p mirrorbridge-orchestrator`
+[[bench]]
+name = "reducer"
+harness = false
+
 [lints]
 workspace = true

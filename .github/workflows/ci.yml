@@ -27,6 +27,8 @@ jobs:
       # Installs the version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo fmt --all --check
+      - name: Dependency rules of the core crates
+        run: ./scripts/check-dependencies.sh
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   portable-core:

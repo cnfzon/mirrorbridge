@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 mirrorbridge-contracts = { path = "../contracts" }
+mirrorbridge-coord = { path = "../coord" }
 
 [lints]
 workspace = true

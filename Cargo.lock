@@ -102,6 +102,7 @@ name = "mirrorbridge-orchestrator"
 version = "0.0.0"
 dependencies = [
  "mirrorbridge-contracts",
+ "mirrorbridge-coord",
 ]
 
 [[package]]

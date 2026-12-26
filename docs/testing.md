@@ -28,6 +28,20 @@ The specification also lists test runs with `--no-default-features` and `--featu
 
 The full test matrices (UT, CT, IT and the device checklist) are in [part five of the specification](specification.md#交付物五fable-52-max-驗收契約與測試矩陣). Use those IDs in test names or comments, so that coverage can be traced.
 
+## Regression test contracts
+
+The ADRs define additional tests with the prefix `RT`, followed by the ADR number. The ADR has the situation and the expected result. A contract is a promise to write the test and never evidence that it passed.
+
+| Tests | Record | Subject | Phase | May be implemented | Status |
+|---|---|---|---|---|---|
+| RT-02-01 to RT-02-11 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness | P1B, P2 | After acceptance | UNVERIFIED |
+| RT-03-01 to RT-03-11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | In P1B | UNVERIFIED |
+| RT-04-01 to RT-04-16 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | After acceptance | UNVERIFIED |
+| RT-05-01 to RT-05-16 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry | P1B, P4B | After acceptance | UNVERIFIED |
+| RT-06-01 to RT-06-15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | In P1B | UNVERIFIED |
+
+If ADR-0002 is accepted, IT-06 is split into three cases. Until then, the original criteria apply.
+
 ## Evidence rules
 
 - `PASS` needs a command, or a manual procedure, and its actual output.

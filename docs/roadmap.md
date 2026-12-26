@@ -29,7 +29,11 @@ The order sets where research time goes first. It does not make one path depend 
 
 ```mermaid
 flowchart LR
-    P0 --> P1
+    P0 --> P1A[P1A: coord]
+    P0 --> P05[P0.5: ADRs]
+    P05 --> P1B[P1B: core]
+    P1A --> P1[P1 complete]
+    P1B --> P1
     P1 --> P2
     P1 --> P3
     P2 --> P3
@@ -56,20 +60,43 @@ At most three implementation threads run at once. Only one of them may change `c
 | Tests | Format, Clippy, unit tests, builds, smoke test of the probe script |
 | Risks | Desk research may differ from real devices |
 | Blocking conditions | None for the documents. Device results need the maintainer's PC. |
-| Parallel work | Tests by the maintainer: B1 and B2 passed, G1 is `PARTIAL`, M1 to M6 are open |
+| Parallel work | Tests by the maintainer: B1 and B2 passed, G1 is `PARTIAL` with its last evidence supplied, M1 to M6 are open |
 | Exit criteria | The compatibility report is complete, with untested items marked `UNVERIFIED`, and the pull request is merged |
 
+## P0.5: Architecture resolution
+
+| | |
+|---|---|
+| Objective | Settle the contract before code depends on it |
+| Dependencies | P0 documents |
+| Deliverables | Rulings on ADR-0002 to ADR-0007, [amendments and baseline](spec-amendments.md), hardware evidence, E1 design |
+| Acceptance criteria | Every finding SR-01 to SR-20 has an owner, a phase and a status. Every accepted record has test contracts. |
+| Tests | Link check. No code changes. |
+| Risks | Rules without device evidence may need another change |
+| Blocking conditions | The maintainer's confirmation |
+| Parallel work | P1A |
+| Exit criteria | ADR-0002, ADR-0004 and ADR-0005 are accepted or rejected, and the pull request is merged |
+
 ## P1: Core contracts, state machine and mock
+
+P1 has two parts, each with its own pull requests:
+
+| Part | Contents | Needs |
+|---|---|---|
+| P1A | `coord`: DPI, content rectangle, rotation, device points | P0 merged. No open ADR. |
+| P1B | `contracts`, `control` with the mock, `orchestrator`, `diag` | P0.5 complete, and the maintainer's approval to start |
+
+In P1B, the session derivation, retry rules and input gate rest on accepted records. The stream transitions wait for ADR-0002, the control trait for ADR-0004, and the geometry barrier for ADR-0005.
 
 | | |
 |---|---|
 | Objective | A deterministic core that runs without any device |
-| Dependencies | P0 merged. ADR-0002 to ADR-0006 decided, for everything except `coord`. |
+| Dependencies | See the parts above |
 | Deliverables | Complete `contracts`, `coord`, `control` with the mock, reducer and session derivation in `orchestrator`, `diag` codes and redaction |
 | Acceptance criteria | T01 to T23 are covered, with rejection cases for guarded ones. No text or key appears in debug output. |
-| Tests | UT-S01 to S12, UT-C01 to C12, CT-01 to CT-10 on the mock, at least 100,000 property cases with a fixed seed, dependency rule check in CI |
+| Tests | UT-S01 to S12, UT-C01 to C12, CT-01 to CT-10 on the mock, the RT tests of the accepted ADRs, at least 100,000 property cases with a fixed seed, dependency rule check in CI |
 | Risks | Contract changes after this phase are expensive |
-| Blocking conditions | Undecided ADRs block `control` and `orchestrator` |
+| Blocking conditions | ADR-0002, ADR-0004 and ADR-0005 block the parts of P1B named above |
 | Parallel work | First finish `contracts`. Then `coord`, `control` with the mock, and the reducer in three threads. |
 | Exit criteria | All core unit, property and contract tests pass on Linux and Windows |
 
@@ -95,14 +122,14 @@ At most three implementation threads run at once. Only one of them may change `c
 | **After P1, as its own experiment** | The largest unknown of the standard control mode is settled before backend work. It is small, needs no UI and blocks nothing. | Some throwaway code |
 | Before or during P1 | Earliest answer. The prototype needs no P1 code. | Takes attention from the contracts, on which everything else depends |
 
-We recommend the second position. The specification does not freeze the order of phases, and P4A keeps its exit criteria, so no ADR is needed.
+The maintainer approved the second position on 2026-12-26. This covers the plan and the schedule. **Starting the implementation needs a separate approval.** The specification does not freeze the order of phases, and P4A keeps its exit criteria, so no ADR is needed.
 
 ## P2: Streaming and rendering
 
 | | |
 |---|---|
 | Objective | Show the mirrored iPhone in a window, without control |
-| Dependencies | P1 contracts, ADR-0007, tests M1 to M4, test G1 |
+| Dependencies | P1 contracts, ADR-0002, a new evaluation of ADR-0007 with the evidence it lists, tests M1 to M4, test G1 |
 | Deliverables | Receiver and decoder traits, UxPlay adapter, Media Foundation decoder, software fallback, Direct3D 11 renderer, jitter buffer, audio clock |
 | Acceptance criteria | 30 minutes of mirroring without a crash. 20 rotations. Correct picture at 125% and 150% scaling. Bounded queues. |
 | Tests | IT-01, IT-02, IT-06, IT-08, IT-09, G2 to G4, streaming checklist, frame pipeline benchmark |
@@ -121,7 +148,7 @@ We recommend the second position. The specification does not freeze the order of
 | Acceptance criteria | No duplicate, stale or unauthorized dispatch. At most five reconnects per subsystem in 60 s. |
 | Tests | UT-I01 to I12, IT-03 to IT-07, IT-10 to IT-17, all with a virtual clock |
 | Risks | A static screen is mistaken for a stall, or the reverse |
-| Blocking conditions | ADR-0002 undecided, or M4 shows that stalls cannot be detected in time |
+| Blocking conditions | M4 shows that stalls cannot be detected in time |
 | Parallel work | Scheduler and coalescer, recovery, fault fixtures |
 | Exit criteria | The fault injection suite passes repeatedly with fixed seeds |
 

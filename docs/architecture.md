@@ -1,6 +1,6 @@
 # Architecture
 
-This page summarizes the architecture and maps it to the repository. The [specification](specification.md) is authoritative. Where the two differ, the specification wins.
+This page summarizes the architecture and maps it to the repository. The [specification](specification.md) with its [accepted amendments](spec-amendments.md) is authoritative. Where this page differs, they win.
 
 ## Overview
 
@@ -50,6 +50,10 @@ P1 adds a CI check of these rules, based on `cargo metadata`, together with the 
 ## Runtime rules
 
 - The reducer is a pure function from state, event and time to state and effects. An executor performs the effects.
+- The session state is computed from the stream state, the control state and the closing causes. Nothing assigns it (ADR-0006).
+- Input is open only when the set of closing causes is empty (ADR-0003).
+- Cleanup of pressed keys and buttons runs outside the command queue. Each invalidation creates one request (ADR-0003).
+- Each subsystem has its own retry budget and at most one reconnect task (ADR-0006).
 - One actor owns each control backend. Only one backend may send input in a session.
 - Stream, control and geometry have separate epochs. The dispatch guard rejects a command from any older one.
 - Side effects are dispatched at most once.
@@ -57,8 +61,10 @@ P1 adds a CI check of these rules, based on `cargo metadata`, together with the 
 
 ## Undecided
 
-These need a maintainer decision or device evidence. The [decision records](adr/README.md) have the details.
+These need a maintainer decision or device evidence. The [decision records](adr/README.md) have the details. Do not implement them before they are accepted.
 
-- How to tell a static iPhone screen from a stalled stream (ADR-0002).
-- Which AirPlay receiver to use, and across which process boundary (ADR-0007).
+- How to tell a static iPhone screen from a stalled stream (ADR-0002, revised, waiting for confirmation).
+- Backend events, timeouts and recovery while a command may still run (ADR-0004, revised, waiting for confirmation).
+- Orientation sources and when an absolute position can be trusted (ADR-0005, revised, waiting for confirmation).
+- Which AirPlay receiver to use, and across which process boundary (ADR-0007, deferred until before P2). No receiver is approved.
 - Which UI framework to use. This is decided in P5.

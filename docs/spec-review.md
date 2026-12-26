@@ -1,6 +1,6 @@
 # Specification review
 
-Review of [WIN-IOS-MIRROR-SPEC-001 v1.0](specification.md), done in Phase 0. The specification itself is unchanged. Problems with frozen or normative behavior have an [ADR proposal](adr/README.md), and nothing in a proposal is implemented until it is accepted.
+Review of [WIN-IOS-MIRROR-SPEC-001 v1.0](specification.md), done in Phase 0. The specification itself is unchanged. Problems with frozen or normative behavior have an [ADR proposal](adr/README.md), and nothing in a proposal is implemented until it is accepted. The current status of each finding is in the [traceability matrix](spec-amendments.md#traceability-of-findings).
 
 ## Verdict
 

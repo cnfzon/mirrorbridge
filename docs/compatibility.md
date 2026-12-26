@@ -27,7 +27,7 @@ A result needs the exact versions, a date and a link to the evidence. Leave out 
 |---|---|
 | Evidence source | Reported by the maintainer from their own development PC, "PC-1". Not CI, not a cloud machine. |
 | Verification date | 2026-12-26 |
-| Verification method | `scripts/probe-windows.ps1 -ProbeGatt` in Windows PowerShell 5.1, which reads settings and creates GATT services without advertising them |
+| Verification method | `scripts/probe-windows.ps1 -ProbeGatt` in Windows PowerShell 5.1, which reads settings and creates GATT services without advertising them. For G1 also the "DXVA2 Modes" lines of a `dxdiag` report, supplied as a screenshot. |
 | Raw output | Kept by the maintainer and not committed |
 
 ### Environment
@@ -50,10 +50,19 @@ The criteria are those of the [validation plan](hardware-validation.md), unchang
 | B1 | PASS | `adapterPresent`, `peripheralRoleSupported`: true. `radioState`: On. | Adapter model and driver; stability while advertising |
 | B2 | PASS | `control`, `humanInterface`, `battery`: Success. `deviceInformation`: DisabledByPolicy, as expected. | Whether Windows accepts the HID characteristics, descriptors and advertising; whether iOS accepts the result |
 | B3 to B6 | UNVERIFIED | Not run. They need [experiment E1](experiments/ble-hid-feasibility.md). | Pairing, subscription, input, release |
-| G1 | PARTIAL | GPUs and drivers identified | The "DXVA2 Modes" entries in `dxdiag.txt`, for H.264 and HEVC on each GPU |
+| G1 | PARTIAL | GPUs and drivers identified. Both GPUs list H.264 and HEVC modes, see below. | The maintainer's confirmation of the final status. By the written criterion, "H.264 and HEVC decoder modes are listed", this evidence is enough for `PASS`. |
 | G2 to G4 | UNVERIFIED | Not run | Actual decoder, speed, size limits, and which of the two GPUs decodes |
 | M1 to M6 | UNVERIFIED | Not run | Everything |
 | W1 to W7 | UNVERIFIED | Not run. The Apple service that W2 needs is missing. | Everything |
+
+### Decoder modes for G1
+
+| GPU | H.264 | HEVC |
+|---|---|---|
+| Intel UHD Graphics | `DXVA2_ModeH264_VLD_NoFGT` | `DXVA2_ModeHEVC_VLD_Main`, `DXVA2_ModeHEVC_VLD_Main10` |
+| NVIDIA GeForce RTX 4060 Laptop GPU | `DXVA2_ModeH264_VLD_NoFGT` | `DXVA2_ModeHEVC_VLD_Main`, `DXVA2_ModeHEVC_VLD_Main10` |
+
+Only the modes that matter for mirroring are listed. A listed mode means that the driver offers it. It gives no maximum size or speed, and it does not show that Media Foundation uses it. That is what G2 and G3 test.
 
 What these results do not show:
 

@@ -25,7 +25,7 @@ The [evidence record](compatibility.md#evidence-record-2026-12-26) has the sourc
 | Bluetooth role (B1) | PASS | The adapter does not rule out BLE HID |
 | HID service creation (B2) | PASS | Windows does not block the HID UUID. Characteristics, advertising and iOS remain untested. |
 | Device Information Service | `DisabledByPolicy` | Confirms a known platform limit. It does not decide whether BLE HID works. |
-| GPU (G1) | PARTIAL | Two GPUs are present. Their decoder modes are not known yet. |
+| GPU (G1) | PARTIAL | Two GPUs are present, and both list H.264 and HEVC decoder modes. Actual decoding is not tested. |
 | HEVC package | Installed | Removes one possible obstacle. Hardware decoding stays `UNVERIFIED`. |
 | Apple Mobile Device Service | Not installed | The WDA tests need Apple's drivers first |
 
@@ -182,11 +182,11 @@ This section is an engineering assessment, not legal advice.
 
 ## Recommendation
 
-1. Finish test G1 and run the receiver tests on the target PC. The Bluetooth probe is done.
+1. Run the receiver tests on the target PC. The Bluetooth probe is done, and the evidence for G1 is complete.
 2. Use UxPlay as an external process for the P2 prototype.
 3. Use Appium's documented path for the first WDA experiment, and look at go-ios afterwards.
 4. Research control in this order: native BLE HID, then WDA, then an external bridge. Run [experiment E1](experiments/ble-hid-feasibility.md) after P1. All of them stay experimental.
-5. Decide ADR-0002 to ADR-0006 before building the state machine and the control contract.
+5. Settle ADR-0002, ADR-0004 and ADR-0005 before building the parts that depend on them. ADR-0003 and ADR-0006 are accepted.
 
 ## Limits of this research
 

@@ -5,6 +5,7 @@ Rules for coding agents working in this repository. `AGENTS.md` points here.
 ## Read first
 
 - `docs/specification.md` is the authoritative contract. Do not edit it.
+- `docs/spec-amendments.md` says which contract is in force. Only `Accepted` ADRs override the specification.
 - `docs/adr/` holds accepted decisions and open proposals. A proposal is not permission to implement it.
 - `docs/progress.md` says which phase is active. Do not start a later phase.
 

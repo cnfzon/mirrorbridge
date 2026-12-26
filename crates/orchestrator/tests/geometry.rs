@@ -1492,6 +1492,16 @@ fn ut_c09_every_part_of_the_dispatch_guard_is_checked() {
     let mut early = good.clone();
     early.created_us = 0;
     assert_eq!(sim.admit(&early), Err(Refusal::CreatedBeforeOpening));
+    // Neither may a command from a closure be sent after it.
+    let mut closed = sim.clone();
+    closed.ui(UiEvent::AreaChanged(Some(area(600.0, 900.0))));
+    let created_us = closed.now;
+    closed.run(100 * MS);
+    assert!(closed.is_open());
+    let mut waiting = closed.envelope(None, tap());
+    assert_eq!(closed.admit(&waiting), Ok(()));
+    waiting.created_us = created_us;
+    assert_eq!(closed.admit(&waiting), Err(Refusal::CreatedBeforeOpening));
     let running = sim.dispatch(None, key(false));
     let mut next = sim.envelope(None, tap());
     next.created_us = sim.now;

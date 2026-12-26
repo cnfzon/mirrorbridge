@@ -524,6 +524,47 @@ fn lost_events_close_input_and_the_state_is_read_again() {
     assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
 }
 
+/// A reading of the state can be the first one to show that the phone turned.
+#[test]
+fn new_metrics_in_a_state_reading_end_the_geometry() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let old = sim.state.geometry_epoch();
+    let (sender, mut receiver) = channel(&sim);
+    sender.send(
+        BackendEventKind::CapabilitiesChanged {
+            capability_revision: 2,
+        },
+        sim.now,
+    );
+    sim.capabilities.capability_revision = 2;
+    sim.metrics = Some(support::landscape());
+    sim.auto.read_geometry = false;
+    sim.observe(receiver.read());
+    sim.run(200 * MS);
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+    assert!(sim.state.geometry_epoch() > old);
+    assert_eq!(sim.state.geometry(), None);
+    assert!(sim.has(ClosingCause::GeometryPending));
+}
+
+/// Only the user can end a lost authorization, so a later failure of the same
+/// connection must not replace it.
+#[test]
+fn a_later_failure_does_not_hide_a_lost_authorization() {
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::HardwareUnsupported] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto.release = false;
+        let (sender, mut receiver) = channel(&sim);
+        sender.send(BackendEventKind::AuthorizationLost, sim.now);
+        sim.observe(receiver.read());
+        let (epoch, id, attempt) = sim.release();
+        sim.finish_cleanup(epoch, id, attempt, Err(kind));
+        assert_eq!(sim.view().control.state, ControlState::Unauthorized);
+        assert!(sim.has(ClosingCause::AuthorizationRequired));
+        assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
+    }
+}
+
 /// A backend that cannot read the lock says nothing about it in a health check.
 /// Then only a reported unlock ends the lock.
 #[test]

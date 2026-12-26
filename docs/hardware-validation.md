@@ -1,0 +1,98 @@
+# Hardware validation plan
+
+Tests for the maintainer's Windows 11 PC and iPhone. Every test is `[VERIFY_ON_DEVICE]` and `UNVERIFIED`. Results from CI or a cloud machine never count here.
+
+Record results in [compatibility.md](compatibility.md). Leave out UDIDs, serial numbers, Bluetooth addresses, account names and screen contents.
+
+## Quick start
+
+These two steps need no iPhone and change nothing on the PC. Run them from the repository folder.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\probe-windows.ps1 -ProbeGatt
+dxdiag /t dxdiag.txt
+```
+
+The first prints a JSON summary without the computer name, user name or Bluetooth address. The second writes a report that does contain personal details. Git ignores it. Do not share or commit it.
+
+## What you must approve yourself
+
+| Action | Where | Needed for |
+|---|---|---|
+| Allow the receiver through the firewall, private networks only | Windows | M tests |
+| Install a third-party receiver | Windows | M tests |
+| Start screen mirroring, enter a code if asked | iPhone Control Center | M tests |
+| Pair the PC as a Bluetooth device, turn on AssistiveTouch | iPhone Settings | B3 to B6 |
+| Trust the computer, turn on Developer Mode | iPhone | W tests |
+| Sign WDA with your Apple account | Mac with Xcode | W tests |
+| Open an administrator shell for the tunnel | Windows | W tests |
+
+No script may perform or bypass these steps.
+
+## B: Bluetooth HID
+
+| ID | Test | Pass | If it fails |
+|---|---|---|---|
+| B1 | `bluetooth` in the probe output | Adapter present, radio on, `peripheralRoleSupported` is `true` | `BLE-001`. Hardware or driver limit. Try another adapter; do not retry. |
+| B2 | `gattCreate` in the probe output | `control` and `humanInterface` are both `Success` | If `control` works and `humanInterface` does not, Windows blocks HID: `BLE-002`. If `control` fails too, the result says nothing about HID. |
+| B3 | Prototype: publish the HID service with a report map and advertise it | The iPhone lists the PC and completes pairing | Record the Windows error and what the iPhone shows |
+| B4 | After B3, check the subscription to input reports | The iPhone subscribes | `BLE-003`. Pairing alone is not success. |
+| B5 | Send pointer and key reports with AssistiveTouch on | Pointer, click, drag, scroll and basic keys work | Record which ones work |
+| B6 | Disconnect while a button is held | Nothing stays pressed after reconnecting | Blocks the backend |
+
+`deviceInformation` is expected to fail with `DisabledByPolicy`, because Windows reserves that service.
+
+B3 to B6 need the P4A prototype. B1 and B2 can run now.
+
+## G: GPU and decoding
+
+| ID | Test | Pass | If it fails |
+|---|---|---|---|
+| G1 | Read the GPU and driver in the probe output, and the "DXVA2 Modes" entries in `dxdiag.txt` | H.264 and HEVC decoder modes are listed | Plan for software decoding |
+| G2 | P2 probe: decode H.264 and HEVC test clips at 996 × 2160 through Media Foundation and Direct3D 11 | Hardware decoder in use, P95 below 16.7 ms | `STR-001`. Use the software decoder. |
+| G3 | The same with 1170 × 2532 | Recorded, whatever the result | Expected to exceed the documented HEVC height limit |
+| G4 | Software decoding of the same clips | Keeps up with 60 fps | `STR-002`. Lower the requested size. |
+
+The `hevc` field in the probe output only shows whether a Store package is installed. It does not prove that decoding works.
+
+## M: iPhone mirroring
+
+Use UxPlay, installed separately. Put the PC and iPhone on the same private Wi-Fi network, with VPNs off.
+
+| ID | Test | Pass | If it fails |
+|---|---|---|---|
+| M1 | Look for the receiver in Screen Mirroring | The iPhone lists it | Check the firewall, network isolation and network adapters |
+| M2 | Mirror for 30 minutes | Picture and sound, no crash | Record the iOS and receiver versions. Try UxPlay's `-h265` option. |
+| M3 | Turn the phone 20 times, in both landscape directions | The picture is upright; record the frame size each time | Needed for ADR-0005 |
+| M4 | Leave a static screen for 60 s with `-vrtp`, then change it. Repeat with Wi-Fi off. | Record when packets stop and start, and how soon the receiver notices the lost connection | Decides ADR-0002 |
+| M5 | Interrupt Wi-Fi for 5 s and for 60 s | Record whether the session returns or must be started again | Confirms the recovery rules |
+| M6 | Play protected content | No crash, no repeated reconnects | A black picture is expected |
+
+## W: WebDriverAgent
+
+Prerequisites: iOS 18 or later, Apple's device drivers, Node.js for Appium, and a signed WDA build. The probe reports the Apple service under `appleSupport`. The build needs a Mac with Xcode, your own or a hosted one.
+
+| ID | Test | Pass | If it fails |
+|---|---|---|---|
+| W1 | Build and sign WDA, then install it from Windows | The app installs and its profile is trusted | Record the account type and error |
+| W2 | Start WDA over USB and request `/status` | It answers | Check Developer Mode, the tunnel and the developer disk image |
+| W3 | Remove the cable and keep control over Wi-Fi for 30 minutes | Commands still work | WDA would need a cable. This breaks the wireless goal. |
+| W4 | Tap nine grid points in portrait and both landscape directions | Each tap lands within `[ASSUMPTION]` 5 points | Needed for ADR-0005 |
+| W5 | Run W4 while mirroring with sound | Picture and sound continue | Record what is interrupted |
+| W6 | From another device on the network, request WDA's `/status` | No answer | Security blocker. Restrict the address that WDA binds. |
+| W7 | Lock the phone during a drag | The lock is reported and input stops | Blocks the backend |
+
+## Device compatibility matrix
+
+Fill in one row for each combination.
+
+| Date | Windows build | GPU and driver | Bluetooth adapter and driver | iPhone and iOS | Receiver or WDA version | Tests passed | Tests failed |
+|---|---|---|---|---|---|---|---|
+| — | — | — | — | — | — | — | — |
+
+## Order
+
+1. B1, B2 and G1, with only the PC.
+2. M1 to M6, with the iPhone.
+3. W1 to W7, once a signed WDA build exists.
+4. G2 to G4 in P2, and B3 to B6 in P4A.

@@ -63,15 +63,16 @@ State of [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All re
 | CT-01 to CT-10 | PASS with the mock | Same |
 | Regression contracts | 7 PASS, 15 partly implemented, 100 not started | [Test matrix](testing-matrix.md) |
 | Findings CR-05 (deadlock with a waker that calls back) and CR-06 (virtual clock ran backwards) | Fixed | Reproduced before the fix. Tests in `reentrancy.rs` and `clock.rs`. |
-| Finding CR-07 (what a sender guarantees) | Documentation corrected | The wording of ADR-0004 waits for a decision on [ADR-0009](adr/0009-event-sender-guarantee.md) |
+| Finding CR-07 (what a sender guarantees) | Fixed in the documentation | Decided by the maintainer in [ADR-0009](adr/0009-event-sender-guarantee.md), accepted |
 | Finding CR-08 (evidence of ended operations) | PASS for the channel and the mock | The recovery itself belongs to P1B-2 and P1B-3 |
-| Session state, input gate, cleanup, recovery | Not started | P1B-2 to P1B-4 |
+| Session state, input gate, cleanup, recovery | Not started | P1B-2 to P1B-4. P1B-2 has only a [design](phase-1b2-design.md) and a [test mapping](phase-1b2-test-mapping.md). |
 | Any control of an iPhone | UNVERIFIED | Needs E1, P4A or P4B |
 
 ## Decisions waiting for the maintainer
 
 1. Review and merge pull request 5, then approve the start of P1B-2.
-2. Accept or reject [ADR-0009](adr/0009-event-sender-guarantee.md).
-3. Before E1: approve its implementation.
-4. Before P2: evaluate ADR-0007 again.
-5. Before a backend with continuous gestures: decide [KI-15](known-issues.md).
+2. Before P1B-2: accept or reject [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) about the scroll position.
+3. Before P1B-3, before a second real backend, and before any real backend: the other [open questions](phase-1b2-design.md#open-questions-for-the-maintainer) of the design record. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
+4. Before E1: approve its implementation.
+5. Before P2: evaluate ADR-0007 again.
+6. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

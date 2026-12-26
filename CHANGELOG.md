@@ -20,4 +20,6 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - `mirrorbridge-coord` crate: coordinate mapping between the window and the iPhone screen.
 - Dependency rule check for the core crates in CI.
 - `EventSnapshot::proves_end_of`, which tells whether a snapshot newly proves the end of one command.
-- Proposed ADR-0009 about what an event sender guarantees.
+- Design record for phase P1B-2, and proposed ADR-0008 about an unknown operation after a restart.
+- ADR-0009, accepted: an event sender never waits for capacity or for the reader, but may wait for a mutex.
+- Proposed ADR-0010 about the position of a scroll.

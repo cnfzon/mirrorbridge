@@ -9,7 +9,9 @@
 | [0005](0005-geometry-sources.md) | Geometry sources and relative-only backends | **Accepted** 2026-12-26 | P1B, geometry barrier |
 | [0006](0006-session-derivation.md) | One complete session derivation | **Accepted** 2026-12-26 | P1B |
 | [0007](0007-receiver-process-boundary.md) | AirPlay receiver as an external process | Proposed. Deferred; evaluated again before P2. | P2 |
-| [0009](0009-event-sender-guarantee.md) | What an event sender guarantees | Proposed, waits for the maintainer | First real backend, E1 or P4 |
+| [0008](0008-unknown-operation-persistence.md) | Keep the doubt after an unknown operation across process restarts | Proposed | A real control backend |
+| [0009](0009-event-sender-guarantee.md) | What an event sender guarantees | **Accepted** 2026-12-26 | First real backend, E1 or P4 |
+| [0010](0010-scroll-position-by-coordinate-mode.md) | Scroll position by coordinate mode | Proposed | P1B-2 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

@@ -62,6 +62,9 @@ CI checks these rules for the existing core crates with `scripts/check-dependenc
 - One actor owns each control backend. Only one backend may send input in a session.
 - Stream, control and geometry have separate epochs. The dispatch guard rejects a command from any older one.
 - Side effects are dispatched at most once.
+- The doubt after an unknown command belongs to the process and not to the session. Stopping or restarting a session does not end it ([design record](phase-1b2-design.md#d4-doubt-across-sessions)).
+- A stream reconnect without proof of the same device needs a new confirmation of the target ([design record](phase-1b2-design.md#d2-device-continuity)).
+- While a session stops, input stays closed, even if no closing cause is left ([design record](phase-1b2-design.md#p-10-stopping)).
 - Every queue is bounded. Decoded frames may be dropped, but compressed frames that others reference may not.
 
 ## Undecided

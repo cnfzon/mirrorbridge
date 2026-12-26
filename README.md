@@ -34,6 +34,7 @@ cargo build --workspace --release --locked
 | [Decision records](docs/adr/) | Accepted decisions and open proposals |
 | [Specification amendments](docs/spec-amendments.md) | The contract in force, and the status of every finding |
 | [Roadmap](docs/roadmap.md) | Phases P0 to P7 |
+| [Phase 1B-2 readiness](docs/phase-1b2-readiness.md) | Plan, decisions and test contracts for the orchestrator, not implemented |
 | [Progress](docs/progress.md) | What is done and what is blocked |
 | [Hardware validation](docs/hardware-validation.md) | Tests to run on a Windows PC with an iPhone |
 | [BLE HID experiment](docs/experiments/ble-hid-feasibility.md) | Design of the first control prototype |

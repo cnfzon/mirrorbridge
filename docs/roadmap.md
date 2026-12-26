@@ -104,6 +104,8 @@ P1B has four steps. Each is one pull request and needs the one before it:
 | P1B-3 | Heartbeat, timeout, retry, coalescing, dispatch policy, recovery |
 | P1B-4 | Integrated fault injection, diagnostics, verification across the ADRs |
 
+The [readiness assessment](phase-1b2-readiness.md) has the module plan and the entry conditions of P1B-2, the [design record](phase-1b2-design.md) its decisions, policies and public types, and the [test mapping](phase-1b2-test-mapping.md) its additional tests. Starting P1B-2 needs the maintainer's approval.
+
 P1B-3 builds this logic for the mock and virtual time. P3 completes it with real stream events. The [test matrix](testing-matrix.md) assigns every regression test contract to a step.
 
 | | |

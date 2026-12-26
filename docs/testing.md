@@ -55,6 +55,8 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. The table includes the tests of [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5), which reach `main` only when it is merged. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately and none is implemented.
+
 ## GPU benchmark plan for P2
 
 This is a plan. Nothing here is implemented, and every result is `UNVERIFIED`. It extends tests G2 to G4 in the [validation plan](hardware-validation.md#g-gpu-and-decoding).

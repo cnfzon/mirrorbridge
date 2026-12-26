@@ -16,6 +16,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Date | 2026-12-26 |
 | Original specification | WIN-IOS-MIRROR-SPEC-001 v1.0, unchanged |
 | Accepted | [ADR-0001](adr/0001-architecture.md), [0002](adr/0002-static-screen-liveness.md), [0003](adr/0003-input-gate-and-release.md), [0004](adr/0004-control-contract-amendments.md), [0005](adr/0005-geometry-sources.md), [0006](adr/0006-session-derivation.md) |
+| Clarified by | [ADR-0009](adr/0009-event-sender-guarantee.md), accepted 2026-12-26. It settles the wording of ADR-0004, point 7, and changes no behavior, so the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -71,7 +72,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005 |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009. |
 
 ## Rules across several records
 
@@ -106,15 +107,17 @@ Each situation has exactly one result.
 | AM-11 | 2.3, 2.4 | SR-18 | 0004 | `Scroll` without position; two gesture IDs | Optional position. IDs are compared only where the command has one. |
 | AM-12 | 1.4, 3.10 | SR-08, SR-16 | 0005 | Two writers of `geometry_epoch`; source of `rotation` undefined | One writer; orientation evidence for each direction; validation mode |
 | AM-13 | 2.7, 3.4 (T06), 3.10 | SR-07 | 0005 | Metrics always required | Rules that depend on the coordinate mode |
+| AM-14 | ADR-0004, point 7 | CR-07 | 0009 | "A sender never waits" can be read as a promise about any wait | A sender never waits for capacity or for the receiver. It may wait for the mutex, without a guaranteed upper limit. The critical section is restricted. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10.
 
 ## Pending proposals
 
 | ID | Section | ADR | Original behavior | Pending proposal | Effective behavior now |
 |---|---|---|---|---|---|
 | PP-08 | Receiver, 5.8 | 0007 | Receiver left open | External process | Original |
-| PP-10 | ADR-0004, point 7 | [0009](adr/0009-event-sender-guarantee.md) | "A sender never waits" | A sender never waits for capacity, but may wait briefly for mutual exclusion | Original. The code meets it only in the reading about capacity. |
+| PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
+| PP-11 | 2.3, 2.6 | [0010](adr/0010-scroll-position-by-coordinate-mode.md) | ADR-0004 point 9 and ADR-0005 point 8 disagree about a `Scroll` with a position on a relative backend | `Scroll` is an explicit exception, the position is ignored | Not decided. The maintainer approved the interpretation in principle. |
 
 ## Decisions on open points of P1B-1
 
@@ -127,9 +130,11 @@ The maintainer decided these on 2026-12-26 in Master Task 005. They do not chang
 | Strict reading of open cases in command validation | Accepted with constraints | Each rule names its basis or is marked as implementation policy, with an accepted and a refused case. See the [table](../crates/control/README.md#rules-and-their-basis). |
 | KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3 | Until then, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
 
+The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies P-01 to P-14) are in the [design record](phase-1b2-design.md). They fill gaps and change no accepted record. P-14 is conditional and not in force before ADR-0010 is accepted.
+
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11. Nothing else on this page is implemented yet. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. Nothing else on this page is implemented yet. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
@@ -146,8 +151,10 @@ P1B-1 implemented the control part of AM-09 to AM-11. Nothing else on this page 
 | AM-11 | CT-05 | RT-04-15, -16 | Done | PASS with the mock |
 | AM-12 | UT-C09, UT-C12, CT-08, IT-07 | RT-05-01 to -10, -13 to -32, -34, RT-X-08 | Not started, P1B logic, P4B | UNVERIFIED, also needs W4 |
 | AM-13 | UT-S01 to UT-S03 with a relative mock | RT-05-11, -12, -33 | Not started, P1B | UNVERIFIED |
+| AM-14 | — | None. RT-04-10, -13 and -28 and the reentrancy tests cover it. | Done | PASS with the event channel and the mock |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
-| PP-10 | — | None | Waits for the maintainer | The capacity reading is PASS (RT-04-10, -13, -28) |
+| PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
+| PP-11 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Waits for the maintainer. `control` already behaves as proposed. | UNVERIFIED |
 
 ## Traceability of findings
 

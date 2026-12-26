@@ -156,7 +156,9 @@ pub struct Frame {
     pub frame_id: u64,
     /// When its last byte arrived, in monotonic microseconds.
     pub received_us: u64,
-    /// The geometry revision of the stream that it belongs to.
+    /// The geometry revision of the stream that it belongs to. An adapter presents no
+    /// frame with a lower revision than the frame before. If one does arrive, the
+    /// geometry on the screen is not the confirmed one, and input closes.
     pub geometry_revision: u64,
     /// Size of the whole frame.
     pub size: PixelSize,
@@ -188,8 +190,8 @@ impl Frame {
 struct Probe {
     id: u64,
     sent_us: u64,
-    /// Sent while input was closed because of the stream.
-    while_closed: bool,
+    /// Sent after the stream closed input the last time, and before it opened again.
+    after_closure: bool,
 }
 
 /// What has been seen since the stream closed input (ADR-0002, point 7).
@@ -273,7 +275,7 @@ impl Liveness {
         self.probes[PROBES - 1] = Some(Probe {
             id,
             sent_us,
-            while_closed: self.reopening.is_some(),
+            after_closure: self.reopening.is_some(),
         });
         true
     }
@@ -293,7 +295,7 @@ impl Liveness {
         if let Some(reopening) = &mut self.reopening {
             if slow {
                 reopening.fast_probes = 0;
-            } else if probe.while_closed {
+            } else if probe.after_closure {
                 reopening.fast_probes = reopening.fast_probes.saturating_add(1);
             }
         }
@@ -400,6 +402,13 @@ impl Liveness {
         let conditions = self.conditions(now_us);
         let assessment = conditions.assess();
         if assessment.eligibility == StreamEligibility::Closed {
+            if self.reopening.is_none() {
+                // Probes that are on their way were sent before this closure, also if
+                // they were sent after an earlier one.
+                for probe in self.probes.iter_mut().flatten() {
+                    probe.after_closure = false;
+                }
+            }
             let reopening = self.reopening.get_or_insert_default();
             // Whatever is broken now must be proven again from the start.
             if matches!(
@@ -480,5 +489,89 @@ impl Liveness {
             .into_iter()
             .map(|since| since.saturating_add(HEALTHY_PIPELINE_US));
         timeouts.chain(probes).chain(frame).chain(pipeline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000;
+
+    /// Evidence at 0 ms, and a closure because probe 2, sent at 500 ms, is slow.
+    fn slow_link() -> Liveness {
+        let support = EvidenceSupport {
+            probe_answers: true,
+            periodic_messages: false,
+        };
+        let mut liveness = Liveness::new(support, 0);
+        liveness.probe_sent(1, 0);
+        liveness.probe_answered(1, 0);
+        liveness.reopening = None;
+        liveness.probe_sent(2, 500 * MS);
+        liveness.evaluate(750 * MS);
+        assert!(liveness.is_stale());
+        assert_eq!(liveness.transport(750 * MS), TransportEvidence::Slow);
+        liveness
+    }
+
+    /// CR-11: every value that a late answer can and cannot change. ADR-0002, point 2
+    /// accepts the answer and dates it to its sending. Point 7 keeps input closed.
+    #[test]
+    fn a_late_answer_is_old_evidence_and_no_step_towards_the_reopening() {
+        let mut liveness = slow_link();
+        assert_eq!(liveness.transport(1_000 * MS), TransportEvidence::Dead);
+        assert!(liveness.probe_answered(2, 1_200 * MS));
+        liveness.evaluate(1_200 * MS);
+
+        assert_eq!(liveness.evidence_us, 500 * MS, "the time of the sending");
+        assert_eq!(liveness.transport(1_200 * MS), TransportEvidence::Slow);
+        assert_eq!(liveness.transport(1_500 * MS), TransportEvidence::Dead);
+        assert!(!liveness.needs_reconnect(2_500 * MS - 1));
+        assert!(liveness.needs_reconnect(2_500 * MS));
+        assert!(liveness.is_stale());
+        assert_eq!(liveness.reopening.map(|r| r.fast_probes), Some(0));
+        // It is at least 250 ms old when it arrives, so it is never recent evidence
+        // for a command (point 6, D4).
+        assert!(1_200 * MS - liveness.evidence_us >= SLOW_PROBE_US);
+    }
+
+    /// An answer that takes longer than the liveness timeout revives nothing.
+    #[test]
+    fn an_answer_after_the_liveness_timeout_leaves_the_transport_dead() {
+        for at_us in [1_500 * MS, 1_999 * MS] {
+            let mut liveness = slow_link();
+            liveness.probe_answered(2, at_us);
+            assert_eq!(liveness.transport(at_us), TransportEvidence::Dead);
+        }
+    }
+
+    /// RT-02-11 expects `Slow` and no reconnect on a link with 300 ms of latency.
+    /// That needs the evidence of the first late answer: without it, the link would be
+    /// `Dead` until the answer to the next probe.
+    #[test]
+    fn a_link_with_a_constant_latency_stays_slow() {
+        let mut liveness = slow_link();
+        liveness.probe_answered(2, 800 * MS);
+        for id in 3..=8 {
+            let sent_us = (id - 1) * 500 * MS;
+            for at_us in (sent_us - 200 * MS..sent_us).step_by(50_000) {
+                assert_eq!(
+                    liveness.transport(at_us),
+                    TransportEvidence::Slow,
+                    "{at_us}"
+                );
+            }
+            liveness.probe_sent(id, sent_us);
+            for at_us in (sent_us..sent_us + 300 * MS).step_by(50_000) {
+                assert_eq!(
+                    liveness.transport(at_us),
+                    TransportEvidence::Slow,
+                    "{at_us}"
+                );
+            }
+            liveness.probe_answered(id, sent_us + 300 * MS);
+            assert!(!liveness.needs_reconnect(sent_us + 500 * MS));
+        }
     }
 }

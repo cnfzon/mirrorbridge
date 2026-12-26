@@ -77,6 +77,11 @@ pub enum Event {
     /// Only time passed. Send it at [`next_deadline`](crate::next_deadline).
     Tick,
     /// The user starts a session. The caller chose a new random ID.
+    ///
+    /// The reducer refuses the ID of the last session. It cannot remember every
+    /// older one in bounded memory, so the caller must never use an ID twice.
+    /// Results of an old connection stay without effect even then, because no epoch
+    /// is used twice in one process.
     Start {
         /// The new session.
         session_id: u128,

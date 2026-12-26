@@ -4,6 +4,8 @@
 //! real device. Every transition is checked against the invariants of the state.
 #![allow(dead_code)] // Each test binary uses only a part.
 
+use std::collections::VecDeque;
+
 use mirrorbridge_contracts::{
     BackendKind, Capabilities, CommandEnvelope, ControlCommand, ControlState, CoordinateMode,
     Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint, Orientation,
@@ -159,6 +161,11 @@ pub struct Sim {
     pub auto: Auto,
     /// Every effect and its time.
     pub log: Vec<(u64, Effect)>,
+    /// The last events, up to `keep_history` of them.
+    pub history: VecDeque<Event>,
+    pub keep_history: usize,
+    /// Largest number of effects in one transition.
+    pub most_effects: usize,
 
     // The phone and the backend.
     pub capabilities: Capabilities,
@@ -188,6 +195,9 @@ impl Sim {
             session: SESSION,
             auto: Auto::ALL,
             log: Vec::new(),
+            history: VecDeque::new(),
+            keep_history: 0,
+            most_effects: 0,
             capabilities: capabilities(mode),
             reports_events: true,
             metrics: mode.accepts_absolute().then(portrait),
@@ -415,11 +425,19 @@ impl Sim {
 
     /// One transition without automatic answers.
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
+        if self.keep_history > 0 {
+            if self.history.len() == self.keep_history {
+                self.history.pop_front();
+            }
+            self.history.push_back(event.clone());
+        }
         let before = self.state.clone();
         let Transition { next, effects } = reduce(&self.state, event, self.now);
         self.state = next;
+        self.most_effects = self.most_effects.max(effects.len());
         assert_invariants(&self.state);
         assert_transition(&before, &self.state, &effects);
+        assert_revision(&before, &self.state, self.now);
         self.log
             .extend(effects.iter().map(|effect| (self.now, *effect)));
         effects
@@ -906,6 +924,28 @@ pub fn assert_transition(before: &State, after: &State, effects: &[Effect]) {
     }
 }
 
+/// P1B2-P13-02. If no deadline passed on the way, the transition is one step, and
+/// it counts one visible change or none.
+fn assert_revision(before: &State, after: &State, now: u64) {
+    let (Some(old), Some(new)) = (before.snapshot(), after.snapshot()) else {
+        return;
+    };
+    let ended = old.revision == u64::MAX; // Input stays closed then.
+    let catches_up = next_deadline(before).is_some_and(|at| at <= now);
+    if ended || catches_up || old.session_id != new.session_id {
+        return;
+    }
+    let expected = SessionSnapshot {
+        revision: old.revision,
+        ..new
+    };
+    assert_eq!(
+        new.revision - old.revision,
+        u64::from(expected != old),
+        "a revision counts visible changes only"
+    );
+}
+
 pub fn check_transition(
     before: &State,
     after: &State,
@@ -936,7 +976,7 @@ pub fn check_transition(
     } == old;
     ensure(new.revision >= old.revision, "a revision never goes back")?;
     ensure(
-        same || new.revision > old.revision,
+        same || new.revision > old.revision || old.revision == u64::MAX,
         "a visible change increases the revision",
     )?;
     for (old, new) in [

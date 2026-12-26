@@ -128,7 +128,7 @@ fn fit(state: &State, event: &Event) -> Fit {
         return Fit::Stale;
     };
     match event {
-        Event::User { event, .. } => fit_user(session, event),
+        Event::User { event, .. } => fit_user(session, event, core.exhausted),
         Event::Ui { event, .. } => fit_ui(session, event),
         Event::Stream {
             stream_epoch,
@@ -177,11 +177,13 @@ fn fit(state: &State, event: &Event) -> Fit {
     }
 }
 
-fn fit_user(session: &Session, event: &UserEvent) -> Fit {
+fn fit_user(session: &Session, event: &UserEvent, exhausted: bool) -> Fit {
     let control = &session.control;
     let accepted = session.lifecycle() == SessionLifecycle::Running
         && match event {
             UserEvent::Stop => true,
+            // Without new numbers, no connection can be told from an older one.
+            _ if exhausted => false,
             UserEvent::SelectControl(target) => {
                 control.replacement.or(control.target) != Some(*target)
             }

@@ -29,6 +29,8 @@ jobs:
       - run: cargo fmt --all --check
       - name: Dependency rules of the core crates
         run: ./scripts/check-dependencies.sh
+      - name: No test evidence and no mock in a product build
+        run: ./scripts/check-production-isolation.sh
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   portable-core:
@@ -50,7 +52,7 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -58,7 +60,13 @@ jobs:
       - run: rustup toolchain install
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo test --workspace --no-default-features --locked
+      - run: cargo test --workspace --features test-fixtures --locked
+      - run: cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
       - run: cargo build --workspace --release --locked
+      - name: No test evidence and no mock in a product build
+        shell: bash
+        run: ./scripts/check-production-isolation.sh
       # Checks only that the probe script runs. A hosted runner has no iPhone and
       # no Bluetooth radio, so its output is never hardware evidence.
       - name: Probe script smoke test (not hardware evidence)

@@ -22,8 +22,9 @@ use mirrorbridge_contracts::{
     ControlState, CoordinateMode, Delivery, ErrorKind, InputGate, SessionLifecycle, SessionState,
 };
 use mirrorbridge_orchestrator::{
-    reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event, GeometryReading, StreamEvent,
-    Subsystem, TargetConfirmation, UiEvent, UserEvent, MAX_EFFECTS, STOP_LIMIT_US,
+    next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event,
+    GeometryReading, StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent, MAX_EFFECTS,
+    STOP_LIMIT_US,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -109,6 +110,7 @@ fn case() -> impl Strategy<Value = Case> {
 fn play((mode, active, steps): &Case) -> World {
     let mut world = World::new(*mode, *active);
     world.play(steps);
+    world.sim.send(Event::Tick); // The last step may have been a jump.
     world
 }
 
@@ -321,6 +323,37 @@ fn p4_the_same_steps_give_the_same_trace() {
         prop_assert_eq!(&first.log, &second.log);
         Ok(())
     });
+}
+
+/// A caller that serves deadlines late gets the same result as a punctual one.
+#[test]
+fn p4_late_deadlines_give_the_same_trace() {
+    let several = Met::new("several deadlines had passed at once");
+    check(
+        "P4 late deadlines",
+        (case(), 0..4_000_000_u64),
+        |(case, late)| {
+            let sim = play(&case).sim;
+            let end = sim.now + late;
+            let at_once = reduce(&sim.state, Event::Tick, end);
+
+            let (mut state, mut effects, mut served) = (sim.state.clone(), Vec::new(), 0);
+            while let Some(at) = next_deadline(&state).filter(|at| *at <= end) {
+                let step = reduce(&state, Event::Tick, at);
+                state = step.next;
+                effects.extend(step.effects);
+                served += 1;
+            }
+            let last = reduce(&state, Event::Tick, end);
+            effects.extend(last.effects);
+            prop_assert_eq!(at_once.next, last.next);
+            prop_assert!(at_once.effects.len() <= MAX_EFFECTS);
+            prop_assert_eq!(at_once.effects, effects);
+            several.count(served > 1);
+            Ok(())
+        },
+    );
+    several.at_least(CASES / 5);
 }
 
 #[test]
@@ -644,14 +677,13 @@ fn rt_06_09_a_stop_ends_every_session_within_two_seconds() {
             prop_assert!(!world.sim.is_open());
             let ending = world.sim.view().lifecycle == SessionLifecycle::Stopping;
             empty.count(ending && world.sim.causes().is_empty());
-            if world.sim.now >= limit {
+            // After a jump, the state learns the time with the next event.
+            if world.sim.state.now_us() >= limit {
                 prop_assert_eq!(world.sim.view().lifecycle, SessionLifecycle::Stopped);
             }
         }
         prop_assert_eq!(world.sim.connects(), 0, "every attempt was cancelled");
-        if world.sim.now < limit {
-            world.sim.wait(limit - world.sim.now);
-        }
+        world.sim.wait(limit.saturating_sub(world.sim.now));
         prop_assert_eq!(world.sim.view().session_id, session);
         prop_assert_eq!(world.sim.view().lifecycle, SessionLifecycle::Stopped);
         prop_assert_eq!(world.sim.view().state, SessionState::Disconnected);

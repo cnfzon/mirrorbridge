@@ -27,6 +27,8 @@ pub enum Step {
     Wait(u64),
     /// Time passes on a healthy static screen.
     Run(u64),
+    /// The next event comes this much later, and no deadline was served in between.
+    Jump(u64),
     /// Everything that is missing for an open gate happens.
     Recover,
 
@@ -220,6 +222,7 @@ pub fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         3 => duration().prop_map(Step::Wait),
         3 => duration().prop_map(Step::Run),
+        2 => duration().prop_map(Step::Jump),
         2 => Just(Step::Recover),
         6 => stream_step(),
         5 => user_step(),
@@ -288,6 +291,7 @@ impl World {
         match step {
             Step::Wait(duration) => self.sim.wait(duration),
             Step::Run(duration) => self.sim.run(duration),
+            Step::Jump(duration) => self.sim.now += duration,
             Step::Recover => self.recover(),
             Step::Probe => self.sim.probe(MS),
             Step::SendProbe => {

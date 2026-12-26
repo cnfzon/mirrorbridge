@@ -514,7 +514,8 @@ fn lost_events_close_input_and_the_state_is_read_again() {
     sim.auto.read_state = false;
     sim.clear();
     sender.report_lost(3);
-    sim.observe(receiver.read());
+    let lost = receiver.read();
+    sim.observe(lost.clone());
     assert!(!sim.is_open());
     assert_eq!(sim.view().control.state, ControlState::Recovering);
     assert_eq!(sim.view().control.recovery, None, "no reconnect");
@@ -522,6 +523,58 @@ fn lost_events_close_input_and_the_state_is_read_again() {
     assert_eq!(sim.count(|e| matches!(e, Effect::ReadState { .. })), 1);
     assert_eq!(sim.state.counters().lost, 3);
     assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
+    // The same snapshot again.
+    let before = sim.state.clone();
+    sim.observe(lost);
+    assert!(sim.state.same_core(&before));
+    assert_eq!(sim.state.counters().lost, 3);
+}
+
+/// Without the missing events, or with a connection that is gone, nobody knows
+/// what else happened. The report of an end is not used then.
+#[test]
+fn an_end_among_lost_events_or_on_a_lost_connection_proves_nothing() {
+    for (lost, ended, expected) in [(0, false, true), (1, false, false), (0, true, false)] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        let (sender, mut receiver) = channel(&sim);
+        let sequence = sim.lose_a_command();
+        sender.send(
+            BackendEventKind::OperationEnded {
+                command_sequence: sequence,
+            },
+            sim.now,
+        );
+        if lost > 0 {
+            sender.report_lost(lost);
+        }
+        if ended {
+            sender.send(BackendEventKind::Disconnected, sim.now);
+        }
+        sim.observe(receiver.read());
+        let doubt = sim.state.doubt().expect("nothing ends it");
+        assert_eq!(doubt.end_reported(), expected, "{lost} {ended}");
+    }
+}
+
+/// Sequences count within one control epoch.
+#[test]
+fn a_new_connection_accepts_the_first_sequence_again() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    for _ in 0..3 {
+        sim.perform(None, key(true));
+        sim.perform(None, key(false));
+    }
+    let old = sim.envelope(None, key(true));
+    assert!(old.sequence > 1);
+    let (sender, mut receiver) = channel(&sim);
+    sender.send(BackendEventKind::Disconnected, sim.now);
+    sim.observe(receiver.read());
+    sim.attempt(Subsystem::Control);
+    sim.run(400 * MS);
+    sim.confirm();
+    let mut first = sim.envelope(None, key(true));
+    first.sequence = 1;
+    assert_eq!(sim.admit(&first), Ok(()), "{:?}", sim.causes());
 }
 
 /// A reading of the state can be the first one to show that the phone turned.

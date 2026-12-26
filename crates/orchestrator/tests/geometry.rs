@@ -291,6 +291,110 @@ fn rt_05_09_a_reading_from_before_the_change_is_not_used() {
     assert!(sim.is_open(), "{:?}", sim.causes());
 }
 
+/// Check 5 needs a value before and after the presentation.
+#[test]
+fn one_reading_without_an_orientation_gives_no_transform() {
+    for missing in [0, 1] {
+        let mut sim = Sim::active(CoordinateMode::Absolute);
+        sim.auto.read_geometry = false;
+        sim.ui(UiEvent::AreaChanged(Some(area(600.0, 900.0))));
+        sim.wait(50 * MS);
+        for index in 0..2 {
+            let mut reading = sim.geometry_reading();
+            if index == missing {
+                reading.orientations = [None; 2];
+            }
+            let request_id = sim.geometry_request();
+            sim.control(ControlEvent::GeometryRead {
+                request_id,
+                reading,
+            });
+        }
+        assert_eq!(sim.validity(), Some(Ambiguous), "{missing}");
+        assert_absolute_closed(&mut sim);
+    }
+}
+
+#[test]
+fn a_reading_from_the_future_is_not_used() {
+    let mut sim = Sim::active(CoordinateMode::Absolute);
+    sim.auto.read_geometry = false;
+    sim.clear();
+    sim.ui(UiEvent::AreaChanged(Some(area(600.0, 900.0))));
+    sim.wait(50 * MS);
+    let mut reading = sim.geometry_reading();
+    for reading in reading.orientations.iter_mut().flatten() {
+        reading.observed_us += 1;
+    }
+    let request_id = sim.geometry_request();
+    sim.control(ControlEvent::GeometryRead {
+        request_id,
+        reading,
+    });
+    let reads = sim.count(|e| matches!(e, Effect::ReadGeometry { .. }));
+    let presented = sim.count(|e| matches!(e, Effect::PresentGeometry(_)));
+    assert_eq!((reads, presented), (2, 0), "read again");
+}
+
+/// `Unknown` is no orientation, so it does not look like a turn either.
+#[test]
+fn an_unknown_orientation_is_no_turn_and_forgets_nothing() {
+    let mut sim = session(
+        CoordinateMode::Both,
+        ALL_VERIFIED,
+        Orientation::LandscapeLeft,
+    );
+    sim.orientation = Some(Orientation::Unknown);
+    sim.ui(UiEvent::AreaChanged(Some(area(600.0, 900.0))));
+    sim.run(100 * MS);
+    let snapshot = sim.state.geometry().expect("no new frame is needed");
+    assert_eq!(snapshot.orientation(), None);
+    assert_eq!(snapshot.validity(), Ambiguous);
+
+    // The last known direction still shows the turn after it.
+    sim.orientation = Some(Orientation::LandscapeRight);
+    sim.ui(UiEvent::AreaChanged(Some(area(500.0, 900.0))));
+    sim.run(100 * MS);
+    assert_eq!(sim.state.geometry(), None, "the picture may be old");
+    sim.frame();
+    sim.run(100 * MS);
+    assert_eq!(sim.validity(), Some(Valid));
+}
+
+/// The picture and the window agree, but the backend reports another direction.
+#[test]
+fn a_reported_direction_that_fits_neither_shape_is_invalid() {
+    for orientation in [Orientation::LandscapeLeft, Orientation::LandscapeRight] {
+        let mut sim = Sim::new(CoordinateMode::Absolute);
+        sim.verify(ALL_VERIFIED);
+        sim.orientation = Some(orientation);
+        begin(&mut sim);
+        assert_eq!(sim.validity(), Some(Invalid), "{orientation:?}");
+        assert_eq!(sim.reports(Report::GeometryMismatch), 1);
+        assert_absolute_closed(&mut sim);
+    }
+}
+
+/// The W4 record tells which rotation was tested. Another one was not.
+#[test]
+fn a_rotation_that_differs_from_the_record_is_ambiguous() {
+    for (rotation, expected) in [
+        (Rotation::R0, Valid),
+        (Rotation::R90, Ambiguous),
+        (Rotation::R180, Ambiguous),
+        (Rotation::R270, Ambiguous),
+    ] {
+        let mut sim = Sim::new(CoordinateMode::Both);
+        sim.verify(ALL_VERIFIED);
+        sim.metrics = Some(mirrorbridge_contracts::DeviceMetrics {
+            rotation,
+            ..portrait()
+        });
+        begin(&mut sim);
+        assert_eq!(sim.validity(), Some(expected), "{rotation:?}");
+    }
+}
+
 #[test]
 fn rt_05_10_only_the_interface_orientation_counts() {
     let mut sim = Sim::new(CoordinateMode::Absolute);

@@ -17,7 +17,7 @@ The specification also lists test runs with `--no-default-features` and `--featu
 
 | Level | Type | Where | Status |
 |---|---|---|---|
-| L0 | Format, lint, build | CI | Passes locally on Linux; first CI run pending |
+| L0 | Format, lint, build | CI | PASS |
 | L1 | Unit tests | CI | Three tests of coordinate validation |
 | L2 | Property-based tests | CI | From P1 |
 | L3 | Backend contract tests | CI, mock backend | From P1 |

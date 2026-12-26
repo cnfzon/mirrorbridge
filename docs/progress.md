@@ -17,7 +17,7 @@ Last updated: 2026-12-26
 | Specification review | PASS | [spec-review.md](spec-review.md) |
 | Open-source and license research | PASS | [Feasibility report](feasibility-report.md) |
 | Rust workspace, tests, lints | PASS | [Commands](testing.md#commands), run locally on Linux |
-| CI on Linux and Windows | UNVERIFIED | Waiting for the first run |
+| CI on Linux and Windows | PASS | [Pull request 1](https://github.com/cnfzon/mirrorbridge/pull/1). The probe script runs on the hosted Windows machine, which has no Bluetooth radio. |
 | Hardware validation plan | PASS | [hardware-validation.md](hardware-validation.md) |
 | Windows Bluetooth and GATT probe | UNVERIFIED | Needs the target PC |
 | GPU decoding | UNVERIFIED | Needs the target PC |

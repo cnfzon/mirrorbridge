@@ -60,7 +60,7 @@ The table is in display priority. The order affects only what the user sees and 
 - In mirror-only mode there is no backend and no request.
 - `UserStop` ends the session even if cleanup failed, within the 2 s limit of T20. The diagnostics report an unconfirmed release as `CTL-002`.
 
-ADR-0004 proposes what happens when a cleanup is needed while `execute` is running.
+ADR-0004 defines what happens when a cleanup is needed while `execute` is running.
 
 ## Compatibility impact
 

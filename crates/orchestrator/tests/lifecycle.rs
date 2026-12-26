@@ -294,7 +294,8 @@ fn p1b2_d4_03_a_doubt_closes_input_for_every_device_and_not_the_picture() {
     assert!(sim.state.doubt().is_some());
 }
 
-/// The old connection reports the end during the session, and again after it.
+/// The old connection reports the end during the session, and again after it
+/// (P1B2-D4-05). The late answer to the command counts as little (P1B2-D4-02).
 #[test]
 fn a_reported_end_does_not_remove_the_doubt() {
     let mut sim = Sim::active(CoordinateMode::Relative);
@@ -314,11 +315,19 @@ fn a_reported_end_does_not_remove_the_doubt() {
     stop_and_start(&mut sim, Some(target()));
     sim.go_live();
     let before = sim.state.clone();
-    sim.send(Event::Control {
-        session_id: old.0,
-        control_epoch: old.1,
-        event: ControlEvent::Observed(Box::new(report)),
-    });
+    for event in [
+        ControlEvent::Observed(Box::new(report)),
+        ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::BackendAcknowledged,
+        },
+    ] {
+        sim.send(Event::Control {
+            session_id: old.0,
+            control_epoch: old.1,
+            event,
+        });
+    }
     assert!(sim.state.same_core(&before));
     assert!(sim.state.doubt().is_some_and(|d| !d.end_reported()));
 }

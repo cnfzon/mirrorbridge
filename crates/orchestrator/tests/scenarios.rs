@@ -404,9 +404,34 @@ fn a_deadline_and_a_completion_at_the_same_moment() {
     assert!(!sim.has(ClosingCause::GeometryPending));
 }
 
-/// Turning, resizing and reconnecting in one second still ends in one valid state.
+/// Turning and resizing ten times in one second still ends in one valid state.
 #[test]
 fn many_changes_in_one_second() {
+    let sim = many_changes();
+    assert!(sim.is_open(), "{:?}", sim.causes());
+    let snapshot = sim.state.geometry().expect("confirmed");
+    assert_eq!(Some(snapshot.geometry_epoch()), sim.state.geometry_epoch());
+}
+
+/// Linux and Windows compute the same effects at the same times. A change of the
+/// reducer may change this number on purpose.
+#[test]
+fn a_recorded_trace_is_the_same_on_every_platform() {
+    let sim = many_changes();
+    let trace = format!("{:?}{:?}", sim.log, sim.state);
+    // FNV-1a, because the hasher of the standard library may change.
+    let hash = trace.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    });
+    assert_eq!(
+        hash,
+        0xFE70_614D_869E_35A0,
+        "{hash:#x}, {} effects",
+        sim.log.len()
+    );
+}
+
+fn many_changes() -> Sim {
     let mut sim = Sim::active(CoordinateMode::Both);
     for round in 0..10 {
         let turned = round % 2 == 0;
@@ -428,10 +453,5 @@ fn many_changes_in_one_second() {
         sim.wait(70 * MS);
     }
     sim.run(500 * MS);
-    assert!(sim.is_open(), "{:?}", sim.causes());
-    let snapshot = sim.state.geometry().expect("confirmed");
-    assert_eq!(
-        snapshot.geometry_epoch(),
-        sim.state.geometry_epoch().unwrap_or(0)
-    );
+    sim
 }

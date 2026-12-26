@@ -1,0 +1,1284 @@
+//! The reducer. See the description of one transition in the crate documentation.
+
+use mirrorbridge_contracts::{
+    CommandEnvelope, ControlState, Counter, Delivery, ErrorKind, RecoveryReason, SessionLifecycle,
+};
+use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
+
+use crate::admission::admit;
+use crate::cleanup::{Call, Cleanup, ReleaseOwner, Returned};
+use crate::control::{Control, RunningCommand, Validation};
+use crate::effect::{Effect, PresentationRequest, Report, MAX_EFFECTS};
+use crate::event::{
+    ControlEvent, ControlTarget, Event, StateReading, StreamEvent, Subsystem, UiEvent, UserEvent,
+};
+use crate::gate::{ClosingCause, ClosingCauses};
+use crate::geometry::{Geometry, Request, Surroundings};
+use crate::liveness::{Frame, Liveness};
+use crate::state::{
+    Core, Doubt, EndedSession, EventCounters, Session, State, Stream, StreamPhase, Teardown,
+};
+
+/// How long the teardown waits for a release. `[ASSUMPTION]`
+pub const RELEASE_LIMIT_US: u64 = 1_000_000;
+/// The session ends at most this long after the first `UserStop` (spec T20).
+pub const STOP_LIMIT_US: u64 = 2_000_000;
+
+/// The result of one transition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transition<S, E> {
+    /// The new state.
+    pub next: S,
+    /// What to do now, in this order.
+    pub effects: Vec<E>,
+}
+
+/// How an event relates to the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// It is processed.
+    Current,
+    /// It belongs to another session, epoch or request.
+    Stale,
+    /// It belongs here, but has no meaning at this moment.
+    Ignored,
+}
+
+impl Fit {
+    fn when(current: bool, otherwise: Self) -> Self {
+        if current {
+            Self::Current
+        } else {
+            otherwise
+        }
+    }
+}
+
+/// Computes the next state.
+#[must_use]
+pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Effect> {
+    let mut next = state.clone();
+    let mut effects = Vec::new();
+    if fit(&next, &event) == Fit::Stale {
+        next.counters.stale = next.counters.stale.saturating_add(1);
+        return Transition { next, effects };
+    }
+    let now_us = now_us.max(next.core.now_us);
+    while let Some(at_us) = next_deadline(&next).filter(|at_us| *at_us <= now_us) {
+        advance(&mut next, at_us, None, &mut effects);
+    }
+    let event = match fit(&next, &event) {
+        Fit::Current => Some(event),
+        Fit::Stale => {
+            next.counters.stale = next.counters.stale.saturating_add(1);
+            None
+        }
+        Fit::Ignored => {
+            next.counters.ignored = next.counters.ignored.saturating_add(1);
+            None
+        }
+    };
+    advance(&mut next, now_us, event, &mut effects);
+    debug_assert!(effects.len() <= MAX_EFFECTS, "{effects:?}");
+    Transition { next, effects }
+}
+
+/// When the state changes next without an event, in monotonic microseconds.
+///
+/// Always later than the last event. `None` if only an event can change it.
+#[must_use]
+pub fn next_deadline(state: &State) -> Option<u64> {
+    let session = state.core.session.as_ref()?;
+    let teardown = session.teardown.iter().flat_map(|teardown| {
+        let release = (!teardown.disconnect_requested).then_some(teardown.release_until_us);
+        release.into_iter().chain([teardown.deadline_us])
+    });
+    let stream = session
+        .stream
+        .liveness()
+        .into_iter()
+        .flat_map(Liveness::deadlines);
+    let geometry = session.geometry.deadlines();
+    teardown
+        .chain(stream)
+        .chain(geometry)
+        .filter(|at_us| *at_us > state.core.now_us)
+        .min()
+}
+
+/// Compares the identity of an event with the state, and nothing else.
+fn fit(state: &State, event: &Event) -> Fit {
+    let core = &state.core;
+    let id = match event {
+        Event::Tick | Event::RecordsChanged(_) | Event::VersionsChanged(_) => return Fit::Current,
+        Event::Start { session_id, .. } => {
+            // An ID never comes back, or old results would count again.
+            let reused = core.last.is_some_and(|last| last.id == *session_id);
+            let refused = core.session.is_some() || core.exhausted || reused;
+            return Fit::when(!refused, Fit::Ignored);
+        }
+        Event::User { session_id, .. }
+        | Event::Ui { session_id, .. }
+        | Event::Stream { session_id, .. }
+        | Event::Control { session_id, .. }
+        | Event::AttemptDue { session_id, .. } => *session_id,
+        Event::TargetConfirmed(confirmation) => confirmation.session_id,
+    };
+    let Some(session) = core.session.as_ref().filter(|session| session.id == id) else {
+        return Fit::Stale;
+    };
+    match event {
+        Event::User { event, .. } => fit_user(session, event),
+        Event::Ui { event, .. } => fit_ui(session, event),
+        Event::Stream {
+            stream_epoch,
+            event,
+            ..
+        } => {
+            if *stream_epoch != session.stream.epoch {
+                return Fit::Stale;
+            }
+            Fit::when(stream_accepts(session, event), Fit::Ignored)
+        }
+        Event::Control {
+            control_epoch,
+            event,
+            ..
+        } => {
+            // Epoch 0 means that no connection was ever started.
+            if *control_epoch != session.control.epoch || *control_epoch == 0 {
+                return Fit::Stale;
+            }
+            fit_control(session, event)
+        }
+        Event::AttemptDue {
+            subsystem,
+            attempt_id,
+            ..
+        } => {
+            let needed = match subsystem {
+                Subsystem::Stream => session.stream.attempt,
+                Subsystem::Control => session.control.attempt,
+            };
+            Fit::when(needed == Some(*attempt_id), Fit::Stale)
+        }
+        Event::TargetConfirmed(confirmation) => {
+            let epochs = (confirmation.stream_epoch, confirmation.control_epoch);
+            if epochs != (session.stream.epoch, session.control.epoch) {
+                return Fit::Stale;
+            }
+            let both_present = session.control.connected && session.stream.liveness().is_some();
+            Fit::when(both_present, Fit::Ignored)
+        }
+        Event::Tick
+        | Event::Start { .. }
+        | Event::RecordsChanged(_)
+        | Event::VersionsChanged(_) => Fit::Current,
+    }
+}
+
+fn fit_user(session: &Session, event: &UserEvent) -> Fit {
+    let control = &session.control;
+    let accepted = session.lifecycle() == SessionLifecycle::Running
+        && match event {
+            UserEvent::Stop => true,
+            UserEvent::SelectControl(target) => {
+                control.replacement.or(control.target) != Some(*target)
+            }
+            UserEvent::RetryControl => {
+                // One attempt at a time, and never without authorization.
+                let busy = control.connecting
+                    || control.validation != Validation::NotNeeded
+                    || control.replacement.is_some()
+                    || (control.connected && session.cleanup.is_calling());
+                control.epoch > 0
+                    && !busy
+                    && !matches!(
+                        control.state,
+                        ControlState::Ready | ControlState::Unauthorized
+                    )
+            }
+            UserEvent::Reauthorized => control.state == ControlState::Unauthorized,
+        };
+    Fit::when(accepted, Fit::Ignored)
+}
+
+fn fit_ui(session: &Session, event: &UiEvent) -> Fit {
+    let UiEvent::GeometryPresented {
+        stream_epoch,
+        control_epoch,
+        geometry_epoch,
+        geometry_revision,
+        frame_id,
+    } = event
+    else {
+        return Fit::Current;
+    };
+    let geometry = &session.geometry;
+    let current = (
+        session.stream.epoch,
+        session.control.epoch,
+        geometry.epoch(),
+    );
+    if (*stream_epoch, *control_epoch, *geometry_epoch) != current {
+        return Fit::Stale;
+    }
+    Fit::when(
+        geometry.awaits_presentation(*frame_id, *geometry_revision),
+        Fit::Ignored,
+    )
+}
+
+/// Whether the stream is in a state in which the event is possible.
+fn stream_accepts(session: &Session, event: &StreamEvent) -> bool {
+    let stream = &session.stream;
+    match event {
+        StreamEvent::SenderConnected { .. } => match stream.phase {
+            StreamPhase::Discovering => true,
+            // Before the reconnect starts, only the old receiver can report this.
+            StreamPhase::Recovering => stream.attempt.is_none(),
+            StreamPhase::Connected(_) | StreamPhase::Failed => false,
+        },
+        StreamEvent::Fatal => stream.phase != StreamPhase::Failed,
+        StreamEvent::Stopped => session
+            .teardown
+            .is_some_and(|teardown| !teardown.stream_stopped),
+        // Says nothing, in any state (ADR-0002, point 2).
+        StreamEvent::Other(_) => false,
+        StreamEvent::FramePresented(_)
+        | StreamEvent::ProbeSent { .. }
+        | StreamEvent::ProbeAnswered { .. }
+        | StreamEvent::PeriodicMessage
+        | StreamEvent::PipelineChanged(_)
+        | StreamEvent::FramesMissing
+        | StreamEvent::GeometryRevised { .. }
+        | StreamEvent::TransportClosed => stream.liveness().is_some(),
+    }
+}
+
+fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
+    let control = &session.control;
+    match event {
+        ControlEvent::Connected { .. } | ControlEvent::ConnectFailed(_) => Fit::when(
+            control.connecting && session.teardown.is_none(),
+            Fit::Ignored,
+        ),
+        ControlEvent::Observed(_) | ControlEvent::CommandDispatched(_) => Fit::Current,
+        ControlEvent::StateRead { request_id, .. } => {
+            let expected = Validation::Reading {
+                request_id: *request_id,
+            };
+            Fit::when(control.validation == expected, Fit::Stale)
+        }
+        ControlEvent::GeometryRead { request_id, .. } => {
+            Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
+        }
+        ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            ..
+        } => {
+            let call = Call {
+                cleanup_id: *cleanup_id,
+                attempt: *attempt,
+            };
+            Fit::when(session.cleanup.awaits(call), Fit::Stale)
+        }
+        ControlEvent::CommandFinished { sequence, .. } => {
+            let running = control.running.map(|running| running.identity.sequence);
+            Fit::when(running == Some(*sequence), Fit::Stale)
+        }
+        ControlEvent::Disconnected => {
+            let expected = session
+                .teardown
+                .is_some_and(|teardown| teardown.disconnect_requested && !teardown.disconnected);
+            Fit::when(expected, Fit::Ignored)
+        }
+    }
+}
+
+/// One moment: an event or a deadline, and all its consequences.
+fn advance(state: &mut State, at_us: u64, event: Option<Event>, effects: &mut Vec<Effect>) {
+    // At the old time, because time alone can change what the user sees.
+    let before = state.core.view();
+    state.core.now_us = at_us;
+    let first = effects.len();
+    // The check needs the state from before the event.
+    let admitted = match &event {
+        Some(Event::Control {
+            event: ControlEvent::CommandDispatched(envelope),
+            ..
+        }) => admit(state, envelope, state.core.now_us).is_ok(),
+        _ => true,
+    };
+    let event = match event {
+        Some(Event::Start {
+            session_id,
+            control,
+        }) => {
+            start(&mut state.core, session_id, control, effects);
+            None
+        }
+        Some(Event::RecordsChanged(records)) => {
+            let changed = std::mem::replace(&mut state.core.records, records) != records;
+            changed.then_some(Event::RecordsChanged(records))
+        }
+        Some(Event::VersionsChanged(versions)) => {
+            let changed = std::mem::replace(&mut state.core.versions, versions) != versions;
+            changed.then_some(Event::VersionsChanged(versions))
+        }
+        other => other,
+    };
+    if let Some(session) = state.core.session.take() {
+        let was_open = session.is_open();
+        let mut step = Step {
+            core: &mut state.core,
+            counters: &mut state.counters,
+            effects: &mut *effects,
+            s: session,
+        };
+        if let Some(event) = event {
+            step.apply(event, admitted);
+        }
+        let ended = step.settle(was_open);
+        let session = step.s;
+        if ended {
+            state.core.last = Some(EndedSession {
+                id: session.id,
+                revision: session.revision.last(),
+            });
+        } else {
+            state.core.session = Some(session);
+        }
+    }
+    effects[first..].sort_by_key(Effect::rank);
+    if state.core.view() != before {
+        count_change(&mut state.core);
+    }
+}
+
+/// Increases the revision of the snapshot. At the maximum it stays there, and the
+/// session ends its input like for every other counter.
+fn count_change(core: &mut Core) {
+    if let Some(session) = &mut core.session {
+        core.exhausted |= session.revision.advance().is_none();
+    } else if let Some(last) = &mut core.last {
+        last.revision = last.revision.saturating_add(1);
+    }
+}
+
+fn start(
+    core: &mut Core,
+    session_id: u128,
+    control: Option<ControlTarget>,
+    effects: &mut Vec<Effect>,
+) {
+    let ids = &mut core.identifiers;
+    let (Some(stream_epoch), Some(geometry_epoch)) =
+        (ids.stream_epoch.advance(), ids.geometry_epoch.advance())
+    else {
+        core.exhausted = true;
+        return;
+    };
+    core.session = Some(Session {
+        id: session_id,
+        revision: Counter::new(),
+        teardown: None,
+        stream: Stream::new(stream_epoch),
+        control: Control::new(control),
+        geometry: Geometry::new(geometry_epoch, core.now_us),
+        cleanup: Cleanup::new(),
+        causes: ClosingCauses::new(),
+        opened_us: core.now_us,
+    });
+    effects.push(Effect::StartReceiver {
+        session_id,
+        stream_epoch,
+    });
+}
+
+/// Which part of the control failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failed {
+    Connect,
+    Cleanup,
+    Read,
+}
+
+struct Step<'a> {
+    /// Without the session, which is in `s`.
+    core: &'a mut Core,
+    counters: &'a mut EventCounters,
+    effects: &'a mut Vec<Effect>,
+    s: Session,
+}
+
+impl Step<'_> {
+    fn apply(&mut self, event: Event, admitted: bool) {
+        match event {
+            Event::Tick | Event::Start { .. } => {}
+            Event::User { event, .. } => self.apply_user(event),
+            Event::TargetConfirmed(_) => self.s.control.target_confirmed = true,
+            Event::Ui { event, .. } => self.apply_ui(event),
+            Event::Stream { event, .. } => self.apply_stream(event),
+            Event::Control { event, .. } => self.apply_control(event, admitted),
+            Event::AttemptDue { subsystem, .. } => match subsystem {
+                Subsystem::Stream => self.restart_stream(),
+                Subsystem::Control => {
+                    self.s
+                        .control
+                        .set(ControlState::Recovering, Some(self.recovery_reason()));
+                    let started = self.s.control.automatic_starts.advance();
+                    self.core.exhausted |= started.is_none();
+                    self.connect();
+                }
+            },
+            Event::RecordsChanged(_) | Event::VersionsChanged(_) => {
+                self.s.geometry.require_new_frame(self.core.now_us);
+                self.restart_geometry();
+            }
+        }
+    }
+
+    // --- Shared steps -------------------------------------------------------
+
+    fn is_running(&self) -> bool {
+        self.s.teardown.is_none()
+    }
+
+    fn ignore(&mut self) {
+        self.counters.ignored = self.counters.ignored.saturating_add(1);
+    }
+
+    fn report(&mut self, report: Report) {
+        self.effects.push(Effect::Report(report));
+    }
+
+    fn next_request_id(&mut self) -> Option<u64> {
+        let id = self.core.identifiers.request_id.advance();
+        self.core.exhausted |= id.is_none();
+        id
+    }
+
+    /// The only place that takes a new geometry epoch after the start.
+    fn restart_geometry(&mut self) {
+        if let Some(epoch) = self.core.identifiers.geometry_epoch.advance() {
+            self.s.geometry.restart(epoch, self.core.now_us);
+        } else {
+            self.core.exhausted = true;
+            self.s.geometry.stop();
+        }
+    }
+
+    // --- User and window ----------------------------------------------------
+
+    fn apply_user(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::Stop => self.stop(),
+            UserEvent::SelectControl(target) => self.select_control(target),
+            UserEvent::RetryControl | UserEvent::Reauthorized => {
+                self.s.control.set(ControlState::Pairing, None);
+                self.connect();
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        let now_us = self.core.now_us;
+        self.s.teardown = Some(Teardown {
+            release_until_us: now_us.saturating_add(RELEASE_LIMIT_US),
+            deadline_us: now_us.saturating_add(STOP_LIMIT_US),
+            disconnect_requested: false,
+            disconnected: false,
+            stream_stopped: false,
+        });
+        self.s.stream.attempt = None;
+        self.s.control.attempt = None;
+        self.s.control.replacement = None;
+        self.s.control.validation = Validation::NotNeeded;
+        if let Some(running) = self.s.control.running {
+            self.effects.push(Effect::DropCommand(running.identity));
+        }
+        self.effects.push(Effect::StopReceiver {
+            session_id: self.s.id,
+            stream_epoch: self.s.stream.epoch,
+        });
+    }
+
+    /// The old backend cleans up first. [`advance_control`](Self::advance_control)
+    /// replaces it after that.
+    fn select_control(&mut self, target: ControlTarget) {
+        let control = &mut self.s.control;
+        control.target_confirmed = false;
+        control.attempt = None;
+        control.validation = Validation::NotNeeded;
+        if control.epoch == 0 {
+            // Nothing was connected yet. The first picture starts the connection.
+            control.target = Some(target);
+            control.set(ControlState::Offline, None);
+        } else {
+            control.replacement = Some(target);
+            control.set(ControlState::Pairing, None);
+        }
+        self.s.geometry.forget_phone();
+        self.s.geometry.require_new_frame(self.core.now_us);
+        self.restart_geometry();
+    }
+
+    fn apply_ui(&mut self, event: UiEvent) {
+        let changed = match event {
+            UiEvent::AreaChanged(area) => self.s.geometry.set_area(area),
+            UiEvent::DpiChanged(dpi) => self.s.geometry.set_dpi(dpi),
+            UiEvent::GeometryPresented { frame_id, .. } => {
+                self.s.geometry.presented(frame_id);
+                false
+            }
+        };
+        if changed {
+            self.restart_geometry();
+        }
+    }
+
+    // --- Stream -------------------------------------------------------------
+
+    fn apply_stream(&mut self, event: StreamEvent) {
+        let now_us = self.core.now_us;
+        match event {
+            StreamEvent::SenderConnected {
+                support,
+                same_device,
+                appearance: _, // Never a proof (D2).
+            } => {
+                self.s.stream.phase = StreamPhase::Connected(Liveness::new(support, now_us));
+                if same_device.is_none() {
+                    self.s.control.target_confirmed = false;
+                }
+                return;
+            }
+            StreamEvent::Fatal => {
+                self.s.stream.phase = StreamPhase::Failed;
+                self.s.stream.attempt = None;
+                return;
+            }
+            StreamEvent::Stopped => {
+                if let Some(teardown) = &mut self.s.teardown {
+                    teardown.stream_stopped = true;
+                }
+                return;
+            }
+            StreamEvent::FramePresented(frame) => return self.frame_presented(frame),
+            StreamEvent::GeometryRevised { revision } => {
+                if self.s.geometry.revise(revision) {
+                    self.restart_geometry();
+                } else {
+                    self.ignore();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let StreamPhase::Connected(liveness) = &mut self.s.stream.phase else {
+            return;
+        };
+        let used = match event {
+            StreamEvent::ProbeSent { probe_id } => liveness.probe_sent(probe_id, now_us),
+            StreamEvent::ProbeAnswered { probe_id } => liveness.probe_answered(probe_id, now_us),
+            StreamEvent::PeriodicMessage => liveness.periodic_message(now_us),
+            StreamEvent::PipelineChanged(health) => {
+                liveness.report_pipeline(health, now_us);
+                true
+            }
+            StreamEvent::FramesMissing => {
+                liveness.frames_missing();
+                true
+            }
+            StreamEvent::TransportClosed => {
+                liveness.close_transport();
+                true
+            }
+            _ => false,
+        };
+        if !used {
+            self.ignore();
+        }
+    }
+
+    fn frame_presented(&mut self, frame: Frame) {
+        let StreamPhase::Connected(liveness) = &mut self.s.stream.phase else {
+            return;
+        };
+        // A frame from the future would hide a loss of the connection.
+        if frame.received_us > self.core.now_us || !liveness.frame_presented(frame) {
+            return self.ignore();
+        }
+        self.s.stream.shown = true;
+        if self.s.geometry.frame_changes_geometry(&frame) {
+            self.restart_geometry();
+        }
+        self.s.geometry.count_frame(&frame);
+    }
+
+    /// Starts an automatic reconnect of the stream.
+    fn restart_stream(&mut self) {
+        self.s.stream.attempt = None;
+        let started = self.s.stream.automatic_starts.advance();
+        let epoch = self.core.identifiers.stream_epoch.advance();
+        let (Some(_), Some(epoch)) = (started, epoch) else {
+            self.core.exhausted = true;
+            self.s.stream.phase = StreamPhase::Failed;
+            return;
+        };
+        self.s.stream.epoch = epoch;
+        self.effects.push(Effect::StartReceiver {
+            session_id: self.s.id,
+            stream_epoch: epoch,
+        });
+        self.s.geometry.forget_stream();
+        self.restart_geometry();
+    }
+
+    // --- Control ------------------------------------------------------------
+
+    fn apply_control(&mut self, event: ControlEvent, admitted: bool) {
+        match event {
+            ControlEvent::Connected {
+                capabilities,
+                reports_events,
+            } => {
+                let (id, control) = (self.s.id, &mut self.s.control);
+                let mut validator = CommandValidator::new(BackendPolicy {
+                    reports_events,
+                    allow_experimental: control.target.is_some_and(|t| t.allow_experimental),
+                });
+                validator.connected(id, control.epoch);
+                control.connecting = false;
+                control.connected = true;
+                control.capabilities = Some(*capabilities);
+                control.validator = Some(validator);
+                control.validation = Validation::Needed;
+                // Something may still be pressed from before.
+                self.begin_cleanup();
+                self.restart_geometry();
+            }
+            ControlEvent::ConnectFailed(kind) => {
+                self.s.control.open = false;
+                self.control_failed(kind, Failed::Connect);
+            }
+            ControlEvent::Observed(snapshot) => self.observe(&snapshot),
+            ControlEvent::StateRead { result, .. } => {
+                self.s.control.validation = Validation::NotNeeded;
+                match result {
+                    Ok(reading) => self.state_read(*reading),
+                    Err(kind) => self.control_failed(kind, Failed::Read),
+                }
+            }
+            ControlEvent::GeometryRead { reading, .. } => {
+                let around = surroundings(self.core, &self.s.stream, &self.s.control);
+                if !self
+                    .s
+                    .geometry
+                    .read_finished(&reading, &around, self.core.now_us)
+                {
+                    // The picture may be older than the change.
+                    self.s.geometry.phone_changed(self.core.now_us);
+                    self.restart_geometry();
+                }
+            }
+            ControlEvent::CleanupFinished { result, .. } => self.cleanup_finished(result),
+            ControlEvent::CommandDispatched(envelope) => {
+                if admitted {
+                    self.dispatched(&envelope);
+                } else {
+                    self.ignore();
+                    self.report(Report::InternalDefect);
+                }
+            }
+            ControlEvent::CommandFinished { delivery, .. } => {
+                if let Some(command) = self.s.control.running.take() {
+                    if delivery == Delivery::Unknown {
+                        self.enter_doubt(command);
+                    }
+                }
+            }
+            ControlEvent::Disconnected => self.connection_ended(),
+        }
+    }
+
+    fn dispatched(&mut self, envelope: &CommandEnvelope) {
+        let control = &mut self.s.control;
+        control.last_sequence = envelope.sequence;
+        if let Some(validator) = &mut control.validator {
+            validator.record_dispatch(envelope);
+        }
+        if let Some(target) = control.target {
+            control.running = Some(RunningCommand {
+                identity: envelope.identity(),
+                duration_ms: envelope.command.duration_ms().unwrap_or(0),
+                backend: target.backend,
+                device: target.device,
+            });
+        }
+    }
+
+    /// The result of a command is unknown. Nothing in P1B-2 ends this.
+    fn enter_doubt(&mut self, command: RunningCommand) {
+        self.core.doubt.get_or_insert(Doubt {
+            command,
+            since_us: self.core.now_us,
+            end_reported: false,
+        });
+        self.report(Report::UnknownResult);
+        if matches!(
+            self.s.control.state,
+            ControlState::Ready | ControlState::Recovering
+        ) && self.s.control.recovery != Some(RecoveryReason::WaitingForUnlock)
+        {
+            self.s.control.set(
+                ControlState::Recovering,
+                Some(RecoveryReason::UnknownOperation),
+            );
+        }
+    }
+
+    fn recovery_reason(&self) -> RecoveryReason {
+        if self.core.doubt.is_some() {
+            RecoveryReason::UnknownOperation
+        } else {
+            RecoveryReason::Reconnecting
+        }
+    }
+
+    /// Replaces the connection, if there is one, by a new one to the target.
+    fn connect(&mut self) {
+        let Some(target) = self.s.control.target else {
+            return;
+        };
+        let Some(epoch) = self.core.identifiers.control_epoch.advance() else {
+            self.core.exhausted = true;
+            return;
+        };
+        self.abandon_command();
+        if self.s.control.open {
+            self.effects.push(Effect::Disconnect {
+                session_id: self.s.id,
+                control_epoch: self.s.control.epoch,
+            });
+        }
+        self.s.cleanup.connection_lost();
+        self.s.control.begin_connection(epoch);
+        self.restart_geometry();
+        self.effects.push(Effect::Connect {
+            session_id: self.s.id,
+            control_epoch: epoch,
+            target,
+        });
+    }
+
+    /// The connection of a running command goes away, so its result can never
+    /// arrive.
+    fn abandon_command(&mut self) {
+        if let Some(command) = self.s.control.running.take() {
+            if self.is_running() {
+                self.effects.push(Effect::DropCommand(command.identity));
+            }
+            self.enter_doubt(command);
+        }
+    }
+
+    /// Records that one automatic reconnect is needed. A repeated failure does not
+    /// ask for a second one.
+    fn need_attempt(&mut self) {
+        let control = &self.s.control;
+        if self.is_running()
+            && !control.connecting
+            && control.attempt.is_none()
+            && control.replacement.is_none()
+        {
+            self.s.control.attempt = self.next_request_id();
+        }
+    }
+
+    /// The table of P-08, also used for the other calls of a connection.
+    fn control_failed(&mut self, kind: ErrorKind, failed: Failed) {
+        let next = match kind {
+            ErrorKind::AuthExpired => ControlState::Unauthorized,
+            ErrorKind::PermissionDenied => ControlState::Failed,
+            ErrorKind::HardwareUnsupported
+            | ErrorKind::ProtocolMismatch
+            | ErrorKind::UnsupportedOperation => ControlState::Unsupported,
+            ErrorKind::DeviceLocked
+            | ErrorKind::Timeout
+            | ErrorKind::Transient
+            | ErrorKind::TransportLost
+            | ErrorKind::Cancelled
+            | ErrorKind::Internal => ControlState::Recovering,
+            ErrorKind::InvalidArgument
+            | ErrorKind::InvalidSequence
+            | ErrorKind::StaleSession
+            | ErrorKind::StaleGeometry
+            | ErrorKind::CapabilityChanged => {
+                self.report(Report::InternalDefect);
+                ControlState::Recovering
+            }
+        };
+        if kind == ErrorKind::DeviceLocked {
+            self.device_locked(false);
+        }
+        // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
+        let in_doubt = failed == Failed::Cleanup && self.core.doubt.is_some();
+        if in_doubt && next == ControlState::Recovering {
+            return;
+        }
+        self.s.control.end_connection();
+        self.s.cleanup.connection_lost();
+        if self.s.control.replacement.is_some() {
+            return; // Another backend follows anyway.
+        }
+        if next != ControlState::Recovering {
+            self.needs_user(next);
+        } else if !self.s.control.needs_user() {
+            let waits = kind == ErrorKind::DeviceLocked && self.s.control.open;
+            let reason = if waits {
+                RecoveryReason::WaitingForUnlock
+            } else {
+                self.recovery_reason()
+            };
+            self.s.control.set(next, Some(reason));
+            if !waits {
+                self.need_attempt();
+            }
+        }
+    }
+
+    /// Only the user can go on. A lost authorization is never hidden by another
+    /// state, because only the user can remove it.
+    fn needs_user(&mut self, state: ControlState) {
+        let control = &mut self.s.control;
+        control.attempt = None;
+        control.validation = Validation::NotNeeded;
+        if control.state != ControlState::Unauthorized {
+            control.set(state, None);
+        }
+    }
+
+    fn device_locked(&mut self, unlocked_again: bool) {
+        if !self.s.control.locked {
+            self.report(Report::DeviceLocked);
+        }
+        let control = &mut self.s.control;
+        control.locked = true;
+        control.awaits_unlock = !unlocked_again;
+        // A check that already runs may have seen the time before the lock.
+        if matches!(control.validation, Validation::Reading { .. }) {
+            control.validation = Validation::Needed;
+        }
+    }
+
+    /// The link is gone.
+    fn connection_ended(&mut self) {
+        self.s.control.open = false;
+        self.s.control.end_connection();
+        self.s.cleanup.connection_lost();
+        if let Some(teardown) = &mut self.s.teardown {
+            teardown.disconnect_requested = true;
+            teardown.disconnected = true;
+        }
+        if !self.s.control.needs_user() && self.s.control.replacement.is_none() {
+            let reason = self.recovery_reason();
+            self.s.control.set(ControlState::Recovering, Some(reason));
+            self.need_attempt();
+        }
+    }
+
+    /// Everything that one read of the event channel newly shows, in the priority
+    /// of ADR-0004, point 3.
+    fn observe(&mut self, snapshot: &EventSnapshot) {
+        let doubt = self.core.doubt.map(|doubt| doubt.command());
+        let news = self.s.control.observe(snapshot, self.s.id, doubt);
+        let counters = &mut *self.counters;
+        counters.stale = counters.stale.saturating_add(news.stale);
+        counters.lost = counters.lost.saturating_add(news.lost_events);
+        counters.dropped_notices = counters
+            .dropped_notices
+            .saturating_add(news.dropped_notices);
+
+        if news.operation_ended {
+            if let Some(doubt) = &mut self.core.doubt {
+                doubt.end_reported = true;
+            }
+            self.s.cleanup.repeat();
+        }
+        if news.locked {
+            self.device_locked(news.unlocked);
+        }
+        if news.authorization_lost {
+            self.needs_user(ControlState::Unauthorized);
+            // Also from another state in which only the user can go on.
+            self.s.control.set(ControlState::Unauthorized, None);
+        }
+        if news.ended {
+            // A repeated read of the same end changes nothing.
+            if self.s.control.open {
+                self.connection_ended();
+            }
+            return;
+        }
+        if news.unlocked {
+            self.device_unlocked();
+        }
+        if !self.s.control.connected || !self.is_running() {
+            return;
+        }
+        if let Some(revision) = news.capabilities {
+            let min_revision = &mut self.s.control.min_revision;
+            *min_revision = revision.max(*min_revision);
+        }
+        if news.events_lost || news.capabilities.is_some() {
+            self.check_again();
+        }
+        if news.geometry || news.events_lost {
+            self.s.geometry.phone_changed(self.core.now_us);
+            self.restart_geometry();
+        }
+    }
+
+    fn device_unlocked(&mut self) {
+        let running = self.is_running();
+        let control = &mut self.s.control;
+        control.awaits_unlock = false;
+        if !running {
+            return;
+        }
+        if control.recovery == Some(RecoveryReason::WaitingForUnlock) {
+            let reason = self.recovery_reason();
+            self.s.control.set(ControlState::Recovering, Some(reason));
+            self.need_attempt();
+        } else if control.locked && control.connected && !control.needs_user() {
+            control.validation = Validation::Needed;
+        }
+    }
+
+    /// The connection works, but nobody knows its state any more.
+    fn check_again(&mut self) {
+        let control = &mut self.s.control;
+        if control.needs_user() || control.replacement.is_some() {
+            return;
+        }
+        control.validation = Validation::Needed;
+        if control.is_ready() {
+            control.set(ControlState::Recovering, None);
+        }
+    }
+
+    fn state_read(&mut self, reading: StateReading) {
+        let health = reading.health;
+        if !health.connected {
+            return self.control_failed(ErrorKind::TransportLost, Failed::Read);
+        }
+        if !health.authenticated {
+            return self.control_failed(ErrorKind::AuthExpired, Failed::Read);
+        }
+        let old_mode = self.s.control.mode();
+        let capabilities = reading.capabilities;
+        let known = self.s.control.capabilities.as_ref();
+        let known = known.map_or(0, |c| c.capability_revision);
+        if capabilities.capability_revision < self.s.control.min_revision.max(known) {
+            // Reading again at once could go on for ever.
+            return self.control_failed(ErrorKind::Transient, Failed::Read);
+        }
+        let mode = capabilities.coordinate_mode;
+        let metrics = reading.metrics.and_then(|metrics| metrics.validate().ok());
+        self.s.control.capabilities = Some(capabilities);
+
+        if mode.accepts_absolute() && self.s.geometry.knows_other_metrics(metrics) {
+            self.s.geometry.phone_changed(self.core.now_us);
+            self.restart_geometry();
+        } else if old_mode != Some(mode) {
+            self.restart_geometry();
+        }
+
+        match health.device_locked {
+            Some(true) => self.device_locked(false),
+            Some(false) => {
+                self.s.control.locked = false;
+                self.s.control.awaits_unlock = false;
+            }
+            // It cannot tell. Only a reported unlock counts then.
+            None => self.s.control.locked &= self.s.control.awaits_unlock,
+        }
+
+        let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
+        let control = &mut self.s.control;
+        if self.core.doubt.is_some() {
+            let reason = RecoveryReason::UnknownOperation;
+            control.set(ControlState::Recovering, Some(reason));
+        } else if !metrics_needed || metrics.is_some() {
+            control.set(ControlState::Ready, None);
+        }
+        // Otherwise the health checks of P1B-3 read again (ADR-0005, point 7).
+    }
+
+    // --- Cleanup ------------------------------------------------------------
+
+    /// Starts a request, because the gate closed or a new connection opened.
+    fn begin_cleanup(&mut self) {
+        let control = &mut self.s.control;
+        if let Some(validator) = &mut control.validator {
+            validator.released();
+        }
+        let Some(target) = control.target else { return };
+        let owner = ReleaseOwner {
+            backend: target.backend,
+            control_epoch: control.epoch,
+        };
+        let id = if control.connected {
+            let id = self.core.identifiers.cleanup_id.advance();
+            self.core.exhausted |= id.is_none();
+            id
+        } else {
+            None
+        };
+        if let Some(call) = self.s.cleanup.begin(owner, id) {
+            self.release(call);
+        }
+    }
+
+    fn release(&mut self, call: Call) {
+        self.effects.push(Effect::Release {
+            session_id: self.s.id,
+            control_epoch: self.s.control.epoch,
+            cleanup_id: call.cleanup_id,
+            attempt: call.attempt,
+        });
+    }
+
+    fn cleanup_finished(&mut self, result: Result<(), ErrorKind>) {
+        match self.s.cleanup.returned(result.is_ok()) {
+            Returned::Released => {}
+            Returned::Failed => {
+                let kind = result.err().unwrap_or(ErrorKind::Internal);
+                self.control_failed(kind, Failed::Cleanup);
+            }
+            Returned::Superseded(call) => {
+                let late = self
+                    .s
+                    .teardown
+                    .is_some_and(|teardown| teardown.disconnect_requested);
+                if late {
+                    self.s.cleanup.connection_lost();
+                } else {
+                    self.release(call);
+                }
+            }
+        }
+    }
+
+    // --- Consequences -------------------------------------------------------
+
+    /// Brings all parts in line with each other. Returns whether the session
+    /// ended.
+    fn settle(&mut self, was_open: bool) -> bool {
+        self.advance_stream();
+        if self.is_running() {
+            self.advance_geometry();
+        }
+        self.stop_if_exhausted();
+        self.assign_causes();
+        if was_open && !self.s.is_open() {
+            self.begin_cleanup();
+        }
+        if self.is_running() {
+            self.advance_control();
+        }
+        self.stop_if_exhausted();
+        self.assign_causes();
+        if !was_open && self.s.is_open() {
+            self.s.opened_us = self.core.now_us;
+        }
+        self.advance_teardown()
+    }
+
+    fn advance_stream(&mut self) {
+        let now_us = self.core.now_us;
+        let running = self.is_running();
+        let StreamPhase::Connected(liveness) = &mut self.s.stream.phase else {
+            return;
+        };
+        liveness.evaluate(now_us);
+        if liveness.needs_reconnect(now_us) {
+            self.s.stream.phase = StreamPhase::Recovering;
+            if running {
+                self.s.stream.attempt = self.next_request_id();
+            }
+        }
+    }
+
+    fn advance_geometry(&mut self) {
+        let now_us = self.core.now_us;
+        let around = surroundings(self.core, &self.s.stream, &self.s.control);
+        if self.s.geometry.must_begin_again(&around) {
+            self.restart_geometry();
+        }
+        let around = surroundings(self.core, &self.s.stream, &self.s.control);
+        let request = self.s.geometry.advance(&around, now_us);
+        let mismatch = self.s.geometry.commit(&around) == Some(true);
+        let delayed = self.s.geometry.report_delay(&around, now_us);
+        match request {
+            Some(Request::Read) => {
+                if let Some(request_id) = self.next_request_id() {
+                    self.s.geometry.read_started(request_id, now_us);
+                    self.effects.push(Effect::ReadGeometry {
+                        session_id: self.s.id,
+                        control_epoch: self.s.control.epoch,
+                        request_id,
+                    });
+                }
+            }
+            Some(Request::Present {
+                frame_id,
+                geometry_revision,
+                content,
+                dpi,
+            }) => self
+                .effects
+                .push(Effect::PresentGeometry(PresentationRequest {
+                    session_id: self.s.id,
+                    stream_epoch: self.s.stream.epoch,
+                    control_epoch: self.s.control.epoch,
+                    geometry_epoch: self.s.geometry.epoch(),
+                    geometry_revision,
+                    frame_id,
+                    content,
+                    dpi,
+                })),
+            None => {}
+        }
+        if mismatch {
+            self.report(Report::GeometryMismatch);
+        }
+        if delayed {
+            self.report(Report::GeometryDelayed);
+        }
+    }
+
+    /// Connects, replaces the backend or checks the connection, if it is time.
+    fn advance_control(&mut self) {
+        if self.core.exhausted {
+            return;
+        }
+        let control = &mut self.s.control;
+        if control.replacement.is_some() {
+            if !self.s.cleanup.is_calling() {
+                control.target = control.replacement.take();
+                // The new backend decides whether the phone is still locked.
+                control.awaits_unlock = false;
+                self.connect();
+            }
+            return;
+        }
+        if control.state == ControlState::Offline {
+            if self.s.stream.shown {
+                control.set(ControlState::Pairing, None);
+                self.connect();
+            }
+            return;
+        }
+        let useful = !(control.is_ready() && control.awaits_unlock);
+        if control.validation == Validation::Needed
+            && control.connected
+            && useful
+            && !self.s.cleanup.is_pending()
+        {
+            if let Some(request_id) = self.next_request_id() {
+                self.s.control.validation = Validation::Reading { request_id };
+                self.effects.push(Effect::ReadState {
+                    session_id: self.s.id,
+                    control_epoch: self.s.control.epoch,
+                    request_id,
+                });
+            }
+        }
+    }
+
+    /// Every owner decides about its own causes and no other.
+    fn assign_causes(&mut self) {
+        let s = &mut self.s;
+        let control = &s.control;
+        let has_control = control.target.is_some();
+        // ValidationActive belongs to P4B.
+        for (cause, present) in [
+            (ClosingCause::ReleasePending, s.cleanup.is_pending()),
+            (ClosingCause::DeviceLocked, control.locked),
+            (
+                ClosingCause::AuthorizationRequired,
+                control.state == ControlState::Unauthorized,
+            ),
+            (ClosingCause::StreamStale, s.stream.is_stale()),
+            (
+                ClosingCause::GeometryPending,
+                has_control && s.geometry.is_pending(control.mode()),
+            ),
+            (ClosingCause::ControlUnavailable, !control.is_ready()),
+            (ClosingCause::TargetUnconfirmed, !control.target_confirmed),
+        ] {
+            s.causes.assign(cause, present);
+        }
+    }
+
+    /// A counter ended. Its numbers must not come back, so control ends for good.
+    fn stop_if_exhausted(&mut self) {
+        if !self.core.exhausted {
+            return;
+        }
+        self.s.geometry.stop();
+        self.s.control.replacement = None;
+        self.s.control.attempt = None;
+        if self.s.control.target.is_some() && !self.s.control.needs_user() {
+            self.needs_user(ControlState::Failed);
+        }
+    }
+
+    /// Ends the parts of a stopped session. Returns whether it is over.
+    fn advance_teardown(&mut self) -> bool {
+        let now_us = self.core.now_us;
+        let Some(mut teardown) = self.s.teardown else {
+            return false;
+        };
+        let may_wait = now_us < teardown.release_until_us;
+        if !teardown.disconnect_requested && !(may_wait && self.s.cleanup.is_calling()) {
+            teardown.disconnect_requested = true;
+            if self.s.control.open {
+                self.effects.push(Effect::Disconnect {
+                    session_id: self.s.id,
+                    control_epoch: self.s.control.epoch,
+                });
+            } else {
+                teardown.disconnected = true;
+            }
+        }
+        self.s.teardown = Some(teardown);
+        let over = teardown.disconnected && teardown.stream_stopped;
+        if !over && now_us < teardown.deadline_us {
+            return false;
+        }
+        self.abandon_command();
+        if self.s.cleanup.is_pending() {
+            self.report(Report::ReleaseUnconfirmed);
+        }
+        true
+    }
+}
+
+/// What the geometry barrier needs to know about the rest. A free function, so that
+/// the geometry itself stays free to change.
+fn surroundings<'a>(core: &'a Core, stream: &'a Stream, control: &'a Control) -> Surroundings<'a> {
+    Surroundings {
+        mode: control.mode(),
+        eligibility: stream.assess(core.now_us).eligibility,
+        frame: stream.liveness().and_then(Liveness::frame),
+        stream_epoch: stream.epoch,
+        control_epoch: control.epoch,
+        records: core.records.as_ref(),
+        versions: core.versions,
+    }
+}

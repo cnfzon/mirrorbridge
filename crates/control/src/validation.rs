@@ -115,7 +115,7 @@ impl BackendPolicy {
 ///
 /// It does not detect a repeated sequence. That is the orchestrator's dispatch
 /// guard, and hiding its mistakes here would make them impossible to test.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandValidator {
     policy: BackendPolicy,
     connection: Option<(u128, u64)>,
@@ -123,14 +123,14 @@ pub struct CommandValidator {
     pointer: Option<PointerGesture>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TouchGesture {
     gesture_id: u64,
     fingers: BTreeSet<u8>,
 }
 
 /// From the first button that goes down to the last one that goes up.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PointerGesture {
     gesture_id: u64,
     buttons: BTreeSet<PointerButton>,

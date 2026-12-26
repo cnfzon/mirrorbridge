@@ -54,7 +54,7 @@ pub struct OrientationReading {
     pub observed_us: u64,
 }
 
-/// The answer to `Effect::ReadGeometry`.
+/// The answer to [`Effect::ReadGeometry`](crate::Effect::ReadGeometry).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GeometryReading {
     /// Size of the control window. `None` if the read failed or the backend has

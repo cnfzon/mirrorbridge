@@ -148,7 +148,7 @@ pub struct Crop {
 ///
 /// An adapter reports a frame only once, when it is presented for the first time.
 /// Showing it again with another layout is
-/// `UiEvent::GeometryPresented` and no new
+/// [`UiEvent::GeometryPresented`](crate::UiEvent::GeometryPresented) and no new
 /// evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {

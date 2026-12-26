@@ -1,0 +1,302 @@
+//! Everything that the reducer reacts to.
+//!
+//! Each event names the session, and where one exists, the epoch or the request
+//! that it belongs to. An event with another identity changes nothing except a
+//! counter.
+
+use std::fmt;
+
+use mirrorbridge_contracts::{
+    BackendKind, Capabilities, CommandEnvelope, Delivery, DeviceMetrics, ErrorKind, HealthReport,
+};
+use mirrorbridge_control::EventSnapshot;
+use mirrorbridge_coord::{Dpi, PhysicalRect};
+
+use crate::evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
+use crate::geometry::GeometryReading;
+use crate::liveness::{EvidenceSupport, Frame, PipelineHealth};
+
+/// An opaque in-process name for a device. The application maps it to the real
+/// identifier, which never reaches this crate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DeviceHandle(u64);
+
+impl DeviceHandle {
+    /// Wraps a number that the application chose.
+    #[must_use]
+    pub const fn new(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// The number.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Hides the number, because it stands for a device (ADR-0004, point 8).
+impl fmt::Debug for DeviceHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceHandle").finish_non_exhaustive()
+    }
+}
+
+/// What to control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlTarget {
+    /// Category of the backend.
+    pub backend: BackendKind,
+    /// The device, or `None` if the backend cannot identify it.
+    pub device: Option<DeviceHandle>,
+    /// The user turned on experimental abilities.
+    pub allow_experimental: bool,
+}
+
+/// What a receiver shows about the sender. For display only.
+///
+/// It is **never** a proof of the same device (D2). The numbers are fingerprints
+/// that the adapter computes. `Debug` hides them.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct SenderAppearance {
+    /// Fingerprint of the address.
+    pub address: Option<u64>,
+    /// Fingerprint of the device name.
+    pub name: Option<u64>,
+}
+
+impl fmt::Debug for SenderAppearance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SenderAppearance").finish_non_exhaustive()
+    }
+}
+
+/// An input of [`reduce`](crate::reduce).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Only time passed. Send it at [`next_deadline`](crate::next_deadline).
+    Tick,
+    /// The user starts a session. The caller chose a new random ID.
+    Start {
+        /// The new session.
+        session_id: u128,
+        /// What to control, or `None` for mirror-only.
+        control: Option<ControlTarget>,
+    },
+    /// From the user, for a session.
+    User {
+        /// The session.
+        session_id: u128,
+        /// What the user did.
+        event: UserEvent,
+    },
+    /// The user confirmed the target.
+    TargetConfirmed(TargetConfirmation),
+    /// From the window.
+    Ui {
+        /// The session.
+        session_id: u128,
+        /// What happened.
+        event: UiEvent,
+    },
+    /// From the receiver, the decoder or the renderer.
+    Stream {
+        /// The session.
+        session_id: u128,
+        /// The epoch that the receiver was started for.
+        stream_epoch: u64,
+        /// What happened.
+        event: StreamEvent,
+    },
+    /// From the actor that owns the control backend.
+    Control {
+        /// The session.
+        session_id: u128,
+        /// The epoch of the connection.
+        control_epoch: u64,
+        /// What happened.
+        event: ControlEvent,
+    },
+    /// It is time for a scheduled reconnect. Only the scheduler of P1B-3 decides
+    /// when, and it applies the budget of ADR-0006.
+    AttemptDue {
+        /// The session.
+        session_id: u128,
+        /// Which side reconnects.
+        subsystem: Subsystem,
+        /// The attempt that the state asks for.
+        attempt_id: u64,
+    },
+    /// The W4 records changed. `None` if no record counts any more.
+    RecordsChanged(Option<OrientationRecords>),
+    /// The versions of the receiver, the backend, iOS or the device class changed.
+    VersionsChanged(Option<Versions>),
+}
+
+/// The two sides that connect and fail independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subsystem {
+    /// The picture.
+    Stream,
+    /// The control.
+    Control,
+}
+
+/// Decisions of the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserEvent {
+    /// End the session.
+    Stop,
+    /// Use another backend or device, or add control to a mirror-only session.
+    SelectControl(ControlTarget),
+    /// Connect control again now. Refused without authorization.
+    RetryControl,
+    /// The control is authorized again.
+    Reauthorized,
+}
+
+/// Events of the window that shows the picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UiEvent {
+    /// The area for the picture changed, in physical pixels. `None` if nothing can
+    /// be shown, for example in a minimized window.
+    AreaChanged(Option<PhysicalRect>),
+    /// The scaling changed, in place or by a move to another monitor.
+    DpiChanged(Dpi),
+    /// The answer to [`Effect::PresentGeometry`](crate::Effect::PresentGeometry).
+    /// It is no new frame and no evidence that the stream lives.
+    GeometryPresented {
+        /// Copied from the request.
+        stream_epoch: u64,
+        /// Copied from the request.
+        control_epoch: u64,
+        /// Copied from the request.
+        geometry_epoch: u64,
+        /// Geometry revision of the shown frame.
+        geometry_revision: u64,
+        /// The shown frame: the requested one or a newer one.
+        frame_id: u64,
+    },
+}
+
+/// Data that arrived but proves nothing about the picture (ADR-0002, point 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherTraffic {
+    /// Bytes, or a part of a frame.
+    PartialData,
+    /// Audio packets.
+    Audio,
+    /// A keepalive of the connection.
+    KeepAlive,
+    /// The receiver process answered.
+    ReceiverAnswer,
+}
+
+/// Events of one stream epoch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamEvent {
+    /// An iPhone connected. The evidence of the epoch starts now.
+    SenderConnected {
+        /// Which evidence the receiver delivers.
+        support: EvidenceSupport,
+        /// Proof that this is the phone of the last stream epoch.
+        same_device: Option<SameDeviceProof>,
+        /// For display only, never a proof.
+        appearance: SenderAppearance,
+    },
+    /// A probe was sent.
+    ProbeSent {
+        /// Increases within the epoch.
+        probe_id: u64,
+    },
+    /// The iPhone answered a probe (E1).
+    ProbeAnswered {
+        /// The answered probe.
+        probe_id: u64,
+    },
+    /// A periodic message of the iPhone arrived (E2).
+    PeriodicMessage,
+    /// A complete new frame was presented (E3).
+    FramePresented(Frame),
+    /// The decoder and renderer changed their state.
+    PipelineChanged(PipelineHealth),
+    /// Frames are missing. The picture is invalid until the next random access
+    /// point.
+    FramesMissing,
+    /// The stream has a new geometry. A frame that shows it may follow.
+    GeometryRevised {
+        /// Increases within the epoch.
+        revision: u64,
+    },
+    /// Something arrived that is no evidence.
+    Other(OtherTraffic),
+    /// The transport closed.
+    TransportClosed,
+    /// The receiver cannot continue, and a new attempt would not help.
+    Fatal,
+    /// The answer to [`Effect::StopReceiver`](crate::Effect::StopReceiver).
+    Stopped,
+}
+
+/// What a check of the control connection found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateReading {
+    /// The health check.
+    pub health: HealthReport,
+    /// The current abilities.
+    pub capabilities: Capabilities,
+    /// The metrics. `None` if the read failed or the backend has none.
+    pub metrics: Option<DeviceMetrics>,
+}
+
+/// Events of one control epoch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlEvent {
+    /// `connect` succeeded.
+    Connected {
+        /// The abilities of the connection.
+        capabilities: Box<Capabilities>,
+        /// The backend handed over an event receiver.
+        reports_events: bool,
+    },
+    /// `connect` failed.
+    ConnectFailed(ErrorKind),
+    /// One read of the backend's event receiver.
+    Observed(Box<EventSnapshot>),
+    /// The answer to [`Effect::ReadState`](crate::Effect::ReadState).
+    StateRead {
+        /// Copied from the request.
+        request_id: u64,
+        /// The state, or why it could not be read.
+        result: Result<Box<StateReading>, ErrorKind>,
+    },
+    /// The answer to [`Effect::ReadGeometry`](crate::Effect::ReadGeometry).
+    GeometryRead {
+        /// Copied from the request.
+        request_id: u64,
+        /// The values. A failed read has none.
+        reading: GeometryReading,
+    },
+    /// `release_all` returned, or its time limit passed.
+    CleanupFinished {
+        /// Copied from the request.
+        cleanup_id: u64,
+        /// Copied from the request.
+        attempt: u32,
+        /// The result.
+        result: Result<(), ErrorKind>,
+    },
+    /// The actor is about to hand a command to the backend. It checked the command
+    /// with [`admit`](crate::admit) on this same state, and must send this event
+    /// **before** any I/O.
+    CommandDispatched(Box<CommandEnvelope>),
+    /// The command ended, or the actor dropped it.
+    CommandFinished {
+        /// The command.
+        sequence: u64,
+        /// How far it got.
+        delivery: Delivery,
+    },
+    /// `disconnect` returned.
+    Disconnected,
+}

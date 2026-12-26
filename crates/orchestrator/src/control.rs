@@ -1,0 +1,259 @@
+//! The control connection as the reducer sees it.
+
+use mirrorbridge_contracts::{
+    BackendEventKind, BackendKind, Capabilities, CommandIdentity, ControlState, CoordinateMode,
+    Counter, RecoveryReason,
+};
+use mirrorbridge_control::{CommandValidator, EventSnapshot, SlotReading};
+
+use crate::event::{ControlTarget, DeviceHandle};
+
+/// Whether the state of the connection has to be read before control is `Ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Validation {
+    NotNeeded,
+    Needed,
+    Reading { request_id: u64 },
+}
+
+/// A command that was handed to the backend and has not ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunningCommand {
+    pub identity: CommandIdentity,
+    pub duration_ms: u32,
+    pub backend: BackendKind,
+    pub device: Option<DeviceHandle>,
+}
+
+/// How much of the event channel was already processed. The counters of one
+/// connection never go back, so a repeated or older snapshot contains no news.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Seen {
+    sequence: u64,
+    connection: u64,
+    lock: u64,
+    authorization: u64,
+    capabilities: u64,
+    geometry: u64,
+    operation: u64,
+    stale: u64,
+}
+
+/// What a read of the event channel newly shows. Nothing else is derived from it:
+/// an empty slot is no statement about the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct News {
+    pub ended: bool,
+    pub authorization_lost: bool,
+    /// The phone was locked, even if it is unlocked again.
+    pub locked: bool,
+    /// The last word is that the phone is unlocked.
+    pub unlocked: bool,
+    pub capabilities: Option<u64>,
+    pub geometry: bool,
+    pub events_lost: bool,
+    /// The snapshot proves the end of the command in doubt, and nothing in it
+    /// casts doubt on that proof.
+    pub operation_ended: bool,
+    /// Events of other connections.
+    pub stale: u64,
+    pub dropped_notices: u64,
+    pub lost_events: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Control {
+    /// `None` in a mirror-only session.
+    pub target: Option<ControlTarget>,
+    /// The target to use as soon as the old backend cleaned up.
+    pub replacement: Option<ControlTarget>,
+    pub state: ControlState,
+    pub recovery: Option<RecoveryReason>,
+    pub was_ready: bool,
+
+    /// 0 before the first attempt.
+    pub epoch: u64,
+    /// The backend may still hold a link, so `disconnect` is needed.
+    pub open: bool,
+    pub connecting: bool,
+    /// The connection can be used.
+    pub connected: bool,
+    pub capabilities: Option<Capabilities>,
+    /// Oldest capability revision that a read may report.
+    pub min_revision: u64,
+    pub validator: Option<CommandValidator>,
+    pub validation: Validation,
+    seen: Seen,
+
+    /// `DeviceLocked` is set until a health check after the unlock passed.
+    pub locked: bool,
+    /// No unlock was reported yet, so a health check would be useless.
+    pub awaits_unlock: bool,
+    pub target_confirmed: bool,
+
+    pub last_sequence: u64,
+    pub running: Option<RunningCommand>,
+
+    /// The reconnect that the state asks for.
+    pub attempt: Option<u64>,
+    pub automatic_starts: Counter,
+}
+
+impl Control {
+    pub const fn new(target: Option<ControlTarget>) -> Self {
+        Self {
+            target,
+            replacement: None,
+            state: match target {
+                Some(_) => ControlState::Offline,
+                None => ControlState::Disabled,
+            },
+            recovery: None,
+            was_ready: false,
+            epoch: 0,
+            open: false,
+            connecting: false,
+            connected: false,
+            capabilities: None,
+            min_revision: 0,
+            validator: None,
+            validation: Validation::NotNeeded,
+            seen: Seen {
+                sequence: 0,
+                connection: 0,
+                lock: 0,
+                authorization: 0,
+                capabilities: 0,
+                geometry: 0,
+                operation: 0,
+                stale: 0,
+            },
+            locked: false,
+            awaits_unlock: false,
+            target_confirmed: false,
+            last_sequence: 0,
+            running: None,
+            attempt: None,
+            automatic_starts: Counter::new(),
+        }
+    }
+
+    /// Starts a connection that is not open yet. Everything of the old one ends.
+    pub fn begin_connection(&mut self, epoch: u64) {
+        self.end_connection();
+        self.epoch = epoch;
+        self.attempt = None;
+        self.min_revision = 0;
+        self.seen = Seen::default();
+        self.last_sequence = 0;
+        self.connecting = true;
+        self.open = true;
+    }
+
+    /// The connection cannot be used any more.
+    pub fn end_connection(&mut self) {
+        self.connecting = false;
+        self.connected = false;
+        self.capabilities = None;
+        self.validator = None;
+        self.validation = Validation::NotNeeded;
+    }
+
+    /// The mode of a connection that can be used.
+    pub fn mode(&self) -> Option<CoordinateMode> {
+        self.capabilities.as_ref().map(|c| c.coordinate_mode)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state == ControlState::Ready
+    }
+
+    /// Only the user can leave these states.
+    pub const fn needs_user(&self) -> bool {
+        matches!(
+            self.state,
+            ControlState::Unauthorized | ControlState::Unsupported | ControlState::Failed
+        )
+    }
+
+    pub fn set(&mut self, state: ControlState, recovery: Option<RecoveryReason>) {
+        self.state = state;
+        self.recovery = recovery;
+        self.was_ready |= state == ControlState::Ready;
+    }
+
+    /// Compares a snapshot with everything that was seen before.
+    pub fn observe(
+        &mut self,
+        snapshot: &EventSnapshot,
+        session_id: u128,
+        doubt: Option<CommandIdentity>,
+    ) -> News {
+        let epoch = self.epoch;
+        let mut stale = 0;
+        // Returns how many new events a slot has. The sender numbers them itself,
+        // so a foreign identity in a slot would be a defect. It counts as stale.
+        let mut fresh = |slot: &SlotReading, seen: &mut u64| {
+            let new = slot.counter.saturating_sub(*seen).min(slot.new_events);
+            *seen = (*seen).max(slot.counter);
+            let own = slot
+                .latest
+                .is_some_and(|event| event.belongs_to(session_id, epoch));
+            if own {
+                new
+            } else {
+                stale += new;
+                0
+            }
+        };
+        let seen = &mut self.seen;
+        let mut news = News {
+            // `Disconnected` is final, so it counts in every read.
+            ended: fresh(&snapshot.connection, &mut seen.connection) > 0
+                || snapshot.closed
+                || snapshot
+                    .connection
+                    .latest
+                    .is_some_and(|event| event.belongs_to(session_id, epoch)),
+            authorization_lost: fresh(&snapshot.authorization, &mut seen.authorization) > 0,
+            geometry: fresh(&snapshot.geometry, &mut seen.geometry) > 0,
+            ..News::default()
+        };
+        let locks = fresh(&snapshot.lock, &mut seen.lock);
+        if locks > 0 {
+            let kind = snapshot.lock.latest.map(|event| event.kind);
+            news.unlocked = kind == Some(BackendEventKind::DeviceUnlocked);
+            // An overwritten event may have been a lock.
+            news.locked = locks > 1 || !news.unlocked;
+        }
+        if fresh(&snapshot.capabilities, &mut seen.capabilities) > 0 {
+            if let Some(BackendEventKind::CapabilitiesChanged {
+                capability_revision,
+            }) = snapshot.capabilities.latest.map(|event| event.kind)
+            {
+                news.capabilities = Some(capability_revision);
+            }
+        }
+        let operations = fresh(&snapshot.operation, &mut seen.operation);
+
+        let newer = snapshot.last_sequence > seen.sequence;
+        seen.sequence = seen.sequence.max(snapshot.last_sequence);
+        if newer {
+            news.lost_events = snapshot.lost_events;
+            news.dropped_notices = snapshot.dropped_notices;
+        }
+        news.events_lost = news.lost_events > 0;
+        // `proves_end_of` knows only the snapshot. The rest is known here: the
+        // event was not processed before, no event is missing, and the connection
+        // that reports it still exists.
+        news.operation_ended = operations > 0
+            && !news.events_lost
+            && !news.ended
+            && doubt.is_some_and(|command| snapshot.proves_end_of(command));
+
+        let foreign = snapshot.stale.counter.saturating_sub(seen.stale);
+        seen.stale = seen.stale.max(snapshot.stale.counter);
+        news.stale = stale.saturating_add(foreign);
+        news
+    }
+}

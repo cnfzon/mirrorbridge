@@ -1,0 +1,952 @@
+//! A scripted receiver, window, phone and backend for the reducer.
+//!
+//! Everything here is a simulation in virtual time. It is never evidence about a
+//! real device. Every transition is checked against the invariants of the state.
+#![allow(dead_code)] // Each test binary uses only a part.
+
+use mirrorbridge_contracts::{
+    BackendKind, Capabilities, CommandEnvelope, ControlCommand, ControlState, CoordinateMode,
+    Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint, Orientation,
+    PointerButton, RelativeMotion, Reliability, Rotation, SessionLifecycle, SessionSnapshot,
+    SessionState, StreamEligibility, StreamState,
+};
+use mirrorbridge_control::mock::MockScript;
+use mirrorbridge_control::{EventSnapshot, SlotReading};
+use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
+use mirrorbridge_orchestrator::{
+    admit, next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, ControlTarget, Crop,
+    DeviceHandle, Effect, Event, EvidenceSupport, Frame, GeometryReading, OrientationReading,
+    OrientationRecords, OrientationSource, PipelineHealth, PresentationRequest, Refusal, Report,
+    SameDeviceProof, SenderAppearance, State, StateReading, StreamEvent, Subsystem,
+    TargetConfirmation, TransformValidity, Transition, UiEvent, UserEvent, Versions, MAX_EFFECTS,
+};
+
+pub const SESSION: u128 = 0xA11CE;
+pub const MS: u64 = 1_000;
+pub const CENTER: NormalizedPoint = NormalizedPoint { x: 0.5, y: 0.5 };
+
+pub const E1: EvidenceSupport = EvidenceSupport {
+    probe_answers: true,
+    periodic_messages: false,
+};
+pub const E2: EvidenceSupport = EvidenceSupport {
+    probe_answers: false,
+    periodic_messages: true,
+};
+pub const NO_EVIDENCE: EvidenceSupport = EvidenceSupport {
+    probe_answers: false,
+    periodic_messages: false,
+};
+
+pub const VERSIONS: Versions = Versions {
+    receiver: 1,
+    backend: 1,
+    ios_major: 18,
+    model_class: 1,
+};
+/// W4 "passed" in all four directions, with frames that are always upright.
+pub const ALL_VERIFIED: [Option<Rotation>; 4] = [Some(Rotation::R0); 4];
+
+pub const ORIENTATIONS: [Orientation; 4] = [
+    Orientation::Portrait,
+    Orientation::PortraitUpsideDown,
+    Orientation::LandscapeLeft,
+    Orientation::LandscapeRight,
+];
+
+pub fn target() -> ControlTarget {
+    ControlTarget {
+        backend: BackendKind::Mock,
+        device: Some(DeviceHandle::new(1)),
+        allow_experimental: false,
+    }
+}
+
+pub fn other_target() -> ControlTarget {
+    ControlTarget {
+        backend: BackendKind::Wda,
+        device: Some(DeviceHandle::new(2)),
+        allow_experimental: false,
+    }
+}
+
+pub fn capabilities(mode: CoordinateMode) -> Capabilities {
+    Capabilities {
+        coordinate_mode: mode,
+        ..MockScript::full_capabilities()
+    }
+}
+
+pub fn metrics(width_pt: f64, height_pt: f64) -> DeviceMetrics {
+    DeviceMetrics {
+        width_pt,
+        height_pt,
+        scale: 3.0,
+        rotation: Rotation::R0,
+    }
+}
+
+pub fn portrait() -> DeviceMetrics {
+    metrics(390.0, 844.0)
+}
+
+pub fn landscape() -> DeviceMetrics {
+    metrics(844.0, 390.0)
+}
+
+pub fn size(width_px: u32, height_px: u32) -> PixelSize {
+    PixelSize {
+        width_px,
+        height_px,
+    }
+}
+
+pub const PORTRAIT_FRAME: PixelSize = PixelSize {
+    width_px: 1170,
+    height_px: 2532,
+};
+pub const LANDSCAPE_FRAME: PixelSize = PixelSize {
+    width_px: 2532,
+    height_px: 1170,
+};
+
+pub fn area(width: f64, height: f64) -> PhysicalRect {
+    PhysicalRect::new(0.0, 0.0, width, height).expect("a valid test area")
+}
+
+pub fn dpi(value: u32) -> Dpi {
+    Dpi::new(value).expect("a valid test DPI")
+}
+
+/// Which requests the simulation answers by itself, in the same moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Auto {
+    pub connect: bool,
+    pub release: bool,
+    pub read_state: bool,
+    pub read_geometry: bool,
+    pub present: bool,
+    pub disconnect: bool,
+    pub stop_receiver: bool,
+}
+
+impl Auto {
+    pub const ALL: Self = Self {
+        connect: true,
+        release: true,
+        read_state: true,
+        read_geometry: true,
+        present: true,
+        disconnect: true,
+        stop_receiver: true,
+    };
+    pub const NONE: Self = Self {
+        connect: false,
+        release: false,
+        read_state: false,
+        read_geometry: false,
+        present: false,
+        disconnect: false,
+        stop_receiver: false,
+    };
+}
+
+#[derive(Debug, Clone)]
+pub struct Sim {
+    pub state: State,
+    pub now: u64,
+    pub session: u128,
+    pub auto: Auto,
+    /// Every effect and its time.
+    pub log: Vec<(u64, Effect)>,
+
+    // The phone and the backend.
+    pub capabilities: Capabilities,
+    pub reports_events: bool,
+    pub metrics: Option<DeviceMetrics>,
+    pub orientation: Option<Orientation>,
+    pub device_orientation: Option<Orientation>,
+    pub locked: Option<bool>,
+
+    // The receiver.
+    pub support: EvidenceSupport,
+    pub frame_size: PixelSize,
+    pub crop: Crop,
+    pub revision: u64,
+    pub last_frame: Option<Frame>,
+    pub frame_id: u64,
+    pub probe_id: u64,
+    /// Sequence of the last dispatched command.
+    pub sequence: u64,
+}
+
+impl Sim {
+    pub fn new(mode: CoordinateMode) -> Self {
+        Self {
+            state: State::new(),
+            now: 1_000_000,
+            session: SESSION,
+            auto: Auto::ALL,
+            log: Vec::new(),
+            capabilities: capabilities(mode),
+            reports_events: true,
+            metrics: mode.accepts_absolute().then(portrait),
+            orientation: mode.accepts_absolute().then_some(Orientation::Portrait),
+            device_orientation: None,
+            locked: Some(false),
+            support: E1,
+            frame_size: PORTRAIT_FRAME,
+            crop: Crop {
+                left_px: 0,
+                top_px: 0,
+                size: PORTRAIT_FRAME,
+            },
+            revision: 1,
+            last_frame: None,
+            frame_id: 0,
+            probe_id: 0,
+            sequence: 0,
+        }
+    }
+
+    /// A session in which everything works and input is open.
+    pub fn active(mode: CoordinateMode) -> Self {
+        let mut sim = Self::new(mode);
+        sim.verify(ALL_VERIFIED);
+        sim.start(Some(target()));
+        sim.go_live();
+        sim.confirm();
+        assert_eq!(sim.gate(), InputGate::Open, "{:?}", sim.causes());
+        assert_eq!(sim.view().state, SessionState::Active);
+        sim
+    }
+
+    /// Installs W4 records for the current versions.
+    pub fn verify(&mut self, passed: [Option<Rotation>; 4]) {
+        self.send(Event::VersionsChanged(Some(VERSIONS)));
+        self.send(Event::RecordsChanged(Some(OrientationRecords::for_test(
+            VERSIONS, passed,
+        ))));
+    }
+
+    pub fn start(&mut self, control: Option<ControlTarget>) {
+        self.send(Event::Start {
+            session_id: self.session,
+            control,
+        });
+        self.ui(UiEvent::AreaChanged(Some(area(800.0, 1200.0))));
+        self.ui(UiEvent::DpiChanged(dpi(96)));
+    }
+
+    /// Connects the sender, and waits until the stream allows input.
+    pub fn go_live(&mut self) {
+        self.connect_sender(None);
+        self.pipeline(PipelineHealth::Healthy);
+        self.frame();
+        self.prove(2);
+        self.run(300 * MS);
+    }
+
+    pub fn connect_sender(&mut self, same_device: Option<SameDeviceProof>) {
+        self.stream(StreamEvent::SenderConnected {
+            support: self.support,
+            same_device,
+            appearance: SenderAppearance::default(),
+        });
+    }
+
+    /// Delivers `count` pieces of fresh evidence, if the receiver has any.
+    pub fn prove(&mut self, count: u32) {
+        for _ in 0..count {
+            if self.support.probe_answers {
+                self.probe(10 * MS);
+            } else if self.support.periodic_messages {
+                self.stream(StreamEvent::PeriodicMessage);
+            }
+        }
+    }
+
+    /// One probe that is answered after `latency`.
+    pub fn probe(&mut self, latency: u64) {
+        self.probe_id += 1;
+        let probe_id = self.probe_id;
+        self.stream(StreamEvent::ProbeSent { probe_id });
+        self.wait(latency);
+        self.stream(StreamEvent::ProbeAnswered { probe_id });
+    }
+
+    pub fn pipeline(&mut self, health: PipelineHealth) {
+        self.stream(StreamEvent::PipelineChanged(health));
+    }
+
+    pub fn next_frame(&mut self) -> Frame {
+        self.frame_id += 1;
+        Frame {
+            frame_id: self.frame_id,
+            received_us: self.now,
+            geometry_revision: self.revision,
+            size: self.frame_size,
+            crop: self.crop,
+            random_access: true,
+        }
+    }
+
+    pub fn frame(&mut self) {
+        let frame = self.next_frame();
+        self.present_frame(frame);
+    }
+
+    pub fn present_frame(&mut self, frame: Frame) {
+        self.last_frame = Some(frame);
+        self.stream(StreamEvent::FramePresented(frame));
+    }
+
+    /// The picture and the window of the phone turn or change their size.
+    pub fn set_picture(&mut self, size: PixelSize) {
+        self.frame_size = size;
+        self.crop = Crop {
+            left_px: 0,
+            top_px: 0,
+            size,
+        };
+        self.revision += 1;
+        self.stream(StreamEvent::GeometryRevised {
+            revision: self.revision,
+        });
+    }
+
+    pub fn confirm(&mut self) {
+        let confirmation =
+            TargetConfirmation::for_test(self.session, self.stream_epoch(), self.control_epoch());
+        self.send(Event::TargetConfirmed(confirmation));
+    }
+
+    // --- Time ---------------------------------------------------------------
+
+    /// Time passes without any evidence.
+    pub fn wait(&mut self, duration: u64) {
+        let end = self.now + duration;
+        while let Some(at) = next_deadline(&self.state).filter(|at| *at <= end) {
+            self.now = at;
+            self.send(Event::Tick);
+        }
+        self.now = end;
+        self.send(Event::Tick);
+    }
+
+    /// Time passes on a static screen with a healthy sender: one proof every
+    /// 200 ms and no frame. Without E1 and E2, a frame every 100 ms instead.
+    pub fn run(&mut self, duration: u64) {
+        let end = self.now + duration;
+        while self.now < end {
+            let has_evidence = self.support.probe_answers || self.support.periodic_messages;
+            let step = if has_evidence { 200 * MS } else { 100 * MS };
+            self.wait(step.min(end - self.now));
+            if self.state.stream_epoch().is_none() {
+                continue;
+            }
+            if has_evidence {
+                if self.support.probe_answers {
+                    self.probe(0);
+                } else {
+                    self.stream(StreamEvent::PeriodicMessage);
+                }
+            } else {
+                self.frame();
+            }
+        }
+    }
+
+    // --- Events -------------------------------------------------------------
+
+    pub fn user(&mut self, event: UserEvent) -> Vec<Effect> {
+        self.send(Event::User {
+            session_id: self.session,
+            event,
+        })
+    }
+
+    pub fn ui(&mut self, event: UiEvent) -> Vec<Effect> {
+        self.send(Event::Ui {
+            session_id: self.session,
+            event,
+        })
+    }
+
+    pub fn stream(&mut self, event: StreamEvent) -> Vec<Effect> {
+        let stream_epoch = self.stream_epoch();
+        self.send(Event::Stream {
+            session_id: self.session,
+            stream_epoch,
+            event,
+        })
+    }
+
+    pub fn control(&mut self, event: ControlEvent) -> Vec<Effect> {
+        let control_epoch = self.control_epoch();
+        self.send(Event::Control {
+            session_id: self.session,
+            control_epoch,
+            event,
+        })
+    }
+
+    pub fn attempt(&mut self, subsystem: Subsystem) -> Vec<Effect> {
+        let attempt_id = self
+            .state
+            .needed_attempt(subsystem)
+            .expect("a reconnect is needed");
+        self.send(Event::AttemptDue {
+            session_id: self.session,
+            subsystem,
+            attempt_id,
+        })
+    }
+
+    /// Reconnects the stream after it was lost, as the scheduler of P1B-3 will.
+    pub fn reconnect_stream(&mut self, same_device: Option<SameDeviceProof>) {
+        self.attempt(Subsystem::Stream);
+        self.connect_sender(same_device);
+        self.pipeline(PipelineHealth::Healthy);
+        self.frame();
+        self.prove(2);
+        self.run(300 * MS);
+    }
+
+    /// One transition without automatic answers.
+    pub fn step(&mut self, event: Event) -> Vec<Effect> {
+        let before = self.state.clone();
+        let Transition { next, effects } = reduce(&self.state, event, self.now);
+        self.state = next;
+        assert_invariants(&self.state);
+        assert_transition(&before, &self.state, &effects);
+        self.log
+            .extend(effects.iter().map(|effect| (self.now, *effect)));
+        effects
+    }
+
+    /// One transition, and the automatic answers to its effects. Returns the
+    /// effects of the first transition only.
+    pub fn send(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.step(event);
+        for effect in &effects {
+            self.answer(effect);
+        }
+        effects
+    }
+
+    fn answer(&mut self, effect: &Effect) {
+        match *effect {
+            Effect::Connect { .. } if self.auto.connect => self.connected(),
+            Effect::Release {
+                cleanup_id,
+                attempt,
+                control_epoch,
+                ..
+            } if self.auto.release => {
+                self.finish_cleanup(control_epoch, cleanup_id, attempt, Ok(()));
+            }
+            Effect::ReadState {
+                request_id,
+                control_epoch,
+                ..
+            } if self.auto.read_state => {
+                let result = Ok(Box::new(self.state_reading()));
+                self.send_control(
+                    control_epoch,
+                    ControlEvent::StateRead { request_id, result },
+                );
+            }
+            Effect::ReadGeometry {
+                request_id,
+                control_epoch,
+                ..
+            } if self.auto.read_geometry => {
+                let reading = self.geometry_reading();
+                self.send_control(
+                    control_epoch,
+                    ControlEvent::GeometryRead {
+                        request_id,
+                        reading,
+                    },
+                );
+            }
+            Effect::PresentGeometry(request) if self.auto.present => self.acknowledge(&request),
+            Effect::Disconnect { control_epoch, .. } if self.auto.disconnect => {
+                self.send_control(control_epoch, ControlEvent::Disconnected);
+            }
+            Effect::StopReceiver { stream_epoch, .. } if self.auto.stop_receiver => {
+                self.send(Event::Stream {
+                    session_id: self.session,
+                    stream_epoch,
+                    event: StreamEvent::Stopped,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn send_control(&mut self, control_epoch: u64, event: ControlEvent) {
+        self.send(Event::Control {
+            session_id: self.session,
+            control_epoch,
+            event,
+        });
+    }
+
+    pub fn connected(&mut self) {
+        let capabilities = Box::new(self.capabilities.clone());
+        let reports_events = self.reports_events;
+        self.control(ControlEvent::Connected {
+            capabilities,
+            reports_events,
+        });
+    }
+
+    pub fn finish_cleanup(
+        &mut self,
+        control_epoch: u64,
+        cleanup_id: u64,
+        attempt: u32,
+        result: Result<(), ErrorKind>,
+    ) {
+        self.send_control(
+            control_epoch,
+            ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                result,
+            },
+        );
+    }
+
+    pub fn acknowledge(&mut self, request: &PresentationRequest) {
+        self.send(acknowledgement(request));
+    }
+
+    pub fn state_reading(&self) -> StateReading {
+        StateReading {
+            health: HealthReport {
+                connected: true,
+                authenticated: true,
+                device_locked: self.locked,
+                rtt_ms: None,
+                observed_us: self.now,
+            },
+            capabilities: self.capabilities.clone(),
+            metrics: self.metrics,
+        }
+    }
+
+    pub fn geometry_reading(&self) -> GeometryReading {
+        let reading = |source, orientation: Option<Orientation>| {
+            orientation.map(|orientation| OrientationReading {
+                source,
+                orientation,
+                reliability: Reliability::Reported,
+                observed_us: self.now,
+            })
+        };
+        GeometryReading {
+            metrics: self.metrics,
+            orientations: [
+                reading(OrientationSource::Device, self.device_orientation),
+                reading(OrientationSource::Interface, self.orientation),
+            ],
+        }
+    }
+
+    /// Delivers one read of the event channel.
+    pub fn observe(&mut self, snapshot: EventSnapshot) -> Vec<Effect> {
+        self.control(ControlEvent::Observed(Box::new(snapshot)))
+    }
+
+    // --- Commands -----------------------------------------------------------
+
+    /// A command that was just created and fits everything.
+    pub fn envelope(&self, gesture_id: Option<u64>, command: ControlCommand) -> CommandEnvelope {
+        CommandEnvelope {
+            session_id: self.session,
+            control_epoch: self.state.control_epoch().unwrap_or(1),
+            geometry_epoch: self.state.geometry_epoch().unwrap_or(1),
+            capability_revision: self.state.capability_revision().unwrap_or(1),
+            sequence: self.sequence + 1,
+            gesture_id,
+            created_us: self.now,
+            deadline_us: self.now + 200 * MS,
+            command,
+        }
+    }
+
+    pub fn admit(&self, envelope: &CommandEnvelope) -> Result<(), Refusal> {
+        admit(&self.state, envelope, self.now)
+    }
+
+    /// Whether a new command is admitted now.
+    pub fn accepts(
+        &mut self,
+        gesture_id: Option<u64>,
+        command: ControlCommand,
+    ) -> Result<(), Refusal> {
+        self.wait(1); // Not created in the same moment as the gate opened.
+        self.admit(&self.envelope(gesture_id, command))
+    }
+
+    /// Dispatches a new command. It stays running.
+    pub fn dispatch(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
+        self.wait(1);
+        let envelope = self.envelope(gesture_id, command);
+        assert_eq!(self.admit(&envelope), Ok(()));
+        self.sequence += 1;
+        let sequence = envelope.sequence;
+        self.control(ControlEvent::CommandDispatched(Box::new(envelope)));
+        sequence
+    }
+
+    pub fn finish(&mut self, sequence: u64, delivery: Delivery) {
+        self.control(ControlEvent::CommandFinished { sequence, delivery });
+    }
+
+    /// Dispatches a command that ends at once.
+    pub fn perform(&mut self, gesture_id: Option<u64>, command: ControlCommand) {
+        let sequence = self.dispatch(gesture_id, command);
+        self.finish(sequence, Delivery::BackendAcknowledged);
+    }
+
+    /// Leaves the process in doubt about a tap or a key.
+    pub fn lose_a_command(&mut self) -> u64 {
+        let sequence = self.dispatch(None, key(true));
+        self.finish(sequence, Delivery::Unknown);
+        assert!(self.state.doubt().is_some());
+        sequence
+    }
+
+    // --- Results ------------------------------------------------------------
+
+    pub fn view(&self) -> SessionSnapshot {
+        self.state.snapshot().expect("a session exists or existed")
+    }
+
+    pub fn gate(&self) -> InputGate {
+        self.view().control.gate
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.gate() == InputGate::Open
+    }
+
+    pub fn causes(&self) -> ClosingCauses {
+        self.state.closing_causes().unwrap_or_default()
+    }
+
+    pub fn has(&self, cause: ClosingCause) -> bool {
+        self.causes().contains(cause)
+    }
+
+    pub fn stream_epoch(&self) -> u64 {
+        self.state.stream_epoch().unwrap_or(1)
+    }
+
+    pub fn control_epoch(&self) -> u64 {
+        self.state.control_epoch().unwrap_or(1)
+    }
+
+    pub fn validity(&self) -> Option<TransformValidity> {
+        self.state.geometry().map(|snapshot| snapshot.validity())
+    }
+
+    /// Forgets the effects so far.
+    pub fn clear(&mut self) {
+        self.log.clear();
+    }
+
+    pub fn effects(&self) -> Vec<Effect> {
+        self.log.iter().map(|(_, effect)| *effect).collect()
+    }
+
+    pub fn count(&self, matches: impl Fn(&Effect) -> bool) -> usize {
+        self.log.iter().filter(|(_, e)| matches(e)).count()
+    }
+
+    pub fn releases(&self) -> usize {
+        self.count(|e| matches!(e, Effect::Release { .. }))
+    }
+
+    pub fn connects(&self) -> usize {
+        self.count(|e| matches!(e, Effect::Connect { .. }))
+    }
+
+    pub fn reports(&self, report: Report) -> usize {
+        self.count(|e| *e == Effect::Report(report))
+    }
+
+    /// The last presentation request.
+    pub fn presentation(&self) -> PresentationRequest {
+        self.log
+            .iter()
+            .rev()
+            .find_map(|(_, effect)| match effect {
+                Effect::PresentGeometry(request) => Some(*request),
+                _ => None,
+            })
+            .expect("a presentation was requested")
+    }
+
+    /// The last release: control epoch, cleanup ID and attempt.
+    pub fn release(&self) -> (u64, u64, u32) {
+        self.log
+            .iter()
+            .rev()
+            .find_map(|(_, effect)| match effect {
+                Effect::Release {
+                    control_epoch,
+                    cleanup_id,
+                    attempt,
+                    ..
+                } => Some((*control_epoch, *cleanup_id, *attempt)),
+                _ => None,
+            })
+            .expect("a release was requested")
+    }
+
+    /// The last read of the geometry.
+    pub fn geometry_request(&self) -> u64 {
+        self.log
+            .iter()
+            .rev()
+            .find_map(|(_, effect)| match effect {
+                Effect::ReadGeometry { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .expect("a read was requested")
+    }
+
+    /// The last read of the state.
+    pub fn state_request(&self) -> u64 {
+        self.log
+            .iter()
+            .rev()
+            .find_map(|(_, effect)| match effect {
+                Effect::ReadState { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .expect("a read was requested")
+    }
+}
+
+pub fn acknowledgement(request: &PresentationRequest) -> Event {
+    Event::Ui {
+        session_id: request.session_id,
+        event: UiEvent::GeometryPresented {
+            stream_epoch: request.stream_epoch,
+            control_epoch: request.control_epoch,
+            geometry_epoch: request.geometry_epoch,
+            geometry_revision: request.geometry_revision,
+            frame_id: request.frame_id,
+        },
+    }
+}
+
+// --- Commands ---------------------------------------------------------------
+
+pub fn tap() -> ControlCommand {
+    ControlCommand::Tap { at: CENTER }
+}
+
+pub fn motion() -> ControlCommand {
+    ControlCommand::MoveRelative {
+        motion: RelativeMotion {
+            dx_counts: 3,
+            dy_counts: -2,
+        },
+    }
+}
+
+pub fn scroll(at: Option<NormalizedPoint>) -> ControlCommand {
+    ControlCommand::Scroll {
+        horizontal_detents: 0,
+        vertical_detents: 1,
+        at,
+    }
+}
+
+pub fn button(pressed: bool) -> ControlCommand {
+    ControlCommand::PointerButton {
+        button: PointerButton::Primary,
+        pressed,
+    }
+}
+
+pub fn key(pressed: bool) -> ControlCommand {
+    ControlCommand::Key {
+        usage_id: 4,
+        pressed,
+    }
+}
+
+// --- Event snapshots --------------------------------------------------------
+
+const EMPTY_SLOT: SlotReading = SlotReading {
+    latest: None,
+    counter: 0,
+    new_events: 0,
+    first_unread_us: None,
+};
+
+/// A read of a channel in which nothing happened yet.
+pub fn empty_snapshot() -> EventSnapshot {
+    EventSnapshot {
+        connection: EMPTY_SLOT,
+        lock: EMPTY_SLOT,
+        authorization: EMPTY_SLOT,
+        capabilities: EMPTY_SLOT,
+        geometry: EMPTY_SLOT,
+        operation: EMPTY_SLOT,
+        stale: EMPTY_SLOT,
+        notices: Vec::new(),
+        dropped_notices: 0,
+        last_sequence: 0,
+        lost_events: 0,
+        closed: false,
+    }
+}
+
+// --- Invariants -------------------------------------------------------------
+
+/// Conditions of the section "Session" in `docs/phase-1b2-readiness.md`, and of
+/// P1B2-P13-03. They hold after every transition of every test.
+pub fn assert_invariants(state: &State) {
+    if let Err(broken) = check_invariants(state) {
+        panic!("{broken}: {state:#?}");
+    }
+}
+
+pub fn check_invariants(state: &State) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    ensure(
+        next_deadline(state).is_none_or(|at| at > state.now_us()),
+        "a deadline is in the future",
+    )?;
+    let Some(view) = state.snapshot() else {
+        return ensure(state.closing_causes().is_none(), "no session, no causes");
+    };
+    let open = view.control.gate == InputGate::Open;
+    if open {
+        ensure(
+            view.lifecycle == SessionLifecycle::Running
+                && view.control.state == ControlState::Ready
+                && view.control.stream_eligibility != StreamEligibility::Closed
+                && view.state == SessionState::Active,
+            "an open gate needs a running, live and ready session",
+        )?;
+        ensure(state.geometry().is_some(), "an open gate needs a snapshot")?;
+    }
+    let Some(inputs) = state.session_inputs() else {
+        return ensure(
+            view.lifecycle == SessionLifecycle::Stopped
+                && view.state == SessionState::Disconnected
+                && !open,
+            "a session that ended is disconnected",
+        );
+    };
+    let causes = inputs.causes;
+    let has = |cause| causes.contains(cause);
+    ensure(
+        has(ClosingCause::ControlUnavailable) == (inputs.control != ControlState::Ready),
+        "ControlUnavailable is set exactly when control is not Ready",
+    )?;
+    ensure(
+        inputs.stream == StreamState::Live || has(ClosingCause::StreamStale),
+        "StreamStale is set whenever the stream is not Live",
+    )?;
+    ensure(
+        has(ClosingCause::AuthorizationRequired) == (inputs.control == ControlState::Unauthorized),
+        "AuthorizationRequired is set exactly when control is Unauthorized",
+    )?;
+    ensure(
+        inputs.control != ControlState::Ready || inputs.was_ready,
+        "Ready sets the flag",
+    )?;
+    ensure(
+        state.doubt().is_none() || inputs.control != ControlState::Ready,
+        "a doubt excludes Ready",
+    )?;
+    if inputs.control == ControlState::Disabled {
+        ensure(
+            [
+                ClosingCause::ReleasePending,
+                ClosingCause::DeviceLocked,
+                ClosingCause::AuthorizationRequired,
+                ClosingCause::ValidationActive,
+            ]
+            .into_iter()
+            .all(|cause| !has(cause)),
+            "mirror-only has no control",
+        )?;
+    } else if view.lifecycle == SessionLifecycle::Running {
+        ensure(
+            open == (view.state == SessionState::Active),
+            "a session with control is Active exactly when the gate is open",
+        )?;
+    }
+    ensure(
+        !has(ClosingCause::ValidationActive),
+        "nothing arms the validation mode",
+    )?;
+    ensure(
+        open == (causes.is_empty() && view.lifecycle == SessionLifecycle::Running),
+        "the gate follows the set and the lifecycle",
+    )
+}
+
+/// What must hold between two states.
+pub fn assert_transition(before: &State, after: &State, effects: &[Effect]) {
+    if let Err(broken) = check_transition(before, after, effects) {
+        panic!("{broken}\nbefore: {before:#?}\nafter: {after:#?}\neffects: {effects:#?}");
+    }
+}
+
+pub fn check_transition(
+    before: &State,
+    after: &State,
+    effects: &[Effect],
+) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    ensure(effects.len() <= MAX_EFFECTS, "the effects are bounded")?;
+    ensure(after.now_us() >= before.now_us(), "time never goes back")?;
+    ensure(
+        after.doubt().map(|d| d.command()) == before.doubt().map(|d| d.command())
+            || before.doubt().is_none(),
+        "a doubt never ends in P1B-2",
+    )?;
+    let releases = effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Release { .. }));
+    ensure(releases.count() <= 2, "releases are bounded")?;
+    let (Some(old), Some(new)) = (before.snapshot(), after.snapshot()) else {
+        return Ok(());
+    };
+    if old.session_id != new.session_id {
+        return Ok(());
+    }
+    // P1B2-P13-02. Several visible changes can happen in one catch-up.
+    let same = SessionSnapshot {
+        revision: old.revision,
+        ..new
+    } == old;
+    ensure(new.revision >= old.revision, "a revision never goes back")?;
+    ensure(
+        same || new.revision > old.revision,
+        "a visible change increases the revision",
+    )?;
+    for (old, new) in [
+        (before.stream_epoch(), after.stream_epoch()),
+        (before.control_epoch(), after.control_epoch()),
+        (before.geometry_epoch(), after.geometry_epoch()),
+    ] {
+        if let (Some(old), Some(new)) = (old, new) {
+            ensure(new >= old, "an epoch never goes back")?;
+        }
+    }
+    Ok(())
+}

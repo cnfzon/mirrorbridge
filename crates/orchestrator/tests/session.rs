@@ -1,10 +1,13 @@
 //! The session derivation, the set of closing causes and the public snapshot
 //! (ADR-0003, ADR-0006). Virtual time, no device.
 
+mod support;
+
 use mirrorbridge_contracts::{
-    ControlState, InputGate, SessionLifecycle, SessionState, StreamState,
+    ControlState, CoordinateMode, InputGate, SessionLifecycle, SessionState, StreamState,
 };
 use mirrorbridge_orchestrator::{ClosingCause, ClosingCauses, SessionInputs};
+use support::Sim;
 
 const STREAMS: [StreamState; 7] = [
     StreamState::Offline,
@@ -224,4 +227,20 @@ fn the_gate_needs_a_running_session() {
             assert_eq!(set(bits).gate(lifecycle), InputGate::Closed);
         }
     }
+}
+
+#[test]
+fn p1b2_p13_01_a_snapshot_prints_no_session_id() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.session = 0x00C0_FFEE_BABE;
+    sim.start(Some(support::target()));
+    sim.go_live();
+    sim.confirm();
+    let view = sim.view();
+    assert_eq!(view.session_id, sim.session);
+    let output = format!("{view:?} {view:#?}").to_lowercase();
+    for secret in ["c0ffee", "babe", &sim.session.to_string(), "session_id"] {
+        assert!(!output.contains(secret), "{secret} appears in {output}");
+    }
+    assert!(output.contains(&format!("revision: {}", view.revision)));
 }

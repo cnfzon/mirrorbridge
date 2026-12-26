@@ -1,0 +1,463 @@
+//! The state of the orchestrator. It is a value: nothing outside the reducer can
+//! change it, and it has no reference to the outside.
+
+use std::fmt;
+
+use mirrorbridge_contracts::{
+    BackendKind, CommandIdentity, ControlState, ControlStatus, Counter, DisplayAvailability,
+    InputGate, PresentationStatus, SessionLifecycle, SessionSnapshot, StreamEligibility,
+    StreamState,
+};
+
+use crate::cleanup::{Cleanup, ReleaseOwner};
+use crate::control::{Control, RunningCommand};
+use crate::event::{DeviceHandle, Subsystem};
+use crate::evidence::{OrientationRecords, Versions};
+use crate::gate::{ClosingCause, ClosingCauses};
+use crate::geometry::{Geometry, GeometrySnapshot, TransformValidity};
+use crate::liveness::{Liveness, StreamAssessment};
+use crate::session::SessionInputs;
+
+/// Identifiers of the whole process. A new session does not reset them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Identifiers {
+    pub stream_epoch: Counter,
+    pub control_epoch: Counter,
+    pub geometry_epoch: Counter,
+    pub cleanup_id: Counter,
+    pub request_id: Counter,
+}
+
+/// A command whose result is unknown. It may still run on the phone (ADR-0004,
+/// point 5, and D4).
+///
+/// It belongs to the process and not to a session. Nothing in P1B-2 ends it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Doubt {
+    pub(crate) command: RunningCommand,
+    pub(crate) since_us: u64,
+    pub(crate) end_reported: bool,
+}
+
+impl Doubt {
+    /// The command.
+    #[must_use]
+    pub const fn command(&self) -> CommandIdentity {
+        self.command.identity
+    }
+
+    /// Category of the backend that ran it.
+    #[must_use]
+    pub const fn backend(&self) -> BackendKind {
+        self.command.backend
+    }
+
+    /// The affected device, or `None` if it was not identified. Never log it.
+    #[must_use]
+    pub const fn device(&self) -> Option<DeviceHandle> {
+        self.command.device
+    }
+
+    /// When the result became unknown, in monotonic microseconds.
+    #[must_use]
+    pub const fn since_us(&self) -> u64 {
+        self.since_us
+    }
+
+    /// The planned length of the command.
+    #[must_use]
+    pub const fn duration_ms(&self) -> u32 {
+        self.command.duration_ms
+    }
+
+    /// The backend reported the end of the operation on the original connection.
+    /// This is the first part of path A and does **not** end the doubt.
+    #[must_use]
+    pub const fn end_reported(&self) -> bool {
+        self.end_reported
+    }
+}
+
+/// Leaves out the device and its session.
+impl fmt::Debug for Doubt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Doubt")
+            .field("control_epoch", &self.command.identity.control_epoch)
+            .field("sequence", &self.command.identity.sequence)
+            .field("backend", &self.command.backend)
+            .field("since_us", &self.since_us)
+            .field("end_reported", &self.end_reported)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the receiver does.
+// Only one value exists. A box would cost an allocation in every transition.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamPhase {
+    Discovering,
+    Connected(Liveness),
+    Recovering,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stream {
+    pub epoch: u64,
+    pub phase: StreamPhase,
+    /// A picture was presented in this session.
+    pub shown: bool,
+    /// The reconnect that the state asks for.
+    pub attempt: Option<u64>,
+    pub automatic_starts: Counter,
+}
+
+impl Stream {
+    pub const fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            phase: StreamPhase::Discovering,
+            shown: false,
+            attempt: None,
+            automatic_starts: Counter::new(),
+        }
+    }
+
+    pub const fn liveness(&self) -> Option<&Liveness> {
+        match &self.phase {
+            StreamPhase::Connected(liveness) => Some(liveness),
+            _ => None,
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.liveness().is_none_or(Liveness::is_stale)
+    }
+
+    pub fn assess(&self, now_us: u64) -> StreamAssessment {
+        let without_connection = |state| StreamAssessment {
+            eligibility: StreamEligibility::Closed,
+            state,
+            display: if self.shown {
+                DisplayAvailability::ShowingOld
+            } else {
+                DisplayAvailability::NotShowing
+            },
+        };
+        match &self.phase {
+            StreamPhase::Discovering => without_connection(StreamState::Discovering),
+            StreamPhase::Connected(liveness) => liveness.conditions(now_us).assess(),
+            StreamPhase::Recovering => without_connection(StreamState::Recovering),
+            StreamPhase::Failed => without_connection(StreamState::Failed),
+        }
+    }
+}
+
+/// The end of a session (P-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Teardown {
+    /// After this time, the teardown does not wait for a release any more.
+    pub release_until_us: u64,
+    /// The session ends at this time, whatever happened.
+    pub deadline_us: u64,
+    pub disconnect_requested: bool,
+    pub disconnected: bool,
+    pub stream_stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Session {
+    pub id: u128,
+    pub revision: Counter,
+    /// `None` while the session runs.
+    pub teardown: Option<Teardown>,
+    pub stream: Stream,
+    pub control: Control,
+    pub geometry: Geometry,
+    pub cleanup: Cleanup,
+    pub causes: ClosingCauses,
+    /// When the gate opened last. Older commands are refused.
+    pub opened_us: u64,
+}
+
+impl Session {
+    pub const fn lifecycle(&self) -> SessionLifecycle {
+        match self.teardown {
+            None => SessionLifecycle::Running,
+            Some(_) => SessionLifecycle::Stopping,
+        }
+    }
+
+    pub fn gate(&self) -> InputGate {
+        self.causes.gate(self.lifecycle())
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.gate() == InputGate::Open
+    }
+
+    pub fn inputs(&self, now_us: u64) -> SessionInputs {
+        SessionInputs {
+            started: true,
+            stream: self.stream.assess(now_us).state,
+            control: self.control.state,
+            causes: self.causes,
+            was_ready: self.control.was_ready,
+        }
+    }
+
+    fn view(&self, now_us: u64) -> SessionSnapshot {
+        let assessment = self.stream.assess(now_us);
+        SessionSnapshot {
+            session_id: self.id,
+            revision: self.revision.last(),
+            lifecycle: self.lifecycle(),
+            state: self.inputs(now_us).state(),
+            presentation: PresentationStatus {
+                stream: assessment.state,
+                display: assessment.display,
+            },
+            control: ControlStatus {
+                state: self.control.state,
+                recovery: self.control.recovery,
+                gate: self.gate(),
+                stream_eligibility: assessment.eligibility,
+                absolute_input: self
+                    .geometry
+                    .snapshot()
+                    .is_some_and(|s| s.validity() == TransformValidity::Valid),
+            },
+        }
+    }
+}
+
+/// What is left of the last session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EndedSession {
+    pub id: u128,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Core {
+    pub now_us: u64,
+    pub identifiers: Identifiers,
+    /// A counter ended. Input stays closed until the process ends.
+    pub exhausted: bool,
+    pub doubt: Option<Doubt>,
+    pub records: Option<OrientationRecords>,
+    pub versions: Option<Versions>,
+    pub session: Option<Session>,
+    pub last: Option<EndedSession>,
+}
+
+impl Core {
+    pub fn view(&self) -> Option<SessionSnapshot> {
+        if let Some(session) = &self.session {
+            return Some(session.view(self.now_us));
+        }
+        let ended = self.last?;
+        Some(SessionSnapshot {
+            session_id: ended.id,
+            revision: ended.revision,
+            lifecycle: SessionLifecycle::Stopped,
+            state: SessionInputs {
+                started: false,
+                stream: StreamState::Offline,
+                control: ControlState::Offline,
+                causes: ClosingCauses::new(),
+                was_ready: false,
+            }
+            .state(),
+            presentation: PresentationStatus {
+                stream: StreamState::Offline,
+                display: DisplayAvailability::NotShowing,
+            },
+            control: ControlStatus {
+                state: ControlState::Offline,
+                recovery: None,
+                gate: InputGate::Closed,
+                stream_eligibility: StreamEligibility::Closed,
+                absolute_input: false,
+            },
+        })
+    }
+}
+
+/// Counters for the diagnostics. No decision depends on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventCounters {
+    /// Events with another session, epoch or request (`REC-002`).
+    pub stale: u64,
+    /// Events that fit but have no meaning at this moment, such as a repetition.
+    pub ignored: u64,
+    /// Backend events that were lost before they were read.
+    pub lost: u64,
+    /// Backend notices that did not fit.
+    pub dropped_notices: u64,
+}
+
+/// The complete state. Create it once for each process.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct State {
+    pub(crate) core: Core,
+    pub(crate) counters: EventCounters,
+}
+
+impl State {
+    /// A state without a session.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether everything except the diagnostic counters is equal.
+    #[must_use]
+    pub fn same_core(&self, other: &Self) -> bool {
+        self.core == other.core
+    }
+
+    /// Time of the last event, in monotonic microseconds.
+    #[must_use]
+    pub const fn now_us(&self) -> u64 {
+        self.core.now_us
+    }
+
+    /// The current or the last session, for the user interface.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<SessionSnapshot> {
+        self.core.view()
+    }
+
+    /// Why input is closed. `None` without a session.
+    #[must_use]
+    pub fn closing_causes(&self) -> Option<ClosingCauses> {
+        self.core.session.as_ref().map(|s| s.causes)
+    }
+
+    /// The diagnostic counters.
+    #[must_use]
+    pub const fn counters(&self) -> EventCounters {
+        self.counters
+    }
+
+    /// Epoch of the current stream.
+    #[must_use]
+    pub fn stream_epoch(&self) -> Option<u64> {
+        self.core.session.as_ref().map(|s| s.stream.epoch)
+    }
+
+    /// Epoch of the current control connection or attempt.
+    #[must_use]
+    pub fn control_epoch(&self) -> Option<u64> {
+        let epoch = self.core.session.as_ref()?.control.epoch;
+        (epoch > 0).then_some(epoch)
+    }
+
+    /// Epoch of the current geometry. Commands for an older one are refused, also
+    /// while the new one is not confirmed.
+    #[must_use]
+    pub fn geometry_epoch(&self) -> Option<u64> {
+        self.core.session.as_ref().map(|s| s.geometry.epoch())
+    }
+
+    /// The confirmed geometry.
+    #[must_use]
+    pub fn geometry(&self) -> Option<&GeometrySnapshot> {
+        self.core.session.as_ref()?.geometry.snapshot()
+    }
+
+    /// The revision that new commands have to carry.
+    #[must_use]
+    pub fn capability_revision(&self) -> Option<u64> {
+        let capabilities = self.core.session.as_ref()?.control.capabilities.as_ref();
+        capabilities.map(|c| c.capability_revision)
+    }
+
+    /// The command whose result is unknown.
+    #[must_use]
+    pub const fn doubt(&self) -> Option<&Doubt> {
+        self.core.doubt.as_ref()
+    }
+
+    /// The reconnect that a side asks for. The scheduler of P1B-3 starts it.
+    #[must_use]
+    pub fn needed_attempt(&self, subsystem: Subsystem) -> Option<u64> {
+        let session = self.core.session.as_ref()?;
+        match subsystem {
+            Subsystem::Stream => session.stream.attempt,
+            Subsystem::Control => session.control.attempt,
+        }
+    }
+
+    /// Automatic reconnects that really started in this session. A failure alone
+    /// does not count.
+    #[must_use]
+    pub fn automatic_starts(&self, subsystem: Subsystem) -> u64 {
+        self.core.session.as_ref().map_or(0, |s| match subsystem {
+            Subsystem::Stream => s.stream.automatic_starts.last(),
+            Subsystem::Control => s.control.automatic_starts.last(),
+        })
+    }
+
+    /// The connection on which something may still be pressed.
+    #[must_use]
+    pub fn release_owner(&self) -> Option<ReleaseOwner> {
+        self.core.session.as_ref()?.cleanup.owner()
+    }
+
+    /// The closing cause is set.
+    #[must_use]
+    pub fn is_closed_by(&self, cause: ClosingCause) -> bool {
+        self.closing_causes().is_some_and(|c| c.contains(cause))
+    }
+}
+
+/// Which counter a test moves.
+#[cfg(feature = "test-fixtures")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestCounter {
+    /// Stream epochs.
+    StreamEpoch,
+    /// Control epochs.
+    ControlEpoch,
+    /// Geometry epochs.
+    GeometryEpoch,
+    /// Cleanup requests.
+    CleanupId,
+    /// Reads and reconnects.
+    RequestId,
+    /// Revision of the current session's snapshot.
+    Revision,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl State {
+    /// Leaves `remaining` values in a counter, to test its end.
+    #[must_use]
+    pub fn with_remaining(mut self, counter: TestCounter, remaining: u64) -> Self {
+        let ids = &mut self.core.identifiers;
+        let counter = match counter {
+            TestCounter::StreamEpoch => &mut ids.stream_epoch,
+            TestCounter::ControlEpoch => &mut ids.control_epoch,
+            TestCounter::GeometryEpoch => &mut ids.geometry_epoch,
+            TestCounter::CleanupId => &mut ids.cleanup_id,
+            TestCounter::RequestId => &mut ids.request_id,
+            TestCounter::Revision => match &mut self.core.session {
+                Some(session) => &mut session.revision,
+                None => return self,
+            },
+        };
+        let skipped = u64::MAX - remaining - counter.last();
+        let _ = counter.advance_by(skipped);
+        self
+    }
+
+    /// The input of the session derivation, for the invariant tests.
+    #[must_use]
+    pub fn session_inputs(&self) -> Option<SessionInputs> {
+        let session = self.core.session.as_ref()?;
+        Some(session.inputs(self.core.now_us))
+    }
+}

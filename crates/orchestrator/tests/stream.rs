@@ -299,6 +299,43 @@ fn an_answer_reopens_input_only_if_its_probe_was_sent_after_the_closure() {
     assert!(!sim.has(ClosingCause::StreamStale));
 }
 
+/// ADR-0002, point 7: proof, 250 ms of a healthy pipeline, and a new frame. Each
+/// condition is the last one to be met once.
+#[test]
+fn a_repaired_pipeline_needs_time_and_a_new_frame() {
+    let repaired = || {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.pipeline(PipelineHealth::Impaired);
+        assert_eq!(sim.gate(), InputGate::StreamStale);
+        sim.wait(100 * MS);
+        sim.pipeline(PipelineHealth::Healthy);
+        sim
+    };
+    let mut time_last = repaired();
+    let healthy = time_last.now;
+    time_last.prove(2);
+    time_last.frame();
+    time_last.wait(healthy + 250 * MS - 1 - time_last.now);
+    assert!(time_last.has(ClosingCause::StreamStale), "1 us too early");
+    time_last.wait(1);
+    assert!(!time_last.has(ClosingCause::StreamStale));
+
+    let mut frame_last = repaired();
+    frame_last.wait(300 * MS);
+    frame_last.prove(2);
+    assert!(frame_last.has(ClosingCause::StreamStale), "an old picture");
+    frame_last.frame();
+    assert!(!frame_last.has(ClosingCause::StreamStale));
+
+    let mut proof_last = repaired();
+    proof_last.wait(300 * MS);
+    proof_last.frame();
+    proof_last.prove(1);
+    assert!(proof_last.has(ClosingCause::StreamStale));
+    proof_last.prove(1);
+    assert!(!proof_last.has(ClosingCause::StreamStale));
+}
+
 #[test]
 fn a_quiet_screen_stays_open_and_a_cut_connection_asks_for_one_reconnect() {
     let mut sim = Sim::active(CoordinateMode::Relative);

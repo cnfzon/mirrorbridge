@@ -10,6 +10,7 @@ rules=(
   "mirrorbridge-contracts:"
   "mirrorbridge-control: mirrorbridge-contracts async-trait"
   "mirrorbridge-coord: mirrorbridge-contracts"
+  "mirrorbridge-orchestrator: mirrorbridge-contracts mirrorbridge-control mirrorbridge-coord"
 )
 
 # Platform APIs, async runtimes, network and user interface crates. A core crate

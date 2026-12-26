@@ -6,8 +6,9 @@
 //! MirrorBridge crate or on a platform API.
 //!
 //! The control backend trait, the event channel and every check that needs the
-//! state of a connection are in `mirrorbridge-control`. The session model will
-//! be in the orchestrator.
+//! state of a connection are in `mirrorbridge-control`. The session types here
+//! only describe a session. All logic that decides about it is in
+//! `mirrorbridge-orchestrator`.
 //!
 //! # Units
 //!
@@ -35,6 +36,7 @@ mod counter;
 mod delivery;
 mod errors;
 mod events;
+mod session;
 mod types;
 
 pub use capabilities::{Capabilities, CoordinateMode, GestureMode, Support};
@@ -47,4 +49,9 @@ pub use counter::Counter;
 pub use delivery::{CommandAck, CommandEnvelope, CommandIdentity, Delivery};
 pub use errors::{diagnostic, ControlError, ErrorKind};
 pub use events::{BackendEvent, BackendEventKind};
+pub use session::{
+    ControlState, ControlStatus, DisplayAvailability, InputGate, Orientation, PresentationStatus,
+    RecoveryReason, Reliability, SessionLifecycle, SessionSnapshot, SessionState,
+    StreamEligibility, StreamState,
+};
 pub use types::{DevicePoint, NormalizedPoint, RelativeMotion, Rotation};

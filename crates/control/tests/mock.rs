@@ -11,12 +11,12 @@ use std::task::Poll;
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, BackendKind, Capabilities, Clock, CommandAck, CommandIdentity,
-    ConnectContext, ControlCommand, ControlError, Delivery, DeviceMetrics, ErrorKind,
-    OperationIsolation, Rotation,
+    ConnectContext, ControlCommand, ControlError, CoordinateMode, Delivery, DeviceMetrics,
+    ErrorKind, OperationIsolation, Rotation,
 };
 use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockBackend, MockHandle, MockScript, Outcome, RemoteBehavior,
-    ScheduledFault, TraceEntry, TraceStep, VirtualClock, RECORD_CAPACITY,
+    ScheduledFault, ScrollKind, TraceEntry, TraceStep, VirtualClock, RECORD_CAPACITY,
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 use support::*;
@@ -1000,5 +1000,56 @@ fn time_limits_at_the_boundary_are_never_extended_or_wrapped() {
         command.deadline_us = deadline_us;
         clock.block_on(backend.execute(command)).unwrap();
         assert_eq!(handle.counters().expired_dispatches, expired);
+    }
+}
+
+/// Part of P1B2-P14-01: the simulated phone behaves as ADR-0010 says, and shows it
+/// without a position.
+#[test]
+fn the_trace_shows_how_a_command_moved_the_pointer_and_scrolled() {
+    use TraceStep::{PointerMoved, Scrolled};
+    let relative = Scrolled(ScrollKind::Relative);
+    let at_position = Scrolled(ScrollKind::AtPosition);
+    let cases = [
+        (CoordinateMode::Relative, scroll(None), vec![relative]),
+        (
+            CoordinateMode::Relative,
+            scroll(Some(CENTER)),
+            vec![relative],
+        ),
+        (CoordinateMode::Both, scroll(None), vec![relative]),
+        (
+            CoordinateMode::Both,
+            scroll(Some(CENTER)),
+            vec![PointerMoved, at_position],
+        ),
+        (
+            CoordinateMode::Absolute,
+            scroll(Some(CENTER)),
+            vec![PointerMoved, at_position],
+        ),
+        (CoordinateMode::Relative, motion(), vec![PointerMoved]),
+        (CoordinateMode::Relative, button(true), vec![]),
+    ];
+    for (coordinate_mode, command, expected) in cases {
+        let script = MockScript {
+            capabilities: Capabilities {
+                coordinate_mode,
+                ..MockScript::full_capabilities()
+            },
+            ..MockScript::default()
+        };
+        let gesture_id = matches!(command, ControlCommand::PointerButton { .. }).then_some(1);
+        let (clock, mut backend, handle) = connected(script);
+        clock
+            .block_on(backend.execute(envelope(1, gesture_id, command)))
+            .unwrap();
+        let steps: Vec<TraceStep> = handle
+            .trace()
+            .iter()
+            .map(|entry| entry.step)
+            .filter(|step| matches!(step, PointerMoved | Scrolled(_)))
+            .collect();
+        assert_eq!(steps, expected, "{coordinate_mode:?}");
     }
 }

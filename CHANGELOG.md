@@ -11,3 +11,4 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Rust workspace with the `mirrorbridge-contracts` crate.
 - Continuous integration on Linux and Windows.
 - Read-only Windows capability probe script.
+- First hardware results from a Windows PC, and the design of the BLE HID feasibility experiment.

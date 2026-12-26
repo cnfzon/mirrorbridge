@@ -1,6 +1,6 @@
 # Hardware validation plan
 
-Tests for the maintainer's Windows 11 PC and iPhone. Every test is `[VERIFY_ON_DEVICE]` and `UNVERIFIED`. Results from CI or a cloud machine never count here.
+Tests for the maintainer's Windows 11 PC and iPhone. Every test is `[VERIFY_ON_DEVICE]`. Results from CI or a cloud machine never count here. The current status of each test is in [compatibility.md](compatibility.md#evidence-record-2026-12-26).
 
 Record results in [compatibility.md](compatibility.md). Leave out UDIDs, serial numbers, Bluetooth addresses, account names and screen contents.
 
@@ -42,7 +42,7 @@ No script may perform or bypass these steps.
 
 `deviceInformation` is expected to fail with `DisabledByPolicy`, because Windows reserves that service.
 
-B3 to B6 need the P4A prototype. B1 and B2 can run now.
+B3 to B6 need the prototype from [experiment E1](experiments/ble-hid-feasibility.md), which breaks them into stages.
 
 ## G: GPU and decoding
 
@@ -88,11 +88,12 @@ Fill in one row for each combination.
 
 | Date | Windows build | GPU and driver | Bluetooth adapter and driver | iPhone and iOS | Receiver or WDA version | Tests passed | Tests failed |
 |---|---|---|---|---|---|---|---|
-| — | — | — | — | — | — | — | — |
+| 2026-12-26 | 26300.10251 | RTX 4060 Laptop, 32.0.15.9200; Intel UHD, 32.0.101.6790 | Not recorded | None | None | B1, B2 | None. G1 is `PARTIAL`. |
 
 ## Order
 
 1. B1, B2 and G1, with only the PC.
 2. M1 to M6, with the iPhone.
 3. W1 to W7, once a signed WDA build exists.
-4. G2 to G4 in P2, and B3 to B6 in P4A.
+4. B3 to B6 in experiment E1, after P1.
+5. G2 to G4 in P2.

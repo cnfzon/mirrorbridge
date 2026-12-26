@@ -7,11 +7,23 @@ The phases and exit criteria follow section 5.10 of the [specification](specific
 | Scope | Contents | Phases |
 |---|---|---|
 | **MVP** | Mirror-only application on one tested PC and iPhone: picture, sound, rotation, recovery, diagnostics | P0 to P3, and the mirror-only part of P5 |
-| **Experimental** | BLE HID, WDA, multi-touch, pointer calibration. Off by default. | P4A, P4B |
+| **Experimental** | BLE HID, WDA, multi-touch, pointer calibration. Off by default. | E1, P4A, P4B |
 | **Stable release** | MVP plus every control backend that passed its device tests, with a published compatibility matrix, an 8-hour soak and a license review | P5 to P7 |
 | **Future extensions** | External Bluetooth microcontroller, other receivers, recording, several devices | After P7, each with an ADR |
 
 The MVP does not depend on BLE or WDA. If both fail, mirror-only is still a complete product.
+
+## Control research priority
+
+Set by the maintainer on 2026-12-26, after tests B1 and B2 passed.
+
+| Priority | Path | State | Moves on when |
+|---|---|---|---|
+| 1 | Native Windows BLE HID | B1, B2 `PASS`; B3 to B6 `UNVERIFIED` | E1 ends in GO, LIMITED or NO-GO |
+| 2 | WDA, as an authorized developer mode | W1 to W7 `UNVERIFIED` | A signed build and Apple's drivers are available |
+| 3 | External BLE HID hardware bridge | Not started. **No hardware purchase is needed now.** | E1 ends in NO-GO, and an ADR and the purchase are approved |
+
+The order sets where research time goes first. It does not make one path depend on another: P4B may proceed while E1 is open.
 
 ## Overview
 
@@ -21,7 +33,8 @@ flowchart LR
     P1 --> P2
     P1 --> P3
     P2 --> P3
-    P1 --> P4A
+    P1 --> E1
+    E1 -->|GO or LIMITED| P4A
     P1 --> P4B
     P2 --> P5
     P3 --> P5
@@ -43,7 +56,7 @@ At most three implementation threads run at once. Only one of them may change `c
 | Tests | Format, Clippy, unit tests, builds, smoke test of the probe script |
 | Risks | Desk research may differ from real devices |
 | Blocking conditions | None for the documents. Device results need the maintainer's PC. |
-| Parallel work | Tests B1, B2, G1 and M1 to M6 by the maintainer |
+| Parallel work | Tests by the maintainer: B1 and B2 passed, G1 is `PARTIAL`, M1 to M6 are open |
 | Exit criteria | The compatibility report is complete, with untested items marked `UNVERIFIED`, and the pull request is merged |
 
 ## P1: Core contracts, state machine and mock
@@ -59,6 +72,30 @@ At most three implementation threads run at once. Only one of them may change `c
 | Blocking conditions | Undecided ADRs block `control` and `orchestrator` |
 | Parallel work | First finish `contracts`. Then `coord`, `control` with the mock, and the reducer in three threads. |
 | Exit criteria | All core unit, property and contract tests pass on Linux and Windows |
+
+## E1: BLE HID feasibility prototype
+
+| | |
+|---|---|
+| Objective | Learn whether the target iPhone accepts the target PC as a mouse and keyboard, before a backend is built |
+| Dependencies | P1 complete, B1 and B2 passed, and the maintainer's approval to start |
+| Deliverables | A throwaway command-line program outside the core workspace, results for B3 to B6, a GO, LIMITED or NO-GO decision |
+| Acceptance criteria | Every stage of the [experiment design](experiments/ble-hid-feasibility.md) has a status with evidence. A documented NO-GO also completes E1. |
+| Tests | S0 to S8 in the design, which cover B3 to B6 |
+| Risks | iOS ignores the input without an error. Results from one iPhone are taken as general. Prototype code drifts into the product. |
+| Blocking conditions | No iPhone available, or the adapter or driver changed since B1 and B2 |
+| Parallel work | P2, P3, P4B |
+| Exit criteria | The decision is recorded in [compatibility.md](compatibility.md) |
+
+**Why it moved ahead of P4A.** We assessed three positions:
+
+| Position | For | Against |
+|---|---|---|
+| Inside P4A, as before | One phase, no throwaway code | The backend would be designed before we know that iOS accepts the service. A NO-GO would come late. |
+| **After P1, as its own experiment** | The largest unknown of the standard control mode is settled before backend work. It is small, needs no UI and blocks nothing. | Some throwaway code |
+| Before or during P1 | Earliest answer. The prototype needs no P1 code. | Takes attention from the contracts, on which everything else depends |
+
+We recommend the second position. The specification does not freeze the order of phases, and P4A keeps its exit criteria, so no ADR is needed.
 
 ## P2: Streaming and rendering
 
@@ -92,13 +129,13 @@ At most three implementation threads run at once. Only one of them may change `c
 
 | | |
 |---|---|
-| Objective | Find out whether the PC can act as an iPhone mouse and keyboard |
-| Dependencies | P1 trait, and B1 and B2 passed |
+| Objective | Turn the result of E1 into a replaceable control backend |
+| Dependencies | P1 trait, and E1 ended in GO or LIMITED |
 | Deliverables | `control-ble-hid` adapter behind a feature flag, device results |
 | Acceptance criteria | Same contract tests as the mock. Off by default. Only tested abilities are marked `Supported`. |
-| Tests | B3 to B6, BLE checklist, CT-01 to CT-10, IT-04 |
-| Risks | Windows or iOS rejects the HID service. Pointer acceleration makes positions imprecise. |
-| Blocking conditions | B1 or B2 fails. Record it, stop, and propose an ADR for the external microcontroller. |
+| Tests | B3 to B6 again with the backend, BLE checklist, CT-01 to CT-10, IT-04 |
+| Risks | Other iPhones or iOS versions behave differently from the one in E1. Pointer acceleration makes positions imprecise. |
+| Blocking conditions | E1 ended in NO-GO. Record it, stop, and continue with P4B. An ADR may propose the external bridge. |
 | Parallel work | P4B, P2, P3 |
 | Exit criteria | The device matrix is complete, including negative results |
 

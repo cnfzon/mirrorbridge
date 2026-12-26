@@ -16,7 +16,17 @@ type Action = Box<dyn FnOnce(&VirtualClock) + Send>;
 ///
 /// It never reads the system clock and never sleeps. Timers run in the order of
 /// their time, and timers for the same microsecond in the order of creation.
-/// Clones share the same time.
+/// Each one runs at most once.
+///
+/// **Nested use.** A timer may add and cancel timers, advance the clock and run
+/// futures. The time that it reaches stays reached: the outer call continues from
+/// there and never turns it back. A timer that keeps adding timers for the
+/// current moment never lets the time pass, which is a mistake in the test.
+///
+/// **Clones** share the same time. Several threads may use them, and the time
+/// still only grows and no timer is lost or repeated. But the order between the
+/// threads is then up to the operating system, so only a test that advances the
+/// clock from one thread is repeatable.
 #[derive(Clone, Default)]
 pub struct VirtualClock {
     inner: Arc<Mutex<Inner>>,
@@ -39,16 +49,21 @@ impl VirtualClock {
         Self::default()
     }
 
-    /// Runs `action` when the time reaches `at_us`. A time in the past means at
-    /// the next step.
+    /// Runs `action` when the time reaches `at_us`. A time in the past means the
+    /// current moment, which the next advance completes.
+    ///
+    /// # Panics
+    ///
+    /// After `u64::MAX` timers, because reusing a number would replace a timer.
     pub fn schedule(&self, at_us: u64, action: impl FnOnce(&Self) + Send + 'static) {
         self.add_timer(at_us, Box::new(action));
     }
 
     fn add_timer(&self, at_us: u64, action: Action) -> TimerKey {
         let mut inner = lock(&self.inner);
-        let key = (at_us.max(inner.now_us), inner.created_timers);
-        inner.created_timers += 1;
+        let number = inner.created_timers;
+        inner.created_timers = number.checked_add(1).expect("too many timers");
+        let key = (at_us.max(inner.now_us), number);
         inner.timers.insert(key, action);
         key
     }
@@ -62,20 +77,22 @@ impl VirtualClock {
         }
     }
 
-    /// Completes after `duration_us`.
+    /// Completes after `duration_us`, or at `u64::MAX` if that comes first.
     pub fn sleep(&self, duration_us: u64) -> Sleep {
         self.sleep_until(self.now_us().saturating_add(duration_us))
     }
 
     /// Moves the time to `at_us` and runs every timer up to and including it.
-    /// Never moves backwards.
+    /// Never moves backwards. If a timer moves the time further, it stays there.
     pub fn advance_to(&self, at_us: u64) {
-        while self.step(at_us) {}
+        while let Some(action) = self.take_due(at_us) {
+            action(self);
+        }
         let mut inner = lock(&self.inner);
         inner.now_us = inner.now_us.max(at_us);
     }
 
-    /// Moves the time forward by `duration_us`.
+    /// Moves the time forward by `duration_us`, at most to `u64::MAX`.
     pub fn advance_by(&self, duration_us: u64) {
         self.advance_to(self.now_us().saturating_add(duration_us));
     }
@@ -83,33 +100,42 @@ impl VirtualClock {
     /// Moves to the next timer that is due by `limit_us` and runs everything due
     /// at that moment. Returns `false` if there is none.
     fn step(&self, limit_us: u64) -> bool {
-        let next = lock(&self.inner).timers.keys().next().copied();
-        let Some((at_us, _)) = next.filter(|(at_us, _)| *at_us <= limit_us) else {
+        let Some(action) = self.take_due(limit_us) else {
             return false;
         };
-        loop {
-            let action = {
-                let mut inner = lock(&self.inner);
-                let due = inner
-                    .timers
-                    .first_entry()
-                    .filter(|entry| entry.key().0 <= at_us)
-                    .map(|entry| entry.remove());
-                inner.now_us = at_us;
-                due
-            };
-            // Outside the lock, because an action may add timers.
-            match action {
-                Some(action) => action(self),
-                None => return true,
-            }
+        action(self);
+        // Limit 0 means the current moment.
+        while let Some(action) = self.take_due(0) {
+            action(self);
         }
+        true
+    }
+
+    /// Removes the first timer that is due by `limit_us` or already due, and moves
+    /// the time to it.
+    ///
+    /// Both happen in one critical section, so that no timer runs twice and the
+    /// time never moves back, whoever else advances. The caller runs the action
+    /// without the lock, because it may use the clock.
+    fn take_due(&self, limit_us: u64) -> Option<Action> {
+        let mut inner = lock(&self.inner);
+        let limit_us = limit_us.max(inner.now_us);
+        let first = inner.timers.first_entry()?;
+        let at_us = first.key().0;
+        if at_us > limit_us {
+            return None;
+        }
+        let action = first.remove();
+        inner.now_us = inner.now_us.max(at_us);
+        Some(action)
     }
 
     /// Runs a future until it completes or the time reaches `limit_us`.
     ///
     /// Everything due at one moment happens before the future runs again, so the
-    /// order of wakeups cannot change the result.
+    /// order of wakeups cannot change the result. If the future is still waiting,
+    /// the time is `limit_us` afterwards. With `u64::MAX` it stays at the last
+    /// timer instead.
     pub fn poll_until<F: Future>(&self, limit_us: u64, mut future: Pin<&mut F>) -> Poll<F::Output> {
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(Arc::clone(&flag));
@@ -177,7 +203,9 @@ pub struct Sleep {
 impl Sleep {
     fn remove_timer(&mut self) {
         if let Some(key) = self.timer.take() {
-            lock(&self.clock.inner).timers.remove(&key);
+            let action = lock(&self.clock.inner).timers.remove(&key);
+            // After the lock, because the action holds a waker, which is foreign code.
+            drop(action);
         }
     }
 }
@@ -249,6 +277,14 @@ mod tests {
             assert_eq!(clock.now_us(), 50);
         }
         assert!(lock(&clock.inner).timers.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "too many timers")]
+    fn the_timer_number_never_wraps() {
+        let clock = VirtualClock::new();
+        lock(&clock.inner).created_timers = u64::MAX;
+        clock.schedule(1, |_| {});
     }
 
     #[test]

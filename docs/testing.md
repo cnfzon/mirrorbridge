@@ -8,21 +8,22 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --release --locked
 ./scripts/check-dependencies.sh
+./scripts/check-production-isolation.sh
 ```
 
-CI runs all five on Linux. The last one needs `bash` and `jq`. On Windows it runs Clippy, the tests, the release build and a smoke test of the probe script.
+CI runs all six on Linux. The scripts need `bash` and `jq`. On Windows it runs Clippy, the tests, the release build, the isolation check and a smoke test of the probe script.
 
-The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux. The feature `test-fixtures` of `mirrorbridge-control` contains the mock backend. The crate's own tests turn it on by themselves. A further Clippy run checks the libraries without it, as a product uses them.
+The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux and Windows. The feature `test-fixtures` contains the mock backend in `mirrorbridge-control`, and the constructors of test evidence in `mirrorbridge-orchestrator`. The tests of each crate turn it on by themselves. A further Clippy run checks the libraries without it, as a product uses them.
 
 ## Levels
 
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control` and `coord`. All levels together: 173 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord` and 11 for `control`, 100,000 cases each, and one fixed grid of 163,216 cases |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 323 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 12 for `orchestrator`, 100,000 cases each. One fixed grid of 163,216 cases, and 16 traces of 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
-| L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock. Complete in P3. |
+| L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
 | L6 | Physical device smoke tests | Windows PC and iPhone | From P2, see the [plan](hardware-validation.md) |
 | L7 | Performance and soak | Fixed test bench | P6 |
@@ -35,7 +36,7 @@ The full test matrices (UT, CT, IT and the device checklist) are in [part five o
 |---|---|---|---|
 | UT-C01 to UT-C08, UT-C10, UT-C11 | Yes, in `coord` | Yes | No, needs W4 |
 | UT-C12 | Mapping part only | Mapping part only | No, needs W4 |
-| UT-C09 | No. Belongs to the orchestrator, P1B. | No | No |
+| UT-C09 | Yes, in `orchestrator` | Yes | Not needed |
 
 The [crate README](../crates/coord/README.md) maps each ID to its test.
 
@@ -45,17 +46,36 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 0 | 0 | 0 | 0 |
-| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 0 (1 partly) | 0 | 0 | 0 |
-| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 7 (14 partly) | 7 | 7 | 0 |
-| RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 0 | 0 | 0 | 0 |
-| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 0 | 0 | 0 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 5 | 5 | 5 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 7 | 7 | 7 | 0 |
+| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 14 (7 partly) | 14 | 14 | 0 |
+| RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 23 | 23 | 23 | 0 |
+| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **7** (15 partly) | **7** | **7** | **0** |
+| **Total** | | | | **122** | **58** (7 partly) | **58** | **58** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
-The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately and none is implemented.
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. Of the 38 that belong to P1B-2, 37 pass and one is partly implemented.
+
+## Mutation tests of the orchestrator
+
+Run once on 2026-12-26, in copies outside the repository. Each mutant changes one rule of the code by hand, and a mutant is killed if a test fails. The mutants are not in the repository, and CI does not run them.
+
+| Round | Mutants | Killed at first | Survived at first | Killed after new tests |
+|---|---|---|---|---|
+| 1 | 45 | 41 | 4 | 45 |
+| 2 | 11 | 7 | 4 | 11 |
+| 3 | 22 | 12 | 10 | 22 |
+| **Total** | **78** | **60** | **18** | **78** |
+
+They cover identities, attempts, the set of causes, the lifecycle, transform validity, the acknowledgement, new frames, liveness, doubts, failed releases, scrolling, deadlines, stops, counters, the order of effects, and the constructors of test evidence. None timed out, and none was invalid or equivalent.
+
+- Three survivors of round 1 removed a check from the dispatch guard (session, control epoch, deadline). `admit()` still refused these commands, because the validation of `control` checks them again. `ut_c09_…` now tests the guard alone.
+- The other 15 survivors showed real gaps in the tests, and no defect in the code. They concerned a lock whose end nobody reported, the time and the new frame after a repaired pipeline, a later failure after a lost authorization, new metrics in a state reading, missing, `Unknown`, contradicting or future orientation readings, reports of an ended operation among lost events, and counters of repeated reads. Each has a test now.
+- In round 3, only a mutant that survived the scenario tests at once was looked at. The property tests were not run on it.
+- One mutant, a release after every event, made the tests crash in an endless exchange with the test support. It counts as killed.
+- Mutants chosen by hand show that these rules are tested. They are no measure of the coverage of all code.
 
 ## GPU benchmark plan for P2
 

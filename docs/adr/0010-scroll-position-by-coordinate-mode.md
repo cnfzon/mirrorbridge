@@ -77,9 +77,9 @@ An ignored position cannot hit a wrong place. On a `Relative` backend the scroll
 |---|---|---|
 | `Absolute` without a position | RT-04-15 | `PASS` with the mock |
 | `None` rejects pointer commands | `the_coordinate_mode_decides_about_pointer_commands` | `PASS` with the mock |
-| `Relative`: `Tap` rejected, `Scroll` with a position accepted | RT-05-11, with `Scroll` added | `UNVERIFIED` |
-| `Both` with an `Ambiguous` or `Invalid` transform: position rejected with `StaleGeometry` and not turned into a relative scroll; without a position allowed | RT-05-12, with `Scroll` added | `UNVERIFIED` |
-| `Both` during and after the barrier | RT-05-33, with `Scroll` added | `UNVERIFIED` |
-| `Relative` with a position: one relative scroll, no pointer movement | P1B2-P14-01. The mock must record how it scrolled. | `UNVERIFIED` |
+| `Relative`: `Tap` rejected, `Scroll` with a position accepted | RT-05-11, with `Scroll` added | `PASS`, simulated |
+| `Both` with an `Ambiguous` or `Invalid` transform: position rejected with `StaleGeometry` and not turned into a relative scroll; without a position allowed | RT-05-12, with `Scroll` added | `PASS`, simulated |
+| `Both` during and after the barrier | RT-05-33, with `Scroll` added | `PASS`, simulated |
+| `Relative` with a position: one relative scroll, no pointer movement | P1B2-P14-01. The mock records how it scrolled. | `PASS` with the mock |
 
 Relative scrolling on a real iPhone needs test B5, and scrolling at a position needs the W tests. `[VERIFY_ON_DEVICE]`

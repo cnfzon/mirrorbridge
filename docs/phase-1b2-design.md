@@ -1,8 +1,8 @@
 # Phase 1B-2 design record
 
-Decisions, implementation policies and the public interface for the orchestrator. The maintainer ruled on them on 2026-12-26, in two rounds. This is planning only: **no orchestrator code exists, and starting Phase 1B-2 needs a separate approval.**
+Decisions, implementation policies and the public interface for the orchestrator. The maintainer ruled on them on 2026-12-26, in two rounds. The maintainer authorized the implementation in Master Task 006. It is on the branch `feat/orchestrator-core` and waits for review. The [crate README](../crates/orchestrator/README.md) describes it.
 
-The [accepted ADRs](adr/README.md) stay authoritative. This page fills gaps and does not change them. The [readiness assessment](phase-1b2-readiness.md) has the module plan, the order of the work and the entry conditions, and the [test mapping](phase-1b2-test-mapping.md) the additional tests. None of these tests is implemented, and all are `UNVERIFIED`.
+The [accepted ADRs](adr/README.md) stay authoritative. This page fills gaps and does not change them. The [readiness assessment](phase-1b2-readiness.md) has the module plan, the order of the work and the entry conditions, and the [test mapping](phase-1b2-test-mapping.md) the additional tests. The mapping also has their results.
 
 ## Maintainer decisions
 
@@ -253,12 +253,41 @@ flowchart BT
     app --> adapters
 ```
 
-New rule for `scripts/check-dependencies.sh`, to be added together with the crate: `mirrorbridge-orchestrator: mirrorbridge-contracts mirrorbridge-control mirrorbridge-coord`. The list of forbidden platform and runtime crates applies to it as well.
+Rule in `scripts/check-dependencies.sh`: `mirrorbridge-orchestrator: mirrorbridge-contracts mirrorbridge-control mirrorbridge-coord`. The list of forbidden platform and runtime crates applies to it as well.
 
 ## Open questions for the maintainer
 
 | Question | Recommendation | Until decided | Needed before |
 |---|---|---|---|
-| May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. Require a confirmed release of the old backend, or a confirmation by the user as in path C. Needs an ADR. | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
+| May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. Needs an ADR. See [KI-18](#ki-18-who-owns-a-pending-release). | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
 | How does the user state in path C, in a later session, that this is the affected phone? | Design it with the actor | No doubt ends in a later session | P1B-3 |
 | Accept [ADR-0008](adr/0008-unknown-operation-persistence.md) about the doubt after a restart? | Decide after its open points are tested | The gap after a restart or crash remains | A real backend is used |
+
+## Details found during the implementation
+
+They fill gaps, always on the closed side, and change no accepted record.
+
+| Case | Behavior |
+|---|---|
+| Health check without a statement about the lock | Ends a lock only after an unlock was reported |
+| Capabilities in a reading are older than the ones already seen | Counts as a transient failure of the reading |
+| Backend with a transform whose first reading has no metrics | Not `Ready`. P1B-3 reads again. |
+| A command replaced another one that still runs | The running one is dropped and becomes a doubt. The admission normally prevents this. |
+| `CancelGesture` while the gate is closed | Refused like every other command. The release already ends all gestures. |
+| Same target selected again | No effect |
+| Frame with a receive time in the future | No evidence |
+
+## KI-18: who owns a pending release
+
+**Scenario.** Backend A holds a button. The user switches to backend B. The release of A times out, so `ReleasePending` stays. B connects, its own `release_all()` succeeds, and `ReleasePending` ends, because ADR-0003 asks only for a success in the newest control epoch. Input can open, although A never confirmed that its button is up. The test `ki_18_the_new_backend_ends_the_request_of_the_old_one` in `crates/orchestrator/tests/cleanup.rs` reproduces it. It documents the behavior and does not approve it.
+
+**What the state knows.** It records which target and control epoch a pending release belongs to (`State::release_owner`). The rule of ADR-0003 does not look at it, so it is only information today.
+
+| Option | Safety | Cost |
+|---|---|---|
+| 1. Keep ADR-0003 | A button of A can stay pressed. With BLE HID the phone may end it when the link drops (B6, `UNVERIFIED`), with WDA nothing is known. | None |
+| 2. One debt for each backend kind. A success ends only the debt of the backend that caused it. | Closes the gap. Input of B stays closed until A connects again and releases. | A small fixed list, one entry for each kind. Needs a way back if A never returns. |
+| 3. As 2, and the user can confirm that nothing is pressed, as in path C of ADR-0004 | As 2, with a way out | A question in the user interface |
+| 4. Forbid a switch while a release is pending | Closes the gap, but a broken backend blocks the change to a working one | Small |
+
+**Proposal.** Option 3, as a new ADR that amends ADR-0003, together with the design of path C in P1B-3 and before a second real backend. It is not written yet and nothing of it is implemented. ADR-0003 stays in force.

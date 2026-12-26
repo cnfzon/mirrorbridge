@@ -23,3 +23,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Design record for phase P1B-2, and proposed ADR-0008 about an unknown operation after a restart.
 - ADR-0009, accepted: an event sender never waits for capacity or for the reader, but may wait for a mutex.
 - ADR-0010, accepted: the position of a scroll depends on the coordinate mode of the backend.
+- `mirrorbridge-orchestrator` crate: a deterministic reducer for session state, input gate, cleanup, geometry barrier and command admission. It has no executor and no connection to a device.
+- Session state enums, `SessionSnapshot`, `Orientation` and `Reliability` in `mirrorbridge-contracts`.
+- The mock backend records how a command moved the pointer and scrolled.
+- CI check that a product build contains neither the mock nor a way to create test evidence.

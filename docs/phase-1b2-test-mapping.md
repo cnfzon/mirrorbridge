@@ -1,6 +1,6 @@
 # Phase 1B-2 test mapping
 
-Additional tests for the [design record](phase-1b2-design.md). They are tracked apart from the [122 regression contracts](testing-matrix.md), whose number and text stay the same. **None is implemented, and all are `UNVERIFIED`.**
+Additional tests for the [design record](phase-1b2-design.md). They are tracked apart from the [122 regression contracts](testing-matrix.md), whose number and text stay the same. The entries of P1B-2 are implemented on the branch `feat/orchestrator-core`: of the 38 tests of their own, 37 are `PASS` and one is `PARTIAL`. Virtual time and mocks are never evidence about a device.
 
 The first round of 2026-12-26 had 29 entries. The second round narrowed some of them to what no contract covers yet, and added 21.
 
@@ -33,56 +33,113 @@ All IDs start with `P1B2-`. "Original contract" names the covering contract for 
 
 | ID | Situation | Expected | Fixture | Class | Original contract | Phase | Status |
 |---|---|---|---|---|---|---|---|
-| D1-01 | Metrics with each `Rotation`, but no orientation reading | `Ambiguous`, absolute input closed | Scripted metrics | Additional | RT-05-03, -06 vary the reading only | P1B-2 | UNVERIFIED |
-| D1-02 | Reading with reliability `None` or `Inferred` | Not used; `Ambiguous` | Scripted readings | Additional | RT-05-10 covers the device orientation | P1B-2 | UNVERIFIED |
-| D2-01 | Stream reconnect with a proof | `TargetUnconfirmed` is not set again | Proof from the mock | Additional | — | P1B-2 | UNVERIFIED |
-| D2-02 | Stream reconnect without a proof | `TargetUnconfirmed` set, stream `Live`, input closed | Reconnect without a proof | Additional | — | P1B-2 | UNVERIFIED |
-| D2-03 | Same address, name, resolution and picture, alone and together | Same as D2-02 | Lookalike device data | Additional | — | P1B-2 | UNVERIFIED |
-| D2-04 | Confirmation for an older session, stream epoch or control epoch | Ignored | Old confirmations | Existing | RT-06-10, as a further callback | P1B-2 | UNVERIFIED |
-| D3-01 | `Relative`, control reconnects on a static screen | Barrier completes without a new frame | Static screen | Additional | RT-02-05 needs a new frame | P1B-2 | UNVERIFIED |
-| D3-02 | The same with `Absolute` and two equal, fresh readings | Barrier completes, transform `Valid` | Static screen, readings, W4 record in the mock | Additional | — | P1B-2 | UNVERIFIED |
-| D3-03 | Barrier completes while other closing causes are set | Only `GeometryPending` is removed | Every set of causes | Existing | RT-03-01 | P1B-2 | UNVERIFIED |
-| D3-04 | Conditions 2 to 7 of D3 broken, one at a time | No commit | One fixture for each condition | Additional | — | P1B-2 | UNVERIFIED |
-| D3-05 | Phone turned to the other landscape direction while control was away | Current frame refused | Reading differs from the last snapshot | Additional | RT-05-05, -27 cover the start of the barrier | P1B-2 | UNVERIFIED |
-| D3-06 | Frame presented again many times | Receive time, age, evidence and timeouts unchanged; `StreamStale` not removed | Static screen, clock | Additional | — | P1B-2 | UNVERIFIED |
-| D3-07 | `Slow`, `Dead` or an `Invalid` frame between request and acknowledgement | No commit. Starts again when `Full`, or needs a new frame in a new stream epoch. | Scripted stream evidence | Additional | — | P1B-2 | UNVERIFIED |
-| D3-08 | Acknowledgement of the old barrier before the new snapshot was published | Ignored and counted | Old acknowledgement, 50 ms not over | Additional | RT-05-32 covers the time after publishing | P1B-2 | UNVERIFIED |
-| D3-09 | Correct epochs, but a frame that is too old or of another geometry revision; a newer frame | Ignored; accepted | Moving picture | Additional | RT-06-10 covers session and epochs | P1B-2 | UNVERIFIED |
-| D3-10 | Two older acknowledgements arrive late, in both orders | Ignored | Two reconnects | Existing | RT-05-32 | P1B-2 | UNVERIFIED |
-| D3-11 | The same acknowledgement again after a new barrier started | Ignored | Repeated acknowledgement | Existing | RT-05-32 | P1B-2 | UNVERIFIED |
-| D3-12 | Acknowledgement missing, then 501 ms late | Diagnostic at 500 ms, input closed; then committed if all conditions hold | Clock | Policy | Spec 3.10 | P1B-2 | UNVERIFIED |
+| D1-01 | Metrics with each `Rotation`, but no orientation reading | `Ambiguous`, absolute input closed | Scripted metrics | Additional | RT-05-03, -06 vary the reading only | P1B-2 | PASS |
+| D1-02 | Reading with reliability `None` or `Inferred` | Not used; `Ambiguous` | Scripted readings | Additional | RT-05-10 covers the device orientation | P1B-2 | PASS |
+| D2-01 | Stream reconnect with a proof | `TargetUnconfirmed` is not set again | Proof from the mock | Additional | — | P1B-2 | PASS |
+| D2-02 | Stream reconnect without a proof | `TargetUnconfirmed` set, stream `Live`, input closed | Reconnect without a proof | Additional | — | P1B-2 | PASS |
+| D2-03 | Same address, name, resolution and picture, alone and together | Same as D2-02 | Lookalike device data | Additional | — | P1B-2 | PASS |
+| D2-04 | Confirmation for an older session, stream epoch or control epoch | Ignored | Old confirmations | Existing | RT-06-10, as a further callback | P1B-2 | PASS |
+| D3-01 | `Relative`, control reconnects on a static screen | Barrier completes without a new frame | Static screen | Additional | RT-02-05 needs a new frame | P1B-2 | PASS |
+| D3-02 | The same with `Absolute` and two equal, fresh readings | Barrier completes, transform `Valid` | Static screen, readings, W4 record in the mock | Additional | — | P1B-2 | PASS |
+| D3-03 | Barrier completes while other closing causes are set | Only `GeometryPending` is removed | Every set of causes | Existing | RT-03-01 | P1B-2 | PASS |
+| D3-04 | Conditions 2 to 7 of D3 broken, one at a time | No commit | One fixture for each condition | Additional | — | P1B-2 | PASS |
+| D3-05 | Phone turned to the other landscape direction while control was away | Current frame refused | Reading differs from the last snapshot | Additional | RT-05-05, -27 cover the start of the barrier | P1B-2 | PASS |
+| D3-06 | Frame presented again many times | Receive time, age, evidence and timeouts unchanged; `StreamStale` not removed | Static screen, clock | Additional | — | P1B-2 | PASS |
+| D3-07 | `Slow`, `Dead` or an `Invalid` frame between request and acknowledgement | No commit. Starts again when `Full`, or needs a new frame in a new stream epoch. | Scripted stream evidence | Additional | — | P1B-2 | PASS |
+| D3-08 | Acknowledgement of the old barrier before the new snapshot was published | Ignored and counted | Old acknowledgement, 50 ms not over | Additional | RT-05-32 covers the time after publishing | P1B-2 | PASS |
+| D3-09 | Correct epochs, but a frame that is too old or of another geometry revision; a newer frame | Ignored; accepted | Moving picture | Additional | RT-06-10 covers session and epochs | P1B-2 | PASS |
+| D3-10 | Two older acknowledgements arrive late, in both orders | Ignored | Two reconnects | Existing | RT-05-32 | P1B-2 | PASS |
+| D3-11 | The same acknowledgement again after a new barrier started | Ignored | Repeated acknowledgement | Existing | RT-05-32 | P1B-2 | PASS |
+| D3-12 | Acknowledgement missing, then 501 ms late | Diagnostic at 500 ms, input closed; then committed if all conditions hold | Clock | Policy | Spec 3.10 | P1B-2 | PASS |
 | D3-13 | Barrier completed with the current frame, then a tap without recent evidence | Refused or waits by ADR-0002, D4 | Dispatch policy | Future | RT-02-14, -17 | P1B-3 | UNVERIFIED |
-| D3-14 | First control connection on a static screen, `Relative` and `Absolute` | Barrier completes without a new frame. `TargetUnconfirmed` still closes input until confirmed. | Mirroring for 10 s, then control | Additional | RT-05-11 does not fix the picture | P1B-2 | UNVERIFIED |
-| D3-15 | Window resize on a static screen, no gesture | New snapshot after 50 ms without a new frame | Static screen, viewport events | Additional | RT-05-29 covers a drag | P1B-2 | UNVERIFIED |
-| D3-16 | DPI change in place on a static screen | New physical rectangle, no mixed values, no new frame | Static screen, DPI event | Additional | RT-05-28 covers a press | P1B-2 | UNVERIFIED |
-| D3-17 | Window moves to a monitor with another DPI and back within 50 ms, size and DPI events in both orders | One commit with the last values | Two virtual monitors | Additional | RT-05-28 covers a press | P1B-2 | UNVERIFIED |
-| D3-18 | 20 resizes, 10 ms apart | One cleanup request, one commit 50 ms after the last one, epochs strictly increase | Viewport events, clock | Additional | RT-05-29 has one resize | P1B-2 | UNVERIFIED |
-| D3-19 | DPI change before publishing, after publishing, and after the UI presented | Pending snapshot discarded, its acknowledgement ignored, last DPI committed | DPI event at three moments | Additional | RT-05-34 covers a backend switch | P1B-2 | UNVERIFIED |
-| D3-20 | Phone turns, then a resize, DPI change or reconnect before the new frame arrives | Still waits for the new frame | Turn without a frame | Additional | — | P1B-2 | UNVERIFIED |
-| D3-21 | Phone turns between the two readings of a barrier that uses the current frame | No commit; new frame needed | Two different readings | Additional | RT-05-09 covers the readings only | P1B-2 | UNVERIFIED |
-| D4-01 | Property: any order of stop, restart, reconnect, backend switch, new epoch and time | Doubt stays, input closed | Random event sequences | Additional | RT-04-05, -21 stay in one session | P1B-2 | UNVERIFIED |
-| D4-02 | Late answer to the command after a restart | Record stays `Unknown` | Old answer | Existing | RT-06-10 | P1B-2 | UNVERIFIED |
-| D4-03 | New session with another, an unproven and no device identity | Input closed, mirroring works | Three device cases | Additional | — | P1B-2 | UNVERIFIED |
+| D3-14 | First control connection on a static screen, `Relative` and `Absolute` | Barrier completes without a new frame. `TargetUnconfirmed` still closes input until confirmed. | Mirroring for 10 s, then control | Additional | RT-05-11 does not fix the picture | P1B-2 | PASS |
+| D3-15 | Window resize on a static screen, no gesture | New snapshot after 50 ms without a new frame | Static screen, viewport events | Additional | RT-05-29 covers a drag | P1B-2 | PASS |
+| D3-16 | DPI change in place on a static screen | New physical rectangle, no mixed values, no new frame | Static screen, DPI event | Additional | RT-05-28 covers a press | P1B-2 | PASS |
+| D3-17 | Window moves to a monitor with another DPI and back within 50 ms, size and DPI events in both orders | One commit with the last values | Two virtual monitors | Additional | RT-05-28 covers a press | P1B-2 | PASS |
+| D3-18 | 20 resizes, 10 ms apart | One cleanup request, one commit 50 ms after the last one, epochs strictly increase | Viewport events, clock | Additional | RT-05-29 has one resize | P1B-2 | PASS |
+| D3-19 | DPI change before publishing, after publishing, and after the UI presented | Pending snapshot discarded, its acknowledgement ignored, last DPI committed | DPI event at three moments | Additional | RT-05-34 covers a backend switch | P1B-2 | PASS |
+| D3-20 | Phone turns, then a resize, DPI change or reconnect before the new frame arrives | Still waits for the new frame | Turn without a frame | Additional | — | P1B-2 | PASS |
+| D3-21 | Phone turns between the two readings of a barrier that uses the current frame | No commit; new frame needed | Two different readings | Additional | RT-05-09 covers the readings only | P1B-2 | PASS |
+| D4-01 | Property: any order of stop, restart, reconnect, backend switch, new epoch and time | Doubt stays, input closed | Random event sequences | Additional | RT-04-05, -21 stay in one session | P1B-2 | PASS |
+| D4-02 | Late answer to the command after a restart | Record stays `Unknown` | Old answer | Existing | RT-06-10 | P1B-2 | PASS |
+| D4-03 | New session with another, an unproven and no device identity | Input closed, mirroring works | Three device cases | Additional | — | P1B-2 | PASS |
 | D4-04 | Commands offered while a doubt exists | None accepted | Doubt from an old session | Existing | RT-04-04 | P1B-3 | UNVERIFIED |
-| D4-05 | `OperationEnded` from the old session in a new one | Discarded, doubt stays | Old event | Existing | RT-04-12, -17 | P1B-2 | UNVERIFIED |
+| D4-05 | `OperationEnded` from the old session in a new one | Discarded, doubt stays | Old event | Existing | RT-04-12, -17 | P1B-2 | PASS |
 | D4-06 | Paths B and C in a later session, and each missing condition | Only a complete path ends the doubt | Actor, `Verified` mock | Future | RT-04-18, -19 stay in one session | P1B-3 | UNVERIFIED |
-| D4-07 | `Debug` output of a doubt | No device reference or command content | Known secrets | Additional | RT-04-14 covers commands | P1B-2 | UNVERIFIED |
-| CL-01 | Cleanup success with a wrong session, epoch or cleanup ID | Ignored and counted | Old results | Existing | RT-03-07 | P1B-2 | UNVERIFIED |
-| CL-02 | Attempt 1 succeeds after attempt 2 was requested | `ReleasePending` stays until attempt 2 succeeds | Two attempts | Additional | RT-03-07 has no attempt | P1B-2 | UNVERIFIED |
-| CL-03 | Attempt 1 fails late, attempt 2 succeeds, in both orders | The late failure has no effect | Two attempts | Additional | — | P1B-2 | UNVERIFIED |
-| P08-01 | Cleanup fails with each error kind | Control state and reconnect as in the table of P-08; no attempt used; `ReleasePending` stays; stream unchanged | Scripted cleanup errors | Policy | RT-X-03 covers the lock | P1B-2 | UNVERIFIED |
-| P08-02 | Cleanup failure, heartbeat loss and `Disconnected` for one connection, in every order | One reconnect needed. The original command is not sent again. | Failure signals | Policy | ADR-0006, "One task" | P1B-2 | UNVERIFIED |
+| D4-07 | `Debug` output of a doubt | No device reference or command content | Known secrets | Additional | RT-04-14 covers commands | P1B-2 | PASS |
+| CL-01 | Cleanup success with a wrong session, epoch or cleanup ID | Ignored and counted | Old results | Existing | RT-03-07 | P1B-2 | PASS |
+| CL-02 | Attempt 1 succeeds after attempt 2 was requested | `ReleasePending` stays until attempt 2 succeeds | Two attempts | Additional | RT-03-07 has no attempt | P1B-2 | PASS |
+| CL-03 | Attempt 1 fails late, attempt 2 succeeds, in both orders | The late failure has no effect | Two attempts | Additional | — | P1B-2 | PASS |
+| P08-01 | Cleanup fails with each error kind | Control state and reconnect as in the table of P-08; no attempt used; `ReleasePending` stays; stream unchanged | Scripted cleanup errors | Policy | RT-X-03 covers the lock | P1B-2 | PASS |
+| P08-02 | Cleanup failure, heartbeat loss and `Disconnected` for one connection, in every order | One reconnect needed. The original command is not sent again. | Failure signals | Policy | ADR-0006, "One task" | P1B-2 | PARTIAL |
 | P08-03 | Cleanup fails after every reconnect; control never `Ready` for 30 s | Ten starts, at most 5 in 60 s, then `Failed`. Each start counts once. | Scheduler, clock, seed | Future | RT-06-07, -13 have other causes | P1B-3 | UNVERIFIED |
 | P08-04 | First cleanup fails while in doubt | Only the rebuild of ADR-0004 starts, counted once | Actor | Future | RT-04-05 | P1B-3 | UNVERIFIED |
-| P10-01 | `UserStop` repeated at random times during the teardown | One deadline, one set of effects | Clock | Policy | RT-04-08 has one stop | P1B-2 | UNVERIFIED |
-| P10-02 | `Start` during `Stopping`, and after `Stopped` | Refused; new session ID | Backend that answers late | Policy | — | P1B-2 | UNVERIFIED |
-| P10-03 | Closing causes added and removed in any order during `Stopping` | Gate never open, also with an empty set | Random event sequences | Additional | RT-03-01 has no stop | P1B-2 | UNVERIFIED |
-| P10-04 | Teardown ends early; one part of it never ends | `Disconnected` at once; at exactly 2,000 ms and not before | Each part missing once | Policy | RT-03-10 covers the backend | P1B-2 | UNVERIFIED |
-| P10-05 | Stop with a confirmed, an unconfirmed and no cleanup, and in mirror-only mode | `CTL-002` only for the unconfirmed one | Four sessions | Policy | RT-03-10 covers the unconfirmed one | P1B-2 | UNVERIFIED |
-| P13-01 | `Debug` output of a `SessionSnapshot` | No session ID and no secret | Known secrets | Policy | RT-04-14 covers commands | P1B-2 | UNVERIFIED |
-| P13-02 | Random events with and without a visible change | `revision` increases exactly with a visible change | Random event sequences | Policy | — | P1B-2 | UNVERIFIED |
-| P13-03 | Every reachable snapshot | An open gate implies `Running`, control `Ready`, eligibility not `Closed`, state `Active` | Inputs of RT-06-01 | Additional | RT-06-01 checks the state only | P1B-2 | UNVERIFIED |
-| P14-01 | `Scroll` with a position on a `Relative` backend | One relative scroll, no pointer movement | Mock that records how it scrolled | Additional | RT-04-15 checks acceptance only | P1B-2 | UNVERIFIED |
+| P10-01 | `UserStop` repeated at random times during the teardown | One deadline, one set of effects | Clock | Policy | RT-04-08 has one stop | P1B-2 | PASS |
+| P10-02 | `Start` during `Stopping`, and after `Stopped` | Refused; new session ID | Backend that answers late | Policy | — | P1B-2 | PASS |
+| P10-03 | Closing causes added and removed in any order during `Stopping` | Gate never open, also with an empty set | Random event sequences | Additional | RT-03-01 has no stop | P1B-2 | PASS |
+| P10-04 | Teardown ends early; one part of it never ends | `Disconnected` at once; at exactly 2,000 ms and not before | Each part missing once | Policy | RT-03-10 covers the backend | P1B-2 | PASS |
+| P10-05 | Stop with a confirmed, an unconfirmed and no cleanup, and in mirror-only mode | `CTL-002` only for the unconfirmed one | Four sessions | Policy | RT-03-10 covers the unconfirmed one | P1B-2 | PASS |
+| P13-01 | `Debug` output of a `SessionSnapshot` | No session ID and no secret | Known secrets | Policy | RT-04-14 covers commands | P1B-2 | PASS |
+| P13-02 | Random events with and without a visible change | `revision` increases exactly with a visible change | Random event sequences | Policy | — | P1B-2 | PASS |
+| P13-03 | Every reachable snapshot | An open gate implies `Running`, control `Ready`, eligibility not `Closed`, state `Active` | Inputs of RT-06-01 | Additional | RT-06-01 checks the state only | P1B-2 | PASS |
+| P14-01 | `Scroll` with a position on a `Relative` backend | One relative scroll, no pointer movement | Mock that records how it scrolled | Additional | RT-04-15 checks acceptance only | P1B-2 | PASS |
+
+## Test functions
+
+File names are in `crates/orchestrator/tests/`. The fixture and the expected result of each entry are in the table above. For every `PASS`, the actual result was the expected one. No entry has hardware evidence. The last column names what is still open.
+
+| ID | Test function | File | Actual | Evidence | `[VERIFY_ON_DEVICE]` |
+|---|---|---|---|---|---|
+| D1-01 | `p1b2_d1_01_a_rotation_is_no_orientation` | `geometry.rs` | PASS | Virtual time | W4 |
+| D1-02 | `p1b2_d1_02_a_reading_without_reliability_is_not_used` | `geometry.rs` | PASS | Virtual time | W4 |
+| D2-01 | `p1b2_d2_01_a_proof_keeps_the_confirmation` | `lifecycle.rs` | PASS | Virtual time | SR-13, P3 |
+| D2-02 | `p1b2_d2_02_without_a_proof_the_user_confirms_again` | `lifecycle.rs` | PASS | Virtual time | SR-13, P3 |
+| D2-03 | `p1b2_d2_03_a_lookalike_is_no_proof` | `lifecycle.rs` | PASS | Virtual time | SR-13, P3 |
+| D2-04 | `rt_06_10_every_callback_with_an_old_identity_changes_nothing` | `events.rs` | PASS | Virtual time | None |
+| D3-01 | `p1b2_d3_01_and_02_a_control_reconnect_needs_no_new_frame` | `geometry.rs` | PASS | Virtual time | M4 |
+| D3-02 | `p1b2_d3_01_and_02_a_control_reconnect_needs_no_new_frame` | `geometry.rs` | PASS | Virtual time | M3, M4, W4 |
+| D3-03 | `rt_03_01_the_gate_opens_only_after_the_last_cause_in_any_order` | `session.rs` | PASS | Virtual time | None |
+| D3-04 | `p1b2_d3_04_every_condition_of_the_barrier_is_needed` | `geometry.rs` | PASS | Virtual time | None |
+| D3-05 | `p1b2_d3_05_a_turn_while_control_was_away_needs_a_new_frame` | `geometry.rs` | PASS | Virtual time | W4 |
+| D3-06 | `p1b2_d3_06_presenting_a_frame_again_is_no_evidence` | `geometry.rs` | PASS | Virtual time | M4 |
+| D3-07 | `p1b2_d3_07_a_problem_during_the_presentation_prevents_the_commit` | `geometry.rs` | PASS | Virtual time | None |
+| D3-08 | `p1b2_d3_08_an_acknowledgement_before_the_new_layout_exists_is_ignored` | `geometry.rs` | PASS | Virtual time | None |
+| D3-09 | `p1b2_d3_09_the_acknowledged_frame_must_fit` | `geometry.rs` | PASS | Virtual time | None |
+| D3-10 | `rt_05_32_a_late_acknowledgement_of_an_older_layout_is_ignored` | `geometry.rs` | PASS | Virtual time | None |
+| D3-11 | `rt_05_32_a_late_acknowledgement_of_an_older_layout_is_ignored` | `geometry.rs` | PASS | Virtual time | None |
+| D3-12 | `p1b2_d3_12_a_late_acknowledgement_still_counts` | `geometry.rs` | PASS | Virtual time | None |
+| D3-14 | `p1b2_d3_14_control_can_start_on_a_static_screen` | `geometry.rs` | PASS | Virtual time | M3, M4, W4 |
+| D3-15 | `p1b2_d3_15_and_16_a_resize_and_a_dpi_change_need_no_new_frame` | `geometry.rs` | PASS | Virtual time | None |
+| D3-16 | `p1b2_d3_15_and_16_a_resize_and_a_dpi_change_need_no_new_frame` | `geometry.rs` | PASS | Virtual time | None |
+| D3-17 | `p1b2_d3_17_two_monitors_within_50_ms_give_one_commit` | `geometry.rs` | PASS | Virtual time | P5, two monitors |
+| D3-18 | `p1b2_d3_18_twenty_resizes_give_one_cleanup_and_one_commit` | `geometry.rs` | PASS | Virtual time | None |
+| D3-19 | `p1b2_d3_19_a_dpi_change_discards_a_barrier_in_every_step` | `geometry.rs` | PASS | Virtual time | None |
+| D3-20 | `p1b2_d3_20_a_later_change_does_not_forget_that_a_new_frame_is_needed` | `geometry.rs` | PASS | Virtual time | W4 |
+| D3-21 | `p1b2_d3_21_a_turn_between_the_two_readings_prevents_the_commit` | `geometry.rs` | PASS | Virtual time | W4 |
+| D4-01 | `p8_a_doubt_never_ends_by_itself` | `properties.rs` | PASS | Property, virtual time | None |
+| D4-02 | `a_reported_end_does_not_remove_the_doubt` | `lifecycle.rs` | PASS | Virtual time | None |
+| D4-03 | `p1b2_d4_03_a_doubt_closes_input_for_every_device_and_not_the_picture` | `lifecycle.rs` | PASS | Virtual time | SR-13, P3 |
+| D4-05 | `a_reported_end_does_not_remove_the_doubt` | `lifecycle.rs` | PASS | Virtual time | None |
+| D4-07 | `p1b2_d4_07_a_doubt_prints_no_device_and_no_command` | `lifecycle.rs` | PASS | Virtual time | None |
+| CL-01 | `rt_03_07_a_foreign_cleanup_result_is_ignored` | `cleanup.rs` | PASS | Virtual time | None |
+| CL-02 | `p1b2_cl_02_only_the_newest_attempt_ends_a_request` | `cleanup.rs` | PASS | Virtual time | B6 |
+| CL-03 | `p1b2_cl_03_a_late_failure_of_an_older_attempt_has_no_effect` | `cleanup.rs` | PASS | Virtual time | B6 |
+| P08-01 | `p1b2_p08_01_the_kind_of_a_failed_cleanup_decides_what_follows` | `cleanup.rs` | PASS | Virtual time | B6 |
+| P08-02 | `p1b2_p08_02_several_failure_signals_ask_for_one_reconnect` | `cleanup.rs` | PARTIAL | Virtual time | None |
+| P10-01 | `p1b2_p10_01_a_second_stop_moves_no_deadline_and_repeats_no_effect` | `lifecycle.rs` | PASS | Virtual time | None |
+| P10-02 | `p1b2_p10_02_a_new_session_waits_for_the_end_of_the_old_one` | `lifecycle.rs` | PASS | Virtual time | None |
+| P10-03 | `rt_06_09_a_stop_ends_every_session_within_two_seconds` | `properties.rs` | PASS | Property, virtual time | None |
+| P10-04 | `p1b2_p10_04_the_teardown_ends_early_or_at_exactly_two_seconds` | `lifecycle.rs` | PASS | Virtual time | None |
+| P10-05 | `p1b2_p10_05_only_an_unconfirmed_release_is_reported` | `lifecycle.rs` | PASS | Virtual time | None |
+| P13-01 | `p1b2_p13_01_a_snapshot_prints_no_session_id` | `session.rs` | PASS | Virtual time | None |
+| P13-02 | `p1_no_sequence_of_events_breaks_an_invariant` | `properties.rs` | PASS | Property, virtual time | None |
+| P13-03 | `p1_no_sequence_of_events_breaks_an_invariant` | `properties.rs` | PASS | Property, virtual time | None |
+| P14-01 | `p1b2_p14_01_a_scroll_with_a_position_scrolls_as_its_mode_says` | `mock_backend.rs` | PASS | Mock backend | B5 |
+
+- **P08-02 is `PARTIAL`.** P1B-2 has no heartbeat, so a failed reading of the state stands for its loss. P1B-3 completes the test.
+- P13-02 and P13-03 are checked by the test support after every transition of every test. The property is the test that reaches the most states.
+- `p1b2_p14_a_scroll_is_admitted_as_adr_0010_says` in `geometry.rs` tests the decision before the dispatch for P14-01.
+- D3-13, D4-04, D4-06, P08-03 and P08-04 need the actor or the scheduler. They stay `UNVERIFIED` until P1B-3.
 
 ## Scenarios requested for D3
 

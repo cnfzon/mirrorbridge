@@ -8,7 +8,8 @@ Last updated: 2026-12-26
 | P0.5 | Done | Architecture resolution, [pull request 2](https://github.com/cnfzon/mirrorbridge/pull/2). ADR-0001 to ADR-0006 are accepted, and ADR-0007 is deferred. [Baseline CB-3](spec-amendments.md#contract-baseline-cb-3) is in force. |
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
-| P1B-2 to P1B-4 | Not started | Session logic, recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-2 needs the merge of pull request 5 and the maintainer's approval. |
+| P1B-2 | In review | Deterministic session logic on the branch `feat/orchestrator-core`, not merged. Tested with virtual time and the mock only. |
+| P1B-3 and P1B-4 | Not started | Recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-3 needs the merge of P1B-2 and the maintainer's approval. |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
 
@@ -48,7 +49,7 @@ Last updated: 2026-12-26
 |---|---|---|
 | UT-C01 to UT-C08, UT-C10, UT-C11 | PASS | [Test mapping](../crates/coord/README.md), run in CI on Linux and Windows |
 | UT-C12, mapping part | PASS | Same. The detection of the orientation is not implemented and belongs to the orchestrator and the backend adapter. |
-| UT-C09, geometry epoch mismatch | Not implemented | Belongs to the orchestrator, P1B |
+| UT-C09, geometry epoch mismatch | PASS | Belongs to the orchestrator, [P1B-2](#phase-1b-2) |
 | 163,216 fixed cases and 100,000 random cases for each property | PASS | Same |
 | Dependency rules in CI | PASS | `scripts/check-dependencies.sh` |
 | Tap accuracy, WDA origin, real orientation | UNVERIFIED | Needs W4 |
@@ -61,16 +62,32 @@ Merged with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All
 |---|---|---|
 | Control types, trait, event channel, validation, mock | PASS | [Crate README](../crates/control/README.md), run in CI on Linux and Windows |
 | CT-01 to CT-10 | PASS with the mock | Same |
-| Regression contracts | 7 PASS, 15 partly implemented, 100 not started | [Test matrix](testing-matrix.md) |
+| Regression contracts | 7 PASS and 15 partly implemented at the end of this phase | [Test matrix](testing-matrix.md) |
 | Findings CR-05 (deadlock with a waker that calls back) and CR-06 (virtual clock ran backwards) | Fixed | Reproduced before the fix. Tests in `reentrancy.rs` and `clock.rs`. |
 | Finding CR-07 (what a sender guarantees) | Fixed in the documentation | Decided by the maintainer in [ADR-0009](adr/0009-event-sender-guarantee.md), accepted |
 | Finding CR-08 (evidence of ended operations) | PASS for the channel and the mock | The recovery itself belongs to P1B-2 and P1B-3 |
-| Session state, input gate, cleanup, recovery | Not started | P1B-2 to P1B-4. P1B-2 has only a [design](phase-1b2-design.md) and a [test mapping](phase-1b2-test-mapping.md). |
 | Any control of an iPhone | UNVERIFIED | Needs E1, P4A or P4B |
+
+## Phase 1B-2
+
+On the branch `feat/orchestrator-core`, waiting for the maintainer's review. All results come from scripted events, virtual time and the mock.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Reducer, session derivation, gate, cleanup, geometry barrier, admission | PASS | [Crate README](../crates/orchestrator/README.md) |
+| The 51 contracts of this phase | 51 PASS | [Test matrix](testing-matrix.md#implemented-contracts-of-p1b-2). Together with P1B-1: 58 of 122. |
+| Additional tests | 37 PASS, 1 PARTIAL | [Test mapping](phase-1b2-test-mapping.md#test-functions). P08-02 needs the heartbeat of P1B-3. |
+| 12 properties with 100,000 random cases each | PASS | `crates/orchestrator/tests/properties.rs` |
+| Mutation tests | PASS | [Result](testing.md#mutation-tests-of-the-orchestrator) |
+| Product build without mock and test evidence | PASS | `scripts/check-production-isolation.sh` |
+| CPU time and memory | Measured on a cloud VM | [Performance baseline](performance-baseline.md). Not measured on the target PC. |
+| Actor, scheduler, heartbeat, retries, recovery from a doubt | Not started | P1B-3 |
+| Any behavior with a real iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B |
 
 ## Decisions waiting for the maintainer
 
-1. Before P1B-3, before a second real backend, and before any real backend: the other [open questions](phase-1b2-design.md#open-questions-for-the-maintainer) of the design record. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
-2. Before E1: approve its implementation.
-3. Before P2: evaluate ADR-0007 again.
-4. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).
+1. Review and merge P1B-2, and approve the start of P1B-3.
+2. Before P1B-3, before a second real backend, and before any real backend: the other [open questions](phase-1b2-design.md#open-questions-for-the-maintainer) of the design record. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
+3. Before E1: approve its implementation.
+4. Before P2: evaluate ADR-0007 again.
+5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

@@ -4,16 +4,16 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 7 | The complete contract is tested |
-| Partly implemented | 15 | The backend's part is tested. The part of a later phase is missing, so the contract counts as **not** implemented. |
-| Not implemented | 100 | No test exists |
+| Implemented | 58 | The complete contract is tested |
+| Partly implemented | 7 | The backend's part is tested. The part of a later phase is missing, so the contract counts as **not** implemented. |
+| Not implemented | 57 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
-- The tests of P1B-1 reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5).
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) are in the pull request of `feat/orchestrator-core` and wait for the maintainer's review.
 
-## Implemented contracts
+## Implemented contracts of P1B-1
 
 File names without a path are in `crates/control/tests/`.
 
@@ -27,24 +27,76 @@ File names without a path are in `crates/control/tests/`.
 | RT-04-28 | `events.rs`: `rt_04_28_…` |
 | RT-04-29 | `validation.rs`: `rt_04_29_…` (2) |
 
+## Implemented contracts of P1B-2
+
+The step is the one of the [readiness assessment](phase-1b2-readiness.md#order-of-the-work). File names are in `crates/orchestrator/tests/`. Everything runs in virtual time with scripted events. The tests of P1B-1 for the backend's part of RT-03-06, RT-04-09 to -12, -14, -24 and -27 are still there and still pass.
+
+| Contract | Step | Tests |
+|---|---|---|
+| RT-02-05 | S5 | `geometry.rs`: `rt_02_05_one_frame_after_a_rotation_is_enough_with_evidence` |
+| RT-02-09 | S2 | `stream.rs`: `rt_02_09_other_traffic_is_no_evidence` |
+| RT-02-12 | S2 | `stream.rs`: `rt_02_12_every_combination_matches_one_row` |
+| RT-02-13 | S2 | `stream.rs`: `rt_02_13_limited_control_needs_every_condition` |
+| RT-02-15 | S2 | `stream.rs`: `rt_02_15_frames_before_the_first_answer_never_give_limited` |
+| RT-03-01 | S1 | `session.rs`: `rt_03_01_the_gate_opens_only_after_the_last_cause_in_any_order` |
+| RT-03-02 | S4 | `cleanup.rs`: `rt_03_02_no_ordinary_event_removes_a_pending_release` |
+| RT-03-03 | S5 | `geometry.rs`: `rt_03_03_a_geometry_change_during_a_drag_causes_one_cleanup` |
+| RT-03-06 | S4 | `cleanup.rs`: `rt_03_06_a_second_cleanup_and_a_cleanup_without_a_press_end_the_same_way`; `mock_backend.rs`: `rt_03_06_a_second_release_changes_nothing_on_the_phone` |
+| RT-03-07 | S4 | `cleanup.rs`: `rt_03_07_a_foreign_cleanup_result_is_ignored` |
+| RT-03-08 | S5 | `geometry.rs`: `rt_03_08_several_causes_during_one_press_share_one_cleanup` |
+| RT-03-11 | S1 | `session.rs`: `rt_03_11_the_displayed_gate_follows_the_priority` |
+| RT-04-09 | S3 | `events.rs`: `rt_04_09_a_disconnect_closes_input_at_once_while_idle_and_while_busy` |
+| RT-04-10 | S3 | `events.rs`: `rt_04_10_notices_cannot_hide_a_lock_or_a_disconnect` |
+| RT-04-11 | S4 | `cleanup.rs`: `rt_04_11_a_lock_and_an_unlock_between_two_reads_count_as_a_lock` |
+| RT-04-12 | S3 | `events.rs`: `rt_04_12_events_of_an_old_session_or_epoch_are_discarded_and_counted` |
+| RT-04-14 | S6 | `redaction.rs`: `rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator`, `rt_04_14_a_device_and_its_appearance_stay_hidden` |
+| RT-04-24 | S3 | `events.rs`: `rt_04_24_an_empty_receiver_says_nothing` |
+| RT-04-27 | S3 | `events.rs`: `rt_04_27_the_last_events_before_the_end_are_processed` |
+| RT-05-01 | S5 | `geometry.rs`: `rt_05_01_a_portrait_picture_and_a_landscape_window_are_invalid` |
+| RT-05-02 | S5 | `geometry.rs`: `rt_05_02_an_upright_landscape_picture_is_not_rotated_again` |
+| RT-05-03 | S5 | `geometry.rs`: `rt_05_03_left_and_right_without_a_record_are_ambiguous` |
+| RT-05-04 | S5 | `geometry.rs`: `rt_05_04_upside_down_does_not_follow_from_the_other_three` |
+| RT-05-05 | S5 | `geometry.rs`: `rt_05_05_the_control_reading_starts_the_barrier_after_a_direct_turn` |
+| RT-05-06 | S5 | `geometry.rs`: `rt_05_06_a_matching_shape_with_an_unknown_orientation_is_ambiguous` |
+| RT-05-07 | S5 | `geometry.rs`: `rt_05_07_a_square_picture_is_ambiguous` |
+| RT-05-08 | S5 | `geometry.rs`: `rt_05_08_the_ratio_may_differ_by_two_percent` |
+| RT-05-09 | S5 | `geometry.rs`: `rt_05_09_two_different_readings_are_not_used`, `rt_05_09_a_reading_from_before_the_change_is_not_used` |
+| RT-05-10 | S5 | `geometry.rs`: `rt_05_10_only_the_interface_orientation_counts` |
+| RT-05-11 | S5 | `geometry.rs`: `rt_05_11_a_relative_backend_needs_no_metrics` |
+| RT-05-12 | S5 | `geometry.rs`: `rt_05_12_both_is_limited_to_relative_commands_without_a_valid_transform` |
+| RT-05-15 | S5 | `geometry.rs`: `rt_05_15_time_never_makes_an_ambiguous_transform_valid` |
+| RT-05-16 | S5 | `geometry.rs`: `rt_05_16_only_the_orchestrator_counts_the_epoch` |
+| RT-05-17 | S5 | `geometry.rs`: `rt_05_17_exactly_the_tested_orientations_can_be_valid` |
+| RT-05-18 | S5 | `geometry.rs`: `rt_05_18_a_record_ends_with_its_versions_or_a_failed_run` |
+| RT-05-27 | S5 | `geometry.rs`: `rt_05_27_an_equal_frame_size_does_not_hide_a_turn` |
+| RT-05-28 | S5 | `geometry.rs`: `rt_05_28_a_move_between_monitors_during_a_press_mixes_no_values` |
+| RT-05-29 | S5 | `geometry.rs`: `rt_05_29_a_resize_during_a_drag_cancels_it_at_once` |
+| RT-05-30 | S5 | `geometry.rs`: `rt_05_30_another_crop_needs_a_new_snapshot` |
+| RT-05-32 | S5 | `geometry.rs`: `rt_05_32_a_late_acknowledgement_of_an_older_layout_is_ignored` |
+| RT-05-33 | S5 | `geometry.rs`: `rt_05_33_both_rejects_everything_during_the_barrier` |
+| RT-05-34 | S5 | `geometry.rs`: `rt_05_34_a_backend_switch_discards_the_pending_snapshot` |
+| RT-06-01 | S1 | `session.rs`: `rt_06_01_every_input_gives_the_state_of_the_table`, `rt_06_01_with_the_invariants_active_means_that_no_cause_is_left` |
+| RT-06-02 | S6 | `lifecycle.rs`: `rt_06_02_a_recovered_stream_needs_no_second_control_connection` |
+| RT-06-04 | S6 | `lifecycle.rs`: `rt_06_04_the_session_is_active_only_after_both_sides_recovered` |
+| RT-06-05 | S6 | `lifecycle.rs`: `rt_06_05_a_pairing_that_ends_without_a_stream_does_not_open_input` |
+| RT-06-08 | S3 | `events.rs`: `rt_06_08_mirror_only_ignores_every_control_event` |
+| RT-06-09 | S6 | `properties.rs`: `rt_06_09_a_stop_ends_every_session_within_two_seconds` |
+| RT-06-10 | S3 | `events.rs`: `rt_06_10_every_callback_with_an_old_identity_changes_nothing` |
+| RT-06-11 | S6 | `lifecycle.rs`: `rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt` |
+| RT-06-12 | S3 | `events.rs`: `rt_06_12_a_second_ready_in_one_epoch_has_no_effect` |
+
+Three tests of the specification gained the orchestrator's part: UT-C09 (`geometry.rs`: `ut_c09_…`), UT-I10 (`geometry.rs`: `ut_i10_…`) and UT-C12 (RT-05-02). The orientation of a real phone still needs W4.
+
 ## Partly implemented contracts
 
-| Contract | Tests of the backend's part | Missing |
+| Contract | Tests of the backend's part, in `crates/control/tests/` | Missing |
 |---|---|---|
-| RT-03-06 | `contract_mock.rs`: `ct_04_…`, `validation.rs`: `a_release_ends_all_gestures` | State of the gate |
 | RT-04-03 | `mock.rs`: `rt_04_03_…` | What the actor records |
 | RT-04-07 | `mock.rs`: `events_arrive_while_a_command_runs` | Grace time, dropping, one cleanup request |
-| RT-04-09 | `mock.rs`: `events_arrive_while_a_command_runs` | Closing the input |
-| RT-04-10 | `events.rs`: `rt_04_10_…` | Effect of both events |
-| RT-04-11 | `events.rs`: `rt_04_11_…` | Cleanup and health check |
-| RT-04-12 | `events.rs`: `rt_04_12_…`, `mock.rs`: `callbacks_of_an_old_epoch_or_session_can_be_injected`, `properties.rs`: `events_of_other_connections_…` | Discarding and counting |
-| RT-04-14 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | The real queue entry, event, effect and transition log |
 | RT-04-17 | `mock.rs`: `a_late_answer_…` (3), `events.rs`: `an_end_counts_only_…`, `a_stale_end_…`, `properties.rs`: `only_the_latest_new_end_is_evidence` | Ending the doubt |
 | RT-04-18 | `mock.rs`: `an_old_operation_never_reports_to_the_new_connection` | Paths B and C |
 | RT-04-22 | `mock.rs`: `an_answer_at_the_same_moment_…` | All other subsets and orders |
-| RT-04-24 | `events.rs`: `rt_04_24_…` | That the reducer derives nothing |
 | RT-04-26 | `events.rs`: `rt_04_26_…` | Closing the gate, reading the state again |
-| RT-04-27 | `events.rs`: `rt_04_27_…` | Processing of both |
 | RT-04-30 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | Real adapters, diagnostics and logs |
 
 ## ADR-0002: stream liveness and dispatch
@@ -57,17 +109,17 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 | RT-02-02 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
 | RT-02-03 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
 | RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
-| RT-02-05 | orchestrator | P1B-2 | Rotation barrier | No | UNVERIFIED | No |
+| RT-02-05 | orchestrator | P1B-2 | Rotation barrier | Yes | PASS | No |
 | RT-02-06 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
 | RT-02-07 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
 | RT-02-08 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
-| RT-02-09 | orchestrator | P1B-2 | Stream model | No | UNVERIFIED | No |
+| RT-02-09 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-10 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
 | RT-02-11 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
-| RT-02-12 | orchestrator | P1B-2 | Stream model | No | UNVERIFIED | No |
-| RT-02-13 | orchestrator | P1B-2 | Stream model | No | UNVERIFIED | No |
+| RT-02-12 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
+| RT-02-13 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-14 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-15 | orchestrator | P1B-2 | Stream model | No | UNVERIFIED | No |
+| RT-02-15 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-16 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
 | RT-02-17 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | M4 |
 | RT-02-18 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
@@ -83,17 +135,17 @@ Situations and expected results: [source](adr/0003-input-gate-and-release.md#req
 
 | Test | Responsible | Phase | Needs | Implemented | Execution | Device check |
 |---|---|---|---|---|---|---|
-| RT-03-01 | orchestrator | P1B-2 | Input gate, cleanup | No | UNVERIFIED | No |
-| RT-03-02 | orchestrator | P1B-2 | Input gate, cleanup | No | UNVERIFIED | No |
-| RT-03-03 | orchestrator | P1B-2 | Input gate, cleanup | No | UNVERIFIED | No |
+| RT-03-01 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
+| RT-03-02 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
+| RT-03-03 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-04 | orchestrator | P1B-3 | Scheduler | No | UNVERIFIED | No |
 | RT-03-05 | orchestrator | P1B-3 | Scheduler | No | UNVERIFIED | No |
-| RT-03-06 | orchestrator | P1B-2 | Input gate, cleanup | Partly | PASS for the part | No |
-| RT-03-07 | orchestrator | P1B-2 | Input gate, cleanup | No | UNVERIFIED | No |
-| RT-03-08 | orchestrator | P1B-2 | Input gate, cleanup | No | UNVERIFIED | No |
+| RT-03-06 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
+| RT-03-07 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
+| RT-03-08 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-09 | orchestrator | P1B-3 | Actor, recovery | No | UNVERIFIED | No |
 | RT-03-10 | orchestrator | P1B-3 | Actor, recovery | No | UNVERIFIED | No |
-| RT-03-11 | orchestrator | P1B-2 | Input gate, cleanup | No | UNVERIFIED | No |
+| RT-03-11 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 
 ## ADR-0004: control contract
 
@@ -109,12 +161,12 @@ Situations and expected results: [source](adr/0004-control-contract-amendments.m
 | RT-04-06 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
 | RT-04-07 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | No |
 | RT-04-08 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
-| RT-04-09 | `control`, orchestrator | P1B-2 | Reducer | Partly | PASS for the part | No |
-| RT-04-10 | `control`, orchestrator | P1B-2 | Reducer | Partly | PASS for the part | No |
-| RT-04-11 | `control`, orchestrator | P1B-2 | Reducer | Partly | PASS for the part | No |
-| RT-04-12 | `control`, orchestrator | P1B-2 | Reducer | Partly | PASS for the part | No |
+| RT-04-09 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
+| RT-04-10 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
+| RT-04-11 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
+| RT-04-12 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
 | RT-04-13 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
-| RT-04-14 | `contracts`, orchestrator | P1B-2 | Queue entry, reducer events, effects | Partly | PASS for the part | No |
+| RT-04-14 | `contracts`, orchestrator | P1B-2 | Queue entry, reducer events, effects | Yes | PASS | No |
 | RT-04-15 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-16 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-17 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | W tests, P4B |
@@ -124,10 +176,10 @@ Situations and expected results: [source](adr/0004-control-contract-amendments.m
 | RT-04-21 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
 | RT-04-22 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | No |
 | RT-04-23 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
-| RT-04-24 | `control`, orchestrator | P1B-2 | Reducer | Partly | PASS for the part | No |
+| RT-04-24 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
 | RT-04-25 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-26 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | No |
-| RT-04-27 | `control`, orchestrator | P1B-2 | Reducer | Partly | PASS for the part | No |
+| RT-04-27 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
 | RT-04-28 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-29 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-30 | `contracts`, adapters, diag | P1B-4 | Diagnostics. Each adapter repeats it. | Partly | PASS for the part | No |
@@ -138,24 +190,24 @@ Situations and expected results: [source](adr/0005-geometry-sources.md#required-
 
 | Test | Responsible | Phase | Needs | Implemented | Execution | Device check |
 |---|---|---|---|---|---|---|
-| RT-05-01 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-02 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-03 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-04 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-05 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-06 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-07 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-08 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-09 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-10 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-11 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-12 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
+| RT-05-01 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-02 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-03 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-04 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-05 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-06 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-07 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-08 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-09 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-10 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-11 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-12 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 | RT-05-13 | orchestrator | P1B-4 | Snapshot, scheduler | No | UNVERIFIED | No |
 | RT-05-14 | orchestrator | P1B-4 | Snapshot, scheduler | No | UNVERIFIED | No |
-| RT-05-15 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-16 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-17 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
-| RT-05-18 | orchestrator | P1B-2 | Transform validity | No | UNVERIFIED | W4 |
+| RT-05-15 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-16 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-17 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
+| RT-05-18 | orchestrator | P1B-2 | Transform validity | Yes | PASS | W4 |
 | RT-05-19 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
 | RT-05-20 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
 | RT-05-21 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
@@ -164,14 +216,14 @@ Situations and expected results: [source](adr/0005-geometry-sources.md#required-
 | RT-05-24 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
 | RT-05-25 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
 | RT-05-26 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
-| RT-05-27 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-28 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-29 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-30 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
+| RT-05-27 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-28 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-29 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-30 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 | RT-05-31 | orchestrator | P1B-3 | Heartbeat | No | UNVERIFIED | No |
-| RT-05-32 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-33 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
-| RT-05-34 | orchestrator | P1B-2 | Geometry snapshot | No | UNVERIFIED | No |
+| RT-05-32 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-33 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
+| RT-05-34 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 
 ## ADR-0006: session and retries
 
@@ -179,18 +231,18 @@ Situations and expected results: [source](adr/0006-session-derivation.md#require
 
 | Test | Responsible | Phase | Needs | Implemented | Execution | Device check |
 |---|---|---|---|---|---|---|
-| RT-06-01 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
-| RT-06-02 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
+| RT-06-01 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
+| RT-06-02 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-03 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
-| RT-06-04 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
-| RT-06-05 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
+| RT-06-04 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
+| RT-06-05 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-06 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
 | RT-06-07 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
-| RT-06-08 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
-| RT-06-09 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
-| RT-06-10 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
-| RT-06-11 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
-| RT-06-12 | orchestrator | P1B-2 | Session derivation | No | UNVERIFIED | No |
+| RT-06-08 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
+| RT-06-09 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
+| RT-06-10 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
+| RT-06-11 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
+| RT-06-12 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-13 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
 | RT-06-14 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
 | RT-06-15 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |

@@ -22,4 +22,4 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - `EventSnapshot::proves_end_of`, which tells whether a snapshot newly proves the end of one command.
 - Design record for phase P1B-2, and proposed ADR-0008 about an unknown operation after a restart.
 - ADR-0009, accepted: an event sender never waits for capacity or for the reader, but may wait for a mutex.
-- Proposed ADR-0010 about the position of a scroll.
+- ADR-0010, accepted: the position of a scroll depends on the coordinate mode of the backend.

@@ -1,11 +1,12 @@
 # ADR-0010: Scroll position by coordinate mode
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-26 by the maintainer, in Master Task 006, with the scope of rule 2 stated explicitly
 - Date: 2026-12-26
 - Clarifies: [ADR-0004](0004-control-contract-amendments.md) point 9 and [ADR-0005](0005-geometry-sources.md) point 8
 - Classification: Software defect in the contract
 
-On 2026-12-26 the maintainer approved the interpretation below in principle and asked for this record. It is not in force before it is accepted. The text of both accepted records stays as it is.
+On 2026-12-26 the maintainer approved the interpretation below in principle, asked for this record, and accepted it later that day. It is in force as an amendment of [baseline CB-3](../spec-amendments.md#contract-baseline-cb-3). The text of both earlier records stays as it is.
 
 ## Original requirement
 
@@ -20,7 +21,7 @@ On 2026-12-26 the maintainer approved the interpretation below in principle and 
 
 Both records are accepted, and neither mentions the other clause. ADR-0004 also does not say what `Both` does.
 
-## Proposed change
+## Decision
 
 The rule of ADR-0004 is more specific, so it is an **explicit exception** to the row in ADR-0005. The exception covers only `Scroll`. Every other command with a `NormalizedPoint` stays rejected on a `Relative` backend.
 
@@ -32,14 +33,14 @@ The rule of ADR-0004 is more specific, so it is an **explicit exception** to the
 | `None` | `UnsupportedOperation` | `UnsupportedOperation` |
 
 1. A `Relative` backend that ignores the position does not move the pointer, does not imitate absolute positioning, and does not declare absolute coordinates.
-2. If the transform is not `Valid`, a `Scroll` with a position is rejected with `StaleGeometry` before any I/O. On a `Both` backend it is **never** turned into a relative scroll. The caller has to send a new command without a position.
+2. This rule covers only a `Scroll` that needs absolute positioning: one with a position on an `Absolute` or `Both` backend. If the transform is not `Valid`, it is rejected with `StaleGeometry` before any I/O. On a `Both` backend it is **never** turned into a relative scroll. The caller has to send a new command without a position. The rule does not apply to a `Relative` backend, which ignores the position and needs no `Valid` transform.
 3. A position outside the valid range is rejected with `InvalidArgument` in every mode, also where it would be ignored.
 4. All other checks apply in every mode: envelope, capability, input gate, session, all epochs, deadline, and recent evidence (ADR-0002, D4). The frozen dispatch guard compares the geometry epoch for relative commands too. A `Relative` backend needs the current epoch, but no `Valid` transform.
 5. `scroll` is one capability for both kinds. A `Both` backend may declare it only if relative and absolute scrolling each have their own evidence, as ADR-0005 requires for the mode.
 
 **`Both` agrees with the existing contract.** ADR-0005 already requires a `Valid` snapshot for a command with a position and allows relative commands without one. While the barrier runs, `GeometryPending` rejects both kinds.
 
-## Comparison with the existing code
+## Comparison with the code at the time of the proposal
 
 Compared with `feat/control-contracts` at `c8dc95e`. All 12 combinations of mode and position (none, valid, out of range) were sent through the mock. `CommandEnvelope::validate` and `BackendPolicy::check` decide them.
 

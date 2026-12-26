@@ -110,7 +110,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 | P-11 | ADR-0005 check 4 | The difference of the aspect ratios is relative to the control window. Exactly 2% passes. | The base is not defined | None. A match is never sufficient. | None | RT-05-08 | Recorded |
 | P-12 | RT-05-07, ADR-0005 point 3 | The test uses a square window. `Invalid` ranks above `Ambiguous`. | With a phone-shaped window, check 4 fails first | None. Both close absolute input. | None | RT-05-07 | Recorded |
 | P-13 | Spec 1.3, SR-10 | State enums and `SessionSnapshot` go to `contracts`. All logic stays in the orchestrator. [Details](#p-13-public-types) | The user interface may depend only on `contracts` | None | Adds public types | Dependency check, P1B2-P13 | Accepted with boundaries |
-| P-14 | ADR-0004 point 9, ADR-0005 point 8 | A relative backend ignores the position of a `Scroll`. `Absolute` and `Both` need a `Valid` snapshot for a `Scroll` with a position. | One record says ignore, the other says reject | The position is not used, so it cannot hit a wrong place | None in code | RT-04-15, RT-05-12, P1B2-P14 | **Conditional.** In force once [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) is accepted. |
+| P-14 | ADR-0004 point 9, ADR-0005 point 8 | A relative backend ignores the position of a `Scroll`. `Absolute` and `Both` need a `Valid` snapshot for a `Scroll` with a position. | One record says ignore, the other says reject | The position is not used, so it cannot hit a wrong place | None in code | RT-04-15, RT-05-12, P1B2-P14 | **In force** since 2026-12-26, with [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) |
 
 ### P-08: failed cleanup
 
@@ -259,7 +259,6 @@ New rule for `scripts/check-dependencies.sh`, to be added together with the crat
 
 | Question | Recommendation | Until decided | Needed before |
 |---|---|---|---|
-| Accept [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) about the scroll position? | Accept | P-14 is not in force | P1B-2 |
 | May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. Require a confirmed release of the old backend, or a confirmation by the user as in path C. Needs an ADR. | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
 | How does the user state in path C, in a later session, that this is the affected phone? | Design it with the actor | No doubt ends in a later session | P1B-3 |
 | Accept [ADR-0008](adr/0008-unknown-operation-persistence.md) about the doubt after a restart? | Decide after its open points are tested | The gap after a restart or crash remains | A real backend is used |

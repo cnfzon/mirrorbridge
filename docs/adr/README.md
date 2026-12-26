@@ -11,7 +11,7 @@
 | [0007](0007-receiver-process-boundary.md) | AirPlay receiver as an external process | Proposed. Deferred; evaluated again before P2. | P2 |
 | [0008](0008-unknown-operation-persistence.md) | Keep the doubt after an unknown operation across process restarts | Proposed | A real control backend |
 | [0009](0009-event-sender-guarantee.md) | What an event sender guarantees | **Accepted** 2026-12-26 | First real backend, E1 or P4 |
-| [0010](0010-scroll-position-by-coordinate-mode.md) | Scroll position by coordinate mode | Proposed | P1B-2 |
+| [0010](0010-scroll-position-by-coordinate-mode.md) | Scroll position by coordinate mode | **Accepted** 2026-12-26 | P1B-2 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

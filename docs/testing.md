@@ -53,7 +53,7 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
 | **Total** | | | | **122** | **7** (15 partly) | **7** | **7** | **0** |
 
-The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. The table includes the tests of [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5), which reach `main` only when it is merged. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
+The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
 The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately and none is implemented.
 

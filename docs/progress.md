@@ -7,7 +7,7 @@ Last updated: 2026-12-26
 | P0 | Done | [Pull request 1](https://github.com/cnfzon/mirrorbridge/pull/1) is merged. B1, B2 and G1 passed on the target PC. All tests with an iPhone are `UNVERIFIED`. |
 | P0.5 | Done | Architecture resolution, [pull request 2](https://github.com/cnfzon/mirrorbridge/pull/2). ADR-0001 to ADR-0006 are accepted, and ADR-0007 is deferred. [Baseline CB-3](spec-amendments.md#contract-baseline-cb-3) is in force. |
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
-| P1B-1 | In review, not merged | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
+| P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
 | P1B-2 to P1B-4 | Not started | Session logic, recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-2 needs the merge of pull request 5 and the maintainer's approval. |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
@@ -55,7 +55,7 @@ Last updated: 2026-12-26
 
 ## Phase 1B-1
 
-State of [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All results come from the mock and virtual time.
+Merged with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All results come from the mock and virtual time.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -70,9 +70,7 @@ State of [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All re
 
 ## Decisions waiting for the maintainer
 
-1. Review and merge pull request 5, then approve the start of P1B-2.
-2. Before P1B-2: accept or reject [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) about the scroll position.
-3. Before P1B-3, before a second real backend, and before any real backend: the other [open questions](phase-1b2-design.md#open-questions-for-the-maintainer) of the design record. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
-4. Before E1: approve its implementation.
-5. Before P2: evaluate ADR-0007 again.
-6. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).
+1. Before P1B-3, before a second real backend, and before any real backend: the other [open questions](phase-1b2-design.md#open-questions-for-the-maintainer) of the design record. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
+2. Before E1: approve its implementation.
+3. Before P2: evaluate ADR-0007 again.
+4. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

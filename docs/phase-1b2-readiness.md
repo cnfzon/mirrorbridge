@@ -2,7 +2,7 @@
 
 What Phase 1B-2 has to build, in which order, and what is missing before it may start. Status of 2026-12-26. The [design record](phase-1b2-design.md) holds the maintainer's decisions and the policies, and the [test mapping](phase-1b2-test-mapping.md) the additional tests.
 
-**Result: the design is ready. The phase must not start yet.** The [entry conditions](#entry-conditions) 1 to 4 are open. No orchestrator code exists, and this page changes the state of no test.
+**Result: all [entry conditions](#entry-conditions) are met, and the maintainer authorized the start on 2026-12-26 (Master Task 006).** This page is the plan. The [test matrix](testing-matrix.md) has the state of the tests.
 
 ## The 51 contracts
 
@@ -127,7 +127,8 @@ One failed check gives `Invalid`, otherwise one open check gives `Ambiguous`. Ti
 | Command | `Relative` | `Absolute` | `Both` |
 |---|---|---|---|
 | With a position, except `Scroll` | `UnsupportedOperation` | Needs `Valid`, otherwise `StaleGeometry` | As `Absolute` |
-| `Scroll` | [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md), proposed | The same | The same |
+| `Scroll` without a position ([ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md)) | Allowed | `InvalidArgument` | Allowed |
+| `Scroll` with a position ([ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md)) | Allowed, position ignored | Needs `Valid`, otherwise `StaleGeometry` | As `Absolute`. Never turned into a relative scroll. |
 | Relative movement | Allowed | `UnsupportedOperation` | Allowed |
 | Button, key, text | Allowed | Allowed | Allowed |
 | Any, with an old epoch | Refused | Refused | Refused |
@@ -175,10 +176,10 @@ Five further properties, at least 100,000 cases each with a fixed seed, counted 
 
 | # | Condition | State |
 |---|---|---|
-| 1 | The maintainer merged [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5) with the fixes for CR-05 to CR-09 | Open. Not merged. |
-| 2 | CI passes on the resulting `main`, on Linux and Windows | Open. CI passes on `main` at `ceb5887`, before that merge. |
-| 3 | The maintainer decided [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) | Open. The interpretation is approved in principle, the record is `Proposed`. |
-| 4 | The maintainer approved the start of P1B-2 | Open |
+| 1 | The maintainer merged [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5) with the fixes for CR-05 to CR-09 | Met on 2026-12-26, merge commit `34263c2` |
+| 2 | CI passes on the resulting `main`, on Linux and Windows | Met. [Run 51993358484](https://github.com/cnfzon/mirrorbridge/actions/runs/51993358484) at `34263c2`. |
+| 3 | The maintainer decided [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) | Met. Accepted on 2026-12-26. |
+| 4 | The maintainer approved the start of P1B-2 | Met on 2026-12-26, in Master Task 006 |
 | 5 | D1 to D4, the cleanup identity, P-08, P-10 and P-13 are decided | Met on 2026-12-26 |
 | 6 | P1A is merged, and ADR-0002 to ADR-0006 are accepted | Met |
 

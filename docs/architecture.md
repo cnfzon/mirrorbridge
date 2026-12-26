@@ -29,13 +29,13 @@ flowchart LR
 | `contracts` | Shared types, errors, clock, commands, capabilities, backend events | Depend on another project crate | Yes, extended by later phases | P0, P1 |
 | `coord` | Pure coordinate and rotation functions | Do I/O; use `windows`, `tokio` or `reqwest` | Yes | P1 |
 | `control` | `ControlBackend`, commands, capabilities, mock | Depend on `stream` or a renderer | Yes, with the mock as the only backend | P1 |
-| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | No | P1, P3 |
+| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry and admission, see the [crate README](../crates/orchestrator/README.md). Scheduling and recovery are missing. | P1, P3 |
 | `diag` | Diagnostic codes, reports, redaction | Reconnect or change settings | No | P1 |
 | `stream` | Jitter buffer, clocks, frame queue | Depend on `control` or the UI | No | P2 |
 | `adapters/*` | Receiver, decoder, BLE and WDA integrations | Hold session policy | No | P2, P4 |
 | `apps/desktop` | Window, renderer, input capture | Create backends outside bootstrap; change state directly | No | P2, P5 |
 
-A crate is added when it has working content. The repository has no placeholder crates. The mock is compiled only with the feature `test-fixtures`, which a product build must not enable.
+A crate is added when it has working content. The repository has no placeholder crates. The mock, and every way to create a confirmed target or an orientation record for a test, are compiled only with the feature `test-fixtures`, which a product build must not enable. CI checks this with `scripts/check-production-isolation.sh`.
 
 ## Dependency rules
 

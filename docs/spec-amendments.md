@@ -17,6 +17,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Original specification | WIN-IOS-MIRROR-SPEC-001 v1.0, unchanged |
 | Accepted | [ADR-0001](adr/0001-architecture.md), [0002](adr/0002-static-screen-liveness.md), [0003](adr/0003-input-gate-and-release.md), [0004](adr/0004-control-contract-amendments.md), [0005](adr/0005-geometry-sources.md), [0006](adr/0006-session-derivation.md) |
 | Clarified by | [ADR-0009](adr/0009-event-sender-guarantee.md), accepted 2026-12-26. It settles the wording of ADR-0004, point 7, and changes no behavior, so the baseline keeps its number. |
+| Amended by | [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md), accepted 2026-12-26. It settles a conflict between ADR-0004, point 9, and ADR-0005, point 8, about the position of a `Scroll`. The existing code already agrees, so the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -35,6 +36,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Validation | A separate mode with nine predefined taps. It never opens normal input. |
 | Target | `TargetUnconfirmed` keeps input closed until the user confirms the device |
 | Relative-only backends | Work without metrics |
+| Scroll position | Ignored by a `Relative` backend. `Absolute` and `Both` need a `Valid` snapshot for it, and never replace it by a relative scroll. |
 | Receiver | Open. No receiver is approved. |
 
 ### Superseded requirements
@@ -72,7 +74,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009. |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. |
 
 ## Rules across several records
 
@@ -108,8 +110,9 @@ Each situation has exactly one result.
 | AM-12 | 1.4, 3.10 | SR-08, SR-16 | 0005 | Two writers of `geometry_epoch`; source of `rotation` undefined | One writer; orientation evidence for each direction; validation mode |
 | AM-13 | 2.7, 3.4 (T06), 3.10 | SR-07 | 0005 | Metrics always required | Rules that depend on the coordinate mode |
 | AM-14 | ADR-0004, point 7 | CR-07 | 0009 | "A sender never waits" can be read as a promise about any wait | A sender never waits for capacity or for the receiver. It may wait for the mutex, without a guaranteed upper limit. The critical section is restricted. |
+| AM-15 | 2.3, 2.6, ADR-0004, point 9, ADR-0005, point 8 | — | 0010 | The two records disagree about a `Scroll` with a position on a relative backend | `Scroll` is an explicit exception: a relative backend ignores the position. `Absolute` and `Both` need a `Valid` snapshot for it and never fall back to a relative scroll. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, and AM-15 was PP-11.
 
 ## Pending proposals
 
@@ -117,7 +120,6 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10.
 |---|---|---|---|---|---|
 | PP-08 | Receiver, 5.8 | 0007 | Receiver left open | External process | Original |
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
-| PP-11 | 2.3, 2.6 | [0010](adr/0010-scroll-position-by-coordinate-mode.md) | ADR-0004 point 9 and ADR-0005 point 8 disagree about a `Scroll` with a position on a relative backend | `Scroll` is an explicit exception, the position is ignored | Not decided. The maintainer approved the interpretation in principle. |
 
 ## Decisions on open points of P1B-1
 
@@ -130,56 +132,56 @@ The maintainer decided these on 2026-12-26 in Master Task 005. They do not chang
 | Strict reading of open cases in command validation | Accepted with constraints | Each rule names its basis or is marked as implementation policy, with an accepted and a refused case. See the [table](../crates/control/README.md#rules-and-their-basis). |
 | KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3 | Until then, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
 
-The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies P-01 to P-14) are in the [design record](phase-1b2-design.md). They fill gaps and change no accepted record. P-14 is conditional and not in force before ADR-0010 is accepted.
+The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies P-01 to P-14) are in the [design record](phase-1b2-design.md). They fill gaps and change no accepted record. P-14 is in force since ADR-0010 was accepted.
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. Nothing else on this page is implemented yet. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic on the branch `feat/orchestrator-core`, which waits for review. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
-| AM-01 | UT-S04, UT-I12 | RT-03-01, -02, -11 | Not started, P1B | UNVERIFIED |
-| AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Not started, P1B | UNVERIFIED |
-| AM-03 | UT-I08, UT-S11, IT-15 | RT-03-07 to -10, RT-X-03 | Not started, P1B and P3 | UNVERIFIED |
-| AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Not started, P1B | UNVERIFIED |
-| AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | Not started, P1B | UNVERIFIED |
+| AM-01 | UT-S04, UT-I12 | RT-03-01, -02, -11 | Done in P1B-2 | PASS, simulated |
+| AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Reducer done in P1B-2. The scheduler is open, P1B-3. | RT-03-03 and -06 PASS, simulated. The rest is UNVERIFIED. |
+| AM-03 | UT-I08, UT-S11, IT-15 | RT-03-07 to -10, RT-X-03 | Requests and attempts done in P1B-2. Actor and recovery are open, P1B-3 and P3. | RT-03-07 and -08 PASS, simulated. The rest is UNVERIFIED. |
+| AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Done in P1B-2 | PASS, simulated. RT-X-02 and -06 are UNVERIFIED, P1B-4. |
+| AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2. The first-frame timeout is open, P1B-3. | RT-06-04 and -05 PASS, simulated. RT-06-03 is UNVERIFIED. |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
-| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Not started, P1B to P3 | UNVERIFIED, also needs M4 |
-| AM-08 | IT-07 | RT-02-05, RT-X-04 | Not started, P1B | UNVERIFIED, also needs M3 and M4 |
-| AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel and mock. The actor and the recovery are not started, P1B-2 and P1B-3. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
-| AM-10 | — | RT-04-14, -30 | Shared types, trait, mock. Orchestrator, adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
+| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2. Probes and dispatch policy are open, P1B-3 to P3. | RT-02-09, -12, -13 and -15 PASS, simulated. The rest is UNVERIFIED, also needs M4. |
+| AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
+| AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor and the recovery are not started, P1B-3. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
+| AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
 | AM-11 | CT-05 | RT-04-15, -16 | Done | PASS with the mock |
-| AM-12 | UT-C09, UT-C12, CT-08, IT-07 | RT-05-01 to -10, -13 to -32, -34, RT-X-08 | Not started, P1B logic, P4B | UNVERIFIED, also needs W4 |
-| AM-13 | UT-S01 to UT-S03 with a relative mock | RT-05-11, -12, -33 | Not started, P1B | UNVERIFIED |
+| AM-12 | UT-C09, UT-C12, CT-08, IT-07 | RT-05-01 to -10, -13 to -32, -34, RT-X-08 | Snapshot, barrier and validity done in P1B-2. The validation mode is open, P4B. | The [contracts of P1B-2](testing-matrix.md#implemented-contracts-of-p1b-2) PASS, simulated. The rest is UNVERIFIED, also needs W4. |
+| AM-13 | UT-S01 to UT-S03 with a relative mock | RT-05-11, -12, -33 | Done in P1B-2 | PASS, simulated |
 | AM-14 | — | None. RT-04-10, -13 and -28 and the reentrancy tests cover it. | Done | PASS with the event channel and the mock |
+| AM-15 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Done in P1B-2 | PASS with the mock. Real scrolling needs B5 and the W tests. |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
-| PP-11 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Waits for the maintainer. `control` already behaves as proposed. | UNVERIFIED |
 
 ## Traceability of findings
 
 The findings are described in the [specification review](spec-review.md). Severity uses the scale of section 4.1, from S1 (cosmetic) to S5 (wrong input or a privacy risk). It rates what would happen if the original text were implemented literally.
 
-Status: **Accepted** means that the contract is settled but not implemented. **Planned** means that no contract change is needed and the work belongs to a later phase. **Partly done** means that P1B-1 implemented the part of `contracts` and `control`, and the rest is open. **Done** means that code and tests exist.
+Status: **Accepted** means that the contract is settled but not implemented. **Planned** means that no contract change is needed and the work belongs to a later phase. **Partly done** means that P1B-1 or P1B-2 implemented a part, and the rest is open. **Done** means that code and tests exist. For P1B-2 both refer to the branch `feat/orchestrator-core`.
 
 | Finding | Subject | Severity | Resolution | Owner module | Target phase | ADR | Tests | Status |
 |---|---|---|---|---|---|---|---|---|
-| SR-01 | Static screen counts as a stall | S4 | One eligibility table and a check at dispatch | `stream`, `orchestrator` | P1B logic, P2 evidence | 0002 | RT-02-01 to -23, IT-03, IT-06, M4 | Accepted |
-| SR-02 | Recovery waits for an event that never comes | S3 | Derived session state | `orchestrator` | P1B | 0006 | RT-06-02, UT-S12 | Accepted |
-| SR-03 | Session state derived and also assigned | S2 | Derived only | `orchestrator` | P1B | 0006 | RT-06-01, -11 | Accepted |
+| SR-01 | Static screen counts as a stall | S4 | One eligibility table and a check at dispatch | `stream`, `orchestrator` | P1B logic, P2 evidence | 0002 | RT-02-01 to -23, IT-03, IT-06, M4 | Partly done |
+| SR-02 | Recovery waits for an event that never comes | S3 | Derived session state | `orchestrator` | P1B | 0006 | RT-06-02, UT-S12 | Done |
+| SR-03 | Session state derived and also assigned | S2 | Derived only | `orchestrator` | P1B | 0006 | RT-06-01, -11 | Done |
 | SR-04 | Cooldown contradicts final failure | S4 | Retry rules | `orchestrator` | P1B, P3 | 0006 | RT-06-06, -07, -13, -14, IT-10 | Accepted |
-| SR-05 | Gate stores one cause | S5 | Set of causes | `orchestrator` | P1B | 0003 | RT-03-01, -02, -08, -11 | Accepted |
-| SR-06 | Release can be blocked by the guard | S5 | One cleanup path | `orchestrator`, `control` | P1B, P3 | 0003 | RT-03-03 to -10, UT-I04 | Accepted |
-| SR-07 | BLE can never become active | S3 | Rules by coordinate mode | `orchestrator` | P1B | 0005 | RT-05-11, -12, -33 | Accepted |
-| SR-08 | Two writers of the geometry epoch | S5 | One writer, stream revision | `orchestrator`, `stream` | P1B | 0005 | RT-05-13, -16, -27 to -34 | Accepted |
+| SR-05 | Gate stores one cause | S5 | Set of causes | `orchestrator` | P1B | 0003 | RT-03-01, -02, -08, -11 | Done |
+| SR-06 | Release can be blocked by the guard | S5 | One cleanup path | `orchestrator`, `control` | P1B, P3 | 0003 | RT-03-03 to -10, UT-I04 | Partly done |
+| SR-07 | BLE can never become active | S3 | Rules by coordinate mode | `orchestrator` | P1B | 0005 | RT-05-11, -12, -33 | Done |
+| SR-08 | Two writers of the geometry epoch | S5 | One writer, stream revision | `orchestrator`, `stream` | P1B | 0005 | RT-05-13, -16, -27 to -34 | Partly done |
 | SR-09 | Debug output contains typed text | S5 | Redacted `Debug` | `contracts`, `control` | P1B | 0004 | RT-04-14, -30 | Partly done |
 | SR-10 | Types in the wrong crates | S1 | Shared types move to `contracts` | `contracts` | P1B | None needed | Dependency check in CI | Partly done |
 | SR-11 | Latency target impossible at 60 Hz | S2 | Target for each dispatch rate | `orchestrator` | P4A, P6 | None yet | Input benchmark | Planned |
 | SR-12 | No receiver or decoder contract | S3 | Define it at the start of P2 | `stream` | P2 | 0002, 0007 | IT-01, IT-02, IT-08 | Planned, waits for ADR-0007 |
 | SR-13 | Mirrored and controlled phone may differ | S5 | Confirmation by the user | `orchestrator`, desktop | P3 | New ADR in P3 | IT-17 | Planned |
 | SR-14 | Backend cannot report events or be interrupted | S5 | Busy rule, events, three recovery paths | `control`, `orchestrator` | P1B | 0004 | RT-04-01 to -13, -17 to -29 | Partly done |
-| SR-15 | Missing transitions | S3 | Total function | `orchestrator` | P1B | 0006 | RT-06-01, -03, -05 | Accepted |
-| SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Accepted |
+| SR-15 | Missing transitions | S3 | Total function | `orchestrator` | P1B | 0006 | RT-06-01, -03, -05 | Partly done |
+| SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Partly done |
 | SR-17 | Six error kinds without a strategy | S2 | Documented defaults; the command is never resent | `contracts`, `orchestrator` | P1B | None needed | One reducer test for each kind | Planned |
 | SR-18 | Scroll position, two gesture IDs | S5 | Optional position, IDs compared where both exist | `control` | P1B | 0004 | RT-04-15, -16 | Done |
 | SR-19 | First sequence number undefined | S2 | Starts at 1 | `orchestrator` | P1B | None needed | Test of the first command | Partly done |

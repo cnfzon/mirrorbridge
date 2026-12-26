@@ -15,6 +15,15 @@ pub struct TraceEntry {
     pub step: TraceStep,
 }
 
+/// How the phone scrolled (ADR-0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKind {
+    /// Where the pointer is.
+    Relative,
+    /// At the position in the command.
+    AtPosition,
+}
+
 /// The steps of a [`TraceEntry`].
 ///
 /// The steps of a command are separate, because none of them implies the next:
@@ -48,6 +57,11 @@ pub enum TraceStep {
     Submitted,
     /// The phone began to act.
     RemoteStarted,
+    /// The pointer moved to another place, because of a motion or a scroll at a
+    /// position. The place is not recorded.
+    PointerMoved,
+    /// The phone scrolled.
+    Scrolled(ScrollKind),
     /// The phone finished.
     RemoteExecuted,
     /// The phone refused.

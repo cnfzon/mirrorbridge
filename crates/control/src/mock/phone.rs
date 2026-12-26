@@ -11,7 +11,7 @@ use mirrorbridge_contracts::{
 };
 
 use super::script::{Fault, MockScript};
-use super::trace::{MockCounters, TraceEntry, TraceStep};
+use super::trace::{MockCounters, ScrollKind, TraceEntry, TraceStep};
 use crate::sync::lock;
 use crate::BackendEventSender;
 
@@ -292,6 +292,29 @@ impl Phone {
     pub fn may_run(&self, operation: Operation) -> bool {
         self.script.isolation == OperationIsolation::NotGuaranteed
             || self.is_connected_to(operation)
+    }
+
+    /// Records how a command scrolled and whether it moved the pointer. A relative
+    /// backend ignores the position of a `Scroll` (ADR-0010).
+    pub fn record_pointer(&mut self, at_us: u64, id: CommandIdentity, command: &ControlCommand) {
+        let (moved, scrolled) = match command {
+            ControlCommand::MoveRelative { .. } => (true, None),
+            ControlCommand::Scroll { at, .. } => {
+                let mode = self.script.capabilities.coordinate_mode;
+                if at.is_some() && mode.accepts_absolute() {
+                    (true, Some(ScrollKind::AtPosition))
+                } else {
+                    (false, Some(ScrollKind::Relative))
+                }
+            }
+            _ => (false, None),
+        };
+        if moved {
+            self.record_command(at_us, id, TraceStep::PointerMoved);
+        }
+        if let Some(kind) = scrolled {
+            self.record_command(at_us, id, TraceStep::Scrolled(kind));
+        }
     }
 
     /// The visible effect of a finished command.

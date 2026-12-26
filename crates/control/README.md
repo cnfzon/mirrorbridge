@@ -105,7 +105,7 @@ assert_eq!(handle.counters().remote_executions, 1);
 
 - `MockScript` sets latency, seed, abilities, results of each call and faults at a given time. `MockHandle::inject` causes a fault now.
 - `VirtualClock::poll_until` runs a future up to a moment, so that a test can drop it there.
-- `trace()` lists each step of a command separately: received, accepted, dispatched, submitted, executed, answered.
+- `trace()` lists each step of a command separately: received, accepted, dispatched, submitted, executed, answered. It also shows whether a command moved the pointer, and whether a scroll was relative or at a position. It never shows the position.
 - The mock carries out repeated and expired commands, and counts them. It would otherwise hide mistakes of the orchestrator.
 - `VirtualClock` never runs backwards, also if a timer advances it again. Timers run once, in the order of their time and creation. Only a test that advances the clock from one thread is repeatable.
 - The mock wakes and drops wakers after it has released its lock, so a waker may use the mock.

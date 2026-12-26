@@ -19,4 +19,4 @@ pub use phone::RECORD_CAPACITY;
 pub use script::{
     Answer, CommandScript, Fault, MockScript, Outcome, RemoteBehavior, ScheduledFault,
 };
-pub use trace::{MockCounters, TraceEntry, TraceStep};
+pub use trace::{MockCounters, ScrollKind, TraceEntry, TraceStep};

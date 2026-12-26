@@ -2,7 +2,7 @@
 
 An open-source, low-latency wireless iPhone mirroring and control application for Windows, built with Rust and a modular architecture featuring pluggable streaming and input backends, hardware acceleration, and reproducible testing.
 
-> **Status: Phase 1 (core).** MirrorBridge cannot mirror or control an iPhone yet. The repository contains the specification, the accepted architecture decisions, the roadmap, and three small crates: shared types, coordinate mapping, and the control contract with a mock backend for tests. One Windows PC has passed the first Bluetooth and GPU checks. Nothing has been verified with an iPhone.
+> **Status: Phase 1 (core).** MirrorBridge cannot mirror or control an iPhone yet. The repository contains the specification, the accepted architecture decisions, the roadmap, and four small library crates: shared types, coordinate mapping, the control contract with a mock backend for tests, and the session logic. There is no application yet, and the session logic is not connected to anything real. One Windows PC has passed the first Bluetooth and GPU checks. Nothing has been verified with an iPhone.
 
 ## Planned scope
 
@@ -34,13 +34,14 @@ cargo build --workspace --release --locked
 | [Decision records](docs/adr/) | Accepted decisions and open proposals |
 | [Specification amendments](docs/spec-amendments.md) | The contract in force, and the status of every finding |
 | [Roadmap](docs/roadmap.md) | Phases P0 to P7 |
-| [Phase 1B-2 readiness](docs/phase-1b2-readiness.md) | Plan, decisions and test contracts for the orchestrator, not implemented |
+| [Phase 1B-2 readiness](docs/phase-1b2-readiness.md) | Plan and entry conditions of the session logic. The [crate README](crates/orchestrator/README.md) describes the result. |
 | [Progress](docs/progress.md) | What is done and what is blocked |
 | [Hardware validation](docs/hardware-validation.md) | Tests to run on a Windows PC with an iPhone |
 | [BLE HID experiment](docs/experiments/ble-hid-feasibility.md) | Design of the first control prototype |
 | [Compatibility](docs/compatibility.md) | Verified and unverified device combinations |
 | [Testing](docs/testing.md) | Test levels, commands and evidence rules |
 | [Test matrix](docs/testing-matrix.md) | Owner, phase and state of every regression test contract |
+| [Performance baseline](docs/performance-baseline.md) | CPU time and memory of the session logic |
 | [Known issues](docs/known-issues.md) | Current limits and blockers |
 
 ## Contributing

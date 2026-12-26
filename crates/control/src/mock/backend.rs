@@ -257,6 +257,7 @@ impl Transfer {
                 phone.record_command(now_us, self.operation.id, TraceStep::RemoteAborted);
                 return;
             }
+            phone.record_pointer(now_us, self.operation.id, &self.command);
             phone.apply(&self.command);
             phone.record_command(now_us, self.operation.id, TraceStep::RemoteExecuted);
             matches!(self.command, ControlCommand::ClipboardRead)

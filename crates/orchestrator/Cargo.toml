@@ -1,0 +1,36 @@
+[package]
+name = "mirrorbridge-orchestrator"
+description = "Deterministic session, input gate, cleanup and geometry logic for MirrorBridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Lets a test create evidence that no production code can create yet: a confirmed
+# target, a proof of the same device and W4 records. It also lets a test start
+# near the end of a counter. Never enable it in a product build.
+test-fixtures = []
+
+[dependencies]
+mirrorbridge-contracts = { path = "../contracts" }
+mirrorbridge-control = { path = "../control" }
+mirrorbridge-coord = { path = "../coord" }
+
+[dev-dependencies]
+mirrorbridge-control = { path = "../control", features = ["test-fixtures"] }
+# Turns the fixtures on for this crate's own tests without a command-line flag.
+mirrorbridge-orchestrator = { path = ".", features = ["test-fixtures"] }
+# Default features add process forking and timeouts, which these tests do not use.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# Prints the CPU time of the reducer. `cargo bench -p mirrorbridge-orchestrator`
+[[bench]]
+name = "reducer"
+harness = false
+
+[lints]
+workspace = true

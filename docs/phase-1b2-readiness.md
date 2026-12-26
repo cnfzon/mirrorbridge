@@ -1,8 +1,8 @@
 # Phase 1B-2 readiness assessment
 
-What Phase 1B-2 has to build, in which order, and what is missing before it may start. Status of 2026-12-26. The [design record](phase-1b2-design.md) holds the maintainer's decisions and the policies, and the [test mapping](phase-1b2-test-mapping.md) the additional tests.
+The plan of Phase 1B-2: what to build, in which order, and what had to be decided before. Status of 2026-12-26. The [design record](phase-1b2-design.md) holds the maintainer's decisions and the policies, and the [test mapping](phase-1b2-test-mapping.md) the additional tests.
 
-**Result: the design is ready. The phase must not start yet.** The [entry conditions](#entry-conditions) 1 to 4 are open. No orchestrator code exists, and this page changes the state of no test.
+**Result: all [entry conditions](#entry-conditions) are met, and the maintainer authorized the start on 2026-12-26 (Master Task 006).** The implementation is on the branch `feat/orchestrator-core` and waits for review. This page stays the plan. The [crate README](../crates/orchestrator/README.md) describes the result, and the [test matrix](testing-matrix.md) the state of the tests.
 
 ## The 51 contracts
 
@@ -45,6 +45,8 @@ One new crate, `mirrorbridge-orchestrator`. The [design record](phase-1b2-design
 | `cleanup` | Requests and attempts | Call a backend |
 | `geometry` | Epoch, barrier, validity, snapshot | Derive an orientation from an aspect ratio |
 | `admission` | `admit()` and the frozen guard | Queue or merge commands |
+| `control` | Connection of the control side, news in an `EventSnapshot` | Call a backend |
+| `evidence` | Target confirmation, device proof, W4 records | Offer a constructor in a product build |
 | Test support | Virtual time, scripted receiver, event generator, trace | Be part of a product build |
 
 Scheduler, coalescing, heartbeat, recovery and the actor belong to P1B-3. No empty modules are created for them. `liveness` can move to `stream` in P2.
@@ -127,7 +129,8 @@ One failed check gives `Invalid`, otherwise one open check gives `Ambiguous`. Ti
 | Command | `Relative` | `Absolute` | `Both` |
 |---|---|---|---|
 | With a position, except `Scroll` | `UnsupportedOperation` | Needs `Valid`, otherwise `StaleGeometry` | As `Absolute` |
-| `Scroll` | [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md), proposed | The same | The same |
+| `Scroll` without a position ([ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md)) | Allowed | `InvalidArgument` | Allowed |
+| `Scroll` with a position ([ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md)) | Allowed, position ignored | Needs `Valid`, otherwise `StaleGeometry` | As `Absolute`. Never turned into a relative scroll. |
 | Relative movement | Allowed | `UnsupportedOperation` | Allowed |
 | Button, key, text | Allowed | Allowed | Allowed |
 | Any, with an old epoch | Refused | Refused | Refused |
@@ -163,7 +166,7 @@ One pull request with six steps. A step is finished when its contracts and the e
 
 Additional entries of the test mapping: P13-01 in S1, CL and P08 in S4, D1, D3 and P14 in S5, and D2, D4, P10, P13-02 and P13-03 in S6. Entries for P1B-3 wait for that phase.
 
-Five further properties, at least 100,000 cases each with a fixed seed, counted apart from the 122 contracts:
+Five further properties were planned, at least 100,000 cases each with a fixed seed, counted apart from the 122 contracts:
 
 1. No sequence of events breaks a condition of the section "Session".
 2. While the lifecycle is `Running`, a session with control is `Active` exactly when the gate is open.
@@ -175,16 +178,18 @@ Five further properties, at least 100,000 cases each with a fixed seed, counted 
 
 | # | Condition | State |
 |---|---|---|
-| 1 | The maintainer merged [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5) with the fixes for CR-05 to CR-09 | Open. Not merged. |
-| 2 | CI passes on the resulting `main`, on Linux and Windows | Open. CI passes on `main` at `ceb5887`, before that merge. |
-| 3 | The maintainer decided [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) | Open. The interpretation is approved in principle, the record is `Proposed`. |
-| 4 | The maintainer approved the start of P1B-2 | Open |
+| 1 | The maintainer merged [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5) with the fixes for CR-05 to CR-09 | Met on 2026-12-26, merge commit `34263c2` |
+| 2 | CI passes on the resulting `main`, on Linux and Windows | Met. [Run 51993358484](https://github.com/cnfzon/mirrorbridge/actions/runs/51993358484) at `34263c2`. |
+| 3 | The maintainer decided [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md) | Met. Accepted on 2026-12-26. |
+| 4 | The maintainer approved the start of P1B-2 | Met on 2026-12-26, in Master Task 006 |
 | 5 | D1 to D4, the cleanup identity, P-08, P-10 and P-13 are decided | Met on 2026-12-26 |
 | 6 | P1A is merged, and ADR-0002 to ADR-0006 are accepted | Met |
 
 ADR-0008 and the other open questions of the design record do not block P1B-2.
 
 ## Exit criteria
+
+All of them are met on the branch, and the maintainer's review is open. [testing.md](testing.md#mutation-tests-of-the-orchestrator) has the mutation tests.
 
 - All 51 contracts pass completely. A partly tested contract does not count.
 - The orchestrator builds and passes on Linux and Windows. It uses no `sleep` and no system clock, and the dependency check has its rule.
@@ -194,6 +199,6 @@ ADR-0008 and the other open questions of the design record do not block P1B-2.
 
 ## Evidence
 
-- The enumerations and models were throwaway scripts. They checked the text of the records and this design. They are not in the repository and test no implementation.
+- The enumerations and models were throwaway scripts. They checked the text of the records and this design. They are not in the repository and test no implementation. The tests of the crate do.
 - Hardware evidence is unchanged: B1, B2 and G1 are `PASS`. B3 to B6, G2 to G4, M1 to M6 and W1 to W7 are `UNVERIFIED`. G1 shows only that the driver lists decoder modes.
 - All times and the tolerance of 2% are `[ASSUMPTION]`.

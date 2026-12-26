@@ -27,3 +27,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Session state enums, `SessionSnapshot`, `Orientation` and `Reliability` in `mirrorbridge-contracts`.
 - The mock backend records how a command moved the pointer and scrolled.
 - CI check that a product build contains neither the mock nor a way to create test evidence.
+- Plan for phase P1B-3, and proposed ADR-0011 to ADR-0013 about late probe answers, the origin of a pending release, and recovery confirmed by the user.
+
+### Fixed
+
+- Orchestrator: a picture with an older geometry than the confirmed one now closes input until the current picture is back.
+- Orchestrator: a probe that was sent after an earlier closure of the input no longer counts for the reopening after a later one.

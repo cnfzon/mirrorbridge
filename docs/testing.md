@@ -20,8 +20,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 323 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 12 for `orchestrator`, 100,000 cases each. One fixed grid of 163,216 cases, and 16 traces of 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 339 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 13 for `orchestrator`, 100,000 cases each. One fixed grid of 163,216 cases, and 16 traces of 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -75,6 +75,7 @@ They cover identities, attempts, the set of causes, the lifecycle, transform val
 - The other 15 survivors showed real gaps in the tests, and no defect in the code. They concerned a lock whose end nobody reported, the time and the new frame after a repaired pipeline, a later failure after a lost authorization, new metrics in a state reading, missing, `Unknown`, contradicting or future orientation readings, reports of an ended operation among lost events, and counters of repeated reads. Each has a test now.
 - Round 3 ran without the property tests, which might have killed some of its 10 survivors.
 - One mutant, a release after every event, made the tests crash in an endless exchange with the test support. It counts as killed.
+- After the fixes of CR-10 and CR-11, 16 of these mutants and 12 new ones ran again. 27 were killed. The other one is equivalent: without the line that resets the count after a slow answer, the evaluation after the same event resets it.
 - Mutants chosen by hand show that these rules are tested. They are no measure of the coverage of all code.
 
 ## GPU benchmark plan for P2

@@ -112,7 +112,7 @@ sequenceDiagram
     R->>R: commit the snapshot, remove GeometryPending only
 ```
 
-Any further change starts at the top with a new epoch. An acknowledgement is no evidence that the stream lives. [D3](../../docs/phase-1b2-design.md#d3-presenting-the-current-frame-again) lists which changes need a new frame.
+Any further change starts at the top with a new epoch. An acknowledgement is no evidence that the stream lives. [D3](../../docs/phase-1b2-design.md#d3-presenting-the-current-frame-again) lists which changes need a new frame. A picture with an older geometry revision that appears after the commit also ends the snapshot. Only a picture with the current revision completes the barrier.
 
 ## Lifecycle
 
@@ -160,6 +160,7 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/cleanup.rs` | Release requests, attempts, kinds of failures |
 | `tests/geometry.rs` | Validity, barrier, admission |
 | `tests/lifecycle.rs` | Recovery, authorization, stop, doubt across sessions |
+| `tests/late_evidence.rs` | Pictures with an older geometry, late answers to probes (CR-10, CR-11) |
 | `tests/redaction.rs` | `Debug` output of everything that can hold a command |
 | `tests/mock_backend.rs` | The reducer drives the mock backend |
 | `tests/scenarios.rs` | Combined failures, end of counters, recorded trace |

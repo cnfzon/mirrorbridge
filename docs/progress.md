@@ -8,8 +8,8 @@ Last updated: 2026-12-26
 | P0.5 | Done | Architecture resolution, [pull request 2](https://github.com/cnfzon/mirrorbridge/pull/2). ADR-0001 to ADR-0006 are accepted, and ADR-0007 is deferred. [Baseline CB-3](spec-amendments.md#contract-baseline-cb-3) is in force. |
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
-| P1B-2 | In review | Deterministic session logic in [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6), not merged. Tested with virtual time and the mock only. |
-| P1B-3 and P1B-4 | Not started | Recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-3 needs the merge of P1B-2 and the maintainer's approval. |
+| P1B-2 | Done, with one accepted exception | Deterministic session logic, [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Tested with virtual time and the mock only. P1B2-P08-02 is `PARTIAL` until P1B-3. Two findings of the review after the merge, CR-10 and CR-11, are [fixed](#phase-1b-2). |
+| P1B-3 and P1B-4 | Not started | Recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-3 needs the maintainer's approval. Its [plan](phase-1b3-plan.md) is ready. |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
 
@@ -70,14 +70,16 @@ Merged with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All
 
 ## Phase 1B-2
 
-In [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6), waiting for the maintainer's review. All results come from scripted events, virtual time and the mock.
+Merged with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6) on 2026-12-26. All results come from scripted events, virtual time and the mock.
 
 | Item | Status | Evidence |
 |---|---|---|
 | Reducer, session derivation, gate, cleanup, geometry barrier, admission | PASS | [Crate README](../crates/orchestrator/README.md) |
 | The 51 contracts of this phase | 51 PASS | [Test matrix](testing-matrix.md#implemented-contracts-of-p1b-2). Together with P1B-1: 58 of 122. |
-| Additional tests | 37 PASS, 1 PARTIAL | [Test mapping](phase-1b2-test-mapping.md#test-functions). P08-02 needs the heartbeat of P1B-3. |
-| 12 properties with 100,000 random cases each | PASS | `crates/orchestrator/tests/properties.rs` |
+| Additional tests | 37 PASS, 1 PARTIAL | [Test mapping](phase-1b2-test-mapping.md#test-functions). The maintainer accepted P08-02 as `PARTIAL`. Its complete test is an [exit criterion of P1B-3](phase-1b3-plan.md#exit-criteria). |
+| Finding CR-10 (picture with an older geometry) | Fixed | A frame with a newer ID and an older geometry revision left the snapshot in place, and a tap was admitted. Now it ends the snapshot. Reproduced before the fix. |
+| Finding CR-11 (late answers to probes) | One defect fixed, one question open | Late answers never opened input. But a probe from an earlier closure counted for a later one, which is fixed. Whether a late answer may move the reconnect is [ADR-0011](adr/0011-late-probe-answers.md). |
+| 13 properties with 100,000 random cases each | PASS | `crates/orchestrator/tests/properties.rs` |
 | Mutation tests | PASS | [Result](testing.md#mutation-tests-of-the-orchestrator) |
 | Product build without mock and test evidence | PASS | `scripts/check-production-isolation.sh` |
 | CPU time and memory | Measured on a cloud VM | [Performance baseline](performance-baseline.md). Not measured on the target PC. |
@@ -86,8 +88,8 @@ In [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6), waiting for 
 
 ## Decisions waiting for the maintainer
 
-1. Review and merge P1B-2, and approve the start of P1B-3.
-2. Before P1B-3, before a second real backend, and before any real backend: the other [open questions](phase-1b2-design.md#open-questions-for-the-maintainer) of the design record. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
+1. Review and merge the fixes of CR-10 and CR-11.
+2. Approve the start of P1B-3, and decide what its [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists: [ADR-0011](adr/0011-late-probe-answers.md), [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and KI-14. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
 3. Before E1: approve its implementation.
 4. Before P2: evaluate ADR-0007 again.
 5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

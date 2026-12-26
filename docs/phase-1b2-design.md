@@ -1,6 +1,6 @@
 # Phase 1B-2 design record
 
-Decisions, implementation policies and the public interface for the orchestrator. The maintainer ruled on them on 2026-12-26, in two rounds. The maintainer authorized the implementation in Master Task 006. It is on the branch `feat/orchestrator-core` and waits for review. The [crate README](../crates/orchestrator/README.md) describes it.
+Decisions, implementation policies and the public interface for the orchestrator. The maintainer ruled on them on 2026-12-26, in two rounds. The maintainer authorized the implementation in Master Task 006. It is merged. The [crate README](../crates/orchestrator/README.md) describes it.
 
 The [accepted ADRs](adr/README.md) stay authoritative. This page fills gaps and does not change them. The [readiness assessment](phase-1b2-readiness.md) has the module plan, the order of the work and the entry conditions, and the [test mapping](phase-1b2-test-mapping.md) the additional tests. The mapping also has their results.
 
@@ -259,8 +259,9 @@ Rule in `scripts/check-dependencies.sh`: `mirrorbridge-orchestrator: mirrorbridg
 
 | Question | Recommendation | Until decided | Needed before |
 |---|---|---|---|
-| May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. Needs an ADR. See [KI-18](#ki-18-who-owns-a-pending-release). | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
-| How does the user state in path C, in a later session, that this is the affected phone? | Design it with the actor | No doubt ends in a later session | P1B-3 |
+| May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. The maintainer approved the direction. [ADR-0012](adr/0012-release-ownership.md) is proposed. | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
+| How does the user state in path C, in a later session, that this is the affected phone? | Accepted as a design, with safety constraints. [ADR-0013](adr/0013-user-confirmed-recovery.md) is proposed for the formal ruling. | No doubt ends in a later session | P1B-3 |
+| What does a late answer to a probe change besides the reopening? ADR-0002, points 2 and 7 differ if point 7 is read literally. | Points 2 to 4 apply. [ADR-0011](adr/0011-late-probe-answers.md) is proposed. | As recommended | P1B-3 |
 | Accept [ADR-0008](adr/0008-unknown-operation-persistence.md) about the doubt after a restart? | Decide after its open points are tested | The gap after a restart or crash remains | A real backend is used |
 
 ## Details found during the implementation
@@ -276,6 +277,8 @@ They fill gaps, always on the closed side, and change no accepted record.
 | `CancelGesture` while the gate is closed | Refused like every other command. The release already ends all gestures. |
 | Same target selected again | No effect |
 | Frame with a receive time in the future | No evidence |
+| Frame with a newer ID and an older geometry revision, after the snapshot was committed | Evidence for the transport. Ends the snapshot and starts the barrier (CR-10). |
+| Probe from an earlier closure of the input | Counts as sent before the current closure (CR-11) |
 
 ## KI-18: who owns a pending release
 
@@ -290,4 +293,4 @@ They fill gaps, always on the closed side, and change no accepted record.
 | 3. As 2, and the user can confirm that nothing is pressed, as in path C of ADR-0004 | As 2, with a way out | A question in the user interface |
 | 4. Forbid a switch while a release is pending | Closes the gap, but a broken backend blocks the change to a working one | Small |
 
-**Proposal.** Option 3, as a new ADR that amends ADR-0003, together with the design of path C in P1B-3 and before a second real backend. It is not written yet and nothing of it is implemented. ADR-0003 stays in force.
+**Proposal.** The maintainer approved the direction of option 3 on 2026-12-26. [ADR-0012](adr/0012-release-ownership.md) develops it. It binds the release to the exact target instead of the backend kind, and needs only one entry. It is proposed, nothing of it is implemented, and ADR-0003 stays in force.

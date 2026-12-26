@@ -524,6 +524,32 @@ fn lost_events_close_input_and_the_state_is_read_again() {
     assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
 }
 
+/// A backend that cannot read the lock says nothing about it in a health check.
+/// Then only a reported unlock ends the lock.
+#[test]
+fn a_reading_without_a_word_about_the_lock_does_not_end_it() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.locked = None;
+    let (sender, mut receiver) = channel(&sim);
+    sender.send(BackendEventKind::DeviceLocked, sim.now);
+    // Lost events ask for a new reading while the phone is still locked.
+    sender.report_lost(1);
+    sim.clear();
+    sim.observe(receiver.read());
+    sim.run(200 * MS);
+    assert_eq!(sim.count(|e| matches!(e, Effect::ReadState { .. })), 1);
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+    assert!(sim.has(ClosingCause::DeviceLocked), "nobody unlocked it");
+    assert!(!sim.is_open());
+
+    sender.send(BackendEventKind::DeviceUnlocked, sim.now);
+    sim.observe(receiver.read());
+    sim.frame(); // A turn could have been among the lost events.
+    sim.run(200 * MS);
+    assert_eq!(sim.count(|e| matches!(e, Effect::ReadState { .. })), 2);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+}
+
 #[test]
 fn changed_abilities_need_a_reading_that_is_new_enough() {
     let mut sim = Sim::active(CoordinateMode::Both);

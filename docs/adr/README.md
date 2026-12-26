@@ -17,6 +17,6 @@
 1. Copy the structure of an existing proposal and take the next number.
 2. Include every part that the specification requires: original requirement, evidence of the conflict, proposed change, compatibility impact, alternatives considered, and required regression tests.
 3. Open a pull request with status `Proposed`.
-4. Only the maintainer, or someone with the maintainer's written authorization, changes the status to `Accepted` or `Rejected`. Merging a proposal does not accept it, and neither does conditional acceptance. Only an accepted record overrides the specification.
+4. Only the maintainer changes the status to `Accepted` or `Rejected`. Merging a proposal does not accept it, and neither does conditional acceptance. Only an accepted record overrides the specification.
 5. When a status changes, update `docs/spec-amendments.md` in the same pull request.
 6. Do not rewrite an accepted record. Add a new one that supersedes it.

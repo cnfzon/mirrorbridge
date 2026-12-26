@@ -7,7 +7,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 1. The specification applies unless an ADR with status `Accepted` changes it.
 2. A `Proposed` ADR changes nothing, even after conditional acceptance or a merged pull request.
 3. Where an accepted ADR and the specification differ, the ADR wins, but only for the points listed below.
-4. A change to this page needs the matching ADR status, set by the maintainer or under the maintainer's written authorization.
+4. A change to this page needs the matching ADR status, set by the maintainer.
 
 ## Contract baseline CB-3
 
@@ -51,7 +51,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | 1.4 | `FrameMetadata.geometry_epoch` | ADR-0005: `geometry_revision` |
 | 3.4 (T06) | Metrics are always required for `ControlReady` | ADR-0005 |
 
-Accepted records are not rewritten. Two sentences in them are therefore out of date: ADR-0003 lists `TargetUnconfirmed` as reserved, but ADR-0002 put it in force, and ADR-0005 added `ValidationActive`, together with a cleanup request at the end of a validation run. ADR-0006 names rules that apply "until" ADR-0002 and ADR-0005 are accepted. That time has ended.
+Accepted records are not rewritten. Some sentences in them are therefore out of date. ADR-0003 calls ADR-0004 a proposal, but it is accepted. ADR-0003 also lists `TargetUnconfirmed` as reserved, but ADR-0002 put it in force, and ADR-0005 added `ValidationActive`, together with a cleanup request at the end of a validation run. ADR-0006 names rules that apply "until" ADR-0002 and ADR-0005 are accepted. That time has ended.
 
 ### Remaining assumptions and what must verify them
 

@@ -513,13 +513,14 @@ impl Step<'_> {
         control.attempt = None;
         control.validation = Validation::NotNeeded;
         if control.epoch == 0 {
-            // Nothing was connected yet. The first picture starts the connection.
+            // Nothing was connected yet. The first picture starts the connection,
+            // and the first connection may use the current frame (D3).
             control.target = Some(target);
             control.set(ControlState::Offline, None);
-        } else {
-            control.replacement = Some(target);
-            control.set(ControlState::Pairing, None);
+            return;
         }
+        control.replacement = Some(target);
+        control.set(ControlState::Pairing, None);
         self.s.geometry.forget_phone();
         self.s.geometry.require_new_frame(self.core.now_us);
         self.restart_geometry();

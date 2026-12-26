@@ -1,6 +1,8 @@
 //! The state behind the mock: the phone, the link to it, and the records.
 
 use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Waker;
 
 use mirrorbridge_contracts::{
@@ -10,6 +12,7 @@ use mirrorbridge_contracts::{
 
 use super::script::{Fault, MockScript};
 use super::trace::{MockCounters, TraceEntry, TraceStep};
+use crate::sync::lock;
 use crate::BackendEventSender;
 
 /// Largest number of recorded commands, and of trace entries, of one mock.
@@ -20,7 +23,74 @@ pub const RECORD_CAPACITY: usize = 65_536;
 
 pub(super) type CommandResult = Result<CommandAck, ControlError>;
 
+/// The phone behind its lock. [`lock`](Self::lock) is the only way to it.
+///
+/// Lock order: the phone first, then the clock or an event channel. Neither of
+/// those ever locks the phone.
+#[derive(Clone)]
+pub(super) struct SharedPhone(Arc<Mutex<Phone>>);
+
+impl SharedPhone {
+    pub fn new(script: MockScript) -> Self {
+        Self(Arc::new(Mutex::new(Phone::new(script))))
+    }
+
+    pub fn lock(&self) -> PhoneGuard<'_> {
+        PhoneGuard {
+            phone: Some(lock(&self.0)),
+        }
+    }
+}
+
+/// Access to the phone. Dropping it unlocks the phone first and then wakes and
+/// drops the wakers that were collected meanwhile.
+///
+/// A waker is foreign code that may use the mock again. That would wait forever
+/// for a lock that this thread still holds.
+pub(super) struct PhoneGuard<'a> {
+    /// `None` only while the guard is dropped.
+    phone: Option<MutexGuard<'a, Phone>>,
+}
+
+impl Deref for PhoneGuard<'_> {
+    type Target = Phone;
+
+    fn deref(&self) -> &Phone {
+        self.phone.as_ref().expect("locked until the guard drops")
+    }
+}
+
+impl DerefMut for PhoneGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Phone {
+        self.phone.as_mut().expect("locked until the guard drops")
+    }
+}
+
+impl Drop for PhoneGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut phone) = self.phone.take() else {
+            return;
+        };
+        let wakers = std::mem::take(&mut phone.wakers);
+        drop(phone);
+        for waker in wakers {
+            match waker {
+                Deferred::Wake(waker) => waker.wake(),
+                Deferred::Discard(waker) => drop(waker),
+            }
+        }
+    }
+}
+
+/// What happens to a waker after the phone is unlocked.
+enum Deferred {
+    Wake(Waker),
+    Discard(Waker),
+}
+
 pub(super) struct Connection {
+    /// Number of the connection, because a faulty caller can repeat an identity.
+    pub number: u64,
     pub session_id: u128,
     pub control_epoch: u64,
     /// `false` while `connect` or `disconnect` runs.
@@ -28,12 +98,22 @@ pub(super) struct Connection {
     pub events: Option<BackendEventSender>,
 }
 
+/// Names one operation. The identity alone is not enough, because a faulty caller
+/// can repeat it, for a command as well as for a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Operation {
+    pub id: CommandIdentity,
+    pub number: u64,
+    /// The connection that dispatched it.
+    connection: Option<u64>,
+}
+
 /// The call to `execute` that currently waits for an answer.
-pub(super) struct Waiter {
-    /// Number of the dispatch, because a faulty caller can repeat an identity.
-    pub operation: u64,
-    pub result: Option<CommandResult>,
-    pub waker: Option<Waker>,
+struct Waiter {
+    /// Number of the operation.
+    operation: u64,
+    result: Option<CommandResult>,
+    waker: Option<Waker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,8 +128,12 @@ pub(super) struct Phone {
     random: u64,
 
     pub connection: Option<Connection>,
-    pub waiter: Option<Waiter>,
+    connections: u64,
+    waiter: Option<Waiter>,
     operations: u64,
+    /// Wakers to handle after unlocking. At most a few, because every critical
+    /// section adds at most one for the waiting call and one for the reader.
+    wakers: Vec<Deferred>,
 
     pub locked: bool,
     pub authorized: bool,
@@ -67,8 +151,10 @@ impl Phone {
             random: script.seed,
             script,
             connection: None,
+            connections: 0,
             waiter: None,
             operations: 0,
+            wakers: Vec::new(),
             locked: false,
             authorized: true,
             pressed: BTreeSet::new(),
@@ -133,14 +219,31 @@ impl Phone {
         }
     }
 
-    pub fn is_connected_to(&self, id: CommandIdentity) -> bool {
-        self.connection.as_ref().is_some_and(|connection| {
-            connection.session_id == id.session_id && connection.control_epoch == id.control_epoch
-        })
+    /// Starts a connection that is not open yet.
+    pub fn begin_connection(
+        &mut self,
+        session_id: u128,
+        control_epoch: u64,
+        events: Option<BackendEventSender>,
+    ) {
+        self.connections += 1;
+        self.connection = Some(Connection {
+            number: self.connections,
+            session_id,
+            control_epoch,
+            open: false,
+            events,
+        });
     }
 
-    /// Begins the I/O of a command and returns the number of the operation.
-    pub fn dispatch(&mut self, now_us: u64, envelope: &CommandEnvelope) -> u64 {
+    /// Whether the connection that dispatched an operation still exists.
+    fn is_connected_to(&self, operation: Operation) -> bool {
+        let current = self.connection.as_ref().map(|connection| connection.number);
+        current.is_some() && current == operation.connection
+    }
+
+    /// Begins the I/O of a command.
+    pub fn dispatch(&mut self, now_us: u64, envelope: &CommandEnvelope) -> Operation {
         let id = envelope.identity();
         if !self.dispatched.insert(id) {
             self.counters.duplicate_dispatches += 1;
@@ -150,17 +253,45 @@ impl Phone {
         }
         self.record_command(now_us, id, TraceStep::Dispatched);
         self.operations += 1;
+        self.stop_waiting();
         self.waiter = Some(Waiter {
             operation: self.operations,
             result: None,
             waker: None,
         });
-        self.operations
+        Operation {
+            id,
+            number: self.operations,
+            connection: self.connection.as_ref().map(|connection| connection.number),
+        }
+    }
+
+    /// Takes the result of the waiting call, or keeps `waker` until it is there.
+    pub fn poll_result(&mut self, waker: Waker) -> Option<CommandResult> {
+        let Some(waiter) = &mut self.waiter else {
+            self.wakers.push(Deferred::Discard(waker));
+            return None;
+        };
+        let result = waiter.result.take();
+        let unused = if result.is_some() {
+            Some(waker)
+        } else {
+            waiter.waker.replace(waker)
+        };
+        self.wakers.extend(unused.map(Deferred::Discard));
+        result
+    }
+
+    /// The call to `execute` ended or was dropped.
+    pub fn stop_waiting(&mut self) {
+        let waker = self.waiter.take().and_then(|waiter| waiter.waker);
+        self.wakers.extend(waker.map(Deferred::Discard));
     }
 
     /// Whether an operation still has an effect on the phone.
-    pub fn may_run(&self, id: CommandIdentity) -> bool {
-        self.script.isolation == OperationIsolation::NotGuaranteed || self.is_connected_to(id)
+    pub fn may_run(&self, operation: Operation) -> bool {
+        self.script.isolation == OperationIsolation::NotGuaranteed
+            || self.is_connected_to(operation)
     }
 
     /// The visible effect of a finished command.
@@ -205,14 +336,14 @@ impl Phone {
     pub fn answer(
         &mut self,
         now_us: u64,
-        id: CommandIdentity,
-        operation: u64,
+        operation: Operation,
         ended: bool,
         result: CommandResult,
     ) {
-        if self.finish_waiter(operation, result) {
+        let id = operation.id;
+        if self.finish_waiter(operation.number, result) {
             self.record_command(now_us, id, TraceStep::Acknowledged);
-        } else if self.is_connected_to(id) {
+        } else if self.is_connected_to(operation) {
             self.record_command(now_us, id, TraceStep::LateAnswer);
             if ended {
                 self.send_event(
@@ -233,27 +364,28 @@ impl Phone {
             // The first result stays. A finished command never becomes unknown.
             Some(waiter) if waiter.operation == operation && waiter.result.is_none() => {
                 waiter.result = Some(result);
-                if let Some(waker) = waiter.waker.take() {
-                    waker.wake();
-                }
+                self.wakers.extend(waiter.waker.take().map(Deferred::Wake));
                 true
             }
             _ => false,
         }
     }
 
-    fn send_event(&self, now_us: u64, kind: BackendEventKind) {
-        if let Some(events) = self.events() {
-            events.send(kind, now_us);
-        }
+    fn send_event(&mut self, now_us: u64, kind: BackendEventKind) {
+        self.with_events(|events| events.store(kind, now_us));
     }
 
-    fn events(&self) -> Option<&BackendEventSender> {
-        self.connection.as_ref()?.events.as_ref()
+    /// Changes the event channel, if there is one, and wakes its reader later.
+    fn with_events(&mut self, change: impl FnOnce(&BackendEventSender) -> Option<Waker>) {
+        let events = self.connection.as_ref().and_then(|c| c.events.as_ref());
+        let waker = events.and_then(change);
+        self.wakers.extend(waker.map(Deferred::Wake));
     }
 
-    /// Closes the link. Dropping the connection closes its event channel.
+    /// Closes the link and its event channel.
     pub fn close_connection(&mut self, now_us: u64) {
+        // Before the sender drops, because dropping it would wake the reader now.
+        self.with_events(BackendEventSender::store_end);
         let Some(connection) = self.connection.take() else {
             return;
         };
@@ -331,18 +463,14 @@ impl Phone {
                 return;
             }
             Fault::EventsLost(count) => {
-                if let Some(events) = self.events() {
-                    events.report_lost(count);
-                }
+                self.with_events(|events| events.store_loss(count));
                 return;
             }
             Fault::OperationEnded { command_sequence } => {
                 BackendEventKind::OperationEnded { command_sequence }
             }
             Fault::StaleCallback(event) => {
-                if let Some(events) = self.events() {
-                    events.forward_stale(event);
-                }
+                self.with_events(|events| events.store_stale(event));
                 return;
             }
         };

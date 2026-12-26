@@ -24,7 +24,9 @@ const TAP_TIMEOUT_US: u64 = 1_500_000;
 
 fn script_for(sequence: u64, command: CommandScript) -> MockScript {
     let mut script = MockScript::default();
-    script.commands.insert((1, sequence), command);
+    script
+        .commands
+        .insert(envelope(sequence, None, tap()).identity(), command);
     script
 }
 

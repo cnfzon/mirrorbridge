@@ -7,7 +7,7 @@ mod support;
 use std::future::Future;
 
 use contract::Harness;
-use mirrorbridge_contracts::Capabilities;
+use mirrorbridge_contracts::{Capabilities, CommandIdentity};
 use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockBackend, MockHandle, MockScript, VirtualClock,
 };
@@ -44,13 +44,16 @@ impl Harness for MockHarness {
     }
 
     fn lose_answer(&mut self, control_epoch: u64, sequence: u64) {
+        let id = CommandIdentity {
+            session_id: contract::SESSION,
+            control_epoch,
+            sequence,
+        };
         let script = CommandScript {
             answer: Answer::Lost,
             ..CommandScript::default()
         };
-        self.script
-            .commands
-            .insert((control_epoch, sequence), script);
+        self.script.commands.insert(id, script);
     }
 
     fn support_nothing(&mut self) {

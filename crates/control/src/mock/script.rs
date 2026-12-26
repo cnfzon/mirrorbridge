@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use mirrorbridge_contracts::{
-    BackendEvent, Capabilities, CoordinateMode, DeviceMetrics, ErrorKind, GestureMode,
-    OperationIsolation, Rotation, Support,
+    BackendEvent, Capabilities, CommandIdentity, CoordinateMode, DeviceMetrics, ErrorKind,
+    GestureMode, OperationIsolation, Rotation, Support,
 };
 
 /// Everything that decides how a [`MockBackend`](super::MockBackend) behaves.
@@ -44,8 +44,9 @@ pub struct MockScript {
     /// The same for `disconnect`.
     pub disconnects: VecDeque<Outcome>,
 
-    /// Behavior of single commands, by control epoch and sequence.
-    pub commands: BTreeMap<(u64, u64), CommandScript>,
+    /// Behavior of single commands. The key includes the session, because epochs
+    /// and sequences can repeat in another session.
+    pub commands: BTreeMap<CommandIdentity, CommandScript>,
     /// Events that happen at a given virtual time.
     pub faults: Vec<ScheduledFault>,
 }

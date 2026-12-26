@@ -13,9 +13,10 @@ use std::task::Poll;
 use std::time::Instant;
 
 use mirrorbridge_contracts::{
-    BackendEvent, BackendEventKind, Capabilities, Clock, CommandAck, CommandEnvelope, Contact,
-    ControlCommand, ControlError, CoordinateMode, Delivery, ErrorKind, GestureMode,
-    NormalizedPoint, OperationIsolation, Phase, PointerButton, RelativeMotion, Support,
+    BackendEvent, BackendEventKind, Capabilities, Clock, CommandAck, CommandEnvelope,
+    CommandIdentity, Contact, ControlCommand, ControlError, CoordinateMode, Delivery, ErrorKind,
+    GestureMode, NormalizedPoint, OperationIsolation, Phase, PointerButton, RelativeMotion,
+    Support,
 };
 use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockBackend, MockCounters, MockScript, Outcome, RemoteBehavior,
@@ -506,7 +507,15 @@ fn mock_script() -> impl Strategy<Value = MockScript> {
         (0..6_000_000_u64, fault()).prop_map(|(at_us, fault)| ScheduledFault { at_us, fault }),
         0..=3,
     );
-    let commands = prop::collection::btree_map((1..3_u64, 1..6_u64), command_script(), 0..5);
+    let commands = prop::collection::btree_map(
+        (1..3_u64, 1..6_u64).prop_map(|(control_epoch, sequence)| CommandIdentity {
+            session_id: SESSION,
+            control_epoch,
+            sequence,
+        }),
+        command_script(),
+        0..5,
+    );
     (
         any::<u64>(),
         0..20_000_u64,

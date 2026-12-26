@@ -2,21 +2,19 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 
 use async_trait::async_trait;
 use mirrorbridge_contracts::{
-    diagnostic, BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity,
-    ConnectContext, ControlCommand, ControlError, Delivery, DeviceMetrics, ErrorKind, HealthReport,
+    diagnostic, BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, ConnectContext,
+    ControlCommand, ControlError, Delivery, DeviceMetrics, ErrorKind, HealthReport,
     OperationIsolation, Support,
 };
 
 use super::clock::VirtualClock;
-use super::phone::{CommandResult, Connection, Phone, RECORD_CAPACITY};
+use super::phone::{CommandResult, Operation, PhoneGuard, SharedPhone, RECORD_CAPACITY};
 use super::script::{Answer, CommandScript, Fault, MockScript, Outcome, RemoteBehavior};
 use super::trace::{MockCounters, TraceEntry, TraceStep};
-use crate::sync::lock;
 use crate::{
     backend_events, BackendEventReceiver, BackendPolicy, CommandValidator, ControlBackend,
 };
@@ -31,7 +29,7 @@ const DISCONNECT_TIMEOUT_US: u64 = 800_000;
 /// A deterministic [`ControlBackend`] without any device.
 pub struct MockBackend {
     clock: VirtualClock,
-    phone: Arc<Mutex<Phone>>,
+    phone: SharedPhone,
     policy: BackendPolicy,
     isolation: OperationIsolation,
     validator: CommandValidator,
@@ -44,37 +42,37 @@ pub struct MockBackend {
 #[derive(Clone)]
 pub struct MockHandle {
     clock: VirtualClock,
-    phone: Arc<Mutex<Phone>>,
+    phone: SharedPhone,
 }
 
 impl MockHandle {
     /// Makes a fault happen now.
     pub fn inject(&self, fault: Fault) {
-        lock(&self.phone).fault(self.clock.now_us(), fault);
+        self.phone.lock().fault(self.clock.now_us(), fault);
     }
 
     /// How often each step happened.
     #[must_use]
     pub fn counters(&self) -> MockCounters {
-        lock(&self.phone).counters
+        self.phone.lock().counters
     }
 
     /// Everything that happened, in order.
     #[must_use]
     pub fn trace(&self) -> Vec<TraceEntry> {
-        lock(&self.phone).trace.clone()
+        self.phone.lock().trace.clone()
     }
 
     /// Every command that `execute` received, in order, with its contents.
     #[must_use]
     pub fn received(&self) -> Vec<CommandEnvelope> {
-        lock(&self.phone).received.clone()
+        self.phone.lock().received.clone()
     }
 
     /// Number of keys, buttons and fingers that are down on the phone.
     #[must_use]
     pub fn pressed(&self) -> usize {
-        lock(&self.phone).pressed()
+        self.phone.lock().pressed()
     }
 }
 
@@ -88,16 +86,16 @@ impl MockBackend {
             allow_experimental: script.allow_experimental,
         };
         let isolation = script.isolation;
-        let phone = Arc::new(Mutex::new(Phone::new(script)));
+        let phone = SharedPhone::new(script);
         for scheduled in faults {
-            let phone = Arc::clone(&phone);
+            let phone = phone.clone();
             clock.schedule(scheduled.at_us, move |clock| {
-                lock(&phone).fault(clock.now_us(), scheduled.fault);
+                phone.lock().fault(clock.now_us(), scheduled.fault);
             });
         }
         let handle = MockHandle {
             clock: clock.clone(),
-            phone: Arc::clone(&phone),
+            phone: phone.clone(),
         };
         let backend = Self {
             clock: clock.clone(),
@@ -111,8 +109,8 @@ impl MockBackend {
         (backend, handle)
     }
 
-    fn phone(&self) -> MutexGuard<'_, Phone> {
-        lock(&self.phone)
+    fn phone(&self) -> PhoneGuard<'_> {
+        self.phone.lock()
     }
 
     /// Session and epoch of the open connection.
@@ -165,11 +163,9 @@ impl MockBackend {
         })
     }
 
-    /// Hands a command to the simulated transport and returns the number of the
-    /// operation. What follows happens on the clock, whether or not anyone still
-    /// waits for it.
-    fn transmit(&self, envelope: CommandEnvelope, script: CommandScript) -> u64 {
-        let id = envelope.identity();
+    /// Hands a command to the simulated transport. What follows happens on the
+    /// clock, whether or not anyone still waits for it.
+    fn transmit(&self, envelope: CommandEnvelope, script: CommandScript) {
         let now_us = self.clock.now_us();
         let mut phone = self.phone();
         let operation = phone.dispatch(now_us, &envelope);
@@ -177,8 +173,7 @@ impl MockBackend {
         drop(phone);
 
         let transfer = Transfer {
-            phone: Arc::clone(&self.phone),
-            id,
+            phone: self.phone.clone(),
             operation,
             latency_us,
             command: envelope.command,
@@ -188,15 +183,13 @@ impl MockBackend {
         self.clock.schedule(submitted_us, move |clock| {
             transfer.submit(clock, script.remote);
         });
-        operation
     }
 }
 
 /// One command on its way to the phone and back.
 struct Transfer {
-    phone: Arc<Mutex<Phone>>,
-    id: CommandIdentity,
-    operation: u64,
+    phone: SharedPhone,
+    operation: Operation,
     latency_us: u64,
     command: ControlCommand,
     answer: Answer,
@@ -206,11 +199,11 @@ impl Transfer {
     fn submit(self, clock: &VirtualClock, remote: RemoteBehavior) {
         let now_us = clock.now_us();
         {
-            let mut phone = lock(&self.phone);
-            phone.record_command(now_us, self.id, TraceStep::Submitted);
+            let mut phone = self.phone.lock();
+            phone.record_command(now_us, self.operation.id, TraceStep::Submitted);
             if self.answer == Answer::NotExpected {
                 let ack = self.ack(now_us, Delivery::Submitted, None);
-                phone.finish_waiter(self.operation, Ok(ack));
+                phone.finish_waiter(self.operation.number, Ok(ack));
             }
         }
         let arrival_us = now_us.saturating_add(self.latency_us);
@@ -225,9 +218,9 @@ impl Transfer {
 
     fn start(self, clock: &VirtualClock, scripted_refusal: Option<ErrorKind>) {
         let now_us = clock.now_us();
-        let mut phone = lock(&self.phone);
-        if !phone.may_run(self.id) {
-            phone.record_command(now_us, self.id, TraceStep::RemoteAborted);
+        let mut phone = self.phone.lock();
+        if !phone.may_run(self.operation) {
+            phone.record_command(now_us, self.operation.id, TraceStep::RemoteAborted);
             return;
         }
         let refusal = if !phone.authorized {
@@ -238,13 +231,13 @@ impl Transfer {
             scripted_refusal
         };
         if let Some(kind) = refusal {
-            phone.record_command(now_us, self.id, TraceStep::RemoteRefused(kind));
+            phone.record_command(now_us, self.operation.id, TraceStep::RemoteRefused(kind));
             drop(phone);
             let error = ControlError::new(kind, Delivery::BackendAcknowledged);
             self.schedule_answer(clock, true, Err(error));
             return;
         }
-        phone.record_command(now_us, self.id, TraceStep::RemoteStarted);
+        phone.record_command(now_us, self.operation.id, TraceStep::RemoteStarted);
         drop(phone);
 
         if self.answer == Answer::OnArrival {
@@ -259,13 +252,13 @@ impl Transfer {
     fn finish(self, clock: &VirtualClock) {
         let now_us = clock.now_us();
         let clipboard_text = {
-            let mut phone = lock(&self.phone);
-            if !phone.may_run(self.id) {
-                phone.record_command(now_us, self.id, TraceStep::RemoteAborted);
+            let mut phone = self.phone.lock();
+            if !phone.may_run(self.operation) {
+                phone.record_command(now_us, self.operation.id, TraceStep::RemoteAborted);
                 return;
             }
             phone.apply(&self.command);
-            phone.record_command(now_us, self.id, TraceStep::RemoteExecuted);
+            phone.record_command(now_us, self.operation.id, TraceStep::RemoteExecuted);
             matches!(self.command, ControlCommand::ClipboardRead)
                 .then(|| phone.script.clipboard.clone())
         };
@@ -278,8 +271,8 @@ impl Transfer {
     /// `completed_us` is set again when the answer arrives.
     fn ack(&self, now_us: u64, delivery: Delivery, clipboard_text: Option<String>) -> CommandAck {
         CommandAck {
-            sequence: self.id.sequence,
-            control_epoch: self.id.control_epoch,
+            sequence: self.operation.id.sequence,
+            control_epoch: self.operation.id.control_epoch,
             delivery,
             completed_us: now_us,
             clipboard_text,
@@ -292,8 +285,8 @@ impl Transfer {
             Answer::DelayedUs(delay_us) => delay_us,
             Answer::NotExpected | Answer::Lost => return,
         };
-        let phone = Arc::clone(&self.phone);
-        let (id, operation) = (self.id, self.operation);
+        let phone = self.phone.clone();
+        let operation = self.operation;
         let answer_us = clock
             .now_us()
             .saturating_add(self.latency_us)
@@ -303,17 +296,17 @@ impl Transfer {
             if let Ok(ack) = &mut result {
                 ack.completed_us = now_us;
             }
-            lock(&phone).answer(now_us, id, operation, ended, result);
+            phone.lock().answer(now_us, operation, ended, result);
         });
     }
 }
 
 /// Removes the waiter when `execute` ends or its future is dropped.
-struct WaiterGuard<'a>(&'a Mutex<Phone>);
+struct WaiterGuard<'a>(&'a SharedPhone);
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        lock(self.0).waiter = None;
+        self.0.lock().stop_waiting();
     }
 }
 
@@ -321,12 +314,12 @@ impl Drop for WaiterGuard<'_> {
 /// when its future is dropped.
 struct CloseUnlessOpen<'a> {
     clock: &'a VirtualClock,
-    phone: &'a Mutex<Phone>,
+    phone: &'a SharedPhone,
 }
 
 impl Drop for CloseUnlessOpen<'_> {
     fn drop(&mut self) {
-        let mut phone = lock(self.phone);
+        let mut phone = self.phone.lock();
         if phone.connection.as_ref().is_some_and(|c| !c.open) {
             phone.close_connection(self.clock.now_us());
         }
@@ -361,12 +354,8 @@ impl ControlBackend for MockBackend {
             let mut phone = self.phone();
             let now_us = self.clock.now_us();
             phone.record(now_us, session_id, control_epoch, TraceStep::ConnectStarted);
-            phone.connection = Some(Connection {
-                session_id,
-                control_epoch,
-                open: false,
-                events: self.policy.reports_events.then_some(sender),
-            });
+            let events = self.policy.reports_events.then_some(sender);
+            phone.begin_connection(session_id, control_epoch, events);
         }
         let _guard = CloseUnlessOpen {
             clock: &self.clock,
@@ -444,8 +433,7 @@ impl ControlBackend for MockBackend {
             }
             phone.record_command(self.clock.now_us(), id, TraceStep::Received);
             phone.received.push(command.clone());
-            let key = (id.control_epoch, id.sequence);
-            phone.script.commands.get(&key).copied().unwrap_or_default()
+            phone.script.commands.get(&id).copied().unwrap_or_default()
         };
         self.check(&command)?;
         self.phone()
@@ -462,15 +450,12 @@ impl ControlBackend for MockBackend {
         self.transmit(command, script);
         let waiter = WaiterGuard(&self.phone);
         poll_fn(|cx| {
-            {
-                let mut phone = lock(waiter.0);
-                // A result comes before a timeout at the same moment.
-                if let Some(waiting) = &mut phone.waiter {
-                    if let Some(result) = waiting.result.take() {
-                        return Poll::Ready(result);
-                    }
-                    waiting.waker = Some(cx.waker().clone());
-                }
+            // A result comes before a timeout at the same moment. The waker is
+            // cloned before the lock, because it is foreign code.
+            let waker = cx.waker().clone();
+            let result = waiter.0.lock().poll_result(waker);
+            if let Some(result) = result {
+                return Poll::Ready(result);
             }
             timeout
                 .as_mut()

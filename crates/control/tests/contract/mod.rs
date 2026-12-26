@@ -26,7 +26,7 @@ pub trait Harness {
     fn support_nothing(&mut self);
 }
 
-const SESSION: u128 = 77;
+pub const SESSION: u128 = 77;
 
 fn context(control_epoch: u64) -> ConnectContext {
     ConnectContext {

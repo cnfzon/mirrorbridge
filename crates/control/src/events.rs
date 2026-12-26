@@ -2,8 +2,17 @@
 //!
 //! All state sits behind one mutex, and every operation holds it from start to
 //! end. Operations therefore happen one after another, a snapshot is consistent,
-//! and an event is either in the snapshot or wakes the reader again. No critical
-//! section waits, allocates without a limit or calls foreign code.
+//! and an event is either in the snapshot or wakes the reader again.
+//!
+//! What this guarantees, and what it does not:
+//!
+//! - **Fixed memory.** The slots and the notice queue never grow.
+//! - **No waiting for space.** A full queue drops the oldest notice.
+//! - **Short critical sections.** They copy a fixed amount of data, do no I/O and
+//!   call no foreign code. Wakers are woken and dropped after the mutex is free.
+//! - **Not lock-free, not wait-free.** A sender can wait for the mutex while the
+//!   reader or another sender is in its critical section. The operating system
+//!   decides how long a thread that holds the mutex is paused.
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -141,9 +150,14 @@ impl Shared {
 /// The backend's end of the channel.
 ///
 /// It stamps every event with the identity of its connection. Dropping it closes
-/// the channel. It never waits and never fails: after the receiver is gone,
-/// sending does nothing. An adapter that needs it in several callbacks shares it
-/// in an [`Arc`].
+/// the channel. It never waits for space or for the reader to read, and it never
+/// fails: after the receiver is gone, sending does nothing. It can wait for the
+/// mutex of the channel, which every holder keeps only for a short copy. An adapter
+/// that needs it in several callbacks shares it in an [`Arc`].
+///
+/// **Do not call it while you hold a lock of your own.** Sending, closing and
+/// dropping wake the reader. A waker is foreign code and may call back into the
+/// adapter.
 #[derive(Debug)]
 pub struct BackendEventSender {
     session_id: u128,
@@ -157,6 +171,12 @@ impl BackendEventSender {
     /// If the sequence or a counter is exhausted, the channel closes instead,
     /// which the reader treats as a disconnect.
     pub fn send(&self, kind: BackendEventKind, observed_us: u64) {
+        wake(self.store(kind, observed_us));
+    }
+
+    /// Like [`send`](Self::send), but leaves the wakeup to the caller.
+    #[must_use = "the reader must be woken"]
+    pub(crate) fn store(&self, kind: BackendEventKind, observed_us: u64) -> Option<Waker> {
         self.update(|shared| {
             let Some(sequence) = shared.sequence.advance() else {
                 return false;
@@ -168,7 +188,7 @@ impl BackendEventSender {
                 observed_us,
                 kind,
             })
-        });
+        })
     }
 
     /// Passes on a callback that belongs to another connection, unchanged.
@@ -178,10 +198,17 @@ impl BackendEventSender {
     /// An event with the identity of this connection is ignored, because only
     /// [`send`](Self::send) may number those.
     pub fn forward_stale(&self, event: BackendEvent) {
+        wake(self.store_stale(event));
+    }
+
+    /// Like [`forward_stale`](Self::forward_stale), but leaves the wakeup to the
+    /// caller.
+    #[must_use = "the reader must be woken"]
+    pub(crate) fn store_stale(&self, event: BackendEvent) -> Option<Waker> {
         if event.belongs_to(self.session_id, self.control_epoch) {
-            return;
+            return None;
         }
-        self.update(|shared| shared.stale.store(event));
+        self.update(|shared| shared.stale.store(event))
     }
 
     /// Records that `count` events were lost before they reached this channel,
@@ -189,35 +216,48 @@ impl BackendEventSender {
     ///
     /// The reader sees a sequence gap and reads the state again.
     pub fn report_lost(&self, count: u64) {
-        self.update(|shared| shared.sequence.advance_by(count).is_some());
+        wake(self.store_loss(count));
+    }
+
+    /// Like [`report_lost`](Self::report_lost), but leaves the wakeup to the caller.
+    #[must_use = "the reader must be woken"]
+    pub(crate) fn store_loss(&self, count: u64) -> Option<Waker> {
+        self.update(|shared| shared.sequence.advance_by(count).is_some())
     }
 
     /// Closes the channel. Unread events stay readable.
     pub fn close(&self) {
-        self.update(|_| false);
+        wake(self.store_end());
     }
 
-    /// Runs `change` and wakes the reader. Closes the channel if it returns
-    /// `false`.
-    fn update(&self, change: impl FnOnce(&mut Shared) -> bool) {
-        let waker = {
-            let mut shared = lock(&self.shared);
-            if shared.closed || shared.receiver_dropped {
-                return;
-            }
-            if !change(&mut shared) {
-                shared.closed = true;
-            }
-            if shared.has_news() {
-                shared.waker.take()
-            } else {
-                None
-            }
-        };
-        // Outside the lock, because a waker is foreign code.
-        if let Some(waker) = waker {
-            waker.wake();
+    /// Like [`close`](Self::close), but leaves the wakeup to the caller.
+    #[must_use = "the reader must be woken"]
+    pub(crate) fn store_end(&self) -> Option<Waker> {
+        self.update(|_| false)
+    }
+
+    /// Runs `change` and returns the reader's waker if there is news. Closes the
+    /// channel if `change` returns `false`.
+    fn update(&self, change: impl FnOnce(&mut Shared) -> bool) -> Option<Waker> {
+        let mut shared = lock(&self.shared);
+        if shared.closed || shared.receiver_dropped {
+            return None;
         }
+        if !change(&mut shared) {
+            shared.closed = true;
+        }
+        if shared.has_news() {
+            shared.waker.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Call it without any lock, because a waker is foreign code.
+fn wake(waker: Option<Waker>) {
+    if let Some(waker) = waker {
+        waker.wake();
     }
 }
 

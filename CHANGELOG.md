@@ -15,3 +15,5 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - First hardware results from a Windows PC, and the design of the BLE HID feasibility experiment.
 - Accepted ADR-0002 to ADR-0006, and contract baseline CB-3.
 - Plan for GPU decoding and rendering benchmarks.
+- `mirrorbridge-coord` crate: coordinate mapping between the window and the iPhone screen.
+- Dependency rule check for the core crates in CI.

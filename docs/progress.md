@@ -8,7 +8,7 @@ Last updated: 2026-12-26
 | P0.5 | Done | Architecture resolution, [pull request 2](https://github.com/cnfzon/mirrorbridge/pull/2). ADR-0001 to ADR-0006 are accepted, and ADR-0007 is deferred. [Baseline CB-3](spec-amendments.md#contract-baseline-cb-3) is in force. |
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
-| P1B-2 | In review | Deterministic session logic on the branch `feat/orchestrator-core`, not merged. Tested with virtual time and the mock only. |
+| P1B-2 | In review | Deterministic session logic in [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6), not merged. Tested with virtual time and the mock only. |
 | P1B-3 and P1B-4 | Not started | Recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-3 needs the merge of P1B-2 and the maintainer's approval. |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
@@ -70,7 +70,7 @@ Merged with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). All
 
 ## Phase 1B-2
 
-On the branch `feat/orchestrator-core`, waiting for the maintainer's review. All results come from scripted events, virtual time and the mock.
+In [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6), waiting for the maintainer's review. All results come from scripted events, virtual time and the mock.
 
 | Item | Status | Evidence |
 |---|---|---|

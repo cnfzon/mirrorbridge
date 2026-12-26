@@ -2,7 +2,7 @@
 
 An open-source, low-latency wireless iPhone mirroring and control application for Windows, built with Rust and a modular architecture featuring pluggable streaming and input backends, hardware acceleration, and reproducible testing.
 
-> **Status: Phase 1 (core).** MirrorBridge cannot mirror or control an iPhone yet. The repository contains the specification, the accepted architecture decisions, the roadmap, and two small crates: shared types and coordinate mapping. One Windows PC has passed the first Bluetooth and GPU checks. Nothing has been verified with an iPhone.
+> **Status: Phase 1 (core).** MirrorBridge cannot mirror or control an iPhone yet. The repository contains the specification, the accepted architecture decisions, the roadmap, and three small crates: shared types, coordinate mapping, and the control contract with a mock backend for tests. One Windows PC has passed the first Bluetooth and GPU checks. Nothing has been verified with an iPhone.
 
 ## Planned scope
 
@@ -39,6 +39,7 @@ cargo build --workspace --release --locked
 | [BLE HID experiment](docs/experiments/ble-hid-feasibility.md) | Design of the first control prototype |
 | [Compatibility](docs/compatibility.md) | Verified and unverified device combinations |
 | [Testing](docs/testing.md) | Test levels, commands and evidence rules |
+| [Test matrix](docs/testing-matrix.md) | Owner, phase and state of every regression test contract |
 | [Known issues](docs/known-issues.md) | Current limits and blockers |
 
 ## Contributing

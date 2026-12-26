@@ -19,3 +19,5 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Plan for GPU decoding and rendering benchmarks.
 - `mirrorbridge-coord` crate: coordinate mapping between the window and the iPhone screen.
 - Dependency rule check for the core crates in CI.
+- `EventSnapshot::proves_end_of`, which tells whether a snapshot newly proves the end of one command.
+- Proposed ADR-0009 about what an event sender guarantees.

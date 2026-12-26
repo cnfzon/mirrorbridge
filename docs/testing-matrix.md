@@ -10,7 +10,8 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
-- `PASS` refers to a run on Linux with the mock and virtual time. It is no evidence about a real device.
+- `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
+- The implemented tests are in [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5) and reach `main` when it is merged.
 
 ## Implemented contracts
 
@@ -36,9 +37,9 @@ File names without a path are in `crates/control/tests/`.
 | RT-04-09 | `mock.rs`: `events_arrive_while_a_command_runs` | Closing the input |
 | RT-04-10 | `events.rs`: `rt_04_10_…` | Effect of both events |
 | RT-04-11 | `events.rs`: `rt_04_11_…` | Cleanup and health check |
-| RT-04-12 | `events.rs`: `rt_04_12_…`, `mock.rs`: `callbacks_of_an_old_epoch_or_session_can_be_injected` | Discarding and counting |
+| RT-04-12 | `events.rs`: `rt_04_12_…`, `mock.rs`: `callbacks_of_an_old_epoch_or_session_can_be_injected`, `properties.rs`: `events_of_other_connections_…` | Discarding and counting |
 | RT-04-14 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | The real queue entry, event, effect and transition log |
-| RT-04-17 | `mock.rs`: `a_late_answer_…` (2) | Ending the doubt |
+| RT-04-17 | `mock.rs`: `a_late_answer_…` (3), `events.rs`: `an_end_counts_only_…`, `a_stale_end_…`, `properties.rs`: `only_the_latest_new_end_is_evidence` | Ending the doubt |
 | RT-04-18 | `mock.rs`: `an_old_operation_never_reports_to_the_new_connection` | Paths B and C |
 | RT-04-22 | `mock.rs`: `an_answer_at_the_same_moment_…` | All other subsets and orders |
 | RT-04-24 | `events.rs`: `rt_04_24_…` | That the reducer derives nothing |

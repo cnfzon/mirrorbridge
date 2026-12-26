@@ -34,17 +34,37 @@ Dropping a future stops the waiting and not the phone. The actor records such a 
 | Gestures of the connection | `CommandValidator` | Session, epoch, revision, move without down, wrong gesture ID |
 | May it be sent now | Orchestrator, not here | Gate, deadline, geometry epoch, repeated sequence |
 
-The contract leaves some cases open. We chose the strict reading:
+### Rules and their basis
 
-- `Swipe`, `LongPress` and `MultiTouch` need a backend with atomic gestures, and `Touch` one with continuous gestures.
-- All buttons that are down at the same time belong to one gesture with one ID.
-- `CancelGesture` for a gesture that is not active is refused with `InvalidSequence`.
-- `Text` needs `unicode_text`, even for ASCII, because key codes depend on the keyboard layout.
-- `max_contacts` limits the number of different fingers in a `MultiTouch`.
+The contract leaves some cases open. There we chose the strict reading, and the maintainer [accepted that](../../docs/spec-amendments.md#decisions-on-open-points-of-p1b-1) for now. "Policy" means that no document demands the rule. A new backend may show that such a rule is too strict. It can then be relaxed without breaking a caller.
+
+| Rule | Basis | Accepted and refused cases, in `tests/validation.rs` | Effect on a later backend |
+|---|---|---|---|
+| `Swipe`, `LongPress`, `MultiTouch` need atomic gestures, `Touch` needs continuous ones | Policy, from the meaning of `GestureMode` in the specification, 2.2 | `the_gesture_mode_decides_about_gestures` | WDA is atomic. A backend that can do both declares `Both`. |
+| `Swipe`, `LongPress`, `MultiTouch` need event reporting | ADR-0004, point 1 | `rt_04_29_…` | A backend without events is limited to short commands |
+| One ID from the first button down to the last button up | ADR-0004, point 10, for one button. Policy for several at once. | `rt_04_16_one_pointer_gesture_…` | A mouse report holds all buttons together, so this fits BLE HID |
+| `CancelGesture` for an inactive gesture is `InvalidSequence` | Policy | `only_an_active_gesture_can_be_cancelled` | A late cancel is refused without I/O. `release_all()` stays available. |
+| `Text` needs `unicode_text`, also for ASCII | Policy, because key codes depend on the keyboard layout. Specification, section on silent replacement. | `ascii_text_also_needs_unicode_text` | A backend with keys only gets `Key`. An own ability for ASCII would need an ADR. |
+| `max_contacts` limits the different fingers in a `MultiTouch`, and the fingers that are down with `Touch` | Policy. The field has no definition. | `the_number_of_fingers_is_limited`, `fingers_are_counted_by_id_in_a_multi_touch` | A caller can reuse a finger number after it went up |
+| More than one finger with `Touch` needs `multi_touch` | Policy, so that steps are no way around the ability | `the_number_of_fingers_is_limited` | — |
+| `Experimental` abilities are refused until the user turns them on | Frozen rule 2 in the specification, 2.2 | `each_command_needs_its_own_ability` | Every ability of a new backend starts this way |
+
+**Open question.** A caller can build a swipe or a long press from `Touch` steps on a backend that offers neither, and also without events. The contract does not forbid it, because every step is a short command with its own time limit, and a health check fits between two steps. We did not add a rule without a basis. A test records the behavior, and [KI-15](../../docs/known-issues.md) asks for a decision before a backend with continuous gestures exists.
 
 ## Event channel
 
-One mutex protects fixed slots for the six groups of state and a queue of 32 notices. A reader gets everything in one consistent snapshot. Sending never waits.
+One mutex protects fixed slots for the six groups of state and a queue of 32 notices. A reader gets everything in one consistent snapshot.
+
+| Property | Holds? |
+|---|---|
+| Fixed memory, bounded queue | Yes |
+| A sender waits for space, or for the reader to read | Never |
+| A sender waits for the mutex | Possible, while another thread copies a fixed amount of data |
+| Lock-free or wait-free | No |
+
+ADR-0004 says that "a sender never waits". We read that as the second row. [ADR-0009](../../docs/adr/0009-event-sender-guarantee.md) proposes to say so, and the maintainer has to decide.
+
+Do not send while you hold a lock of your own. Sending, closing and dropping the sender wake the reader, and a waker is foreign code that may call back.
 
 | Case | Shown as |
 |---|---|
@@ -54,9 +74,18 @@ One mutex protects fixed slots for the six groups of state and a queue of 32 not
 | The channel closed without `Disconnected` | `connection_ended()` |
 | An event belongs to another connection | Slot `stale` |
 
-The slot `stale` is an addition to the six slots of ADR-0004. Without it, an old event could replace the current lock state. The consumer still has to compare the identity and count the event as `REC-002`.
+The slot `stale` is a compatible extension of the six slots of ADR-0004, [accepted by the maintainer](../../docs/spec-amendments.md#decisions-on-open-points-of-p1b-1). Without it, an old event could replace the current lock state. The consumer still has to compare the identity and count the event as `REC-002`.
 
-A mutex is enough, because every critical section is short and calls no foreign code. A lock-free design would need `unsafe` code or a further dependency.
+### Evidence that an operation ended
+
+`EventSnapshot::proves_end_of(command)` is `true` only if this snapshot contains a **new** `OperationEnded` that names exactly this command and connection. These are never evidence:
+
+- an event that an earlier read has seen, even though `latest` still shows it
+- an event in the slot `stale`
+- the end of another command, or an end that was overwritten
+- a gap in the sequence
+
+The method answers one question of ADR-0004, path A. Cleanup, health check and reopening the input belong to the orchestrator and are not implemented. The recorded result stays `Unknown`.
 
 ## Mock
 
@@ -64,7 +93,7 @@ A mutex is enough, because every critical section is short and calls no foreign 
 let clock = VirtualClock::new();
 let mut script = MockScript::default();
 script.commands.insert(
-    (1, 1), // control epoch, sequence
+    command.identity(), // session, control epoch, sequence
     CommandScript { answer: Answer::Lost, ..CommandScript::default() },
 );
 let (mut backend, handle) = MockBackend::new(script, &clock);
@@ -78,6 +107,10 @@ assert_eq!(handle.counters().remote_executions, 1);
 - `VirtualClock::poll_until` runs a future up to a moment, so that a test can drop it there.
 - `trace()` lists each step of a command separately: received, accepted, dispatched, submitted, executed, answered.
 - The mock carries out repeated and expired commands, and counts them. It would otherwise hide mistakes of the orchestrator.
+- `VirtualClock` never runs backwards, also if a timer advances it again. Timers run once, in the order of their time and creation. Only a test that advances the clock from one thread is repeatable.
+- The mock wakes and drops wakers after it has released its lock, so a waker may use the mock.
+
+**Who refuses a repeated identity.** The orchestrator gives every session a new ID and every connection a new, higher `control_epoch`. The mock refuses only an epoch that is not above the last one of the same session. If a caller goes from session A to B and back to A with an old epoch, the mock connects. A repeated command then counts in `duplicate_dispatches`. Late answers of the first connection still do not reach the new one, like callbacks that hold the channel of their own connection. None of this replaces the checks of the orchestrator.
 
 ## Tests
 
@@ -85,6 +118,8 @@ assert_eq!(handle.counters().remote_executions, 1);
 |---|---|
 | CT-01 to CT-10, for any backend | [`tests/contract/mod.rs`](tests/contract/mod.rs), run with the mock in `contract_mock.rs` |
 | Regression tests of ADR-0004 | [Test matrix](../../docs/testing-matrix.md) |
+| Wakers that call back into the mock | [`tests/reentrancy.rs`](tests/reentrancy.rs) |
+| Virtual clock | [`tests/clock.rs`](tests/clock.rs) |
 | Properties, 100,000 cases each | [`tests/properties.rs`](tests/properties.rs), fixed seed `0x4D420B01` |
 
 | Property | Largest case |
@@ -94,11 +129,18 @@ assert_eq!(handle.counters().remote_executions, 1);
 | Only the current session, epoch and revision are accepted | 1 command |
 | The same scenario gives the same trace | 5 calls, 3 faults, 4 scripted commands |
 | The channel accounts for every event | 60 steps |
+| Virtual time never moves back | 8 steps, and 5 timers with 3 steps each |
+| Every timer runs once or is cancelled before | Same |
+| Timers begin in the order of time and creation | Same |
+| Events of other connections change only the slot `stale` | 40 steps |
+| Only the latest new `OperationEnded` is evidence, for one command | 40 steps |
+| A command dropped at any moment causes no new I/O and runs at most once | 1 command, 1 fault |
 
 `rt_04_28` runs all 126 orders of nine channel operations. Each operation is one critical section, so threads cannot produce other orders. It does not check the mutex itself. The test with two real threads is a stress test and proves nothing.
 
 ## Limits
 
 - The trait has no way to ask for a proof after a future was dropped. The actor therefore has to record `Unknown`, even if nothing was sent.
-- `OperationEnded` has one slot. If two operations end between two reads, only the last one is visible, and `new_events` shows that one was missed.
+- `OperationEnded` has one slot. If two operations end between two reads, only the last one is visible, and `new_events` shows that one was missed (KI-16).
+- The tests cannot observe the clone of a waker, because that needs `unsafe`. The code clones before it locks.
 - All time limits are `[ASSUMPTION]`.

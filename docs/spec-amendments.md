@@ -114,6 +114,18 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2.
 | ID | Section | ADR | Original behavior | Pending proposal | Effective behavior now |
 |---|---|---|---|---|---|
 | PP-08 | Receiver, 5.8 | 0007 | Receiver left open | External process | Original |
+| PP-10 | ADR-0004, point 7 | [0009](adr/0009-event-sender-guarantee.md) | "A sender never waits" | A sender never waits for capacity, but may wait briefly for mutual exclusion | Original. The code meets it only in the reading about capacity. |
+
+## Decisions on open points of P1B-1
+
+The maintainer decided these on 2026-12-26 in Master Task 005. They do not change an accepted record.
+
+| Point | Decision | Conditions |
+|---|---|---|
+| Seventh event slot `stale`, in addition to the six of ADR-0004 | Accepted as a compatible extension | Events of another session or control epoch never change the current state, open the gate, end a doubt or count as an `OperationEnded`. They can be counted, and memory stays fixed. ADR-0004 still applies: the reader discards them and counts `REC-002`. |
+| Integers with a unit in the name (`_us`, `_ms`, `_px`) instead of new types | Accepted | Conversions, limits and counters are tested at their boundaries. Virtual and system time never mix. |
+| Strict reading of open cases in command validation | Accepted with constraints | Each rule names its basis or is marked as implementation policy, with an accepted and a refused case. See the [table](../crates/control/README.md#rules-and-their-basis). |
+| KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3 | Until then, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
 
 ## Tests and status of each amendment
 
@@ -135,6 +147,7 @@ P1B-1 implemented the control part of AM-09 to AM-11. Nothing else on this page 
 | AM-12 | UT-C09, UT-C12, CT-08, IT-07 | RT-05-01 to -10, -13 to -32, -34, RT-X-08 | Not started, P1B logic, P4B | UNVERIFIED, also needs W4 |
 | AM-13 | UT-S01 to UT-S03 with a relative mock | RT-05-11, -12, -33 | Not started, P1B | UNVERIFIED |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
+| PP-10 | — | None | Waits for the maintainer | The capacity reading is PASS (RT-04-10, -13, -28) |
 
 ## Traceability of findings
 

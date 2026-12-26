@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Lets a test create evidence that no production code can create yet.
+test-fixtures = []
+
 [dependencies]
 mirrorbridge-contracts = { path = "../contracts" }
 mirrorbridge-coord = { path = "../coord" }

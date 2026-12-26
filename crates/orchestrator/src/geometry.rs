@@ -1,0 +1,749 @@
+//! Geometry barrier, transform validity and the geometry snapshot (ADR-0005 and
+//! D3 in the design record).
+//!
+//! Every change ends the snapshot that is in effect, takes a new geometry epoch
+//! and starts the barrier:
+//!
+//! 1. Wait until 50 ms passed without another change.
+//! 2. If the mode needs a transform, read the metrics and the orientation.
+//! 3. Let the UI present a frame with the new layout, and wait until it did.
+//! 4. If the mode needs a transform, read again. Both readings must agree.
+//! 5. Commit a new snapshot.
+//!
+//! The frame may be one that is already there, unless a change could have altered
+//! the picture. Only its pixels are used again, never an old layout or reading.
+
+use mirrorbridge_contracts::{
+    CoordinateMode, DeviceMetrics, Orientation, Reliability, StreamEligibility,
+};
+use mirrorbridge_coord::{aspect_fit, CoordinateTransform, Dpi, PhysicalRect, PixelSize};
+
+use crate::evidence::{OrientationRecords, Versions};
+use crate::liveness::{Crop, Frame};
+
+/// The geometry must be unchanged for this long. `[ASSUMPTION]`
+pub const SETTLE_US: u64 = 50_000;
+/// After this time without a snapshot, a diagnostic is reported. Input stays
+/// closed. `[ASSUMPTION]`
+pub const BARRIER_REPORT_US: u64 = 500_000;
+/// Reads that one barrier may repeat because the answer was older than the
+/// change. `[ASSUMPTION]`
+const MAX_REPEATED_READS: u8 = 3;
+/// New frames that a barrier needs while the eligibility is `Limited`.
+const LIMITED_FRAMES: u8 = 3;
+
+/// Where an orientation reading comes from (ADR-0005, point 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrientationSource {
+    /// How the control backend says that the interface is drawn.
+    Interface,
+    /// How the phone is held. Never used, for example because of rotation lock.
+    Device,
+}
+
+/// One orientation reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrientationReading {
+    /// Where it comes from.
+    pub source: OrientationSource,
+    /// The value.
+    pub orientation: Orientation,
+    /// What it is worth.
+    pub reliability: Reliability,
+    /// When the backend read it, in monotonic microseconds.
+    pub observed_us: u64,
+}
+
+/// The answer to `Effect::ReadGeometry`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GeometryReading {
+    /// Size of the control window. `None` if the read failed or the backend has
+    /// no metrics.
+    pub metrics: Option<DeviceMetrics>,
+    /// Orientation readings, at most one for each source.
+    pub orientations: [Option<OrientationReading>; 2],
+}
+
+/// Whether a position on the picture can be mapped to the phone (ADR-0005,
+/// point 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformValidity {
+    /// Every check passed.
+    Valid,
+    /// Nothing contradicts the transform, but a check is missing or cannot decide.
+    Ambiguous,
+    /// A check failed.
+    Invalid,
+}
+
+/// The confirmed geometry. Nothing can change it, and a new one replaces it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeometrySnapshot {
+    geometry_epoch: u64,
+    stream_epoch: u64,
+    control_epoch: u64,
+    geometry_revision: u64,
+    frame_size: PixelSize,
+    crop: Crop,
+    content: PhysicalRect,
+    dpi: Dpi,
+    metrics: Option<DeviceMetrics>,
+    orientation: Option<Orientation>,
+    validity: TransformValidity,
+    transform: Option<CoordinateTransform>,
+}
+
+impl GeometrySnapshot {
+    /// The epoch that commands for this geometry carry.
+    #[must_use]
+    pub const fn geometry_epoch(&self) -> u64 {
+        self.geometry_epoch
+    }
+
+    /// The stream epoch of the presented frame.
+    #[must_use]
+    pub const fn stream_epoch(&self) -> u64 {
+        self.stream_epoch
+    }
+
+    /// The control epoch of the readings.
+    #[must_use]
+    pub const fn control_epoch(&self) -> u64 {
+        self.control_epoch
+    }
+
+    /// The geometry revision of the stream.
+    #[must_use]
+    pub const fn geometry_revision(&self) -> u64 {
+        self.geometry_revision
+    }
+
+    /// Size of the whole frame.
+    #[must_use]
+    pub const fn frame_size(&self) -> PixelSize {
+        self.frame_size
+    }
+
+    /// The part of the frame that shows the phone.
+    #[must_use]
+    pub const fn crop(&self) -> Crop {
+        self.crop
+    }
+
+    /// Where the picture is drawn, in physical pixels.
+    #[must_use]
+    pub const fn content(&self) -> PhysicalRect {
+        self.content
+    }
+
+    /// The DPI that belongs to [`content`](Self::content).
+    #[must_use]
+    pub const fn dpi(&self) -> Dpi {
+        self.dpi
+    }
+
+    /// The metrics of the control window, if the mode uses them.
+    #[must_use]
+    pub const fn metrics(&self) -> Option<DeviceMetrics> {
+        self.metrics
+    }
+
+    /// The interface orientation, if a usable reading exists.
+    #[must_use]
+    pub const fn orientation(&self) -> Option<Orientation> {
+        self.orientation
+    }
+
+    /// Whether absolute input is possible.
+    #[must_use]
+    pub const fn validity(&self) -> TransformValidity {
+        self.validity
+    }
+
+    /// The mapping. Exists only if the validity is `Valid`.
+    #[must_use]
+    pub const fn transform(&self) -> Option<CoordinateTransform> {
+        self.transform
+    }
+}
+
+/// What the checks of ADR-0005, point 3 decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Verdict {
+    validity: TransformValidity,
+    /// The stream and the control disagree about the direction (`GEO-001`).
+    mismatch: bool,
+    rotation: Option<mirrorbridge_contracts::Rotation>,
+}
+
+/// Portrait or landscape. `None` for a square.
+fn class(width: f64, height: f64) -> Option<bool> {
+    (width != height).then_some(width > height)
+}
+
+/// Runs the checks. A failed check ranks above an open one.
+fn judge(
+    picture: PixelSize,
+    phone: PhoneGeometry,
+    records: Option<&OrientationRecords>,
+    versions: Option<Versions>,
+) -> Verdict {
+    let verdict = |validity, mismatch, rotation| Verdict {
+        validity,
+        mismatch,
+        rotation,
+    };
+    let (Some(metrics), orientation) = (phone.metrics, phone.orientation) else {
+        return verdict(TransformValidity::Ambiguous, false, None);
+    };
+    let (width, height) = (f64::from(picture.width_px), f64::from(picture.height_px));
+    let picture_class = class(width, height);
+    let window_class = class(metrics.width_pt, metrics.height_pt);
+    let interface_class = orientation.map(|orientation| {
+        matches!(
+            orientation,
+            Orientation::LandscapeLeft | Orientation::LandscapeRight
+        )
+    });
+    let differ = |a: Option<bool>, b: Option<bool>| a.zip(b).is_some_and(|(a, b)| a != b);
+
+    // Check 3. The reported direction must fit both, too.
+    if differ(picture_class, window_class)
+        || differ(picture_class, interface_class)
+        || differ(window_class, interface_class)
+    {
+        return verdict(TransformValidity::Invalid, true, None);
+    }
+    // Check 4: |a - b| <= 2% of b for the ratios a and b, without a division.
+    let (a, b) = (width * metrics.height_pt, height * metrics.width_pt);
+    if (a - b).abs() * 50.0 > b {
+        return verdict(TransformValidity::Invalid, false, None);
+    }
+    // Checks 1 and 2. The record tells the rotation, and the metrics must agree.
+    let rotation = orientation
+        .and_then(|orientation| records?.rotation(versions, orientation))
+        .filter(|rotation| *rotation == metrics.rotation);
+    if picture_class.is_none() || window_class.is_none() || rotation.is_none() {
+        return verdict(TransformValidity::Ambiguous, false, None);
+    }
+    verdict(TransformValidity::Valid, false, rotation)
+}
+
+/// What the control side says about the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct PhoneGeometry {
+    metrics: Option<DeviceMetrics>,
+    orientation: Option<Orientation>,
+}
+
+impl PhoneGeometry {
+    /// Both know a value, and it is not the same. A missing value is no change.
+    fn differs_from(&self, other: &Self) -> bool {
+        self.metrics.zip(other.metrics).is_some_and(|(a, b)| a != b)
+            || self
+                .orientation
+                .zip(other.orientation)
+                .is_some_and(|(a, b)| a != b)
+    }
+
+    fn is_landscape(&self) -> Option<bool> {
+        self.metrics.and_then(|m| class(m.width_pt, m.height_pt))
+    }
+}
+
+/// The current picture and window, as the barrier sees them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Surroundings<'a> {
+    /// `None` while no control connection can be used.
+    pub mode: Option<CoordinateMode>,
+    pub eligibility: StreamEligibility,
+    pub frame: Option<&'a Frame>,
+    pub stream_epoch: u64,
+    pub control_epoch: u64,
+    pub records: Option<&'a OrientationRecords>,
+    pub versions: Option<Versions>,
+}
+
+impl Surroundings<'_> {
+    fn needs_transform(&self) -> bool {
+        self.mode.is_some_and(CoordinateMode::accepts_absolute)
+    }
+}
+
+/// What the barrier needs from outside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Request {
+    Read,
+    Present {
+        frame_id: u64,
+        geometry_revision: u64,
+        content: PhysicalRect,
+        dpi: Dpi,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// Waits for a quiet moment and for everything that a request needs.
+    Waiting,
+    /// The stream became unsafe after the barrier had begun. It starts again.
+    Interrupted,
+    /// Nothing more can be done before the next change.
+    GivenUp,
+    PresentDue,
+    FirstRead {
+        request_id: u64,
+    },
+    /// A read is needed again, or for the first time.
+    ReadDue {
+        second: bool,
+    },
+    Presenting {
+        frame_id: u64,
+        /// The frame that the UI showed. It may not be known to the stream yet.
+        shown: Option<u64>,
+    },
+    SecondRead {
+        request_id: u64,
+    },
+    /// Everything is known, but the frame or the stream does not allow it yet.
+    Complete,
+    Committed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    content: PhysicalRect,
+    dpi: Dpi,
+}
+
+/// The only writer of the geometry epoch.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Geometry {
+    epoch: u64,
+    area: Option<PhysicalRect>,
+    dpi: Option<Dpi>,
+
+    revision: u64,
+    /// Size and crop of the newest frame of this stream epoch.
+    shape: Option<(PixelSize, Crop)>,
+    /// A frame must have arrived after this time, because the picture of the phone
+    /// may have changed. Stays until a snapshot is committed.
+    frame_after_us: Option<u64>,
+    /// The control side reported a change since the last snapshot, so a different
+    /// reading is no surprise.
+    phone_reported: bool,
+    /// The phone as it was read last. Kept over a control reconnect.
+    known: PhoneGeometry,
+    /// Fresh values of the running barrier.
+    reading: PhoneGeometry,
+
+    changed_us: u64,
+    step: Step,
+    layout: Option<Layout>,
+    /// The frame that the UI showed with this layout, or a newer one.
+    shown_frame: u64,
+    /// When the running read was requested.
+    read_since_us: u64,
+    repeated_reads: u8,
+    reported: bool,
+    /// New frames since the change, and the arrival of the first and last one.
+    frames: u8,
+    frames_span: Option<(u64, u64)>,
+
+    snapshot: Option<GeometrySnapshot>,
+}
+
+impl Geometry {
+    pub const fn new(epoch: u64, now_us: u64) -> Self {
+        Self {
+            epoch,
+            area: None,
+            dpi: None,
+            revision: 0,
+            shape: None,
+            frame_after_us: None,
+            phone_reported: false,
+            known: PhoneGeometry {
+                metrics: None,
+                orientation: None,
+            },
+            reading: PhoneGeometry {
+                metrics: None,
+                orientation: None,
+            },
+            changed_us: now_us,
+            step: Step::Waiting,
+            layout: None,
+            shown_frame: 0,
+            read_since_us: 0,
+            repeated_reads: 0,
+            reported: false,
+            frames: 0,
+            frames_span: None,
+            snapshot: None,
+        }
+    }
+
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub const fn snapshot(&self) -> Option<&GeometrySnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// `GeometryPending` is set.
+    pub fn is_pending(&self, mode: Option<CoordinateMode>) -> bool {
+        self.snapshot.is_none_or(|snapshot| {
+            mode == Some(CoordinateMode::Absolute) && snapshot.validity != TransformValidity::Valid
+        })
+    }
+
+    /// Ends the snapshot and starts the barrier. The caller took `epoch` from the
+    /// process-wide counter.
+    pub fn restart(&mut self, epoch: u64, now_us: u64) {
+        self.epoch = epoch;
+        self.snapshot = None;
+        self.changed_us = now_us;
+        self.step = Step::Waiting;
+        self.layout = None;
+        self.shown_frame = 0;
+        self.reading = PhoneGeometry::default();
+        self.repeated_reads = 0;
+        self.reported = false;
+        self.frames = 0;
+        self.frames_span = None;
+    }
+
+    /// Stops for good, because no further epoch exists.
+    pub fn stop(&mut self) {
+        self.snapshot = None;
+        self.step = Step::GivenUp;
+    }
+
+    /// The picture of the phone may have changed. Only a frame that arrives after
+    /// this moment shows it.
+    pub fn require_new_frame(&mut self, now_us: u64) {
+        self.frame_after_us = Some(now_us);
+    }
+
+    /// The control side reported that the size or the orientation changed.
+    pub fn phone_changed(&mut self, now_us: u64) {
+        self.phone_reported = true;
+        self.require_new_frame(now_us);
+    }
+
+    /// A new stream epoch has its own frames and revisions.
+    pub fn forget_stream(&mut self) {
+        self.revision = 0;
+        self.shape = None;
+    }
+
+    /// The metrics differ from the ones that were read last.
+    pub fn knows_other_metrics(&self, metrics: Option<DeviceMetrics>) -> bool {
+        self.known
+            .metrics
+            .zip(metrics)
+            .is_some_and(|(known, new)| known != new)
+    }
+
+    /// Another backend starts without metrics and readings.
+    pub fn forget_phone(&mut self) {
+        self.known = PhoneGeometry::default();
+    }
+
+    /// Returns whether the window changed. `area` is `None` for a window that
+    /// cannot show a picture, for example a minimized one.
+    pub fn set_area(&mut self, area: Option<PhysicalRect>) -> bool {
+        std::mem::replace(&mut self.area, area) != area
+    }
+
+    /// Returns whether the scaling changed.
+    pub fn set_dpi(&mut self, dpi: Dpi) -> bool {
+        self.dpi.replace(dpi) != Some(dpi)
+    }
+
+    /// Returns whether the stream announced a newer geometry.
+    pub fn revise(&mut self, revision: u64) -> bool {
+        let newer = revision > self.revision;
+        if newer {
+            self.revision = revision;
+        }
+        newer
+    }
+
+    /// Returns whether the frame has another geometry than the one before.
+    pub fn frame_changes_geometry(&mut self, frame: &Frame) -> bool {
+        if frame.geometry_revision < self.revision {
+            return false; // An old picture. It cannot complete the barrier.
+        }
+        let shape = Some((frame.size, frame.crop));
+        let reshaped = std::mem::replace(&mut self.shape, shape) != shape;
+        self.revise(frame.geometry_revision) || reshaped
+    }
+
+    /// Counts frames for the rule of `Limited`. Call it after a restart that the
+    /// frame caused, because that frame already shows the new geometry.
+    pub fn count_frame(&mut self, frame: &Frame) {
+        if self.is_current(frame) {
+            self.frames = self.frames.saturating_add(1);
+            let first = self
+                .frames_span
+                .map_or(frame.received_us, |(first, _)| first);
+            self.frames_span = Some((first, frame.received_us));
+        }
+    }
+
+    /// The frame shows the current geometry (conditions 2 and 3 of D3).
+    fn is_current(&self, frame: &Frame) -> bool {
+        frame.geometry_revision == self.revision
+            && self
+                .frame_after_us
+                .is_none_or(|changed_us| frame.received_us > changed_us)
+    }
+
+    /// The frame, if the stream and the picture allow the barrier to go on.
+    fn usable_frame<'a>(&self, around: &Surroundings<'a>) -> Option<&'a Frame> {
+        let enough = match around.eligibility {
+            StreamEligibility::Full => true,
+            StreamEligibility::Limited => {
+                self.frames >= LIMITED_FRAMES
+                    && self
+                        .frames_span
+                        .is_some_and(|(first, last)| last.saturating_sub(first) >= SETTLE_US)
+            }
+            StreamEligibility::Closed => false,
+        };
+        around
+            .frame
+            .filter(|frame| enough && self.is_current(frame))
+    }
+
+    /// Whether the barrier has to begin again, because the stream was unsafe
+    /// after it had begun and is safe again.
+    pub fn must_begin_again(&mut self, around: &Surroundings) -> bool {
+        match self.step {
+            Step::Waiting | Step::Committed | Step::GivenUp => false,
+            Step::Interrupted => around.eligibility != StreamEligibility::Closed,
+            _ => {
+                if around.eligibility == StreamEligibility::Closed {
+                    self.step = Step::Interrupted;
+                }
+                false
+            }
+        }
+    }
+
+    /// Goes on as far as possible and returns at most one request. The caller
+    /// reports the ID of a read with [`read_started`](Self::read_started).
+    pub fn advance(&mut self, around: &Surroundings, now_us: u64) -> Option<Request> {
+        around.mode?;
+        if self.step == Step::Waiting && now_us >= self.changed_us.saturating_add(SETTLE_US) {
+            let frame = self.usable_frame(around)?;
+            let (area, dpi) = (self.area?, self.dpi?);
+            // Fails only if the picture would be thinner than a pixel.
+            let content = aspect_fit(&area, frame.crop.size).ok()?;
+            self.layout = Some(Layout { content, dpi });
+            if around.needs_transform() {
+                self.step = Step::ReadDue { second: false };
+            } else {
+                self.step = Step::PresentDue;
+            }
+        }
+        match self.step {
+            Step::ReadDue { .. } => Some(Request::Read),
+            Step::PresentDue => self.present(around),
+            Step::Presenting {
+                shown: Some(shown), ..
+            } => {
+                let frame = self.usable_frame(around)?;
+                if frame.frame_id < shown {
+                    return None; // The stream has not reported this frame yet.
+                }
+                self.shown_frame = shown;
+                if around.needs_transform() {
+                    self.step = Step::ReadDue { second: true };
+                    return Some(Request::Read);
+                }
+                self.step = Step::Complete;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn read_started(&mut self, request_id: u64, now_us: u64) {
+        if let Step::ReadDue { second } = self.step {
+            self.read_since_us = now_us;
+            self.step = if second {
+                Step::SecondRead { request_id }
+            } else {
+                Step::FirstRead { request_id }
+            };
+        }
+    }
+
+    fn present(&mut self, around: &Surroundings) -> Option<Request> {
+        let frame = self.usable_frame(around)?;
+        let layout = self.layout?;
+        self.step = Step::Presenting {
+            frame_id: frame.frame_id,
+            shown: None,
+        };
+        Some(Request::Present {
+            frame_id: frame.frame_id,
+            geometry_revision: self.revision,
+            content: layout.content,
+            dpi: layout.dpi,
+        })
+    }
+
+    /// Whether an acknowledgement of the current epoch fits: it names the requested
+    /// frame or a newer one, and the current revision.
+    pub fn awaits_presentation(&self, frame_id: u64, revision: u64) -> bool {
+        revision == self.revision
+            && matches!(self.step, Step::Presenting { frame_id: requested, shown: None }
+                if frame_id >= requested)
+    }
+
+    /// The UI showed a frame with the requested layout.
+    pub fn presented(&mut self, frame_id: u64) {
+        if let Step::Presenting { shown, .. } = &mut self.step {
+            *shown = Some(frame_id);
+        }
+    }
+
+    /// Whether the read with this ID is running.
+    pub fn awaits_read(&self, id: u64) -> bool {
+        matches!(self.step, Step::FirstRead { request_id } | Step::SecondRead { request_id }
+            if request_id == id)
+    }
+
+    /// The answer to the running read. Returns `false` if the phone differs from
+    /// what the current frame shows.
+    pub fn read_finished(
+        &mut self,
+        reading: &GeometryReading,
+        around: &Surroundings,
+        now_us: u64,
+    ) -> bool {
+        let second = matches!(self.step, Step::SecondRead { .. });
+        let interface = reading
+            .orientations
+            .iter()
+            .flatten()
+            .find(|reading| reading.source == OrientationSource::Interface);
+        if interface.is_some_and(|r| r.observed_us < self.read_since_us || r.observed_us > now_us) {
+            // An old value says nothing about the last change or presentation.
+            if self.repeated_reads == MAX_REPEATED_READS {
+                self.step = Step::GivenUp;
+                return true;
+            }
+            self.repeated_reads += 1;
+            self.step = Step::ReadDue { second };
+            return true;
+        }
+        let fresh = PhoneGeometry {
+            metrics: reading.metrics.and_then(|metrics| metrics.validate().ok()),
+            orientation: interface
+                .filter(|r| matches!(r.reliability, Reliability::Verified | Reliability::Reported))
+                .map(|r| r.orientation)
+                .filter(|orientation| *orientation != Orientation::Unknown),
+        };
+        let turned = if second {
+            fresh.differs_from(&self.reading)
+        } else {
+            fresh.differs_from(&self.known) && !self.is_explained(&fresh, around)
+        };
+        self.known = PhoneGeometry {
+            metrics: fresh.metrics.or(self.known.metrics),
+            orientation: fresh.orientation.or(self.known.orientation),
+        };
+        if turned {
+            return false;
+        }
+        if second {
+            // Both readings must know a value. One alone proves nothing.
+            self.reading = PhoneGeometry {
+                metrics: self.reading.metrics.and(fresh.metrics),
+                orientation: self.reading.orientation.and(fresh.orientation),
+            };
+            self.step = Step::Complete;
+        } else {
+            self.reading = fresh;
+            self.step = Step::PresentDue;
+        }
+        true
+    }
+
+    /// Whether the frame on the screen certainly shows the change that a reading
+    /// reveals: the control side reported a change, so the frame had to be newer, or
+    /// the picture turned between portrait and landscape together with the phone.
+    fn is_explained(&self, fresh: &PhoneGeometry, around: &Surroundings) -> bool {
+        let picture = around.frame.and_then(|frame| {
+            let size = frame.crop.size;
+            class(f64::from(size.width_px), f64::from(size.height_px))
+        });
+        let (before, after) = (self.known.is_landscape(), fresh.is_landscape());
+        self.phone_reported
+            || (after.is_some() && picture == after && before.is_some() && before != after)
+    }
+
+    /// Commits the snapshot if everything holds at this moment. Returns whether
+    /// the picture and the control window disagree about the direction.
+    pub fn commit(&mut self, around: &Surroundings) -> Option<bool> {
+        if self.step != Step::Complete {
+            return None;
+        }
+        let frame = self.usable_frame(around)?;
+        let layout = self.layout?;
+        if frame.frame_id < self.shown_frame {
+            return None;
+        }
+        let verdict = judge(
+            frame.crop.size,
+            self.reading,
+            around.records,
+            around.versions,
+        );
+        self.snapshot = Some(GeometrySnapshot {
+            geometry_epoch: self.epoch,
+            stream_epoch: around.stream_epoch,
+            control_epoch: around.control_epoch,
+            geometry_revision: self.revision,
+            frame_size: frame.size,
+            crop: frame.crop,
+            content: layout.content,
+            dpi: layout.dpi,
+            metrics: self.reading.metrics,
+            orientation: self.reading.orientation,
+            validity: verdict.validity,
+            transform: verdict
+                .rotation
+                .map(|rotation| CoordinateTransform::new(layout.dpi, layout.content, rotation)),
+        });
+        self.frame_after_us = None;
+        self.phone_reported = false;
+        self.step = Step::Committed;
+        Some(verdict.mismatch)
+    }
+
+    /// Whether the barrier has taken too long. `true` once for each barrier.
+    pub fn report_delay(&mut self, around: &Surroundings, now_us: u64) -> bool {
+        let late = around.mode.is_some()
+            && self.snapshot.is_none()
+            && !self.reported
+            && now_us >= self.changed_us.saturating_add(BARRIER_REPORT_US);
+        self.reported |= late;
+        late
+    }
+
+    pub fn deadlines(&self) -> impl Iterator<Item = u64> {
+        let running = self.snapshot.is_none();
+        [SETTLE_US, BARRIER_REPORT_US]
+            .map(|limit| self.changed_us.saturating_add(limit))
+            .into_iter()
+            .filter(move |_| running)
+    }
+}

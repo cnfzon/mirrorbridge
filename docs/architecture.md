@@ -27,7 +27,7 @@ flowchart LR
 | Module | Responsibility | Must not | Exists | Phase |
 |---|---|---|---|---|
 | `contracts` | Shared types, errors, clock | Depend on another project crate | Partly | P0, P1 |
-| `coord` | Pure coordinate and rotation functions | Do I/O; use `windows`, `tokio` or `reqwest` | In pull request 3 | P1 |
+| `coord` | Pure coordinate and rotation functions | Do I/O; use `windows`, `tokio` or `reqwest` | Yes | P1 |
 | `control` | `ControlBackend`, commands, capabilities, mock | Depend on `stream` or a renderer | No | P1 |
 | `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | No | P1, P3 |
 | `diag` | Diagnostic codes, reports, redaction | Reconnect or change settings | No | P1 |
@@ -45,7 +45,7 @@ A crate is added when it has working content. The repository has no placeholder 
 - Adapters implement core traits. Only the application's bootstrap code chooses adapters.
 - The core builds and tests on Linux. Windows code sits behind `cfg(windows)` in adapters and applications.
 
-P1 adds a CI check of these rules, based on `cargo metadata`, together with the second crate. With one crate there is nothing to check.
+CI checks these rules for the existing core crates with `scripts/check-dependencies.sh`. The pull request that adds a crate must add its rule.
 
 ## Runtime rules
 

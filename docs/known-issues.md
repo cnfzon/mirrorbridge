@@ -19,4 +19,4 @@ Categories follow the specification: hardware limitation, operating system limit
 | KI-13 | A tap on a still screen waits for one answer from the iPhone, and expires after 200 ms | Unverified assumption | Taps could be dropped on a slow network | Measure in M4 and P3 |
 | KI-14 | The control trait has no way to prove, after a dropped `execute`, that nothing was sent. ADR-0004 allows `NotSent` only with such a proof. | Unsupported capability | The actor has to record `Unknown`, and input closes although nothing may have happened | Accept it in P1B-3, or propose a trait method in an ADR |
 
-No software defects are known. The repository contains almost no executable code yet.
+No software defects are known. So far the repository contains only the shared types and the coordinate mapping.

@@ -7,9 +7,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --release --locked
+./scripts/check-dependencies.sh
 ```
 
-CI runs all four on Linux. On Windows it runs Clippy, the tests, the release build and a smoke test of the probe script.
+CI runs all five on Linux. The last one needs `bash` and `jq`. On Windows it runs Clippy, the tests, the release build and a smoke test of the probe script.
 
 The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux. The feature `test-fixtures` of `mirrorbridge-control` contains the mock backend. The crate's own tests turn it on by themselves. A further Clippy run checks the libraries without it, as a product uses them.
 
@@ -18,8 +19,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | Three tests of coordinate validation |
-| L2 | Property-based tests | CI | From P1 |
+| L1 | Unit tests | CI | PASS for `contracts` and `coord`, 23 tests |
+| L2 | Property-based tests | CI | PASS for `coord`: five properties and one fixed grid. Other crates from P1B. |
 | L3 | Backend contract tests | CI, mock backend | From P1 |
 | L4 | Fault injection | CI, virtual clock | From P1, complete in P3 |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -27,6 +28,16 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | L7 | Performance and soak | Fixed test bench | P6 |
 
 The full test matrices (UT, CT, IT and the device checklist) are in [part five of the specification](specification.md#交付物五fable-52-max-驗收契約與測試矩陣). Use those IDs in test names or comments, so that coverage can be traced.
+
+## Coordinate tests of the specification
+
+| Tests | Implemented | Passing | Device-verified |
+|---|---|---|---|
+| UT-C01 to UT-C08, UT-C10, UT-C11 | Yes, in `coord` | Yes | No, needs W4 |
+| UT-C12 | Mapping part only | Mapping part only | No, needs W4 |
+| UT-C09 | No. Belongs to the orchestrator, P1B. | No | No |
+
+The [crate README](../crates/coord/README.md) maps each ID to its test.
 
 ## Regression test contracts
 

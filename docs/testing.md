@@ -12,17 +12,17 @@ cargo build --workspace --release --locked
 
 CI runs all five on Linux. The last one needs `bash` and `jq`. On Windows it runs Clippy, the tests, the release build and a smoke test of the probe script.
 
-The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. No crate has a feature yet, so these runs are `NOT_APPLICABLE`. The pull request that adds the first feature must add them to CI.
+The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux. The feature `test-fixtures` of `mirrorbridge-control` contains the mock backend. The crate's own tests turn it on by themselves. A further Clippy run checks the libraries without it, as a product uses them.
 
 ## Levels
 
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts` and `coord`, 23 tests |
-| L2 | Property-based tests | CI | PASS for `coord`: five properties and one fixed grid. Other crates from P1B. |
-| L3 | Backend contract tests | CI, mock backend | From P1 |
-| L4 | Fault injection | CI, virtual clock | From P1, complete in P3 |
+| L1 | Unit tests | CI | PASS for `contracts`, `control` and `coord`. All levels together: 173 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord` and 11 for `control`, 100,000 cases each, and one fixed grid of 163,216 cases |
+| L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
+| L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
 | L6 | Physical device smoke tests | Windows PC and iPhone | From P2, see the [plan](hardware-validation.md) |
 | L7 | Performance and soak | Fixed test bench | P6 |
@@ -46,14 +46,16 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
 | RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 0 | 0 | 0 | 0 |
-| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 0 | 0 | 0 | 0 |
-| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 0 | 0 | 0 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 0 (1 partly) | 0 | 0 | 0 |
+| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 7 (14 partly) | 7 | 7 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 0 | 0 | 0 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 0 | 0 | 0 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **0** | **0** | **0** | **0** |
+| **Total** | | | | **122** | **7** (15 partly) | **7** | **7** | **0** |
 
-All of them are `UNVERIFIED`. A test counts as implemented only when it is on `main`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
+The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. The table includes the tests of [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5), which reach `main` only when it is merged. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
+
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately and none is implemented.
 
 ## GPU benchmark plan for P2
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/contracts", "crates/coord"]
+members = ["crates/contracts", "crates/control", "crates/coord"]
 
 [workspace.package]
 version = "0.0.0"
@@ -13,3 +13,8 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+# The property tests run 100,000 cases each. Overflow checks and debug
+# assertions stay on.
+[profile.test]
+opt-level = 2

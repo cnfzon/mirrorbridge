@@ -420,3 +420,20 @@ fn errors_map_to_invalid_argument() {
         ErrorKind::InvalidArgument
     );
 }
+
+/// ADR-0004, point 8: positions of input never appear in debug output.
+#[test]
+fn rt_04_14_points_hide_their_values() {
+    let physical = PhysicalPoint {
+        x_px: 123.5,
+        y_px: 456.5,
+    };
+    let dip = DipPoint {
+        x_dip: 123.5,
+        y_dip: 456.5,
+    };
+    assert_eq!(
+        format!("{:?}", (physical, dip)),
+        "(PhysicalPoint { .. }, DipPoint { .. })"
+    );
+}

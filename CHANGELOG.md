@@ -10,6 +10,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Feasibility report, roadmap and hardware validation plan.
 - Rust workspace with the `mirrorbridge-contracts` crate.
 - Continuous integration on Linux and Windows.
+- `mirrorbridge-control` crate: control backend trait, bounded backend events, command validation, and a deterministic mock backend for tests.
+- Shared control types in `mirrorbridge-contracts`. Points and movements in `contracts` and `coord` no longer show their values in `Debug`.
 - Read-only Windows capability probe script.
 - Specification amendments with the contract baseline and a status for every review finding.
 - First hardware results from a Windows PC, and the design of the BLE HID feasibility experiment.
@@ -17,3 +19,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Plan for GPU decoding and rendering benchmarks.
 - `mirrorbridge-coord` crate: coordinate mapping between the window and the iPhone screen.
 - Dependency rule check for the core crates in CI.
+- `EventSnapshot::proves_end_of`, which tells whether a snapshot newly proves the end of one command.
+- Design record for phase P1B-2, and proposed ADR-0008 about an unknown operation after a restart.
+- ADR-0009, accepted: an event sender never waits for capacity or for the reader, but may wait for a mutex.
+- Proposed ADR-0010 about the position of a scroll.

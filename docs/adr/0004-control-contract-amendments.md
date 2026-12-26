@@ -4,6 +4,7 @@
 - Accepted: 2026-12-26, under the maintainer's authorization in Master Task 003, after its conditions were met
 - Date: 2026-12-26
 - Resolves: SR-09, SR-14, SR-18
+- Clarified by: [ADR-0009](0009-event-sender-guarantee.md), on "A sender never waits" in point 7
 - Classification: Software defect in the contract
 
 ## Original requirement

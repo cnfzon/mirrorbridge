@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/contracts"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/cnfzon/mirrorbridge"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

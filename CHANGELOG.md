@@ -1,0 +1,13 @@
+# Changelog
+
+This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project will use [Semantic Versioning](https://semver.org) from its first release.
+
+## [Unreleased]
+
+### Added
+
+- Engineering specification `WIN-IOS-MIRROR-SPEC-001`, with a review and ADR proposals.
+- Feasibility report, roadmap and hardware validation plan.
+- Rust workspace with the `mirrorbridge-contracts` crate.
+- Continuous integration on Linux and Windows.
+- Read-only Windows capability probe script.

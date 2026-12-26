@@ -1,2 +1,50 @@
-# mirrorbridge
+# MirrorBridge
+
 An open-source, low-latency wireless iPhone mirroring and control application for Windows, built with Rust and a modular architecture featuring pluggable streaming and input backends, hardware acceleration, and reproducible testing.
+
+> **Status: Phase 0 (feasibility).** MirrorBridge cannot mirror or control an iPhone yet. The repository contains the specification, the feasibility review, the roadmap and a small crate of shared types. No capability has been verified on a physical device.
+
+## Planned scope
+
+| Mode | How | Status |
+|---|---|---|
+| Mirror only | AirPlay-compatible receiver | `UNVERIFIED` |
+| Standard control | Bluetooth LE mouse and keyboard, through AssistiveTouch | Experimental, `UNVERIFIED` |
+| Developer control | WebDriverAgent (WDA), signed and authorized by the user | Experimental, `UNVERIFIED` |
+
+MirrorBridge does not use a jailbreak and does not bypass device authentication, the lock screen or protected content.
+
+## Build
+
+You need [rustup](https://rustup.rs). It installs the toolchain pinned in `rust-toolchain.toml`. On Windows you also need the Visual Studio C++ build tools.
+
+```sh
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+```
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Specification](docs/specification.md) | The authoritative engineering contract (Traditional Chinese) |
+| [Specification review](docs/spec-review.md) | Contradictions, gaps and unverified assumptions |
+| [Feasibility report](docs/feasibility-report.md) | Platform limits, open-source research and licensing |
+| [Architecture](docs/architecture.md) | Module boundaries and dependency rules |
+| [Decision records](docs/adr/) | Accepted decisions and open proposals |
+| [Roadmap](docs/roadmap.md) | Phases P0 to P7 |
+| [Progress](docs/progress.md) | What is done and what is blocked |
+| [Hardware validation](docs/hardware-validation.md) | Tests to run on a Windows PC with an iPhone |
+| [Compatibility](docs/compatibility.md) | Verified and unverified device combinations |
+| [Testing](docs/testing.md) | Test levels, commands and evidence rules |
+| [Known issues](docs/known-issues.md) | Current limits and blockers |
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Original code is available under the [MIT License](LICENSE). Third-party receivers and tools have their own licenses, and several are under the GPL. See the [licensing section](docs/feasibility-report.md#licensing) before you integrate one.
+
+AirPlay, iPhone and iOS are trademarks of Apple Inc. MirrorBridge is not affiliated with Apple.

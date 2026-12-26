@@ -1,6 +1,6 @@
 # Compatibility
 
-**No iPhone combination has been verified.** One Windows PC has passed the two Bluetooth checks that need no iPhone. Results from CI, mocks or a cloud machine do not belong on this page.
+**No iPhone combination has been verified.** One Windows PC has passed three checks that need no iPhone: B1, B2 and G1. Results from CI, mocks or a cloud machine do not belong on this page.
 
 A result needs the exact versions, a date and a link to the evidence. Leave out UDIDs, serial numbers and Bluetooth addresses.
 
@@ -12,7 +12,7 @@ A result needs the exact versions, a date and a link to the evidence. Leave out 
 | Creation of a local HID GATT service (B2) | 26300.10251 | PC-1 | Not needed | PASS, creation only |
 | Publishing and advertising a complete HID service (B3) | — | — | — | UNVERIFIED |
 | BLE pairing, pointer, click, scroll, keyboard | — | — | — | UNVERIFIED |
-| Listed DXVA decoder modes (G1) | 26300.10251 | PC-1 | Not needed | PARTIAL |
+| Listed DXVA decoder modes (G1) | 26300.10251 | PC-1 | Not needed | PASS, listed modes only |
 | H.264 hardware decoding (G2) | — | — | Not needed | UNVERIFIED |
 | HEVC hardware decoding (G2, G3) | — | — | Not needed | UNVERIFIED |
 | AirPlay mirroring | — | — | — | UNVERIFIED |
@@ -27,7 +27,7 @@ A result needs the exact versions, a date and a link to the evidence. Leave out 
 |---|---|
 | Evidence source | Reported by the maintainer from their own development PC, "PC-1". Not CI, not a cloud machine. |
 | Verification date | 2026-12-26 |
-| Verification method | `scripts/probe-windows.ps1 -ProbeGatt` in Windows PowerShell 5.1, which reads settings and creates GATT services without advertising them. For G1 also the "DXVA2 Modes" lines of a `dxdiag` report, supplied as a screenshot. |
+| Verification method | `scripts/probe-windows.ps1 -ProbeGatt` in Windows PowerShell 5.1, which reads settings and creates GATT services without advertising them. For G1: maintainer-provided Windows `dxdiag` screenshot. |
 | Raw output | Kept by the maintainer and not committed |
 
 ### Environment
@@ -50,7 +50,7 @@ The criteria are those of the [validation plan](hardware-validation.md), unchang
 | B1 | PASS | `adapterPresent`, `peripheralRoleSupported`: true. `radioState`: On. | Adapter model and driver; stability while advertising |
 | B2 | PASS | `control`, `humanInterface`, `battery`: Success. `deviceInformation`: DisabledByPolicy, as expected. | Whether Windows accepts the HID characteristics, descriptors and advertising; whether iOS accepts the result |
 | B3 to B6 | UNVERIFIED | Not run. They need [experiment E1](experiments/ble-hid-feasibility.md). | Pairing, subscription, input, release |
-| G1 | PARTIAL | GPUs and drivers identified. Both GPUs list H.264 and HEVC modes, see below. | The maintainer's confirmation of the final status. By the written criterion, "H.264 and HEVC decoder modes are listed", this evidence is enough for `PASS`. |
+| G1 | PASS, approved by the maintainer | GPUs and drivers identified. Both GPUs list H.264 and HEVC modes, see below. | See "What G1 does not establish" |
 | G2 to G4 | UNVERIFIED | Not run | Actual decoder, speed, size limits, and which of the two GPUs decodes |
 | M1 to M6 | UNVERIFIED | Not run | Everything |
 | W1 to W7 | UNVERIFIED | Not run. The Apple service that W2 needs is missing. | Everything |
@@ -62,7 +62,26 @@ The criteria are those of the [validation plan](hardware-validation.md), unchang
 | Intel UHD Graphics | `DXVA2_ModeH264_VLD_NoFGT` | `DXVA2_ModeHEVC_VLD_Main`, `DXVA2_ModeHEVC_VLD_Main10` |
 | NVIDIA GeForce RTX 4060 Laptop GPU | `DXVA2_ModeH264_VLD_NoFGT` | `DXVA2_ModeHEVC_VLD_Main`, `DXVA2_ModeHEVC_VLD_Main10` |
 
-Only the modes that matter for mirroring are listed. A listed mode means that the driver offers it. It gives no maximum size or speed, and it does not show that Media Foundation uses it. That is what G2 and G3 test.
+Only the modes that matter for mirroring are listed. `dxdiag` reports DXVA-HD as `Supported` for both GPUs.
+
+**What G1 does not establish.** `PASS` means only that the drivers expose these decoder modes. It does not establish:
+
+- that a hardware decoder is actually activated
+- the maximum resolution
+- that portrait video can be decoded
+- how Media Foundation behaves
+- the latency of the decoder
+- end-to-end latency
+
+G2 to G4 and the [GPU benchmark plan](testing.md#gpu-benchmark-plan-for-p2) cover these points. All of them are `UNVERIFIED`.
+
+### Status history
+
+| Date | Test | Change | Reason |
+|---|---|---|---|
+| 2026-12-26 | B1, B2 | To `PASS` | Probe output |
+| 2026-12-26 | G1 | To `PARTIAL` | The probe identified GPUs and drivers, but the decoder modes were not listed yet |
+| 2026-12-26 | G1 | From `PARTIAL` to `PASS` | The maintainer supplied the decoder modes and approved the change |
 
 What these results do not show:
 
@@ -76,8 +95,8 @@ This is the minimum matrix from section 5.7 of the specification. `[ASSUMPTION]`
 
 | Dimension | Minimum | Tested |
 |---|---|---|
-| Windows 11 | Two target builds | 0. One build has passed B1 and B2 only. |
-| GPU | One each from Intel, AMD and NVIDIA, for a claim of full support | 0 |
+| Windows 11 | Two target builds | 0. One build has passed B1, B2 and G1 only. |
+| GPU | One each from Intel, AMD and NVIDIA, for a claim of full support | 0. Intel and NVIDIA have passed G1 only. |
 | Bluetooth adapter | Two with the peripheral role, and one without it | 0. One adapter with the role has passed B1 and B2 only. |
 | iPhone | Two display sizes | 0 |
 | iOS | Two target major versions | 0 |

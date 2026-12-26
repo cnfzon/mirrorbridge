@@ -53,7 +53,7 @@ B3 to B6 need the prototype from [experiment E1](experiments/ble-hid-feasibility
 | G3 | The same with 1170 × 2532 | Recorded, whatever the result | Expected to exceed the documented HEVC height limit |
 | G4 | Software decoding of the same clips | Keeps up with 60 fps | `STR-002`. Lower the requested size. |
 
-The `hevc` field in the probe output only shows whether a Store package is installed. It does not prove that decoding works.
+The `hevc` field in the probe output only shows whether a Store package is installed. It does not prove that decoding works. Neither does G1, which only shows that the driver offers the modes.
 
 ## M: iPhone mirroring
 
@@ -64,7 +64,7 @@ Use UxPlay, installed separately. Put the PC and iPhone on the same private Wi-F
 | M1 | Look for the receiver in Screen Mirroring | The iPhone lists it | Check the firewall, network isolation and network adapters |
 | M2 | Mirror for 30 minutes | Picture and sound, no crash | Record the iOS and receiver versions. Try UxPlay's `-h265` option. |
 | M3 | Turn the phone 20 times, in both landscape directions | The picture is upright; record the frame size each time | Needed for ADR-0005 |
-| M4 | Leave a static screen for 60 s with `-vrtp`, then change it. Repeat with Wi-Fi off. | Record when packets stop and start, and how soon the receiver notices the lost connection | Decides ADR-0002 |
+| M4 | Leave a static screen for 60 s with `-vrtp`, then change it. Repeat with Wi-Fi off. | Record when packets stop and start, and how soon the receiver notices the lost connection | Decides whether this receiver can support control under ADR-0002 |
 | M5 | Interrupt Wi-Fi for 5 s and for 60 s | Record whether the session returns or must be started again | Confirms the recovery rules |
 | M6 | Play protected content | No crash, no repeated reconnects | A black picture is expected |
 
@@ -77,7 +77,7 @@ Prerequisites: iOS 18 or later, Apple's device drivers, Node.js for Appium, and 
 | W1 | Build and sign WDA, then install it from Windows | The app installs and its profile is trusted | Record the account type and error |
 | W2 | Start WDA over USB and request `/status` | It answers | Check Developer Mode, the tunnel and the developer disk image |
 | W3 | Remove the cable and keep control over Wi-Fi for 30 minutes | Commands still work | WDA would need a cable. This breaks the wireless goal. |
-| W4 | Tap nine grid points in portrait and both landscape directions | Each tap lands within `[ASSUMPTION]` 5 points | Needed for ADR-0005 |
+| W4 | In the [validation mode](adr/0005-geometry-sources.md#6-validation-mode), tap nine grid points in portrait and both landscape directions. Upside-down portrait only if the device shows it. | Each tap lands within `[ASSUMPTION]` 5 points. Recorded for each orientation separately. | Absolute input stays closed in every orientation that did not pass |
 | W5 | Run W4 while mirroring with sound | Picture and sound continue | Record what is interrupted |
 | W6 | From another device on the network, request WDA's `/status` | No answer | Security blocker. Restrict the address that WDA binds. |
 | W7 | Lock the phone during a drag | The lock is reported and input stops | Blocks the backend |
@@ -88,12 +88,12 @@ Fill in one row for each combination.
 
 | Date | Windows build | GPU and driver | Bluetooth adapter and driver | iPhone and iOS | Receiver or WDA version | Tests passed | Tests failed |
 |---|---|---|---|---|---|---|---|
-| 2026-12-26 | 26300.10251 | RTX 4060 Laptop, 32.0.15.9200; Intel UHD, 32.0.101.6790 | Not recorded | None | None | B1, B2 | None. G1 is `PARTIAL`. |
+| 2026-12-26 | 26300.10251 | RTX 4060 Laptop, 32.0.15.9200; Intel UHD, 32.0.101.6790 | Not recorded | None | None | B1, B2, G1 | None |
 
 ## Order
 
-1. B1, B2 and G1, with only the PC.
+1. B1, B2 and G1, with only the PC. Done on 2026-12-26.
 2. M1 to M6, with the iPhone.
 3. W1 to W7, once a signed WDA build exists.
 4. B3 to B6 in experiment E1, after P1.
-5. G2 to G4 in P2.
+5. G2 to G4 in P2, together with the [GPU benchmark plan](testing.md#gpu-benchmark-plan-for-p2).

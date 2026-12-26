@@ -17,5 +17,6 @@ Categories follow the specification: hardware limitation, operating system limit
 | KI-11 | A receiver cannot tell a static screen from an iPhone that answers but no longer sends changed pictures | Unverified assumption | A tap could act on an old picture | Test M4; described as a remaining risk in ADR-0002 |
 | KI-12 | A command that timed out may still run on the iPhone. Dropping the request does not stop it. | Operating system limitation | Input stays closed until the end is confirmed, by the backend or by the user | Rules in [ADR-0004](adr/0004-control-contract-amendments.md). P4B looks for evidence that needs no question to the user. |
 | KI-13 | A tap on a still screen waits for one answer from the iPhone, and expires after 200 ms | Unverified assumption | Taps could be dropped on a slow network | Measure in M4 and P3 |
+| KI-14 | The control trait has no way to prove, after a dropped `execute`, that nothing was sent. ADR-0004 allows `NotSent` only with such a proof. | Unsupported capability | The actor has to record `Unknown`, and input closes although nothing may have happened | Accept it in P1B-3, or propose a trait method in an ADR |
 
 No software defects are known. The repository contains almost no executable code yet.

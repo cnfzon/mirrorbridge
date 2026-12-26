@@ -95,6 +95,17 @@ P1B rests on [contract baseline CB-3](spec-amendments.md#contract-baseline-cb-3)
 5. The maintainer merged the P1A pull request, or confirmed that P1B-1 does not depend on it.
 6. CI passes on the latest `main`.
 
+P1B has four steps. Each is one pull request and needs the one before it:
+
+| Step | Contents |
+|---|---|
+| P1B-1 | Control contracts, backend events, mock backend |
+| P1B-2 | Session derivation, reducer, input gate, cleanup lifecycle, geometry validation |
+| P1B-3 | Heartbeat, timeout, retry, coalescing, dispatch policy, recovery |
+| P1B-4 | Integrated fault injection, diagnostics, verification across the ADRs |
+
+P1B-3 builds this logic for the mock and virtual time. P3 completes it with real stream events. The [test matrix](testing-matrix.md) assigns every regression test contract to a step.
+
 | | |
 |---|---|
 | Objective | A deterministic core that runs without any device |

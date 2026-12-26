@@ -1,0 +1,23 @@
+[package]
+name = "mirrorbridge-coord"
+description = "Pure, deterministic coordinate mapping for MirrorBridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mirrorbridge-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+# Default features add process forking and timeouts, which these tests do not use.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "coordinate_mapping"
+harness = false
+
+[lints]
+workspace = true

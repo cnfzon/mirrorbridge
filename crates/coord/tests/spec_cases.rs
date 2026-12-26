@@ -1,7 +1,7 @@
 //! Named cases UT-C01 to UT-C12 of the specification, plus boundary cases.
 //!
-//! UT-C09 (geometry epoch mismatch) is not here. The owner of `geometry_epoch`
-//! is part of ADR-0005, which is still a proposal.
+//! UT-C09 (geometry epoch mismatch) is not here. This crate has no state, so the
+//! orchestrator must check the epoch.
 
 use mirrorbridge_contracts::{DevicePoint, ErrorKind, NormalizedPoint, Rotation};
 use mirrorbridge_coord::{
@@ -54,14 +54,14 @@ fn ut_c01_to_c04_inverse_rotation_vectors() {
         (Rotation::R180, norm(0.1, 0.2), norm(0.9, 0.8)),
         (Rotation::R270, norm(0.7, 0.8), norm(0.2, 0.7)),
     ] {
-        assert_near(inverse_rotation(displayed, rotation), device);
-        assert_near(forward_rotation(device, rotation), displayed);
+        assert_near(inverse_rotation(displayed, rotation).unwrap(), device);
+        assert_near(forward_rotation(device, rotation).unwrap(), displayed);
     }
 }
 
 #[test]
 fn rotation_moves_the_device_top_left_corner_clockwise() {
-    let corners = ROTATIONS.map(|r| forward_rotation(norm(0.0, 0.0), r));
+    let corners = ROTATIONS.map(|r| forward_rotation(norm(0.0, 0.0), r).unwrap());
     assert_eq!(
         corners,
         [
@@ -330,8 +330,45 @@ fn rounding_at_an_edge_is_accepted_but_a_real_distance_is_not() {
     );
 }
 
+/// The tolerance scales with the coordinates: four units in the last place at a
+/// power of two, and never a fixed distance.
+#[test]
+fn edge_tolerance_scales_with_the_distance_from_the_origin() {
+    let steps_up = |v: f64, n: usize| (0..n).fold(v, |v, _| v.next_up());
+    for edge in [256.0, MAX_COORDINATE_PX] {
+        let r = rect(0.0, 0.0, edge, edge);
+        assert_eq!(r.normalize(px(steps_up(edge, 4), 0.0)), Ok(norm(1.0, 0.0)));
+        assert_eq!(
+            r.normalize(px(steps_up(edge, 5), 0.0)),
+            Err(CoordError::OutsideContent)
+        );
+    }
+    // Accepted at the largest coordinate, but a real distance at a small one.
+    assert_eq!(
+        rect(0.0, 0.0, 256.0, 256.0).normalize(px(256.0 + 1.1e-10, 0.0)),
+        Err(CoordError::OutsideContent)
+    );
+}
+
+#[test]
+fn rotation_rejects_invalid_points_in_every_direction() {
+    let out_of_range = [-f64::EPSILON, -0.5, -1.0, 1.0 + f64::EPSILON, 1.5, f64::MAX];
+    let cases = NON_FINITE
+        .map(|v| (v, CoordError::NonFinite))
+        .into_iter()
+        .chain(out_of_range.map(|v| (v, CoordError::OutsideNormalizedRange)));
+    for (bad, error) in cases {
+        for rotation in ROTATIONS {
+            for p in [norm(bad, 0.5), norm(0.5, bad), norm(bad, bad)] {
+                assert_eq!(forward_rotation(p, rotation), Err(error));
+                assert_eq!(inverse_rotation(p, rotation), Err(error));
+            }
+        }
+    }
+}
+
 /// Mathematical part of UT-C12 only. Detecting that a backend already follows
-/// the interface orientation depends on ADR-0005.
+/// the interface orientation is not part of this crate.
 #[test]
 fn ut_c12_r0_does_not_rotate_coordinates_that_already_match_the_picture() {
     let content = aspect_fit(&rect(0.0, 0.0, 1920.0, 1080.0), LANDSCAPE).unwrap();

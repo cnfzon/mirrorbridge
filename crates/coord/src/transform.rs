@@ -1,6 +1,5 @@
 use mirrorbridge_contracts::{NormalizedPoint, Rotation};
 
-use crate::rotation::check_normalized;
 use crate::{
     forward_rotation, inverse_rotation, CoordError, DipPoint, Dpi, PhysicalPoint, PhysicalRect,
 };
@@ -72,7 +71,7 @@ impl CoordinateTransform {
     /// Returns the same errors as [`dip_to_device`](Self::dip_to_device).
     pub fn physical_to_device(&self, p: PhysicalPoint) -> Result<NormalizedPoint, CoordError> {
         let displayed = self.content.normalize(p)?;
-        Ok(inverse_rotation(displayed, self.rotation))
+        inverse_rotation(displayed, self.rotation)
     }
 
     /// Maps a device control position to a DIP position in the window.
@@ -91,7 +90,7 @@ impl CoordinateTransform {
     ///
     /// Returns the same errors as [`device_to_dip`](Self::device_to_dip).
     pub fn device_to_physical(&self, p: NormalizedPoint) -> Result<PhysicalPoint, CoordError> {
-        let displayed = forward_rotation(check_normalized(p)?, self.rotation);
+        let displayed = forward_rotation(p, self.rotation)?;
         self.content.denormalize(displayed)
     }
 }

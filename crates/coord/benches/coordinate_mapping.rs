@@ -1,9 +1,14 @@
 //! Baseline benchmark of the DIP-to-device-point path.
 //!
 //! One mapping takes nanoseconds, which is close to the resolution and overhead
-//! of the clock. The benchmark therefore times batches. It cannot report P95 or
-//! P99 of a single mapping. The slowest batch is still useful: no mapping in it
-//! can have taken longer than the whole batch.
+//! of the clock. The benchmark therefore times whole batches, and every number is
+//! about a batch:
+//!
+//! - The batch median and maximum are statistics of the time for a whole batch.
+//! - The mean per mapping is the batch median divided by the batch size.
+//!
+//! The latency of a single mapping, and so its P95 and P99, is not measured. The
+//! batch maximum is only an upper bound for the mappings in the timed batches.
 //!
 //! Run with `cargo bench -p mirrorbridge-coord --locked`.
 
@@ -80,13 +85,12 @@ fn run(name: &str, rotation: Rotation) {
         }
     }
     batch_ns.sort_unstable();
-    let per_mapping = |ns: u128| ns as f64 / BATCH as f64;
+    let median_ns = batch_ns[BATCHES / 2] as f64;
     println!(
-        "{name:<5} mean per mapping: fastest batch {:.2} ns, median batch {:.2} ns; \
-         slowest whole batch {:.1} us",
-        per_mapping(batch_ns[0]),
-        per_mapping(batch_ns[BATCHES / 2]),
+        "{name:<5} batch median {:.2} us, batch maximum {:.1} us, mean per mapping {:.2} ns",
+        median_ns / 1_000.0,
         batch_ns[BATCHES - 1] as f64 / 1_000.0,
+        median_ns / BATCH as f64,
     );
 }
 

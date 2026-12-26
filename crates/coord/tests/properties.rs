@@ -7,8 +7,8 @@ use std::cell::Cell;
 
 use mirrorbridge_contracts::{NormalizedPoint, Rotation};
 use mirrorbridge_coord::{
-    aspect_fit, CoordError, CoordinateTransform, DipPoint, Dpi, LogicalGrid, PhysicalPoint,
-    PhysicalRect, PixelSize,
+    aspect_fit, forward_rotation, inverse_rotation, CoordError, CoordinateTransform, DipPoint, Dpi,
+    LogicalGrid, PhysicalPoint, PhysicalRect, PixelSize,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngAlgorithm, RngSeed, TestRunner};
@@ -153,6 +153,39 @@ fn black_bars_are_rejected_and_content_is_accepted() {
             } else {
                 prop_assert_eq!(result, Err(CoordError::OutsideContent));
                 rejected.set(rejected.get() + 1);
+            }
+            Ok(())
+        },
+    );
+    println!("rejected: {}", rejected.get());
+    assert!(rejected.get() > CASES / 10);
+}
+
+/// The public rotation functions accept a point exactly when the contract does,
+/// and an accepted point stays valid and can be recovered.
+#[test]
+fn rotation_accepts_exactly_the_valid_points() {
+    let axis = || prop_oneof![4 => unit(), 1 => -2.0..3.0_f64, 1 => prop::num::f64::ANY];
+    let rejected = Cell::new(0_u32);
+    check(
+        "rotation",
+        (axis(), axis(), rotation()),
+        |(x, y, rotation)| {
+            let p = NormalizedPoint { x, y };
+            let forward = forward_rotation(p, rotation);
+            let inverse = inverse_rotation(p, rotation);
+            if p.validate().is_err() {
+                prop_assert!(forward.is_err() && inverse.is_err());
+                rejected.set(rejected.get() + 1);
+                return Ok(());
+            }
+            let (forward, inverse) = (forward.unwrap(), inverse.unwrap());
+            prop_assert!(forward.validate().is_ok() && inverse.validate().is_ok());
+            for back in [
+                inverse_rotation(forward, rotation).unwrap(),
+                forward_rotation(inverse, rotation).unwrap(),
+            ] {
+                prop_assert!((back.x - x).abs().max((back.y - y).abs()) < 1e-9);
             }
             Ok(())
         },

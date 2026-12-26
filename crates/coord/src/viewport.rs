@@ -15,6 +15,11 @@ const MIN_EXTENT_PX: f64 = 1.0;
 
 /// Relative rounding error allowed at the edge of a rectangle.
 ///
+/// The tolerance of an axis in pixels is
+/// `4 * f64::EPSILON * max(|start|, |end|)`, where `start` and `end` are the
+/// edges of the rectangle on that axis. It is not a fixed distance: it grows with
+/// the distance of the rectangle from the origin.
+///
 /// Converting pixels to DIP and back rounds four times, by at most half an
 /// epsilon each, which adds up to two epsilons. The factor four leaves a margin.
 const EDGE_ROUNDING: f64 = 4.0 * f64::EPSILON;
@@ -115,8 +120,11 @@ impl PhysicalRect {
     /// Maps a physical position to a position relative to this rectangle.
     ///
     /// All four edges belong to the rectangle. A position beyond an edge is
-    /// rejected, except when the distance is so small (below `1.2e-10` px) that
-    /// it can only be floating-point rounding. Such a position maps to the edge.
+    /// rejected, except when the distance is within the rounding error of the
+    /// conversions. Such a position maps to the edge. The tolerance is
+    /// `4 * f64::EPSILON * max(|start|, |end|)` per axis: about `1.7e-12` px for
+    /// an edge at 1920 px, and at most about `1.2e-10` px, which is reached at
+    /// [`MAX_COORDINATE_PX`].
     ///
     /// # Errors
     ///

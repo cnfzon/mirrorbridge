@@ -73,7 +73,7 @@ They cover identities, attempts, the set of causes, the lifecycle, transform val
 
 - Three survivors of round 1 removed a check from the dispatch guard (session, control epoch, deadline). `admit()` still refused these commands, because the validation of `control` checks them again. `ut_c09_…` now tests the guard alone.
 - The other 15 survivors showed real gaps in the tests, and no defect in the code. They concerned a lock whose end nobody reported, the time and the new frame after a repaired pipeline, a later failure after a lost authorization, new metrics in a state reading, missing, `Unknown`, contradicting or future orientation readings, reports of an ended operation among lost events, and counters of repeated reads. Each has a test now.
-- In round 3, only a mutant that survived the scenario tests at once was looked at. The property tests were not run on it.
+- Round 3 ran without the property tests, which might have killed some of its 10 survivors.
 - One mutant, a release after every event, made the tests crash in an endless exchange with the test support. It counts as killed.
 - Mutants chosen by hand show that these rules are tested. They are no measure of the coverage of all code.
 

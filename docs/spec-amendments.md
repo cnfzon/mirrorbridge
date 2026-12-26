@@ -162,26 +162,26 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 
 The findings are described in the [specification review](spec-review.md). Severity uses the scale of section 4.1, from S1 (cosmetic) to S5 (wrong input or a privacy risk). It rates what would happen if the original text were implemented literally.
 
-Status: **Accepted** means that the contract is settled but not implemented. **Planned** means that no contract change is needed and the work belongs to a later phase. **Partly done** means that P1B-1 implemented the part of `contracts` and `control`, and the rest is open. **Done** means that code and tests exist.
+Status: **Accepted** means that the contract is settled but not implemented. **Planned** means that no contract change is needed and the work belongs to a later phase. **Partly done** means that P1B-1 or P1B-2 implemented a part, and the rest is open. **Done** means that code and tests exist. For P1B-2 both refer to the branch `feat/orchestrator-core`.
 
 | Finding | Subject | Severity | Resolution | Owner module | Target phase | ADR | Tests | Status |
 |---|---|---|---|---|---|---|---|---|
-| SR-01 | Static screen counts as a stall | S4 | One eligibility table and a check at dispatch | `stream`, `orchestrator` | P1B logic, P2 evidence | 0002 | RT-02-01 to -23, IT-03, IT-06, M4 | Accepted |
-| SR-02 | Recovery waits for an event that never comes | S3 | Derived session state | `orchestrator` | P1B | 0006 | RT-06-02, UT-S12 | Accepted |
-| SR-03 | Session state derived and also assigned | S2 | Derived only | `orchestrator` | P1B | 0006 | RT-06-01, -11 | Accepted |
+| SR-01 | Static screen counts as a stall | S4 | One eligibility table and a check at dispatch | `stream`, `orchestrator` | P1B logic, P2 evidence | 0002 | RT-02-01 to -23, IT-03, IT-06, M4 | Partly done |
+| SR-02 | Recovery waits for an event that never comes | S3 | Derived session state | `orchestrator` | P1B | 0006 | RT-06-02, UT-S12 | Done |
+| SR-03 | Session state derived and also assigned | S2 | Derived only | `orchestrator` | P1B | 0006 | RT-06-01, -11 | Done |
 | SR-04 | Cooldown contradicts final failure | S4 | Retry rules | `orchestrator` | P1B, P3 | 0006 | RT-06-06, -07, -13, -14, IT-10 | Accepted |
-| SR-05 | Gate stores one cause | S5 | Set of causes | `orchestrator` | P1B | 0003 | RT-03-01, -02, -08, -11 | Accepted |
-| SR-06 | Release can be blocked by the guard | S5 | One cleanup path | `orchestrator`, `control` | P1B, P3 | 0003 | RT-03-03 to -10, UT-I04 | Accepted |
-| SR-07 | BLE can never become active | S3 | Rules by coordinate mode | `orchestrator` | P1B | 0005 | RT-05-11, -12, -33 | Accepted |
-| SR-08 | Two writers of the geometry epoch | S5 | One writer, stream revision | `orchestrator`, `stream` | P1B | 0005 | RT-05-13, -16, -27 to -34 | Accepted |
+| SR-05 | Gate stores one cause | S5 | Set of causes | `orchestrator` | P1B | 0003 | RT-03-01, -02, -08, -11 | Done |
+| SR-06 | Release can be blocked by the guard | S5 | One cleanup path | `orchestrator`, `control` | P1B, P3 | 0003 | RT-03-03 to -10, UT-I04 | Partly done |
+| SR-07 | BLE can never become active | S3 | Rules by coordinate mode | `orchestrator` | P1B | 0005 | RT-05-11, -12, -33 | Done |
+| SR-08 | Two writers of the geometry epoch | S5 | One writer, stream revision | `orchestrator`, `stream` | P1B | 0005 | RT-05-13, -16, -27 to -34 | Partly done |
 | SR-09 | Debug output contains typed text | S5 | Redacted `Debug` | `contracts`, `control` | P1B | 0004 | RT-04-14, -30 | Partly done |
 | SR-10 | Types in the wrong crates | S1 | Shared types move to `contracts` | `contracts` | P1B | None needed | Dependency check in CI | Partly done |
 | SR-11 | Latency target impossible at 60 Hz | S2 | Target for each dispatch rate | `orchestrator` | P4A, P6 | None yet | Input benchmark | Planned |
 | SR-12 | No receiver or decoder contract | S3 | Define it at the start of P2 | `stream` | P2 | 0002, 0007 | IT-01, IT-02, IT-08 | Planned, waits for ADR-0007 |
 | SR-13 | Mirrored and controlled phone may differ | S5 | Confirmation by the user | `orchestrator`, desktop | P3 | New ADR in P3 | IT-17 | Planned |
 | SR-14 | Backend cannot report events or be interrupted | S5 | Busy rule, events, three recovery paths | `control`, `orchestrator` | P1B | 0004 | RT-04-01 to -13, -17 to -29 | Partly done |
-| SR-15 | Missing transitions | S3 | Total function | `orchestrator` | P1B | 0006 | RT-06-01, -03, -05 | Accepted |
-| SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Accepted |
+| SR-15 | Missing transitions | S3 | Total function | `orchestrator` | P1B | 0006 | RT-06-01, -03, -05 | Partly done |
+| SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Partly done |
 | SR-17 | Six error kinds without a strategy | S2 | Documented defaults; the command is never resent | `contracts`, `orchestrator` | P1B | None needed | One reducer test for each kind | Planned |
 | SR-18 | Scroll position, two gesture IDs | S5 | Optional position, IDs compared where both exist | `control` | P1B | 0004 | RT-04-15, -16 | Done |
 | SR-19 | First sequence number undefined | S2 | Starts at 1 | `orchestrator` | P1B | None needed | Test of the first command | Partly done |

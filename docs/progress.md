@@ -48,7 +48,7 @@ Last updated: 2026-12-26
 | Item | Status | Evidence |
 |---|---|---|
 | UT-C01 to UT-C08, UT-C10, UT-C11 | PASS | [Test mapping](../crates/coord/README.md), run in CI on Linux and Windows |
-| UT-C12, mapping part | PASS | Same. The detection of the orientation is not implemented and belongs to the orchestrator and the backend adapter. |
+| UT-C12, mapping part | PASS | Same. P1B-2 decides whether a transform is valid. Reading the orientation from a phone belongs to a backend adapter. |
 | UT-C09, geometry epoch mismatch | PASS | Belongs to the orchestrator, [P1B-2](#phase-1b-2) |
 | 163,216 fixed cases and 100,000 random cases for each property | PASS | Same |
 | Dependency rules in CI | PASS | `scripts/check-dependencies.sh` |

@@ -1183,10 +1183,10 @@ fn p1b2_d3_12_a_late_acknowledgement_still_counts() {
     sim.ui(UiEvent::DpiChanged(dpi(144)));
     sim.run(499 * MS);
     assert_eq!(sim.reports(Report::GeometryDelayed), 0);
-    sim.run(1 * MS);
+    sim.run(MS);
     assert_eq!(sim.reports(Report::GeometryDelayed), 1);
     assert!(sim.has(ClosingCause::GeometryPending));
-    sim.run(1 * MS);
+    sim.run(MS);
     let presentations = sim.count(|e| matches!(e, Effect::PresentGeometry(_)));
     assert_eq!(presentations, 1, "the request is not repeated");
     let request = sim.presentation();

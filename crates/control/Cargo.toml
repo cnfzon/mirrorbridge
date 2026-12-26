@@ -1,0 +1,28 @@
+[package]
+name = "mirrorbridge-control"
+description = "Control backend contract, bounded backend events and command validation for MirrorBridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# The mock backend and its virtual clock. Never enable it in a product build.
+test-fixtures = []
+
+[dependencies]
+# Async methods in a trait object, as the specification defines the trait.
+async-trait = "0.1.92"
+mirrorbridge-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+# Turns the mock on for this crate's own tests without a command-line flag.
+mirrorbridge-control = { path = ".", features = ["test-fixtures"] }
+# Default features add process forking and timeouts, which these tests do not use.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

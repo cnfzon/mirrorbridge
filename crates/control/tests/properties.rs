@@ -1,0 +1,711 @@
+//! Property tests: 100,000 random cases each, with a fixed seed.
+//!
+//! `proptest` shrinks a failure to a small case and stores its seed next to this
+//! file. Commit that file together with the fix. A case is one random input and
+//! not a separate test contract.
+
+mod support;
+
+use std::cell::Cell;
+use std::fmt::Debug;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Instant;
+
+use mirrorbridge_contracts::{
+    BackendEvent, BackendEventKind, Capabilities, Clock, CommandAck, CommandEnvelope, Contact,
+    ControlCommand, ControlError, CoordinateMode, Delivery, ErrorKind, GestureMode,
+    NormalizedPoint, OperationIsolation, Phase, PointerButton, RelativeMotion, Support,
+};
+use mirrorbridge_control::mock::{
+    Answer, CommandScript, Fault, MockBackend, MockCounters, MockScript, Outcome, RemoteBehavior,
+    ScheduledFault, TraceEntry, TraceStep, VirtualClock,
+};
+use mirrorbridge_control::{
+    backend_events, BackendPolicy, CommandValidator, ControlBackend, EventSnapshot, NOTICE_CAPACITY,
+};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::test_runner::{FileFailurePersistence, RngAlgorithm, RngSeed, TestRunner};
+use support::{context, SESSION};
+
+const CASES: u32 = 100_000;
+const SEED: u64 = 0x4D42_0B01;
+
+/// Runs exactly `CASES` cases and prints the count, so that a log proves it.
+fn check<S: Strategy>(name: &str, strategy: S, test: impl Fn(S::Value) -> Result<(), TestCaseError>)
+where
+    S::Value: Debug,
+{
+    let started = Instant::now(); // Only for the report, never for a result.
+    let passed = Cell::new(0_u32);
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: CASES,
+        rng_algorithm: RngAlgorithm::ChaCha,
+        rng_seed: RngSeed::Fixed(SEED),
+        source_file: Some(file!()),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
+        ..ProptestConfig::default()
+    });
+    let result = runner.run(&strategy, |value| {
+        test(value)?;
+        passed.set(passed.get() + 1);
+        Ok(())
+    });
+    if let Err(error) = result {
+        panic!("{name}: {error}");
+    }
+    println!(
+        "{name}: {} cases, seed {SEED:#x}, {:.1} s",
+        passed.get(),
+        started.elapsed().as_secs_f64()
+    );
+    assert!(passed.get() >= CASES);
+}
+
+/// Any bit pattern, with extra weight on the interesting values.
+fn coordinate() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        6 => 0.0..=1.0_f64,
+        1 => any::<u64>().prop_map(f64::from_bits),
+        1 => prop::sample::select(vec![
+            f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, -f64::EPSILON, 1.0 + f64::EPSILON,
+        ]),
+    ]
+}
+
+fn point() -> impl Strategy<Value = NormalizedPoint> {
+    (coordinate(), coordinate()).prop_map(|(x, y)| NormalizedPoint { x, y })
+}
+
+fn duration() -> impl Strategy<Value = u32> {
+    prop_oneof![4 => 10..=5_000_u32, 1 => any::<u32>()]
+}
+
+fn contact() -> impl Strategy<Value = Contact> {
+    let phase = prop::sample::select(vec![Phase::Down, Phase::Move, Phase::Up, Phase::Cancel]);
+    let id = prop_oneof![8 => 0..3_u8, 1 => any::<u8>()];
+    (id, point(), phase, duration()).prop_map(|(id, point, phase, offset_ms)| Contact {
+        id,
+        point,
+        phase,
+        offset_ms,
+    })
+}
+
+/// Up to three fingers that go down together and up together, which is valid if
+/// the positions and the duration are.
+fn plausible_multi_touch() -> impl Strategy<Value = Vec<Contact>> {
+    (1..=3_u8, point(), duration()).prop_map(|(fingers, point, duration_ms)| {
+        [(Phase::Down, 0), (Phase::Up, duration_ms)]
+            .into_iter()
+            .flat_map(|(phase, offset_ms)| {
+                (0..fingers).map(move |id| Contact {
+                    id,
+                    point,
+                    phase,
+                    offset_ms,
+                })
+            })
+            .collect()
+    })
+}
+
+fn gesture_id() -> impl Strategy<Value = u64> {
+    prop_oneof![8 => 1..3_u64, 1 => any::<u64>()]
+}
+
+fn command() -> impl Strategy<Value = ControlCommand> {
+    let buttons = vec![
+        PointerButton::Primary,
+        PointerButton::Secondary,
+        PointerButton::Middle,
+    ];
+    prop_oneof![
+        1 => point().prop_map(|at| ControlCommand::Tap { at }),
+        1 => (point(), point(), duration()).prop_map(|(from, to, duration_ms)| {
+            ControlCommand::Swipe {
+                from,
+                to,
+                duration_ms,
+            }
+        }),
+        1 => (point(), duration())
+            .prop_map(|(at, duration_ms)| ControlCommand::LongPress { at, duration_ms }),
+        1 => prop_oneof![vec(contact(), 0..5), plausible_multi_touch()]
+            .prop_map(|contacts| ControlCommand::MultiTouch { contacts }),
+        3 => (gesture_id(), contact())
+            .prop_map(|(gesture_id, contact)| ControlCommand::Touch { gesture_id, contact }),
+        1 => (any::<i32>(), any::<i32>()).prop_map(|(dx_counts, dy_counts)| {
+            ControlCommand::MoveRelative {
+                motion: RelativeMotion {
+                    dx_counts,
+                    dy_counts,
+                },
+            }
+        }),
+        3 => (prop::sample::select(buttons), any::<bool>())
+            .prop_map(|(button, pressed)| ControlCommand::PointerButton { button, pressed }),
+        1 => (any::<i32>(), any::<i32>(), prop::option::of(point())).prop_map(
+            |(horizontal_detents, vertical_detents, at)| ControlCommand::Scroll {
+                horizontal_detents,
+                vertical_detents,
+                at,
+            }
+        ),
+        1 => (any::<u16>(), any::<bool>())
+            .prop_map(|(usage_id, pressed)| ControlCommand::Key { usage_id, pressed }),
+        1 => vec(any::<char>(), 0..4).prop_map(|text| ControlCommand::Text {
+            text: text.into_iter().collect()
+        }),
+        1 => Just(ControlCommand::ClipboardRead),
+        1 => vec(any::<char>(), 0..4).prop_map(|text| ControlCommand::ClipboardWrite {
+            text: text.into_iter().collect()
+        }),
+        1 => gesture_id().prop_map(|gesture_id| ControlCommand::CancelGesture { gesture_id }),
+        1 => Just(ControlCommand::ReleaseAll),
+    ]
+}
+
+/// A command whose envelope mostly has the gesture ID it needs.
+fn envelope_for(command: ControlCommand, other: Option<u64>, use_other: bool) -> CommandEnvelope {
+    let fitting = match &command {
+        ControlCommand::Touch { gesture_id, .. } | ControlCommand::CancelGesture { gesture_id } => {
+            Some(*gesture_id)
+        }
+        ControlCommand::Swipe { .. }
+        | ControlCommand::LongPress { .. }
+        | ControlCommand::MultiTouch { .. }
+        | ControlCommand::PointerButton { .. } => Some(1),
+        _ => None,
+    };
+    let gesture_id = if use_other { other } else { fitting };
+    support::envelope(1, gesture_id, command)
+}
+
+fn envelope() -> impl Strategy<Value = CommandEnvelope> {
+    (
+        command(),
+        prop::option::of(gesture_id()),
+        prop::bool::weighted(0.2),
+    )
+        .prop_map(|(command, other, use_other)| envelope_for(command, other, use_other))
+}
+
+fn support_level() -> impl Strategy<Value = Support> {
+    prop::sample::select(vec![
+        Support::Unsupported,
+        Support::Experimental,
+        Support::Supported,
+    ])
+}
+
+fn capabilities() -> impl Strategy<Value = Capabilities> {
+    let coordinate_mode = prop::sample::select(vec![
+        CoordinateMode::None,
+        CoordinateMode::Relative,
+        CoordinateMode::Absolute,
+        CoordinateMode::Both,
+    ]);
+    let gesture_mode = prop::sample::select(vec![
+        GestureMode::None,
+        GestureMode::Atomic,
+        GestureMode::Continuous,
+        GestureMode::Both,
+    ]);
+    (
+        coordinate_mode,
+        gesture_mode,
+        prop::array::uniform12(support_level()),
+        0..4_u8,
+    )
+        .prop_map(
+            |(coordinate_mode, gesture_mode, s, max_contacts)| Capabilities {
+                coordinate_mode,
+                gesture_mode,
+                tap: s[0],
+                swipe: s[1],
+                long_press: s[2],
+                multi_touch: s[3],
+                pointer_button: s[4],
+                relative_move: s[5],
+                scroll: s[6],
+                keyboard: s[7],
+                unicode_text: s[8],
+                clipboard_read: s[9],
+                clipboard_write: s[10],
+                cancel_gesture: s[11],
+                release_all: s[11],
+                max_contacts,
+                ..Capabilities::none(1)
+            },
+        )
+}
+
+/// All positions inside a command.
+fn points(command: &ControlCommand) -> Vec<NormalizedPoint> {
+    match command {
+        ControlCommand::Tap { at } | ControlCommand::LongPress { at, .. } => vec![*at],
+        ControlCommand::Swipe { from, to, .. } => vec![*from, *to],
+        ControlCommand::MultiTouch { contacts } => contacts.iter().map(|c| c.point).collect(),
+        ControlCommand::Touch { contact, .. } => vec![contact.point],
+        ControlCommand::Scroll { at, .. } => at.iter().copied().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// At most 8 commands in a row on one connection.
+#[test]
+fn invalid_input_never_panics_and_is_never_accepted() {
+    let accepted = Cell::new(0_u32);
+    check(
+        "invalid input, up to 8 commands",
+        (vec(envelope(), 1..=8), any::<bool>(), any::<bool>()),
+        |(envelopes, reports_events, allow_experimental)| {
+            let mut validator = CommandValidator::new(BackendPolicy {
+                reports_events,
+                allow_experimental,
+            });
+            validator.connected(SESSION, 1);
+            let capabilities = MockScript::full_capabilities();
+            for envelope in envelopes {
+                let _ = format!("{envelope:?}");
+                let _ = envelope.command.timeout_ms();
+                if validator.check(&envelope, &capabilities).is_err() {
+                    continue;
+                }
+                accepted.set(accepted.get() + 1);
+                for p in points(&envelope.command) {
+                    prop_assert!(p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0);
+                }
+                if let Some(ms) = envelope.command.duration_ms() {
+                    prop_assert!((10..=5_000).contains(&ms) && reports_events);
+                }
+                validator.record_dispatch(&envelope);
+            }
+            Ok(())
+        },
+    );
+    // Otherwise the property would hold for a validator that refuses everything.
+    println!("accepted commands: {}", accepted.get());
+    assert!(accepted.get() > CASES / 2);
+}
+
+/// Written separately from the product code, as a second opinion.
+fn is_available(command: &ControlCommand, c: &Capabilities, allow_experimental: bool) -> bool {
+    let on = |support| {
+        support == Support::Supported || (allow_experimental && support == Support::Experimental)
+    };
+    let absolute = [CoordinateMode::Absolute, CoordinateMode::Both].contains(&c.coordinate_mode);
+    let relative = [CoordinateMode::Relative, CoordinateMode::Both].contains(&c.coordinate_mode);
+    let atomic = [GestureMode::Atomic, GestureMode::Both].contains(&c.gesture_mode);
+    let continuous = [GestureMode::Continuous, GestureMode::Both].contains(&c.gesture_mode);
+    match command {
+        ControlCommand::Tap { .. } => on(c.tap) && absolute,
+        ControlCommand::Swipe { .. } => on(c.swipe) && absolute && atomic,
+        ControlCommand::LongPress { .. } => on(c.long_press) && absolute && atomic,
+        ControlCommand::MultiTouch { contacts } => {
+            let mut ids: Vec<u8> = contacts.iter().map(|c| c.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            on(c.multi_touch) && absolute && atomic && ids.len() <= c.max_contacts.into()
+        }
+        ControlCommand::Touch { .. } => absolute && continuous && c.max_contacts > 0,
+        ControlCommand::MoveRelative { .. } => on(c.relative_move) && relative,
+        ControlCommand::PointerButton { .. } => on(c.pointer_button) && (absolute || relative),
+        ControlCommand::Scroll { .. } => on(c.scroll) && (absolute || relative),
+        ControlCommand::Key { .. } => on(c.keyboard),
+        ControlCommand::Text { .. } => on(c.unicode_text),
+        ControlCommand::ClipboardRead => on(c.clipboard_read),
+        ControlCommand::ClipboardWrite { .. } => on(c.clipboard_write),
+        ControlCommand::CancelGesture { .. } => on(c.cancel_gesture),
+        ControlCommand::ReleaseAll => on(c.release_all),
+    }
+}
+
+/// One command for each case, sent through the whole mock backend.
+#[test]
+fn unsupported_commands_never_cause_a_side_effect() {
+    let dispatched = Cell::new(0_u64);
+    check(
+        "unsupported capabilities, 1 command",
+        (capabilities(), envelope(), any::<bool>()),
+        |(capabilities, envelope, allow_experimental)| {
+            let available = is_available(&envelope.command, &capabilities, allow_experimental);
+            let (clock, mut backend, handle) = support::connected(MockScript {
+                capabilities,
+                allow_experimental,
+                ..MockScript::default()
+            });
+            let result = clock.block_on(backend.execute(envelope));
+            clock.advance_by(10_000_000);
+            let counters = handle.counters();
+            dispatched.set(dispatched.get() + counters.dispatched);
+            match result {
+                Ok(_) => prop_assert!(available),
+                Err(error) => {
+                    prop_assert_eq!(error.delivery, Delivery::NotSent);
+                    prop_assert_eq!(counters.dispatched, 0);
+                    prop_assert_eq!(counters.remote_executions, 0);
+                    prop_assert_eq!(handle.pressed(), 0);
+                }
+            }
+            Ok(())
+        },
+    );
+    println!("dispatched commands: {}", dispatched.get());
+    assert!(dispatched.get() > u64::from(CASES) / 20);
+}
+
+/// One command for each case. Small ranges make both matches and mismatches
+/// frequent.
+#[test]
+fn only_the_current_identity_and_revision_are_accepted() {
+    let accepted = Cell::new(0_u32);
+    let ids = || (0..3_u128, 0..3_u64, 0..3_u64);
+    check(
+        "identity and revision, 1 command",
+        (
+            ids(),
+            ids(),
+            prop_oneof![0..3_u64, any::<u64>()],
+            any::<u64>(),
+        ),
+        |(current, sent, sequence, geometry_epoch)| {
+            let mut validator = CommandValidator::new(BackendPolicy {
+                reports_events: true,
+                allow_experimental: false,
+            });
+            validator.connected(current.0, current.1);
+            let capabilities = Capabilities {
+                capability_revision: current.2,
+                ..MockScript::full_capabilities()
+            };
+            let envelope = CommandEnvelope {
+                session_id: sent.0,
+                control_epoch: sent.1,
+                capability_revision: sent.2,
+                geometry_epoch,
+                ..support::envelope(sequence, None, support::tap())
+            };
+            let expected = if (current.0, current.1) != (sent.0, sent.1) {
+                Err(ErrorKind::StaleSession)
+            } else if current.2 != sent.2 {
+                Err(ErrorKind::CapabilityChanged)
+            } else if sequence == 0 {
+                Err(ErrorKind::InvalidSequence)
+            } else {
+                accepted.set(accepted.get() + 1);
+                Ok(())
+            };
+            prop_assert_eq!(validator.check(&envelope, &capabilities), expected);
+            let id = envelope.identity();
+            prop_assert_eq!(
+                (id.session_id, id.control_epoch, id.sequence),
+                (sent.0, sent.1, sequence)
+            );
+            validator.record_dispatch(&envelope);
+            prop_assert_eq!(validator.check(&envelope, &capabilities), expected);
+            validator.disconnected();
+            prop_assert_eq!(
+                validator.check(&envelope, &capabilities),
+                Err(ErrorKind::TransportLost)
+            );
+            Ok(())
+        },
+    );
+    println!("accepted commands: {}", accepted.get());
+    assert!(accepted.get() > CASES / 100);
+}
+
+fn fault() -> impl Strategy<Value = Fault> {
+    prop_oneof![
+        Just(Fault::Disconnect),
+        Just(Fault::SilentDisconnect),
+        Just(Fault::AuthenticationExpired),
+        Just(Fault::Reauthorized),
+        Just(Fault::DeviceLocked),
+        Just(Fault::DeviceUnlocked),
+        Just(Fault::GeometryChanged(None)),
+        capabilities().prop_map(|c| Fault::CapabilitiesChanged(Box::new(c))),
+        (0..40_u32).prop_map(|count| Fault::Notices {
+            count,
+            diagnostic_code: "SYNTHETIC"
+        }),
+        (0..3_u64).prop_map(Fault::EventsLost),
+        (1..5_u64).prop_map(|command_sequence| Fault::OperationEnded { command_sequence }),
+        Just(Fault::StaleCallback(BackendEvent {
+            session_id: SESSION,
+            control_epoch: 0,
+            sequence: 1,
+            observed_us: 0,
+            kind: BackendEventKind::Disconnected,
+        })),
+    ]
+}
+
+fn command_script() -> impl Strategy<Value = CommandScript> {
+    let delay = || prop_oneof![Just(0_u64), 0..5_000_u64, 0..3_000_000_u64];
+    let remote = prop_oneof![
+        3 => Just(RemoteBehavior::Execute),
+        1 => delay().prop_map(RemoteBehavior::ExecuteAfterUs),
+        1 => Just(RemoteBehavior::NeverArrives),
+        1 => Just(RemoteBehavior::Refuse(ErrorKind::PermissionDenied)),
+    ];
+    let answer = prop_oneof![
+        2 => Just(Answer::AfterCompletion),
+        1 => delay().prop_map(Answer::DelayedUs),
+        1 => Just(Answer::OnArrival),
+        1 => Just(Answer::NotExpected),
+        1 => Just(Answer::Lost),
+    ];
+    (delay(), delay(), remote, answer).prop_map(
+        |(dispatch_delay_us, submit_delay_us, remote, answer)| CommandScript {
+            dispatch_delay_us,
+            submit_delay_us,
+            remote,
+            answer,
+        },
+    )
+}
+
+fn outcomes() -> impl Strategy<Value = Vec<Outcome>> {
+    let outcome = prop_oneof![
+        Just(Outcome::Succeed),
+        (0..2_000_000_u64).prop_map(Outcome::SucceedAfterUs),
+        Just(Outcome::Fail(ErrorKind::Transient)),
+        Just(Outcome::Hang),
+    ];
+    vec(outcome, 0..2)
+}
+
+#[derive(Debug, Clone)]
+enum Call {
+    /// Runs the command for at most this time and then drops its future.
+    Execute(CommandEnvelope, u64),
+    ReleaseAll,
+    HealthCheck,
+    Reconnect,
+    Wait(u64),
+}
+
+fn calls() -> impl Strategy<Value = Vec<Call>> {
+    let limit = prop_oneof![3 => Just(u64::MAX), 1 => 0..3_000_000_u64];
+    let call = prop_oneof![
+        5 => (envelope(), limit).prop_map(|(envelope, limit)| Call::Execute(envelope, limit)),
+        1 => Just(Call::ReleaseAll),
+        1 => Just(Call::HealthCheck),
+        1 => Just(Call::Reconnect),
+        1 => (0..5_000_000_u64).prop_map(Call::Wait),
+    ];
+    vec(call, 1..=5)
+}
+
+fn mock_script() -> impl Strategy<Value = MockScript> {
+    let faults = vec(
+        (0..6_000_000_u64, fault()).prop_map(|(at_us, fault)| ScheduledFault { at_us, fault }),
+        0..=3,
+    );
+    let commands = prop::collection::btree_map((1..3_u64, 1..6_u64), command_script(), 0..5);
+    (
+        any::<u64>(),
+        0..20_000_u64,
+        any::<bool>(),
+        faults,
+        commands,
+        [outcomes(), outcomes(), outcomes()],
+    )
+        .prop_map(|(seed, jitter_us, verified, faults, commands, outcomes)| {
+            let [cleanups, health_checks, disconnects] = outcomes.map(Into::into);
+            MockScript {
+                seed,
+                jitter_us,
+                isolation: if verified {
+                    OperationIsolation::Verified
+                } else {
+                    OperationIsolation::NotGuaranteed
+                },
+                faults,
+                commands,
+                cleanups,
+                health_checks,
+                disconnects,
+                ..MockScript::default()
+            }
+        })
+}
+
+type CommandOutcome = Option<Result<CommandAck, ControlError>>;
+
+#[derive(Debug, PartialEq)]
+struct Replay {
+    trace: Vec<TraceEntry>,
+    counters: MockCounters,
+    results: Vec<CommandOutcome>,
+    events: Vec<EventSnapshot>,
+    end_us: u64,
+}
+
+fn replay(script: MockScript, calls: &[Call]) -> Replay {
+    let clock = VirtualClock::new();
+    let (mut backend, handle) = MockBackend::new(script, &clock);
+    let mut epoch = 1;
+    let _ = clock.block_on(backend.connect(context(epoch)));
+    let mut receiver = backend.take_events();
+    let mut results = Vec::new();
+    let mut events = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        match call {
+            Call::Execute(envelope, limit_us) => {
+                let envelope = CommandEnvelope {
+                    control_epoch: epoch,
+                    sequence: index as u64 + 1,
+                    capability_revision: backend.capabilities().capability_revision,
+                    ..envelope.clone()
+                };
+                let until_us = clock.now_us().saturating_add(*limit_us);
+                let call = pin!(backend.execute(envelope));
+                results.push(match clock.poll_until(until_us, call) {
+                    Poll::Ready(result) => Some(result),
+                    Poll::Pending => None,
+                });
+            }
+            Call::ReleaseAll => {
+                let _ = clock.block_on(backend.release_all());
+            }
+            Call::HealthCheck => {
+                let _ = clock.block_on(backend.health_check());
+            }
+            Call::Reconnect => {
+                let _ = clock.block_on(backend.disconnect());
+                epoch += 1;
+                let _ = clock.block_on(backend.connect(context(epoch)));
+                receiver = backend.take_events();
+            }
+            Call::Wait(duration_us) => clock.advance_by(*duration_us),
+        }
+        events.extend(receiver.as_mut().map(|receiver| receiver.read()));
+    }
+    clock.advance_by(60_000_000);
+    events.extend(receiver.as_mut().map(|receiver| receiver.read()));
+    Replay {
+        trace: handle.trace(),
+        counters: handle.counters(),
+        results,
+        events,
+        end_us: clock.now_us(),
+    }
+}
+
+/// At most 5 calls, 3 faults and 4 scripted commands for each case.
+#[test]
+fn the_same_scenario_gives_the_same_trace() {
+    let unknown = Cell::new(0_u32);
+    check(
+        "deterministic replay, up to 5 calls and 3 faults",
+        (mock_script(), calls()),
+        |(script, calls)| {
+            let first = replay(script.clone(), &calls);
+            prop_assert_eq!(&first, &replay(script, &calls));
+
+            // The mock never adds a dispatch or an execution of its own.
+            let c = first.counters;
+            prop_assert_eq!(c.duplicate_dispatches, 0);
+            prop_assert!(c.remote_executions <= c.submitted);
+            prop_assert!(c.submitted <= c.dispatched && c.dispatched <= c.accepted);
+            prop_assert!(c.accepted <= c.received && c.acknowledgements <= c.submitted);
+            for sequence in 1..=calls.len() as u64 {
+                let executions = first
+                    .trace
+                    .iter()
+                    .filter(|entry| entry.sequence == Some(sequence))
+                    .filter(|entry| entry.step == TraceStep::RemoteExecuted)
+                    .count();
+                prop_assert!(executions <= 1);
+            }
+            let results = first.results.iter().flatten();
+            let is_unknown = |r: &&Result<CommandAck, ControlError>| matches!(r, Err(error) if error.delivery == Delivery::Unknown);
+            unknown.set(unknown.get() + results.filter(is_unknown).count() as u32);
+            Ok(())
+        },
+    );
+    println!("unknown results: {}", unknown.get());
+    assert!(unknown.get() > CASES / 100);
+}
+
+#[derive(Debug, Clone)]
+enum ChannelStep {
+    Send(BackendEventKind),
+    Lose(u64),
+    Read,
+}
+
+/// At most 60 steps. Compares the channel with a simple list of everything sent.
+#[test]
+fn the_event_channel_accounts_for_every_event() {
+    let state = vec![
+        BackendEventKind::Disconnected,
+        BackendEventKind::DeviceLocked,
+        BackendEventKind::DeviceUnlocked,
+        BackendEventKind::GeometryChanged,
+    ];
+    let notice = BackendEventKind::Notice {
+        diagnostic_code: "SYNTHETIC",
+    };
+    let step = prop_oneof![
+        3 => prop::sample::select(state).prop_map(ChannelStep::Send),
+        12 => Just(ChannelStep::Send(notice)),
+        1 => (0..4_u64).prop_map(ChannelStep::Lose),
+        1 => Just(ChannelStep::Read),
+    ];
+    check(
+        "event channel, up to 60 steps",
+        vec(step, 0..=60),
+        |steps| {
+            let (sender, mut receiver) = backend_events(1, 1);
+            let mut sent: Vec<BackendEventKind> = Vec::new();
+            let mut lost = 0;
+            let mut last_lock = None;
+            for step in steps.iter().chain([&ChannelStep::Read]) {
+                match step {
+                    ChannelStep::Send(kind) => {
+                        sender.send(*kind, 0);
+                        sent.push(*kind);
+                    }
+                    ChannelStep::Lose(count) => {
+                        sender.report_lost(*count);
+                        lost += count;
+                    }
+                    ChannelStep::Read => {
+                        let snapshot = receiver.read();
+                        let is_lock = |kind: &BackendEventKind| {
+                            matches!(
+                                kind,
+                                BackendEventKind::DeviceLocked | BackendEventKind::DeviceUnlocked
+                            )
+                        };
+                        let locks: Vec<_> =
+                            sent.iter().copied().filter(|kind| is_lock(kind)).collect();
+                        let notices = sent.iter().filter(|kind| **kind == notice).count();
+                        last_lock = locks.last().copied().or(last_lock);
+
+                        prop_assert_eq!(snapshot.lock.latest.map(|e| e.kind), last_lock);
+                        prop_assert_eq!(snapshot.lock.new_events, locks.len() as u64);
+                        if locks.contains(&BackendEventKind::DeviceLocked) {
+                            prop_assert!(snapshot.lock_occurred());
+                        }
+                        prop_assert_eq!(snapshot.notices.len(), notices.min(NOTICE_CAPACITY));
+                        prop_assert_eq!(
+                            snapshot.dropped_notices,
+                            notices.saturating_sub(NOTICE_CAPACITY) as u64
+                        );
+                        prop_assert_eq!(snapshot.lost_events, lost);
+                        sent.clear();
+                        lost = 0;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}

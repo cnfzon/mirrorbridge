@@ -60,7 +60,7 @@ At most three implementation threads run at once. Only one of them may change `c
 | Tests | Format, Clippy, unit tests, builds, smoke test of the probe script |
 | Risks | Desk research may differ from real devices |
 | Blocking conditions | None for the documents. Device results need the maintainer's PC. |
-| Parallel work | Tests by the maintainer: B1 and B2 passed, G1 is `PARTIAL` with its last evidence supplied, M1 to M6 are open |
+| Parallel work | Tests by the maintainer: B1, B2 and G1 passed, M1 to M6 are open |
 | Exit criteria | The compatibility report is complete, with untested items marked `UNVERIFIED`, and the pull request is merged |
 
 ## P0.5: Architecture resolution
@@ -73,7 +73,7 @@ At most three implementation threads run at once. Only one of them may change `c
 | Acceptance criteria | Every finding SR-01 to SR-20 has an owner, a phase and a status. Every accepted record has test contracts. |
 | Tests | Link check. No code changes. |
 | Risks | Rules without device evidence may need another change |
-| Blocking conditions | The maintainer's confirmation |
+| Blocking conditions | The maintainer's review of the pull request |
 | Parallel work | P1A |
 | Exit criteria | ADR-0002, ADR-0004 and ADR-0005 are accepted or rejected, and the pull request is merged |
 
@@ -84,9 +84,16 @@ P1 has two parts, each with its own pull requests:
 | Part | Contents | Needs |
 |---|---|---|
 | P1A | `coord`: DPI, content rectangle, rotation, device points | P0 merged. No open ADR. |
-| P1B | `contracts`, `control` with the mock, `orchestrator`, `diag` | P0.5 complete, and the maintainer's approval to start |
+| P1B | `contracts`, `control` with the mock, `orchestrator`, `diag` | The entry conditions below |
 
-In P1B, the session derivation, retry rules and input gate rest on accepted records. The stream transitions wait for ADR-0002, the control trait for ADR-0004, and the geometry barrier for ADR-0005.
+P1B rests on [contract baseline CB-3](spec-amendments.md#contract-baseline-cb-3). It starts with P1B-1, the control contracts: types, trait, events, redaction and the mock. All of these must hold first:
+
+1. Pull request 1 is merged.
+2. CB-3 is complete.
+3. ADR-0002, ADR-0004 and ADR-0005 are accepted.
+4. The maintainer merged the P0.5 pull request.
+5. The maintainer merged the P1A pull request, or confirmed that P1B-1 does not depend on it.
+6. CI passes on the latest `main`.
 
 | | |
 |---|---|
@@ -94,9 +101,9 @@ In P1B, the session derivation, retry rules and input gate rest on accepted reco
 | Dependencies | See the parts above |
 | Deliverables | Complete `contracts`, `coord`, `control` with the mock, reducer and session derivation in `orchestrator`, `diag` codes and redaction |
 | Acceptance criteria | T01 to T23 are covered, with rejection cases for guarded ones. No text or key appears in debug output. |
-| Tests | UT-S01 to S12, UT-C01 to C12, CT-01 to CT-10 on the mock, the RT tests of the accepted ADRs, at least 100,000 property cases with a fixed seed, dependency rule check in CI |
+| Tests | UT-S01 to S12, UT-C01 to C12, CT-01 to CT-10 on the mock, the [RT tests](testing.md#regression-test-contracts) that belong to P1B, at least 100,000 property cases with a fixed seed, dependency rule check in CI |
 | Risks | Contract changes after this phase are expensive |
-| Blocking conditions | ADR-0002, ADR-0004 and ADR-0005 block the parts of P1B named above |
+| Blocking conditions | An open entry condition blocks P1B |
 | Parallel work | First finish `contracts`. Then `coord`, `control` with the mock, and the reducer in three threads. |
 | Exit criteria | All core unit, property and contract tests pass on Linux and Windows |
 
@@ -129,10 +136,10 @@ The maintainer approved the second position on 2026-12-26. This covers the plan 
 | | |
 |---|---|
 | Objective | Show the mirrored iPhone in a window, without control |
-| Dependencies | P1 contracts, ADR-0002, a new evaluation of ADR-0007 with the evidence it lists, tests M1 to M4, test G1 |
+| Dependencies | P1 contracts, a new evaluation of ADR-0007 with the evidence it lists, tests M1 to M4 |
 | Deliverables | Receiver and decoder traits, UxPlay adapter, Media Foundation decoder, software fallback, Direct3D 11 renderer, jitter buffer, audio clock |
 | Acceptance criteria | 30 minutes of mirroring without a crash. 20 rotations. Correct picture at 125% and 150% scaling. Bounded queues. |
-| Tests | IT-01, IT-02, IT-06, IT-08, IT-09, G2 to G4, streaming checklist, frame pipeline benchmark |
+| Tests | IT-01, IT-02, IT-06, IT-08, IT-09, G2 to G4, [GPU benchmark plan](testing.md#gpu-benchmark-plan-for-p2), streaming checklist, frame pipeline benchmark |
 | Risks | iOS updates break the receiver. RTP output lacks connection state. HEVC support varies. |
 | Blocking conditions | No receiver works with the target iOS version, or licensing is unresolved |
 | Parallel work | Receiver adapter, decoder and renderer, and clock logic with recorded test data |
@@ -173,7 +180,7 @@ The maintainer approved the second position on 2026-12-26. This covers the plan 
 | Objective | Precise control for users with a signed WDA build |
 | Dependencies | P1 trait, and W1 and W2 passed |
 | Deliverables | `control-wda` adapter behind a feature flag, setup guide, device results |
-| Acceptance criteria | Same contract tests as the mock. Refuses an openly reachable WDA port. Never installs WDA for mirror-only users. |
+| Acceptance criteria | Same contract tests as the mock. Absolute input only in orientations that passed W4 in the [validation mode](adr/0005-geometry-sources.md#6-validation-mode). Refuses an openly reachable WDA port. Never installs WDA for mirror-only users. |
 | Tests | W3 to W7, WDA checklist, CT-01 to CT-10, IT-05, IT-14, IT-15 |
 | Risks | Signing expires. Wi-Fi control from Windows may not work. iOS updates break WDA. |
 | Blocking conditions | No signed build, or iOS older than 18 |

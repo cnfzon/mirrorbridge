@@ -1,12 +1,12 @@
 # Specification review
 
-Review of [WIN-IOS-MIRROR-SPEC-001 v1.0](specification.md), done in Phase 0. The specification itself is unchanged. Problems with frozen or normative behavior have an [ADR proposal](adr/README.md), and nothing in a proposal is implemented until it is accepted. The current status of each finding is in the [traceability matrix](spec-amendments.md#traceability-of-findings).
+Review of [WIN-IOS-MIRROR-SPEC-001 v1.0](specification.md), done in Phase 0. The specification itself is unchanged. Problems with frozen or normative behavior have an [ADR](adr/README.md). ADR-0002 to ADR-0006 are accepted since 2026-12-26. The current status of each finding is in the [traceability matrix](spec-amendments.md#traceability-of-findings).
 
 ## Verdict
 
 The main structure is sound: separate stream and control lifecycles, a deterministic reducer, epochs, and at-most-once dispatch. The coordinate formulas and the reference vector are correct. We copied the specification's 16 Rust blocks into one scratch crate, and they compiled with Rust 1.100.1 and `async-trait` 0.1.92.
 
-Three problems need a decision before the state machine is built:
+Three problems needed a decision before the state machine is built. All three are now decided in [baseline CB-3](spec-amendments.md#contract-baseline-cb-3):
 
 1. **Input closes on a static screen (SR-01).** An iPhone stops sending video when nothing changes, and the specification treats 250 ms without a frame as a stall.
 2. **Recovery can wait forever (SR-02).** After a stream reconnects, the table waits for a control event that a healthy control session never sends.

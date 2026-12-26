@@ -62,7 +62,7 @@ One mutex protects fixed slots for the six groups of state and a queue of 32 not
 | A sender waits for the mutex | Possible, while another thread copies a fixed amount of data |
 | Lock-free or wait-free | No |
 
-ADR-0004 says that "a sender never waits". We read that as the second row. [ADR-0009](../../docs/adr/0009-event-sender-guarantee.md) proposes to say so, and the maintainer has to decide.
+[ADR-0009](../../docs/adr/0009-event-sender-guarantee.md) settles that "a sender never waits" in ADR-0004 means the second row. The wait for the mutex has no guaranteed upper limit, so do not send from a real-time callback that may never block.
 
 Do not send while you hold a lock of your own. Sending, closing and dropping the sender wake the reader, and a waker is foreign code that may call back.
 

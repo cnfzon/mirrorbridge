@@ -4,11 +4,14 @@
 //! (ADR-0003), and the rules for stream liveness (ADR-0002). The reducer follows.
 
 #[allow(dead_code)] // The reducer uses the rest.
+mod cleanup;
+#[allow(dead_code)] // The reducer uses the rest.
 mod gate;
 #[allow(dead_code)] // The reducer uses the rest.
 mod liveness;
 mod session;
 
+pub use cleanup::ReleaseOwner;
 pub use gate::{ClosingCause, ClosingCauses};
 pub use liveness::{
     Crop, EvidenceSupport, Frame, PipelineHealth, StreamAssessment, StreamConditions,

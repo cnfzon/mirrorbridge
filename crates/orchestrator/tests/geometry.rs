@@ -12,9 +12,9 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::backend_events;
 use mirrorbridge_coord::PixelSize;
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Crop, Effect, Event, GeometryReading, OrientationRecords,
-    PipelineHealth, Refusal, Report, StreamEvent, Subsystem, TransformValidity, UiEvent, UserEvent,
-    Versions,
+    may_dispatch, ClosingCause, ControlEvent, Crop, Effect, Event, GeometryReading,
+    OrientationRecords, PipelineHealth, Refusal, Report, StreamEvent, Subsystem, TransformValidity,
+    UiEvent, UserEvent, Versions,
 };
 use support::{
     acknowledgement, area, button, dpi, key, landscape, metrics, motion, other_target, portrait,
@@ -1445,7 +1445,7 @@ fn ut_c09_every_part_of_the_dispatch_guard_is_checked() {
     type Change = fn(&mut mirrorbridge_contracts::CommandEnvelope);
     let cases: [(Change, ErrorKind); 9] = [
         (|c| c.session_id += 1, ErrorKind::StaleSession),
-        (|c| c.control_epoch -= 1, ErrorKind::InvalidSequence),
+        (|c| c.control_epoch -= 1, ErrorKind::StaleSession),
         (|c| c.control_epoch += 1, ErrorKind::StaleSession),
         (|c| c.geometry_epoch -= 1, ErrorKind::StaleGeometry),
         (|c| c.geometry_epoch += 1, ErrorKind::StaleGeometry),
@@ -1457,15 +1457,36 @@ fn ut_c09_every_part_of_the_dispatch_guard_is_checked() {
             ErrorKind::UnsupportedOperation,
         ),
     ];
-    for (index, (change, kind)) in cases.into_iter().enumerate() {
+    for (index, (change, kind)) in cases.iter().enumerate() {
         let mut command = good.clone();
         change(&mut command);
-        let kind = if index == 1 {
-            ErrorKind::StaleSession
-        } else {
-            kind
-        };
-        assert_eq!(sim.admit(&command), Err(Refusal::Rejected(kind)), "{index}");
+        assert_eq!(
+            sim.admit(&command),
+            Err(Refusal::Rejected(*kind)),
+            "{index}"
+        );
+    }
+    // The validation of `control` checks some of these again. The guard has to
+    // refuse each of them alone.
+    let guard = |c: &mirrorbridge_contracts::CommandEnvelope, now_us, last_sequence| {
+        may_dispatch(
+            c,
+            good.session_id,
+            good.control_epoch,
+            good.geometry_epoch,
+            good.capability_revision,
+            now_us,
+            last_sequence,
+        )
+    };
+    let last = good.sequence - 1;
+    assert!(guard(&good, good.deadline_us - 1, last));
+    assert!(!guard(&good, good.deadline_us, last));
+    assert!(!guard(&good, sim.now, good.sequence));
+    for change in &cases[..6] {
+        let mut command = good.clone();
+        (change.0)(&mut command);
+        assert!(!guard(&command, sim.now, last), "{command:?}");
     }
     let mut early = good.clone();
     early.created_us = 0;

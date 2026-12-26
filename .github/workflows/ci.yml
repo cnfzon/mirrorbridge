@@ -41,6 +41,10 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo test --workspace --locked
+      - run: cargo test --workspace --no-default-features --locked
+      - run: cargo test --workspace --features test-fixtures --locked
+      # Without development dependencies, so without the mock, as in a product.
+      - run: cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
       - run: cargo build --workspace --release --locked
 
   windows:

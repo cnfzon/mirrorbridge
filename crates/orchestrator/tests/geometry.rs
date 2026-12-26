@@ -1482,6 +1482,7 @@ fn ut_c09_every_part_of_the_dispatch_guard_is_checked() {
     let last = good.sequence - 1;
     assert!(guard(&good, good.deadline_us - 1, last));
     assert!(!guard(&good, good.deadline_us, last));
+    assert!(!guard(&good, good.deadline_us + 1, last));
     assert!(!guard(&good, sim.now, good.sequence));
     for change in &cases[..6] {
         let mut command = good.clone();

@@ -28,6 +28,50 @@ The specification also lists test runs with `--no-default-features` and `--featu
 
 The full test matrices (UT, CT, IT and the device checklist) are in [part five of the specification](specification.md#交付物五fable-52-max-驗收契約與測試矩陣). Use those IDs in test names or comments, so that coverage can be traced.
 
+## Regression test contracts
+
+The ADRs define additional tests with the prefix `RT`, followed by the ADR number. The ADR has the situation and the expected result. A contract is a promise to write the test and never evidence that it passed.
+
+| Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
+|---|---|---|---|---|---|---|---|---|
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 0 | 0 | 0 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 0 | 0 | 0 | 0 |
+| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 0 | 0 | 0 | 0 |
+| RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 0 | 0 | 0 | 0 |
+| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 0 | 0 | 0 | 0 |
+| RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
+| **Total** | | | | **122** | **0** | **0** | **0** | **0** |
+
+All of them are `UNVERIFIED`. A test counts as implemented only when it is on `main`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
+
+## GPU benchmark plan for P2
+
+This is a plan. Nothing here is implemented, and every result is `UNVERIFIED`. It extends tests G2 to G4 in the [validation plan](hardware-validation.md#g-gpu-and-decoding).
+
+| ID | Decode | Render | Cross-adapter copy | Status |
+|---|---|---|---|---|
+| GB-1 | Intel | Intel | No | UNVERIFIED |
+| GB-2 | NVIDIA | NVIDIA | No | UNVERIFIED |
+| GB-3 | NVIDIA | Intel | Yes | UNVERIFIED |
+| GB-4 | Intel | NVIDIA | Yes | UNVERIFIED |
+| GB-5 | CPU | Intel, and NVIDIA as a second run | Upload from memory | UNVERIFIED |
+
+- A combination that cannot be built or that the driver refuses is recorded as `NOT_APPLICABLE` or `BLOCKED`, with the reason. It is not replaced by another one.
+- Record which GPU drives the display. On a laptop, Windows may add a copy of its own when the renderer runs on the other GPU.
+- Use the same recorded H.264 and HEVC clips for every combination, at 996 × 2160 and 1170 × 2532. Use three runs of at least 1,000 frames.
+
+| Measurement | Method `[ASSUMPTION]` |
+|---|---|
+| Decode latency | From handing over the compressed frame to the finished texture, confirmed by the GPU |
+| Presentation latency | From the finished texture to the presentation time that the swap chain reports |
+| Cross-adapter transfer cost | Time and bytes of the copy, measured separately |
+| GPU utilization | For each GPU, video engine and 3D engine separately |
+| CPU utilization | Of the process, and of the whole system |
+| Frame drops | By cause: decoder, latest-frame-wins, presentation |
+| Power | Only where the driver or battery reports it. Otherwise `NOT_APPLICABLE`. |
+
+Report P50, P95, P99 and the maximum. Also record that hardware decoding was really in use, because a listed mode (G1) does not prove it. The results decide the default GPU for decoding, and whether the user needs a setting.
+
 ## Evidence rules
 
 - `PASS` needs a command, or a manual procedure, and its actual output.

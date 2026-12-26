@@ -1,6 +1,8 @@
 # Feasibility report
 
-Phase 0, 2026-12-26. This report uses official documentation, upstream repositories and published package sources. Nothing was tested on a Windows PC or an iPhone.
+Phase 0, 2026-12-26. This report uses official documentation, upstream repositories and published package sources.
+
+**Updated on 2026-12-26** with the first results from the target PC and a correction to the Bluetooth section. Nothing has been tested with an iPhone.
 
 ## Conclusion
 
@@ -8,11 +10,24 @@ Phase 0, 2026-12-26. This report uses official documentation, upstream repositor
 |---|---|---|
 | Mirroring through an AirPlay-compatible receiver | Feasible, with conditions | GPL licensing, unclear FairPlay status, undocumented protocol |
 | Control through WDA | Feasible for developers | Needs a signed build made with Xcode; Wi-Fi from Windows is unproven |
-| Control through BLE HID from the PC | Doubtful until tested | Windows reserves a service that the HID profile requires |
+| Control through BLE HID from the PC | Plausible, unproven on our hardware | The iPhone's acceptance is untested. Windows reserves a service that the HID profile requires. |
 | Hardware decoding | Likely | Depends on the GPU, driver and HEVC extension |
 | Portable Rust core | Feasible | Needs decisions on the contract problems in the [review](spec-review.md) |
 
-The most useful next step is the Bluetooth probe on the target PC (tests B1 and B2). It takes minutes and may settle the main question about the standard control mode.
+The Bluetooth probe has passed on the target PC (tests B1 and B2). The main question about the standard control mode is now whether the iPhone accepts the service. [Experiment E1](experiments/ble-hid-feasibility.md) is designed to answer it.
+
+## Results from the target PC
+
+The [evidence record](compatibility.md#evidence-record-2026-12-26) has the source, date, method and remaining unknowns.
+
+| Area | Result | What it changes |
+|---|---|---|
+| Bluetooth role (B1) | PASS | The adapter does not rule out BLE HID |
+| HID service creation (B2) | PASS | Windows does not block the HID UUID. Characteristics, advertising and iOS remain untested. |
+| Device Information Service | `DisabledByPolicy` | Confirms a known platform limit. It does not decide whether BLE HID works. |
+| GPU (G1) | PASS | Two GPUs are present, and the drivers of both list H.264 and HEVC decoder modes. Actual decoding is not tested. |
+| HEVC package | Installed | Removes one possible obstacle. Hardware decoding stays `UNVERIFIED`. |
+| Apple Mobile Device Service | Not installed | The WDA tests need Apple's drivers first |
 
 ## Repository audit
 
@@ -98,17 +113,33 @@ Evidence about Windows:
 2. Windows [reserves four services](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/gatt-server) that applications cannot publish: Device Information, Generic Attribute, Generic Access and Scan Parameters. The HID service is not on that list. This does not prove that publishing it works.
 3. The [HID over GATT Profile](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/HOGP_v1.0/out/en/index-en.html) requires a HID device to have the HID, Battery and Device Information services, and the last one must include a PnP ID.
 
-Points 2 and 3 conflict. An application cannot supply the required Device Information Service. The design works only if Windows provides a suitable one or iOS tolerates its absence. We found no documentation of either, and no working project that does this from Windows.
+Points 2 and 3 conflict. An application cannot supply the required Device Information Service. The design works only if Windows provides a suitable one or iOS tolerates what is there. The target PC confirmed the block (test B2).
+
+### Projects that report a working Windows peripheral
+
+**Correction:** the first version of this report said that no project does this from Windows. That was wrong. A second search on 2026-12-26 found several. We read their documentation and ran none of them.
+
+| Project | License | What it reports |
+|---|---|---|
+| [windows-ble-hid](https://github.com/abhishek-raj/windows-ble-hid) | MIT | Pointer and keyboard work on an iPhone with AssistiveTouch. Reconnection of an iPhone is untested. It also [measured](https://github.com/abhishek-raj/windows-ble-hid/blob/main/DEVELOPMENT.md) a Device Information Service that Windows publishes itself. |
+| [Windows_iPhone_touch](https://github.com/Heresyouyou/Windows_iPhone_touch) | No license file found | Works once the HID characteristics require encryption. Without it, pairing and subscription succeed but iOS ignores all input. |
+| [scrcpy-ios](https://github.com/secuworm2/scrcpy-ios) | GPL-3.0 | Works on iOS 15.6 and 16.7 from Windows 10. iOS 17 and later are untested. |
+| [phoneuse-windows](https://github.com/Azulitoquintero/phoneuse-windows) | MIT | Works on one setup: Windows 11 and iOS 26 |
+| [win-ios-mirror](https://github.com/lsutorus/win-ios-mirror) | GPL-3.0 | Lists BLE HID control as a feature. Names no tested device. |
+
+These are the authors' own claims, on other PCs and mostly with one iPhone each. They make success more likely and prove nothing about our hardware. The code of the GPL projects, and of the one without a license, must not be copied.
+
+Windows_iPhone_touch and phoneuse-windows also report that iOS accepts an absolute pointer. The specification assumes relative movement only. This stays `UNVERIFIED` and outside E1. If P4A confirms it, the capability model and ADR-0005 need another look.
 
 | Option | License | Assessment |
 |---|---|---|
-| WinRT `GattServiceProvider` through the `windows` crate | MIT or Apache-2.0 | The only option without extra hardware. Decide after tests B1 to B5. |
+| WinRT `GattServiceProvider` through the `windows` crate | MIT or Apache-2.0 | **Priority 1.** The only option without extra hardware. B1 and B2 passed; decide after B3 to B6. |
 | [btleplug](https://github.com/deviceplug/btleplug) | MIT, Apache-2.0, BSD-3-Clause | Not suitable. Its README limits it to the host/central role. |
 | [ble-peripheral-rust](https://github.com/rohitsangwan01/ble-peripheral-rust) | MIT | Cross-platform peripheral library. Last release 0.2.0, from 2024. Useful as a reference. It cannot lift limits that Windows sets. |
 | [SimpleBLE](https://docs.simpleble.org/simpleble/platform_notes) | BUSL-1.1 | Not suitable. Commercial use needs a paid license, and it uses the same Windows API. |
-| External microcontroller, as in [PC-HID-Extend](https://github.com/Cemu0/PC-HID-Extend) | Not stated on its page | The PC sends input to an ESP32, which acts as the Bluetooth mouse and keyboard. This avoids the Windows limits but needs extra hardware. Fallback if B2 to B5 fail. |
+| External microcontroller, as in [PC-HID-Extend](https://github.com/Cemu0/PC-HID-Extend) | Not stated on its page | The PC sends input to an ESP32, which acts as the Bluetooth mouse and keyboard. This avoids the Windows limits but needs extra hardware. **Priority 3**, only if B3 to B6 fail. No purchase is needed now. |
 
-Even in the best case, BLE provides a relative pointer. iOS applies its own tracking speed, so clicking a spot in the mirrored picture cannot be mapped reliably. The user would steer the iPhone pointer instead.
+The specified design uses a relative pointer. iOS applies its own tracking speed, so clicking a spot in the mirrored picture cannot be mapped reliably. The user would steer the iPhone pointer instead.
 
 ## Video decoding
 
@@ -151,11 +182,11 @@ This section is an engineering assessment, not legal advice.
 
 ## Recommendation
 
-1. Run the Bluetooth, GPU and receiver probes on the target PC.
+1. Run the receiver tests on the target PC. The Bluetooth probe is done, and the evidence for G1 is complete.
 2. Use UxPlay as an external process for the P2 prototype.
 3. Use Appium's documented path for the first WDA experiment, and look at go-ios afterwards.
-4. Keep BLE HID experimental. If Windows or iOS rejects it, decide between WDA only and an external microcontroller.
-5. Decide ADR-0002 to ADR-0006 before building the state machine and the control contract.
+4. Research control in this order: native BLE HID, then WDA, then an external bridge. Run [experiment E1](experiments/ble-hid-feasibility.md) after P1. All of them stay experimental.
+5. Build the core on [contract baseline CB-3](spec-amendments.md#contract-baseline-cb-3). ADR-0001 to ADR-0006 are accepted, and ADR-0007 is evaluated again before P2.
 
 ## Limits of this research
 

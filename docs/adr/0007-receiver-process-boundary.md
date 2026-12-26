@@ -1,8 +1,30 @@
 # ADR-0007: AirPlay receiver as an external process
 
 - Status: Proposed
+- Review: Deferred by the maintainer on 2026-12-26. To be evaluated again before P2.
 - Date: 2026-12-26
 - Classification: External configuration requirement
+
+## Maintainer review
+
+The evaluation of an external receiver adapter may continue. The following is **not** approved:
+
+- UxPlay as the only receiver, or as a frozen choice
+- Source code of a third-party GPL receiver inside this project
+- A third-party receiver packaged with the product
+
+These points must have evidence before P2 starts:
+
+| Point | Evidence needed | Test or source |
+|---|---|---|
+| Windows deployment | Steps, required services, firewall rules, rights | M1 |
+| Receiver compatibility | Target iOS version, 30 minutes of mirroring, rotation | M2, M3 |
+| Stream liveness | Which evidence from ADR-0002 the receiver supports | M4 |
+| Audio synchronization | Shared time base for audio and video | P2 measurement |
+| Video latency | Delay that the process boundary adds | P2 measurement |
+| License compatibility | License of the receiver and of its FairPlay code | License review |
+| Redistribution constraints | What may be shipped, linked to or only described | License review |
+| Alternative receivers | At least one other candidate, with the same criteria | [Feasibility report](../feasibility-report.md#airplay-receivers) |
 
 ## Original requirement
 

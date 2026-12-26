@@ -120,6 +120,9 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, and A
 |---|---|---|---|---|---|
 | PP-08 | Receiver, 5.8 | 0007 | Receiver left open | External process | Original |
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
+| PP-12 | 3.5, 3.6 | [0011](adr/0011-late-probe-answers.md) | ADR-0002, points 2 and 7 can be read differently for a late probe answer | Point 7 speaks only about the reopening | Points 2 to 4 of ADR-0002 |
+| PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
+| PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
 
 ## Decisions on open points of P1B-1
 
@@ -157,6 +160,9 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-15 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Done in P1B-2 | PASS with the mock. Real scrolling needs B5 and the W tests. |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
+| PP-12 | — | Listed in ADR-0011 | Waits for the maintainer. The code already behaves as proposed. | PASS in virtual time |
+| PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
+| PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 

@@ -54,7 +54,7 @@ Three problems needed a decision before the state machine is built. All three ar
 | WDA coordinates follow the current interface orientation | Decides whether a rotation is applied | W4 |
 | Mirroring, audio and WDA can run together | WDA mode needs all three | W5 |
 | The PC decodes the stream within budget | Fixture frames of 1170 × 2532 exceed the documented HEVC height limit of 2304 | G2, G3 |
-| 163,216 coordinate cases passed, as section 3.9 states | The repository has no evidence for it | P1 property tests |
+| 163,216 coordinate cases passed, as section 3.9 states | The repository had no evidence for it at the time of the review | Passed in P1A, see [testing](testing.md#coordinate-tests-of-the-specification) |
 
 The test IDs are defined in the [hardware validation plan](hardware-validation.md).
 

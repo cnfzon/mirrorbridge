@@ -18,4 +18,4 @@ Categories follow the specification: hardware limitation, operating system limit
 | KI-12 | A command that timed out may still run on the iPhone. Dropping the request does not stop it. | Operating system limitation | Input stays closed until the end is confirmed, by the backend or by the user | Rules in [ADR-0004](adr/0004-control-contract-amendments.md). P4B looks for evidence that needs no question to the user. |
 | KI-13 | A tap on a still screen waits for one answer from the iPhone, and expires after 200 ms | Unverified assumption | Taps could be dropped on a slow network | Measure in M4 and P3 |
 
-No software defects are known. The repository contains almost no executable code yet.
+No software defects are known. So far the repository contains only the shared types and the coordinate mapping.

@@ -25,7 +25,7 @@ use support::*;
 
 /// Real time after which a scenario counts as deadlocked. Only the failure needs
 /// it. A scenario takes microseconds.
-const HANG_LIMIT: Duration = Duration::from_secs(20);
+const HANG_LIMIT: Duration = Duration::from_secs(10);
 
 /// Runs a scenario on a thread of its own, so that a deadlock fails one test and
 /// does not stop the whole run. A blocked thread ends with the test process.
@@ -269,6 +269,30 @@ fn a_cancelled_call_drops_its_waker_outside_the_locks() {
             .block_on(backend.execute(envelope(2, None, tap())))
             .unwrap();
     });
+}
+
+/// After the time limit has passed, only the phone still holds the waker. The
+/// caller then drops the call, or polls it once more.
+#[test]
+fn the_last_copy_of_a_waker_is_dropped_outside_the_locks() {
+    for poll_again in [false, true] {
+        must_finish(move || {
+            let (clock, mut backend, handle) = connected(answering(Answer::Lost));
+            let probe = Probe::new(&clock, &handle);
+            let mut call = Box::pin(backend.execute(envelope(1, None, tap())));
+            assert!(probe.poll(call.as_mut()).is_pending());
+            clock.advance_by(2_000_000);
+            assert_eq!((probe.wakes(), probe.drops()), (1, 0));
+            if poll_again {
+                let Poll::Ready(Err(error)) = probe.poll(call.as_mut()) else {
+                    panic!("the time limit has passed");
+                };
+                assert_eq!(error.delivery, Delivery::Unknown);
+            }
+            drop(call);
+            assert_eq!(probe.drops(), 1 + u64::from(poll_again));
+        });
+    }
 }
 
 /// Dropping a `Sleep` removes its timer, and with it a waker.

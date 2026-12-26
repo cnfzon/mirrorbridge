@@ -279,6 +279,20 @@ mod tests {
         assert!(lock(&clock.inner).timers.is_empty());
     }
 
+    /// Only another thread can leave a timer behind like this, by adding it while
+    /// `advance_to` moves the time.
+    #[test]
+    fn an_overdue_timer_runs_without_turning_the_time_back() {
+        let clock = VirtualClock::new();
+        let seen = Arc::new(Mutex::new(None));
+        let in_timer = Arc::clone(&seen);
+        clock.schedule(50, move |clock| *lock(&in_timer) = Some(clock.now_us()));
+        lock(&clock.inner).now_us = 100;
+        clock.advance_by(0);
+        assert_eq!(*lock(&seen), Some(100));
+        assert_eq!(clock.now_us(), 100);
+    }
+
     #[test]
     #[should_panic(expected = "too many timers")]
     fn the_timer_number_never_wraps() {

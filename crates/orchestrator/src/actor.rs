@@ -48,6 +48,9 @@ use crate::inbox::Inbox;
 use crate::reducer::{next_deadline, reduce_batch, Transition};
 use crate::state::State;
 
+/// How often the actor looks for news after it decided to send a command. Every look that
+/// finds some takes one more turn. More looks could hold the command back for ever.
+const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
 
@@ -141,7 +144,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 answers: Vec::new(),
                 batch: Vec::new(),
                 turns: 0,
-                is_checked: false,
+                looks: 0,
                 is_closed: false,
             },
         }
@@ -242,8 +245,8 @@ struct Core<C, T, P> {
     /// Only to use its memory again.
     batch: Vec<Event>,
     turns: u32,
-    /// The actor looked for news once more after it had decided to send the command.
-    is_checked: bool,
+    /// How often the actor looked for news since it decided to send the command.
+    looks: u8,
     /// Nobody can send any more.
     is_closed: bool,
 }
@@ -449,7 +452,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     .is_some_and(|current| matches!(current.purpose, Purpose::Execute(_)));
                 match command.take_if(|envelope| envelope.identity() == identity) {
                     Some(envelope) if !is_busy && self.places.command().is_none() => {
-                        self.is_checked = false;
+                        self.looks = 0;
                         self.places.put_command(envelope);
                     }
                     _ => {
@@ -529,10 +532,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     /// The last look before `execute`. After it, a command can no longer be `NotSent` without
     /// the word of the backend.
     fn may_start(&mut self, identity: CommandIdentity) -> bool {
-        if !self.is_checked {
-            // A lock or a stop that is already here comes first. Only once, or a steady
-            // stream of events could hold the command back for ever.
-            self.is_checked = true;
+        if self.looks < MAX_LOOKS {
+            // A lock or a stop that is already here comes first.
+            self.looks += 1;
             if self.has_news() {
                 return false;
             }
@@ -828,4 +830,156 @@ const fn control(link: Link, event: ControlEvent) -> Event {
 
 fn observed(link: Link, snapshot: EventSnapshot) -> Event {
     control(link, ControlEvent::Observed(Box::new(snapshot)))
+}
+
+/// What the reducer never does, so that only a defect could lead there.
+#[cfg(test)]
+mod tests {
+    use mirrorbridge_contracts::ControlCommand;
+
+    use super::*;
+    use crate::inbox::{inbox, InboxSender};
+
+    struct Still;
+
+    impl Clock for Still {
+        fn now_us(&self) -> u64 {
+            1
+        }
+    }
+
+    impl Timer for Still {
+        fn set(&mut self, _: Option<u64>, _: &Waker) {}
+    }
+
+    #[derive(Default)]
+    struct Heard(Vec<Effect>);
+
+    impl Ports for Heard {
+        fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
+            Err(ErrorKind::HardwareUnsupported)
+        }
+
+        fn device_ref(&mut self, _: &ControlTarget) -> String {
+            String::new()
+        }
+
+        fn perform(&mut self, effect: Effect) {
+            self.0.push(effect);
+        }
+    }
+
+    fn core() -> (InboxSender, Core<Still, Still, Heard>) {
+        let (sender, inbox) = inbox();
+        let actor = Actor::new(State::new(), inbox, Still, Still, Heard::default());
+        (sender, actor.core)
+    }
+
+    fn command(sequence: u64) -> Box<CommandEnvelope> {
+        Box::new(CommandEnvelope {
+            session_id: 7,
+            control_epoch: 3,
+            geometry_epoch: 1,
+            capability_revision: 1,
+            sequence,
+            gesture_id: None,
+            created_us: 0,
+            deadline_us: 1,
+            command: ControlCommand::Text {
+                text: String::new(),
+            },
+        })
+    }
+
+    fn not_sent(sequence: u64) -> Event {
+        control(
+            (7, 3),
+            ControlEvent::CommandFinished {
+                sequence,
+                delivery: Delivery::NotSent,
+            },
+        )
+    }
+
+    const DEFECT: Effect = Effect::Report(Report::InternalDefect);
+
+    /// Only the envelope with the name of the effect is sent. The other one stays where the
+    /// turn reports it.
+    #[test]
+    fn a_dispatch_without_its_own_command_sends_nothing() {
+        for mut taken in [None, Some(command(5))] {
+            let (_sender, mut core) = core();
+            let before = taken.clone();
+            core.perform(Effect::Dispatch(command(4).identity()), &mut taken);
+            assert!(core.places.is_empty() && core.places.command().is_none());
+            assert_eq!(core.ports.0, [DEFECT]);
+            assert_eq!(core.answers, [not_sent(4)]);
+            assert_eq!(taken, before);
+        }
+    }
+
+    /// The same command is not taken twice, and a second one does not replace the first.
+    #[test]
+    fn a_second_dispatch_sends_nothing() {
+        let (_sender, mut core) = core();
+        core.perform(
+            Effect::Dispatch(command(4).identity()),
+            &mut Some(command(4)),
+        );
+        assert!(core.ports.0.is_empty() && core.answers.is_empty());
+        let mut taken = Some(command(5));
+        core.perform(Effect::Dispatch(command(5).identity()), &mut taken);
+        assert_eq!(
+            core.places.command().map(CommandEnvelope::identity),
+            Some(command(4).identity())
+        );
+        assert_eq!(core.ports.0, [DEFECT]);
+        assert_eq!(core.answers, [not_sent(5)]);
+    }
+
+    /// Not even while the first one runs.
+    #[test]
+    fn a_dispatch_during_a_command_sends_nothing() {
+        let (_sender, mut core) = core();
+        core.perform(
+            Effect::Dispatch(command(4).identity()),
+            &mut Some(command(4)),
+        );
+        let begun = core.begin(Purpose::Execute(command(4).identity()));
+        assert_eq!(begun, Some(command(4)));
+        core.perform(
+            Effect::Dispatch(command(5).identity()),
+            &mut Some(command(5)),
+        );
+        assert!(core.places.is_empty());
+        assert_eq!(core.answers, [not_sent(5)]);
+    }
+
+    /// `execute` was not polled yet, so `NotSent` is proven. After the first poll it is not
+    /// (KI-14).
+    #[test]
+    fn only_a_command_that_never_started_is_proven_not_sent() {
+        for (is_started, delivery) in [(false, Delivery::NotSent), (true, Delivery::Unknown)] {
+            let (_sender, mut core) = core();
+            let identity = command(4).identity();
+            core.perform(Effect::Dispatch(identity), &mut Some(command(4)));
+            core.begin(Purpose::Execute(identity));
+            core.current.as_mut().expect("it began").is_started = is_started;
+            assert!(!core.gives_up());
+            core.perform(Effect::DropCommand(identity), &mut None);
+            assert!(core.gives_up());
+            let sequence = identity.sequence;
+            let expected = ControlEvent::CommandFinished { sequence, delivery };
+            assert_eq!(core.answers, [control((7, 3), expected)]);
+        }
+    }
+
+    /// Nobody guesses which command that was.
+    #[test]
+    fn dropping_an_unknown_command_is_a_defect() {
+        let (_sender, mut core) = core();
+        core.perform(Effect::DropCommand(command(4).identity()), &mut None);
+        assert_eq!(core.ports.0, [DEFECT]);
+        assert!(core.answers.is_empty());
+    }
 }

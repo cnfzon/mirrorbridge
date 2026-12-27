@@ -262,3 +262,194 @@ async fn read_state(backend: &mut dyn ControlBackend) -> Result<StateReading, Er
 
 /// A call in progress.
 pub(crate) type Running<'a> = std::pin::Pin<&'a mut (dyn Future<Output = Answer> + Send)>;
+
+#[cfg(test)]
+mod tests {
+    use mirrorbridge_contracts::{BackendKind, ControlCommand};
+
+    use super::*;
+
+    const LINK: Link = (7, 3);
+
+    fn release(attempt: u32) -> Purpose {
+        Purpose::Release {
+            link: LINK,
+            cleanup_id: 1,
+            attempt,
+        }
+    }
+
+    fn disconnect(epoch: u64) -> Purpose {
+        Purpose::Disconnect {
+            link: (LINK.0, epoch),
+            reported: true,
+        }
+    }
+
+    fn connect(epoch: u64) -> Purpose {
+        Purpose::Connect {
+            link: (LINK.0, epoch),
+            target: ControlTarget {
+                backend: BackendKind::Mock,
+                device: None,
+                allow_experimental: false,
+            },
+        }
+    }
+
+    fn state(request_id: u64) -> Purpose {
+        Purpose::ReadState {
+            link: LINK,
+            request_id,
+        }
+    }
+
+    fn geometry(request_id: u64) -> Purpose {
+        Purpose::ReadGeometry {
+            link: LINK,
+            request_id,
+        }
+    }
+
+    fn command(sequence: u64) -> Box<CommandEnvelope> {
+        Box::new(CommandEnvelope {
+            session_id: LINK.0,
+            control_epoch: LINK.1,
+            geometry_epoch: 1,
+            capability_revision: 1,
+            sequence,
+            gesture_id: None,
+            created_us: 0,
+            deadline_us: 1,
+            command: ControlCommand::Text {
+                text: String::new(),
+            },
+        })
+    }
+
+    fn places(purposes: &[Purpose]) -> Places {
+        let mut places = Places::default();
+        for purpose in purposes {
+            places.put(*purpose);
+        }
+        places
+    }
+
+    /// The calls in the order in which they would be made.
+    fn order(mut places: Places) -> Vec<Purpose> {
+        let mut order = Vec::new();
+        while let Some(purpose) = places.first() {
+            order.push(purpose);
+            places.remove(purpose);
+        }
+        order
+    }
+
+    #[test]
+    fn a_release_is_first_and_a_read_is_last() {
+        let mut all = places(&[geometry(1), state(2), release(1)]);
+        all.put_command(command(4));
+        let execute = Purpose::Execute(command(4).identity());
+        assert_eq!(order(all), [release(1), execute, state(2), geometry(1)]);
+    }
+
+    #[test]
+    fn a_newer_request_replaces_the_older_one() {
+        let all = places(&[release(1), state(1), release(2), state(2)]);
+        assert_eq!(order(all), [release(2), state(2)]);
+    }
+
+    /// The release still belongs to the link that closes, and a read on it is useless. A
+    /// connection that the disconnect was meant for is gone, a later one is not.
+    #[test]
+    fn a_disconnect_clears_what_it_ends() {
+        let all = places(&[release(1), state(1), connect(3), disconnect(3)]);
+        assert_eq!(order(all), [release(1), disconnect(3)]);
+        let all = places(&[connect(4), disconnect(3)]);
+        assert_eq!(order(all), [disconnect(3), connect(4)]);
+    }
+
+    #[test]
+    fn a_stop_opens_and_reads_nothing_any_more() {
+        let mut all = places(&[release(1), disconnect(3), connect(4)]);
+        all.put(state(1));
+        all.put(geometry(2));
+        all.stop();
+        assert_eq!(order(all), [release(1), disconnect(3)]);
+    }
+
+    #[test]
+    fn a_command_is_taken_once_and_only_by_its_name() {
+        let mut all = Places::default();
+        all.put_command(command(4));
+        assert!(all.take_command(command(5).identity()).is_none());
+        assert!(all.command().is_some());
+        assert!(all.take_command(command(4).identity()).is_some());
+        assert!(all.take_command(command(4).identity()).is_none());
+        assert!(all.is_empty() && all.command().is_none());
+    }
+
+    /// A read that had to make room begins again, unless a newer one waits or its link
+    /// goes away.
+    #[test]
+    fn an_interrupted_read_never_replaces_a_newer_one() {
+        let mut all = places(&[state(2)]);
+        all.put_back(state(1));
+        all.put_back(geometry(1));
+        assert_eq!(all.first(), Some(state(2)));
+        assert!(all.keeps(LINK));
+        assert!(!places(&[disconnect(3)]).keeps(LINK));
+        assert!(!places(&[connect(4)]).keeps(LINK));
+    }
+
+    /// The table in the documentation of this module.
+    #[test]
+    fn only_these_calls_make_room() {
+        let execute = Purpose::Execute(command(4).identity());
+        let running = [
+            release(1),
+            disconnect(3),
+            connect(3),
+            execute,
+            state(1),
+            geometry(1),
+        ];
+        let expected = [
+            // Waits: release, disconnect, connect, execute, state, geometry.
+            [false, true, false, false, false, false],
+            [false; 6],
+            [false, true, true, false, false, false],
+            [false; 6],
+            [true, true, true, true, false, false],
+            [true, true, true, true, false, false],
+        ];
+        for (running, expected) in running.into_iter().zip(expected) {
+            let waiting = [
+                release(2),
+                disconnect(3),
+                connect(4),
+                execute,
+                state(2),
+                geometry(2),
+            ];
+            let found = waiting.map(|other| places(&[other]).preempts(running));
+            assert_eq!(found, expected, "{running:?}");
+        }
+    }
+
+    /// Every call has a limit of its own, except a command: the state has its limit.
+    #[test]
+    fn every_call_has_a_limit() {
+        let execute = Purpose::Execute(command(4).identity());
+        assert_eq!(execute.limit_us(), None);
+        for (purpose, limit_ms) in [
+            (release(1), 1_000),
+            (disconnect(3), 800),
+            (connect(3), 5_000),
+            (state(1), 1_500),
+            (geometry(1), 1_500),
+        ] {
+            assert_eq!(purpose.limit_us(), Some(limit_ms * 1_000));
+        }
+    }
+}

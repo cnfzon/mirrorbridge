@@ -338,9 +338,10 @@ impl Scene {
 }
 
 /// The counts of the design record hold for each kind alone, and their sum is the limit
-/// that is derived there. The search tries to break one kind at a time.
+/// that is derived there. The search tries to break one kind at a time. It proves no bound,
+/// and it reaches only some of them.
 #[test]
-fn every_kind_of_effect_has_its_own_limit() {
+fn no_kind_of_effect_exceeds_its_derived_bound() {
     let most: [Cell<usize>; LIMITS.len()] = std::array::from_fn(|_| Cell::new(0));
     let most_of_all = Cell::new(0);
     let case = (

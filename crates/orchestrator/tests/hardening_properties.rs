@@ -78,6 +78,8 @@ enum Act {
     Answers(Option<u64>),
     /// The user chooses another backend.
     Leave,
+    /// The user asks to try again, whatever happens.
+    Retry,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +92,7 @@ struct Weights {
     sleep: u32,
     answers: u32,
     leave: u32,
+    retry: u32,
 }
 
 impl Weights {
@@ -102,6 +105,7 @@ impl Weights {
         sleep: 1,
         answers: 1,
         leave: 1,
+        retry: 1,
     };
 }
 
@@ -177,6 +181,7 @@ fn act(weights: Weights) -> impl Strategy<Value = Act> {
         ),
         (weights.answers, answers.prop_map(Act::Answers).boxed()),
         (weights.leave, Just(Act::Leave).boxed()),
+        (weights.retry, Just(Act::Retry).boxed()),
     ];
     all.retain(|(weight, _)| *weight > 0);
     proptest::strategy::Union::new_weighted(all)
@@ -191,8 +196,13 @@ fn error(kind: ErrorKind, delivery: Delivery) -> ControlError {
     }
 }
 
-/// The session in which the user chose the other backend last.
-type Other = Option<u128>;
+#[derive(Debug, Default)]
+struct User {
+    /// The session in which the user chose the other backend last.
+    other: Option<u128>,
+    /// Requests to try again that started a connection.
+    retries: u64,
+}
 
 fn close(world: &World) {
     world.rig.note(Deed::Closing {
@@ -207,7 +217,7 @@ fn on_its_way(world: &mut World, what: What) {
     world.apply(Step::Wait(30 * MS));
 }
 
-fn apply(world: &mut World, other: &mut Other, act: Act) {
+fn apply(world: &mut World, user: &mut User, act: Act) {
     match act {
         Act::World(step) => world.apply(step),
         Act::Fail(kind, delivery) => {
@@ -223,7 +233,7 @@ fn apply(world: &mut World, other: &mut Other, act: Act) {
             world.apply(Step::Wait(20 * MS));
             world.apply(Step::Command(what));
             world.rig.settle();
-            apply(world, other, Act::FailNow(kind, delivery));
+            apply(world, user, Act::FailNow(kind, delivery));
         }
         Act::FailAfter(news, wait, kind, delivery) => {
             world.apply(Step::Manual(true));
@@ -233,7 +243,7 @@ fn apply(world: &mut World, other: &mut Other, act: Act) {
             if wait > 0 {
                 world.apply(Step::Wait(wait));
             }
-            apply(world, other, Act::FailNow(kind, delivery));
+            apply(world, user, Act::FailNow(kind, delivery));
         }
         Act::LoseEvents => {
             if world.rig.is_live() {
@@ -275,11 +285,33 @@ fn apply(world: &mut World, other: &mut Other, act: Act) {
             if world.rig.is_live() {
                 // Always another one than now, or nothing would change.
                 let session = world.rig.session;
-                let was_other = *other == Some(session);
-                *other = (!was_other).then_some(session);
+                let was_other = user.other == Some(session);
+                user.other = (!was_other).then_some(session);
                 let next = if was_other { target() } else { other_target() };
                 close(world);
                 world.rig.user(UserEvent::SelectControl(next));
+            }
+        }
+        Act::Retry => {
+            if world.rig.is_live() {
+                // Nothing else happens in this moment, and a late timer hides no limit.
+                world.rig.poll_once();
+                world.rig.settle();
+                let hook = world.rig.stage().hook.take();
+                let index = world.rig.stage().journal.len();
+                world.rig.user(UserEvent::RetryControl);
+                world.rig.settle();
+                let mut stage = world.rig.stage();
+                stage.hook = hook;
+                // Reading something again costs nothing.
+                let is_read = |method| matches!(method, Method::Health | Method::Metrics);
+                let cut = stage.journal[index..].iter().find(|(_, note)| {
+                    matches!(note, Note::Call(method, Mark::Dropped) if !is_read(*method))
+                });
+                assert!(cut.is_none(), "the user cut a call that runs: {cut:?}");
+                let connects = |note: &Note| *note == Note::Call(Method::Connect, Mark::Called);
+                let is_new = stage.journal[index..].iter().any(|(_, n)| connects(n));
+                user.retries += u64::from(is_new);
             }
         }
     }
@@ -304,6 +336,7 @@ struct Tally {
     deferred: u64,
     unsettled: u64,
     long_polls: u64,
+    retries: u64,
 }
 
 impl Tally {
@@ -321,6 +354,7 @@ impl Tally {
             deferred: self.deferred + b.deferred,
             unsettled: self.unsettled + b.unsettled,
             long_polls: self.long_polls + b.long_polls,
+            retries: self.retries + b.retries,
         }
     }
 }
@@ -581,6 +615,17 @@ fn judge_failure(stage: &Stage, failure: &Failure, tally: &mut Tally) -> Result<
         );
         tally.allowed_again += 1;
     }
+    // Every picture up to now may be older than the change (section 3.10).
+    let is_newer = |event: &Event| {
+        matches!(event, Event::Stream { event: StreamEvent::FramePresented(frame), .. }
+            if frame.received_us > failure.at)
+    };
+    let mut until = stage.batches.iter().take_while(|(at, _)| *at <= next.at);
+    rule!(
+        failure.kind != ErrorKind::StaleGeometry
+            || until.any(|(_, events)| events.iter().any(is_newer)),
+        "H2: {next:?} after {failure:?} without a new picture"
+    );
     // The phone may have done a part of it.
     let was_handed_over = matches!(
         failure.delivery,
@@ -595,9 +640,9 @@ fn judge_failure(stage: &Stage, failure: &Failure, tally: &mut Tally) -> Result<
 
 fn play(acts: &[Act]) -> Result<(World, Tally), TestCaseError> {
     let mut world = World::new();
-    let mut other = None;
+    let mut user = User::default();
     for act in acts {
-        apply(&mut world, &mut other, *act);
+        apply(&mut world, &mut user, *act);
     }
     world.drain();
     let fail = |error, world: &World| {
@@ -610,7 +655,10 @@ fn play(acts: &[Act]) -> Result<(World, Tally), TestCaseError> {
         return fail(error, &world);
     }
     match judge(&world) {
-        Ok(tally) => Ok((world, tally)),
+        Ok(tally) => {
+            let retries = user.retries;
+            Ok((world, Tally { retries, ..tally }))
+        }
         Err(error) => fail(error, &world),
     }
 }
@@ -920,13 +968,16 @@ fn h9_an_error_never_asks_for_a_second_cleanup() {
         world: Focus {
             news: 12,
             hidden: 6,
+            stuck: 4,
             ..Focus::ALL
         },
         fail: 10,
         lose: 3,
+        retry: 24,
         ..Weights::ALL
     };
     let (tally, _) = check("H9", weights, nothing);
+    often(tally.retries, 1_000);
     often(tally.failures_while_closed, 10_000);
     often(tally.failures_in_a_crowd, 5_000);
 }

@@ -1,21 +1,26 @@
-//! What the independent review of the hardening found (S3 record, section 18).
+//! What the independent reviews of the hardening found (S3 record, section 18).
 //!
-//! Every test here failed before its fix. Several of the defects came from fixes.
+//! Every defect here had a test that failed before its fix. Several of the defects came
+//! from fixes. The rest closes gaps that a changed copy of the code went through.
 
 #[path = "support/rig.rs"]
 mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendKind, ControlCommand, ControlError, ControlState, CoordinateMode, Delivery, ErrorKind,
-    Orientation, RecoveryReason,
+    BackendEventKind, BackendKind, ControlCommand, ControlError, ControlState, CoordinateMode,
+    Delivery, ErrorKind, Orientation, RecoveryReason,
 };
+use mirrorbridge_control::backend_events;
 use mirrorbridge_control::mock::{Fault, MockScript, Outcome};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlTarget, Event, Report, StreamEvent, Subsystem, UiEvent, UserEvent,
+    ClosingCause, ControlEvent, ControlTarget, DeviceHandle, Event, Report, StreamEvent, Subsystem,
+    UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Point, Rig, Shared};
-use support::{button, dpi, key, motion, other_target, tap, target, CENTER, MS, SESSION};
+use support::{
+    button, dpi, key, landscape, motion, other_target, tap, target, Sim, CENTER, MS, SESSION,
+};
 
 fn ready(change: impl FnOnce(&mut MockScript)) -> Rig {
     let mut rig = Rig::active(CoordinateMode::Both, change);
@@ -67,6 +72,8 @@ fn first(rig: &Rig, method: fn(Method) -> bool, mark: Mark) -> Option<u64> {
 
 /// The reducer dispatches a command, and before the actor calls the backend, the connection
 /// ends and the user acts. The command was never called, so nothing is in doubt.
+///
+/// "Try again" does not count in the same moment, because the user cannot have seen the end.
 #[test]
 fn a_command_that_never_started_leaves_no_doubt() {
     let stopped = Event::Stream {
@@ -78,13 +85,14 @@ fn a_command_that_never_started_leaves_no_doubt() {
         session_id: SESSION,
         event,
     };
-    for (name, news) in [
+    for (name, news, connects) in [
         (
             "select",
             vec![user(UserEvent::SelectControl(other_target()))],
+            1,
         ),
-        ("retry", vec![user(UserEvent::RetryControl)]),
-        ("stop", vec![user(UserEvent::Stop), stopped]),
+        ("retry", vec![user(UserEvent::RetryControl)], 0),
+        ("stop", vec![user(UserEvent::Stop), stopped], 0),
     ] {
         let mut rig = ready(|_| {});
         rig.stage().receiver_stops = name != "stop";
@@ -107,6 +115,7 @@ fn a_command_that_never_started_leaves_no_doubt() {
         rig.settle();
         rig.run(3_000 * MS);
         assert_eq!(rig.executions(), 0, "{name}");
+        assert_eq!(rig.calls(Method::Connect), connects, "{name}");
         assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{name}");
         assert!(rig.state().doubt().is_none(), "{name}: nothing was called");
         assert_eq!(rig.reports(Report::UnknownResult), 0, "{name}");
@@ -174,6 +183,115 @@ fn a_lock_stays_until_somebody_proves_the_opposite() {
             }
         }
     }
+}
+
+fn phone(number: u64) -> ControlTarget {
+    ControlTarget {
+        device: Some(DeviceHandle::new(number)),
+        ..target()
+    }
+}
+
+/// Another phone comes in between. That says nothing about the first one, and the lock of
+/// the first one says nothing about the other.
+#[test]
+fn every_phone_keeps_its_own_lock() {
+    let (a, b) = (target(), other_target());
+    let unknown = ControlTarget { device: None, ..a };
+    // The way after the lock of the phone `a`, and whether input opens at its end.
+    let ways: [(&[ControlTarget], bool); 8] = [
+        (&[b], true),
+        (&[b, a], false),
+        (&[b, a, b], true),
+        (&[b, a, b, a], false),
+        (&[unknown], false),
+        (&[unknown, b], true),
+        (&[unknown, b, a], false),
+        (&[unknown, b, unknown], false),
+    ];
+    for reports_events in [false, true] {
+        for (way, opens) in ways {
+            for is_fast in [false, true] {
+                let mut rig = locked(reports_events, true, false);
+                let before = rig.executions();
+                for next in way {
+                    rig.run(if is_fast { 20 * MS } else { 1_000 * MS });
+                    rig.user(UserEvent::SelectControl(*next));
+                }
+                confirm_and_wait(&mut rig);
+                let context = format!("{way:?} fast {is_fast} events {reports_events}");
+                assert_eq!(rig.has(ClosingCause::DeviceLocked), !opens, "{context}");
+                assert_eq!(rig.is_open(), opens, "{context}");
+                // Somebody who can tell ends it, and only for this phone.
+                rig.stage().hides_lock = false;
+                rig.user(UserEvent::RetryControl);
+                confirm_and_wait(&mut rig);
+                assert!(rig.is_open(), "{context}");
+                rig.give(None, tap());
+                rig.run(50 * MS);
+                assert_eq!(rig.executions() - before, 1, "{context}");
+                rig.check();
+                rig.check_replay();
+            }
+        }
+    }
+}
+
+/// The backend cannot name its phone, and that phone is locked. It can be the one that the
+/// next backend names.
+#[test]
+fn a_lock_of_an_unknown_phone_counts_for_every_phone() {
+    for reports_events in [false, true] {
+        let mut rig = ready(|_| {});
+        rig.stage().scripts.push_back(MockScript {
+            capabilities: support::capabilities(CoordinateMode::Both),
+            reports_events,
+            ..MockScript::default()
+        });
+        rig.user(UserEvent::SelectControl(ControlTarget {
+            device: None,
+            ..target()
+        }));
+        confirm_and_wait(&mut rig);
+        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+        rig.stage().hides_lock = true;
+        rig.fault(Fault::DeviceLocked);
+        if !reports_events {
+            rig.give(None, tap());
+        }
+        rig.run(50 * MS);
+        for next in [target(), other_target()] {
+            rig.user(UserEvent::SelectControl(next));
+            confirm_and_wait(&mut rig);
+            assert!(rig.has(ClosingCause::DeviceLocked), "{next:?}");
+            assert!(!rig.is_open(), "{next:?}");
+        }
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// The memory for locked phones has an end. After that, nobody forgets a lock: it counts for
+/// every phone.
+#[test]
+fn more_locked_phones_than_places_open_nothing() {
+    let mut rig = ready(|_| {});
+    rig.stage().hides_lock = true;
+    for number in 100..120 {
+        rig.user(UserEvent::SelectControl(phone(number)));
+        confirm_and_wait(&mut rig);
+        rig.fault(Fault::DeviceLocked);
+        rig.run(50 * MS);
+        assert!(rig.has(ClosingCause::DeviceLocked), "{number}");
+    }
+    for number in 100..120 {
+        rig.user(UserEvent::SelectControl(phone(number)));
+        confirm_and_wait(&mut rig);
+        assert!(rig.has(ClosingCause::DeviceLocked), "{number}");
+        assert!(!rig.is_open(), "{number}");
+    }
+    rig.check();
+    rig.check_replay();
 }
 
 /// A backend without events said that the phone is locked. The user unlocks it and asks to
@@ -301,12 +419,12 @@ fn a_failed_release_in_doubt_leaves_a_way_out() {
 
 // --- Too strict ---------------------------------------------------------------------
 
-/// The backend needs 60 ms for a movement, and the next one lives for 50 ms. Only a movement
-/// is lost, and the release is asked for at once. The one that runs keeps the time of any
-/// other closure (ADR-0004), or every slow drag would leave a doubt that nobody can end.
+/// The backend needs 60 ms for a movement, the next one lives for 50 ms, and the button goes
+/// up around that time. The end of the drag is lost in any case, so the order decides nothing:
+/// the button is released at once (ADR-0015). A drag that ends in time is not disturbed.
 #[test]
-fn a_movement_that_expires_does_not_give_up_the_running_one() {
-    for slow in [30, 60, 200, 540, 560] {
+fn an_end_that_is_lost_with_its_movement_never_waits() {
+    for (end_ms, release_ms) in [(0, 50), (40, 50), (49, 50), (51, 51), (55, 55)] {
         let mut rig = ready(|_| {});
         rig.begin(Some(7), button(true));
         rig.run(10 * MS);
@@ -317,62 +435,89 @@ fn a_movement_that_expires_does_not_give_up_the_running_one() {
         let start = rig.now();
         let running = rig.give(Some(7), motion());
         rig.give(Some(7), motion());
+        rig.run(end_ms * MS);
         rig.give(Some(7), button(false));
-        rig.run(slow * MS);
+        rig.run((60 - end_ms) * MS);
         finish(&rig.shared);
         rig.stage().is_manual = false;
         rig.settle();
-        // 50 ms until the movement expires, and at most 500 ms after that.
-        let is_over = slow > 550;
-        let delivery = if is_over {
-            Delivery::Unknown
-        } else {
-            Delivery::BackendAcknowledged
-        };
-        assert_eq!(rig.delivery(running), Some(delivery), "{slow} ms");
-        let release = first(&rig, |m| m == Method::Release, Mark::Called);
+        let context = format!("up after {end_ms} ms");
+        assert_eq!(rig.delivery(running), Some(Delivery::Unknown), "{context}");
         // A step of the simulation takes a microsecond.
-        let release_ms = release.map(|at| (at - start) / MS);
-        let expected = (slow > 50).then_some(slow.min(550));
-        assert_eq!(release_ms, expected, "{slow} ms");
+        let release = first(&rig, |m| m == Method::Release, Mark::Called);
+        let release = release.map(|at| (at - start) / MS);
+        assert_eq!(release, Some(release_ms), "{context}");
         rig.run(1_000 * MS);
-        assert_eq!(rig.phone().pressed(), 0, "{slow} ms");
-        assert_eq!(rig.is_open(), !is_over, "{slow} ms");
+        assert_eq!(rig.phone().pressed(), 0, "{context}");
         rig.check();
         rig.check_replay();
     }
 }
 
-/// The backend says that the geometry of a command is old, and the picture stands still. The
-/// barrier reads the phone again. Only a phone that really changed needs a new picture.
+fn landscape_frame(rig: &mut Rig) {
+    let mut frame = rig.next_frame();
+    frame.size = support::size(frame.size.height_px, frame.size.width_px);
+    frame.crop.size = frame.size;
+    frame.geometry_revision = 2;
+    rig.stream(StreamEvent::FramePresented(frame));
+}
+
+/// The backend says that the geometry of a command is old. Nobody knows when the phone
+/// changed, so every picture up to this moment can be older than that (spec section 3.10).
+/// Input waits for a new one, also if the phone looks unchanged or explained.
 #[test]
-fn stale_geometry_on_a_static_screen_reads_the_phone_again() {
-    for turned in [false, true] {
-        let mut rig = ready(|_| {});
-        rig.run(300 * MS); // Only probes, no new frame.
-        rig.clear();
-        rig.stage().is_manual = true;
-        rig.give(None, tap());
-        rig.run(50 * MS); // It waits for a probe.
-        assert_eq!(rig.executions(), 1);
-        if turned {
-            // The phone stands on its head, and nobody has reported it.
-            rig.stage().orientation = Some(Orientation::PortraitUpsideDown);
+fn stale_geometry_waits_for_a_new_picture() {
+    let turn = |rig: &Rig, orientation| rig.stage().orientation = Some(orientation);
+    for case in ["nothing", "one turn", "two turns"] {
+        for reports_events in [false, true] {
+            let mut rig = ready(|script| script.reports_events = reports_events);
+            rig.run(300 * MS); // Only probes, no new frame.
+            rig.clear();
+            rig.stage().is_manual = true;
+            rig.give(None, tap());
+            rig.run(50 * MS); // It waits for a probe.
+            assert_eq!(rig.executions(), 1);
+            match case {
+                // The phone stands on its head, and nobody has reported it.
+                "one turn" => turn(&rig, Orientation::PortraitUpsideDown),
+                "two turns" => {
+                    // The picture follows the first turn. The second one has the same size,
+                    // so nobody reports it, and its picture is late.
+                    turn(&rig, Orientation::LandscapeLeft);
+                    rig.fault(Fault::GeometryChanged(Some(landscape())));
+                    rig.run(10 * MS);
+                    landscape_frame(&mut rig);
+                    rig.run(100 * MS);
+                    turn(&rig, Orientation::LandscapeRight);
+                    rig.run(50 * MS);
+                }
+                _ => {}
+            }
+            end_with(
+                &mut rig,
+                ErrorKind::StaleGeometry,
+                Delivery::BackendAcknowledged,
+            );
+            let context = format!("{case}, events {reports_events}");
+            assert!(rig.has(ClosingCause::GeometryPending), "{context}");
+            rig.run(5_000 * MS);
+            assert!(!rig.is_open(), "{context}");
+            assert_eq!(rig.reports(Report::GeometryDelayed), 1, "{context}");
+            if case == "two turns" {
+                landscape_frame(&mut rig);
+            } else {
+                rig.frame();
+            }
+            rig.run(1_000 * MS);
+            assert!(rig.calls(Method::Metrics) >= 1, "{context}");
+            assert!(
+                rig.is_open(),
+                "{context} {:?}",
+                rig.state().closing_causes()
+            );
+            rig.check();
+            rig.check_replay();
         }
-        end_with(
-            &mut rig,
-            ErrorKind::StaleGeometry,
-            Delivery::BackendAcknowledged,
-        );
-        assert!(!rig.is_open() && rig.has(ClosingCause::GeometryPending));
-        rig.run(5_000 * MS);
-        assert!(rig.calls(Method::Metrics) >= 1);
-        assert_eq!(rig.is_open(), !turned, "{:?}", rig.state().closing_causes());
-        rig.frame();
-        rig.run(1_000 * MS);
-        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
-        rig.check();
-        rig.check_replay();
     }
 }
 
@@ -433,6 +578,102 @@ fn stale_events_hold_back_no_deadline() {
     let ended = ended.expect("the session ends");
     assert!(ended <= start + 2_001 * MS, "{}", ended - start);
     rig.check_replay();
+}
+
+// --- When "try again" counts --------------------------------------------------------
+
+/// The last release over a link that may be dead still runs. A new connection would cut it.
+#[test]
+fn try_again_waits_for_the_last_release() {
+    for kind in [ErrorKind::TransportLost, ErrorKind::StaleSession] {
+        let mut rig = ready(|_| {});
+        rig.stage().is_manual = true;
+        rig.give(Some(7), button(true));
+        rig.run(10 * MS);
+        rig.stage().stuck.release = true;
+        end_with(&mut rig, kind, Delivery::BackendAcknowledged);
+        rig.run(100 * MS);
+        rig.user(UserEvent::RetryControl);
+        rig.run(100 * MS);
+        assert_eq!(rig.times(|m| m == Method::Release, Mark::Dropped), []);
+        assert_eq!(rig.calls(Method::Release), 1, "{kind:?}");
+        assert_eq!(rig.calls(Method::Connect), 0, "{kind:?}");
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// A command uses its grace time. A new connection would make an unknown command of it.
+#[test]
+fn try_again_waits_for_the_running_command() {
+    let mut rig = ready(|_| {});
+    rig.stage().is_manual = true;
+    let id = rig.give(None, tap());
+    rig.run(10 * MS);
+    let other = support::capabilities(CoordinateMode::Both);
+    rig.fault(Fault::CapabilitiesChanged(Box::new(other)));
+    rig.run(20 * MS);
+    assert!(rig.has(ClosingCause::ControlUnavailable));
+    rig.user(UserEvent::RetryControl);
+    rig.run(20 * MS);
+    finish(&rig.shared);
+    rig.settle();
+    assert_eq!(rig.delivery(id), Some(Delivery::BackendAcknowledged));
+    assert!(rig.state().doubt().is_none());
+    assert_eq!(rig.calls(Method::Connect), 0);
+    rig.check();
+    rig.check_replay();
+}
+
+/// The user can try again in every state that only the user ends, except without an
+/// authorization, and a connection that works is left alone.
+#[test]
+fn try_again_counts_only_if_there_is_a_need() {
+    for (kind, connects) in [
+        (None, 0),
+        (Some(ErrorKind::ProtocolMismatch), 1),
+        (Some(ErrorKind::HardwareUnsupported), 1),
+        (Some(ErrorKind::PermissionDenied), 1),
+        (Some(ErrorKind::AuthExpired), 0),
+    ] {
+        let mut rig = ready(|_| {});
+        if let Some(kind) = kind {
+            rig.stage().is_manual = true;
+            rig.give(None, key(true));
+            rig.run(10 * MS);
+            end_with(&mut rig, kind, Delivery::BackendAcknowledged);
+            rig.run(1_000 * MS);
+            assert!(!rig.is_open(), "{kind:?}");
+        }
+        rig.user(UserEvent::RetryControl);
+        rig.run(1_000 * MS);
+        assert_eq!(rig.calls(Method::Connect), connects, "{kind:?}");
+        assert!(kind.is_some() || rig.is_open());
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// The actor always hears the end of a command together with whatever drops it, so only the
+/// reducer can meet this order.
+#[test]
+fn a_lost_link_does_not_hide_a_lost_authorization() {
+    for kind in [ErrorKind::TransportLost, ErrorKind::StaleSession] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let sequence = sim.dispatch(None, tap());
+        let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+        sender.send(BackendEventKind::AuthorizationLost, sim.now);
+        sim.observe(receiver.read());
+        assert!(sim.has(ClosingCause::AuthorizationRequired));
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::BackendAcknowledged,
+            error: Some(kind),
+        });
+        sim.run(100 * MS);
+        assert!(sim.has(ClosingCause::AuthorizationRequired), "{kind:?}");
+        assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
+    }
 }
 
 // --- What the user has seen ---------------------------------------------------------

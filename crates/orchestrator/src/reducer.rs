@@ -996,9 +996,9 @@ impl Step<'_> {
             ErrorKind::HardwareUnsupported | ErrorKind::ProtocolMismatch if !is_leaving => {
                 self.needs_user(ControlState::Unsupported);
             }
-            // The barrier reads the phone again. A new picture is needed only if the phone
-            // really changed, because a picture that stands still would never bring one.
-            ErrorKind::StaleGeometry => self.restart_geometry(),
+            // Nobody knows when it changed, so the picture may be older than that, even if
+            // the next reading looks the same.
+            ErrorKind::StaleGeometry => self.phone_changed(),
             // The abilities are not the ones that the command was made for.
             ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
             ErrorKind::Internal => {
@@ -1210,6 +1210,7 @@ impl Step<'_> {
         }
         let control = &mut self.s.control;
         control.locked = true;
+        control.saw_lock = true;
         control.awaits_unlock = !unlocked_again;
         // A check that already runs may have seen the time before the lock.
         if matches!(control.validation, Validation::Reading { .. }) {
@@ -1653,15 +1654,7 @@ impl Step<'_> {
         let control = &mut self.s.control;
         if let Some(next) = control.replacement {
             if !is_busy {
-                // A lock belongs to the phone. Only another phone has one of its own.
-                let device = |target: ControlTarget| target.device;
-                let phones = control.target.and_then(device).zip(device(next));
-                if phones.is_some_and(|(old, new)| old != new) {
-                    control.awaits_unlock = false;
-                    control.lock_proven_us = None;
-                }
-                control.target = control.replacement.take();
-                control.target_confirmed = false;
+                control.change_target(next);
                 self.connect();
             }
             return;

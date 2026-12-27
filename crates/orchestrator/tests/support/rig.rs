@@ -5,7 +5,7 @@
 //! every effect, and checks what must hold in every run.
 #![allow(dead_code)] // Each test binary uses only a part.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -79,7 +79,8 @@ pub enum Note {
     OperationEnded,
     /// The reducer heard that input was lost.
     InputLost,
-    /// The end of something was not sent, and not because input closed.
+    /// The end of something was not sent, and not because input closed. Or a movement was not
+    /// sent, and the end of its gesture waits behind it.
     LostEnd,
     /// A cleanup request and its attempt ended.
     Cleaned(u64, u32, bool),
@@ -190,8 +191,10 @@ pub struct Stage {
     pub orientation: Option<Orientation>,
     pub scripts: VecDeque<MockScript>,
     pub phones: Vec<MockHandle>,
-    /// Submitted ends.
-    ends_of: HashSet<InputIdentity>,
+    /// Submitted ends that have no result yet, with their gestures.
+    ends_of: HashMap<InputIdentity, Option<u64>>,
+    /// The gestures of the submitted movements.
+    moves_of: HashMap<InputIdentity, u64>,
     /// The next backends cannot be created.
     pub no_backend: Option<ErrorKind>,
     /// Runs whenever the actor reaches a [`Point`], without any lock of the rig.
@@ -760,9 +763,15 @@ impl Ports for Desk {
                 CommandOutcome::NotSent(refusal) => !matches!(refusal, Refusal::GateClosed(_)),
                 _ => false,
             };
-            if is_loss && stage.ends_of.contains(&result.input) {
+            let is_end = stage.ends_of.contains_key(&result.input);
+            let gesture = stage.moves_of.remove(&result.input);
+            let has_end = gesture.is_some() && stage.ends_of.values().any(|g| *g == gesture);
+            if is_loss && (is_end || has_end) {
                 stage.journal.push((turn.now_us, Note::LostEnd));
             }
+        }
+        for result in state.results() {
+            stage.ends_of.remove(&result.input);
         }
         let open = is_open(state);
         if std::mem::replace(&mut stage.was_open, open) != open {
@@ -1179,12 +1188,14 @@ impl Rig {
         command: ControlCommand,
     ) -> Result<u64, Refusal> {
         self.input_id += 1;
+        let input = InputIdentity {
+            session_id: self.session,
+            input_id: self.input_id,
+        };
         if matters_when_lost(&command) {
-            let input = InputIdentity {
-                session_id: self.session,
-                input_id: self.input_id,
-            };
-            self.stage().ends_of.insert(input);
+            self.stage().ends_of.insert(input, gesture_id);
+        } else if let Some(gesture) = gesture_id {
+            self.stage().moves_of.insert(input, gesture);
         }
         let envelope = Box::new(self.envelope(gesture_id, command));
         let event = Event::Command {

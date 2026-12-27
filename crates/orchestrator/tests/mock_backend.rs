@@ -165,15 +165,15 @@ impl Rig {
                 let envelope = sent.find(|e| e.identity() == identity).cloned();
                 let envelope = envelope.expect("the command of the effect");
                 let result = self.clock.block_on(self.backend.execute(envelope));
-                let delivery = match result {
-                    Ok(answer) => answer.delivery,
-                    Err(error) => error.delivery,
+                let (delivery, error) = match result {
+                    Ok(answer) => (answer.delivery, None),
+                    Err(error) => (error.delivery, Some(error.kind)),
                 };
                 let sequence = identity.sequence;
                 let event = ControlEvent::CommandFinished {
                     sequence,
                     delivery,
-                    error: None,
+                    error,
                 };
                 self.catch_up();
                 self.sim.send_control(identity.control_epoch, event);

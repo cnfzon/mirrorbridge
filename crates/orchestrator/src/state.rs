@@ -415,6 +415,29 @@ impl State {
         self.output.outgoing.take()
     }
 
+    /// The session that exists, also while it ends.
+    pub(crate) fn live_session(&self) -> Option<u128> {
+        self.core.session.as_ref().map(|session| session.id)
+    }
+
+    /// Whether a dispatched command may still be handed to the backend. Between the
+    /// dispatch and this moment, time can have passed and input can have closed.
+    pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> bool {
+        let Some(session) = &self.core.session else {
+            return false;
+        };
+        let control = &session.control;
+        let numbers = (envelope.geometry_epoch, Some(envelope.capability_revision));
+        let revision = control.capabilities.as_ref();
+        let revision = revision.map(|capabilities| capabilities.capability_revision);
+        let running = control.running.as_ref();
+        session.is_open()
+            && running.is_some_and(|r| r.identity == envelope.identity() && !r.is_dropped)
+            && numbers == (session.geometry.epoch(), revision)
+            && now_us < envelope.deadline_us
+            && session.stream.assess(now_us).eligibility != StreamEligibility::Closed
+    }
+
     /// The commands that wait, in their order.
     pub fn queued(&self) -> impl Iterator<Item = &QueuedCommand> {
         let session = self.core.session.iter();

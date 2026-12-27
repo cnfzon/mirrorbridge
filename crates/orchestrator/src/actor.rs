@@ -1,0 +1,828 @@
+//! The actor: the only owner of the state and of the backend.
+//!
+//! It is one future without a runtime, a thread or a lock of its own. Whoever drives it
+//! provides a [`Clock`], a [`Timer`] and the [`Ports`].
+//!
+//! # One turn
+//!
+//! 1. The running call is polled. If it ended, its result belongs to this turn.
+//! 2. The wakers are registered, and only then the actor looks for something to do. So
+//!    whatever arrives later wakes it again.
+//! 3. If there is something, everything is collected: all events of the inbox, one read of
+//!    the backend's channel, the result of the call, and at most one new command. **This is
+//!    the cutoff.** What arrives later belongs to the next turn.
+//! 4. The clock is read, once and after the cutoff, so that no event is from the future.
+//! 5. [`reduce_batch`] decides, once.
+//! 6. The effects are performed. None of them blocks.
+//!
+//! # The backend
+//!
+//! At most one call runs. Its future borrows the backend within an inner scope of
+//! [`Actor::run`]. Leaving that scope drops the future and keeps the backend, and the
+//! compiler proves that no other call exists at that time.
+//!
+//! **Dropping a future is not a cancellation.** A command is recorded as `NotSent` only if
+//! `execute` was never called, or if the backend says so. A command whose future was
+//! dropped is `Unknown`, and nothing sends it again (KI-14).
+//!
+//! # What this does not guarantee
+//!
+//! A backend, a port or a driver that blocks the thread stops the actor. No future can
+//! interrupt that. The desktop shell needs a watchdog for it (P5).
+
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use mirrorbridge_contracts::{
+    Clock, CommandAck, CommandEnvelope, CommandIdentity, ControlError, Delivery, ErrorKind,
+    SessionLifecycle,
+};
+use mirrorbridge_control::{BackendEventReceiver, ControlBackend, EventSnapshot};
+
+use crate::effect::{Effect, Report};
+use crate::event::{ControlEvent, ControlTarget, Event, UserEvent};
+use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
+use crate::geometry::{GeometryReading, OrientationReading};
+use crate::inbox::Inbox;
+use crate::reducer::{next_deadline, reduce_batch, Transition};
+use crate::state::State;
+
+/// Turns without a pause. After that, the actor wakes itself and lets others run.
+const MAX_TURNS: u32 = 8;
+
+/// The one timer of the actor.
+pub trait Timer {
+    /// Wakes `waker` once the clock shows `at_us` or later, and at once if it already does.
+    /// It replaces the time before. `None` means that no time matters.
+    ///
+    /// A wakeup that comes too early or too often is harmless. One that never comes stops
+    /// every time limit.
+    fn set(&mut self, at_us: Option<u64>, waker: &Waker);
+}
+
+/// What the actor needs from the application. **No method may block**, and none may call
+/// the actor back.
+pub trait Ports {
+    /// Creates the backend for a target. It is not connected yet.
+    ///
+    /// # Errors
+    ///
+    /// The reason why there is none. It counts as a failed connection attempt.
+    fn backend(&mut self, target: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind>;
+
+    /// The device to connect to. Sensitive: it only reaches the backend.
+    fn device_ref(&mut self, target: &ControlTarget) -> String;
+
+    /// The orientations that are known at this moment. The backend has no method for them.
+    fn orientations(&mut self) -> [Option<OrientationReading>; 2] {
+        [None, None]
+    }
+
+    /// Performs an effect that needs no backend: the receiver, the window and the
+    /// diagnostics. Its result comes back through the inbox.
+    fn perform(&mut self, effect: Effect);
+
+    /// The phone's clipboard, as the answer to a command. Sensitive.
+    fn clipboard(&mut self, command: CommandIdentity, text: String) {
+        drop((command, text));
+    }
+
+    /// The input of the next transition. The same inputs at the same times give the same
+    /// transitions, so this is all that a replay needs. Sensitive: it contains commands.
+    fn reducing(&mut self, events: &[Event], now_us: u64) {
+        let _ = (events, now_us);
+    }
+
+    /// A turn is over. The state has the results of the commands and the snapshot for the
+    /// window. The next turn replaces the results.
+    fn transitioned(&mut self, state: &State, turn: &Turn) {
+        let _ = (state, turn);
+    }
+}
+
+/// Numbers about one turn, without any contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Turn {
+    /// The time of the transition.
+    pub now_us: u64,
+    /// How long after the earliest deadline of the state the turn came. 0 if none was due.
+    pub late_us: u64,
+    /// Events that were ready together.
+    pub events: usize,
+    /// Effects of the transition.
+    pub effects: usize,
+}
+
+/// Drives the state and one backend. See the [module](self).
+pub struct Actor<C, T, P> {
+    core: Core<C, T, P>,
+}
+
+impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
+    /// An actor that goes on from `state`, with everything that the inbox receives.
+    ///
+    /// The numbers in a state belong to the process, so a second actor must begin with the
+    /// state that the first one returned.
+    pub fn new(state: State, inbox: Inbox, clock: C, timer: T, ports: P) -> Self {
+        Self {
+            core: Core {
+                state,
+                inbox,
+                clock,
+                timer,
+                ports,
+                events: None,
+                seen_sequence: 0,
+                places: Places::default(),
+                current: None,
+                link: None,
+                is_dirty: false,
+                answers: Vec::new(),
+                batch: Vec::new(),
+                turns: 0,
+                is_checked: false,
+                is_closed: false,
+            },
+        }
+    }
+
+    /// Runs until every [`InboxSender`](crate::InboxSender) is gone and the last session
+    /// has ended. Returns the last state.
+    ///
+    /// Dropping this future drops the backend and the running call. A command that runs then
+    /// is `Unknown`, and nobody records it. So end the session first.
+    pub async fn run(self) -> State {
+        let mut core = self.core;
+        let mut backend: Option<(ControlTarget, Box<dyn ControlBackend>)> = None;
+        loop {
+            let Some(purpose) = core.next_call() else {
+                if poll_fn(|cx| core.poll(cx, None)).await == Next::Over {
+                    return core.state;
+                }
+                continue;
+            };
+            let mut device_ref = String::new();
+            if let Purpose::Connect { target, .. } = purpose {
+                if backend.as_ref().is_none_or(|(old, _)| *old != target) {
+                    // The old one is disconnected, so it goes before the new one comes.
+                    drop(backend.take());
+                    match core.ports.backend(&target) {
+                        Ok(new) => backend = Some((target, new)),
+                        Err(kind) => {
+                            core.places.remove(purpose);
+                            core.connect_failed(purpose, kind);
+                            continue;
+                        }
+                    }
+                }
+                device_ref = core.ports.device_ref(&target);
+            }
+            let Some((_, device)) = &mut backend else {
+                core.answer_without_backend(purpose);
+                continue;
+            };
+            let command = core.begin(purpose);
+            {
+                let call = pin!(perform(device.as_mut(), purpose, command, device_ref));
+                let mut call: Running<'_> = call;
+                poll_fn(|cx| core.poll(cx, Some(&mut call))).await;
+            } // Here the future ends. The backend is free again.
+            if core.end() {
+                backend = None;
+            }
+        }
+    }
+}
+
+/// Why [`Core::poll`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Look for the next call.
+    Call,
+    /// Everything is over.
+    Over,
+}
+
+/// The call that runs.
+#[derive(Debug, Clone, Copy)]
+struct Current {
+    purpose: Purpose,
+    /// The backend was called, or can have been.
+    is_started: bool,
+    /// Its own limit.
+    until_us: u64,
+    /// The state gave up on the command.
+    is_dropped: bool,
+    /// The backend did not even close its link in time. It is not used again.
+    is_broken: bool,
+}
+
+struct Core<C, T, P> {
+    state: State,
+    inbox: Inbox,
+    clock: C,
+    timer: T,
+    ports: P,
+
+    /// The channel of the backend, with the connection that it belongs to.
+    events: Option<(Link, BackendEventReceiver)>,
+    seen_sequence: u64,
+
+    places: Places,
+    current: Option<Current>,
+    /// The connection that is open.
+    link: Option<Link>,
+    /// A connection attempt was given up, so the backend may hold half a link.
+    is_dirty: bool,
+
+    /// Results of calls that the state does not know yet. They come before anything new
+    /// starts.
+    answers: Vec<Event>,
+    /// Only to use its memory again.
+    batch: Vec<Event>,
+    turns: u32,
+    /// The actor looked for news once more after it had decided to send the command.
+    is_checked: bool,
+    /// Nobody can send any more.
+    is_closed: bool,
+}
+
+impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
+    // --- Turns --------------------------------------------------------------
+
+    /// Takes turns until the running call ends or has to end, or without a call after one
+    /// turn. Pending only after every waker is registered.
+    fn poll(&mut self, cx: &mut Context<'_>, mut call: Option<&mut Running<'_>>) -> Poll<Next> {
+        loop {
+            // A command that was decided starts before anything else can happen.
+            let is_starting = self.places.command().is_some()
+                || self.current.is_some_and(|current| !current.is_started);
+            if self.turns >= MAX_TURNS && !is_starting {
+                self.turns = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let mut has_ended = false;
+            if let (Some(call), Some(current)) = (&mut call, &mut self.current) {
+                current.is_started = true;
+                if let Poll::Ready(answer) = call.as_mut().poll(cx) {
+                    let purpose = current.purpose;
+                    self.current = None;
+                    self.answered(purpose, answer);
+                    has_ended = true;
+                }
+            }
+            if !self.is_ready(cx) {
+                if call.is_none() && self.is_over() {
+                    return Poll::Ready(Next::Over);
+                }
+                self.turns = 0;
+                return Poll::Pending;
+            }
+            self.turn();
+            self.turns += 1;
+            if call.is_none() || has_ended || self.gives_up() {
+                return Poll::Ready(Next::Call);
+            }
+        }
+    }
+
+    /// Registers every waker and looks for something to do, in this order. Sets the timer if
+    /// there is nothing.
+    fn is_ready(&mut self, cx: &mut Context<'_>) -> bool {
+        let inbox = self.inbox.poll(cx);
+        self.is_closed = inbox.closed;
+        let mut is_ready = inbox.events || inbox.commands || !self.answers.is_empty();
+        is_ready |= self.must_stop();
+        if let Some((_, events)) = &mut self.events {
+            is_ready |= events.poll_changed(cx).is_ready();
+        }
+        let limit = self.current.map(|current| current.until_us);
+        let next = next_deadline(&self.state).into_iter().chain(limit).min();
+        let next = next.filter(|at_us| *at_us != u64::MAX);
+        if is_ready || next.is_some_and(|at_us| at_us <= self.clock.now_us()) {
+            return true;
+        }
+        self.timer.set(next, cx.waker());
+        false
+    }
+
+    /// Nobody is left who could end the session.
+    fn must_stop(&self) -> bool {
+        let running = |view: &mirrorbridge_contracts::SessionSnapshot| {
+            view.lifecycle == SessionLifecycle::Running
+        };
+        self.is_closed && self.state.snapshot().as_ref().is_some_and(running)
+    }
+
+    fn is_over(&self) -> bool {
+        self.is_closed && self.state.live_session().is_none() && self.places.is_empty()
+    }
+
+    fn turn(&mut self) {
+        let mut batch = std::mem::take(&mut self.batch);
+        self.inbox.take(&mut batch);
+        self.read_channel(&mut batch);
+        batch.append(&mut self.answers);
+        if self.must_stop() {
+            batch.extend(self.state.live_session().map(|session_id| Event::User {
+                session_id,
+                event: UserEvent::Stop,
+            }));
+        }
+        let now_us = self.clock.now_us();
+        let due_us = next_deadline(&self.state).unwrap_or(now_us);
+        let events = batch.len();
+        self.ports.reducing(&batch, now_us);
+        let old_session = self.state.live_session();
+        let Transition { next, effects } = reduce_batch(&self.state, batch.drain(..), now_us);
+        self.batch = batch;
+        self.state = next;
+        let session = self.state.live_session();
+        if session != old_session {
+            self.inbox.set_live(session);
+        }
+        // Moved out before anybody else sees the state.
+        let mut command = self.state.take_outgoing();
+        let turn = Turn {
+            now_us,
+            late_us: now_us.saturating_sub(due_us),
+            events,
+            effects: effects.len(),
+        };
+        self.ports.transitioned(&self.state, &turn);
+        for effect in effects {
+            self.perform(effect, &mut command);
+        }
+        self.take_back(now_us);
+        if command.is_some() {
+            // Without its effect, nobody may send it.
+            self.ports.perform(Effect::Report(Report::InternalDefect));
+        }
+    }
+
+    /// Input closed before the command started. It must not wait for the release and then
+    /// start into input that has opened again.
+    fn take_back(&mut self, now_us: u64) {
+        let Some(command) = self.places.command() else {
+            return;
+        };
+        if !self.state.may_start(command, now_us) {
+            let identity = command.identity();
+            self.places.take_command(identity);
+            self.finished(identity, Delivery::NotSent);
+        }
+    }
+
+    fn read_channel(&mut self, batch: &mut Vec<Event>) {
+        let Some((link, events)) = &mut self.events else {
+            return;
+        };
+        let snapshot = events.read();
+        let is_news = snapshot.last_sequence != self.seen_sequence
+            || snapshot.stale.new_events > 0
+            || snapshot.closed;
+        self.seen_sequence = snapshot.last_sequence;
+        let is_closed = snapshot.closed;
+        if is_news {
+            batch.push(observed(*link, snapshot));
+        }
+        if is_closed {
+            // It would be ready for ever.
+            self.events = None;
+        }
+    }
+
+    // --- Effects ------------------------------------------------------------
+
+    fn perform(&mut self, effect: Effect, command: &mut Option<Box<CommandEnvelope>>) {
+        match effect {
+            Effect::DropCommand(identity) => self.drop_command(identity),
+            Effect::Release {
+                session_id,
+                control_epoch,
+                cleanup_id,
+                attempt,
+            } => self.places.put(Purpose::Release {
+                link: (session_id, control_epoch),
+                cleanup_id,
+                attempt,
+            }),
+            Effect::Disconnect {
+                session_id,
+                control_epoch,
+            } => self.places.put(Purpose::Disconnect {
+                link: (session_id, control_epoch),
+                reported: true,
+            }),
+            Effect::Connect {
+                session_id,
+                control_epoch,
+                target,
+            } => self.places.put(Purpose::Connect {
+                link: (session_id, control_epoch),
+                target,
+            }),
+            Effect::ReadState {
+                session_id,
+                control_epoch,
+                request_id,
+            } => self.places.put(Purpose::ReadState {
+                link: (session_id, control_epoch),
+                request_id,
+            }),
+            Effect::ReadGeometry {
+                session_id,
+                control_epoch,
+                request_id,
+            } => self.places.put(Purpose::ReadGeometry {
+                link: (session_id, control_epoch),
+                request_id,
+            }),
+            Effect::Dispatch(identity) => {
+                let is_busy = self
+                    .current
+                    .is_some_and(|current| matches!(current.purpose, Purpose::Execute(_)));
+                match command.take_if(|envelope| envelope.identity() == identity) {
+                    Some(envelope) if !is_busy && self.places.command().is_none() => {
+                        self.is_checked = false;
+                        self.places.put_command(envelope);
+                    }
+                    _ => {
+                        self.ports.perform(Effect::Report(Report::InternalDefect));
+                        self.finished(identity, Delivery::NotSent);
+                    }
+                }
+            }
+            Effect::StopReceiver { .. } => {
+                self.places.stop();
+                self.ports.perform(effect);
+            }
+            Effect::StartReceiver {
+                session_id,
+                stream_epoch,
+            } => {
+                // Before the receiver exists, or its first event would be refused.
+                self.inbox.expect_stream(session_id, stream_epoch);
+                self.ports.perform(effect);
+            }
+            Effect::RebuildDecoder { .. }
+            | Effect::RebuildRenderer { .. }
+            | Effect::SendProbe { .. }
+            | Effect::PresentGeometry(_)
+            | Effect::Report(_) => self.ports.perform(effect),
+        }
+    }
+
+    fn drop_command(&mut self, identity: CommandIdentity) {
+        if self.places.take_command(identity).is_some() {
+            return self.finished(identity, Delivery::NotSent);
+        }
+        match &mut self.current {
+            Some(current) if current.purpose == Purpose::Execute(identity) => {
+                current.is_dropped = true;
+            }
+            _ => self.ports.perform(Effect::Report(Report::InternalDefect)),
+        }
+    }
+
+    // --- Calls --------------------------------------------------------------
+
+    /// The call to make now. `None` if the state has to hear something first, or if there is
+    /// nothing to do.
+    fn next_call(&mut self) -> Option<Purpose> {
+        if !self.answers.is_empty() {
+            return None;
+        }
+        let purpose = self.places.first()?;
+        match purpose {
+            Purpose::Release {
+                link,
+                cleanup_id,
+                attempt,
+            } if self.link != Some(link) => {
+                // Never silent: the state decides what becomes of the obligation.
+                self.places.remove(purpose);
+                self.released(link, cleanup_id, attempt, Err(ErrorKind::TransportLost));
+                None
+            }
+            Purpose::ReadState { link, .. } | Purpose::ReadGeometry { link, .. }
+                if self.link != Some(link) =>
+            {
+                self.places.remove(purpose);
+                self.read_failed(purpose, ErrorKind::TransportLost);
+                None
+            }
+            Purpose::Connect { link, .. } if self.is_dirty => Some(Purpose::Disconnect {
+                link,
+                reported: false,
+            }),
+            Purpose::Execute(identity) => self.may_start(identity).then_some(purpose),
+            _ => Some(purpose),
+        }
+    }
+
+    /// The last look before `execute`. After it, a command can no longer be `NotSent` without
+    /// the word of the backend.
+    fn may_start(&mut self, identity: CommandIdentity) -> bool {
+        if !self.is_checked {
+            // A lock or a stop that is already here comes first. Only once, or a steady
+            // stream of events could hold the command back for ever.
+            self.is_checked = true;
+            if self.has_news() {
+                return false;
+            }
+        }
+        let now_us = self.clock.now_us();
+        let command = self.places.command();
+        let fits = command.is_some_and(|command| self.state.may_start(command, now_us));
+        if !fits || self.link != Some((identity.session_id, identity.control_epoch)) {
+            self.places.take_command(identity);
+            self.finished(identity, Delivery::NotSent);
+            return false;
+        }
+        true
+    }
+
+    /// Whether anything but another command waits. The real wakers are registered again
+    /// before the actor sleeps.
+    fn has_news(&mut self) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        let channel = self.events.as_mut();
+        let channel = channel.is_some_and(|(_, events)| events.poll_changed(&mut cx).is_ready());
+        self.inbox.poll(&cx).events || channel
+    }
+
+    /// The call begins. Returns its command.
+    fn begin(&mut self, purpose: Purpose) -> Option<Box<CommandEnvelope>> {
+        let command = match purpose {
+            Purpose::Execute(identity) => self.places.take_command(identity),
+            Purpose::Disconnect {
+                reported: false, ..
+            } => None, // It has no place.
+            _ => {
+                self.places.remove(purpose);
+                None
+            }
+        };
+        match purpose {
+            Purpose::Connect { .. } => self.events = None, // ADR-0004, point 6.
+            Purpose::Disconnect { .. } => self.link = None,
+            _ => {}
+        }
+        let limit_us = purpose.limit_us();
+        let until_us = limit_us.map_or(u64::MAX, |limit| self.clock.now_us().saturating_add(limit));
+        self.current = Some(Current {
+            purpose,
+            is_started: false,
+            until_us,
+            is_dropped: false,
+            is_broken: false,
+        });
+        command
+    }
+
+    /// Whether the running call has to end now, and what the state hears about it.
+    fn gives_up(&mut self) -> bool {
+        let Some(current) = self.current else {
+            return true;
+        };
+        let purpose = current.purpose;
+        if let Purpose::Execute(identity) = purpose {
+            if current.is_dropped {
+                let delivery = if current.is_started {
+                    Delivery::Unknown
+                } else {
+                    Delivery::NotSent
+                };
+                self.finished(identity, delivery);
+            }
+            return current.is_dropped;
+        }
+        let is_over = self.clock.now_us() >= current.until_us;
+        if !is_over && !self.places.preempts(purpose) {
+            return false;
+        }
+        match purpose {
+            Purpose::Release {
+                link,
+                cleanup_id,
+                attempt,
+            } => {
+                let kind = if is_over {
+                    ErrorKind::Timeout
+                } else {
+                    ErrorKind::Cancelled
+                };
+                self.released(link, cleanup_id, attempt, Err(kind));
+            }
+            Purpose::Disconnect { .. } => {
+                self.disconnected(purpose);
+                if let Some(current) = &mut self.current {
+                    current.is_broken = true;
+                }
+            }
+            Purpose::Connect { .. } => {
+                self.is_dirty = true;
+                if is_over {
+                    self.connect_failed(purpose, ErrorKind::Timeout);
+                }
+            }
+            Purpose::ReadState { .. } | Purpose::ReadGeometry { .. } if is_over => {
+                self.read_failed(purpose, ErrorKind::Timeout);
+            }
+            // It changes nothing on the phone, so it can begin again.
+            Purpose::ReadState { link, .. } | Purpose::ReadGeometry { link, .. } => {
+                if self.places.keeps(link) {
+                    self.places.put_back(purpose);
+                }
+            }
+            Purpose::Execute(_) => {}
+        }
+        true
+    }
+
+    /// The future of the call is gone. Returns whether the backend has to go too.
+    fn end(&mut self) -> bool {
+        self.current.take().is_some_and(|current| current.is_broken)
+    }
+
+    /// The call returned by itself.
+    fn answered(&mut self, purpose: Purpose, answer: Answer) {
+        match (purpose, answer) {
+            (
+                Purpose::Release {
+                    link,
+                    cleanup_id,
+                    attempt,
+                },
+                Answer::Released(result),
+            ) => self.released(link, cleanup_id, attempt, result),
+            (Purpose::Disconnect { .. }, Answer::Disconnected) => self.disconnected(purpose),
+            (Purpose::Connect { link, .. }, Answer::Connected(Ok((capabilities, events)))) => {
+                self.link = Some(link);
+                self.seen_sequence = 0;
+                let reports_events = events.is_some();
+                self.events = events.map(|events| (link, events));
+                self.answers.push(control(
+                    link,
+                    ControlEvent::Connected {
+                        capabilities,
+                        reports_events,
+                    },
+                ));
+            }
+            (Purpose::Connect { .. }, Answer::Connected(Err(kind))) => {
+                self.connect_failed(purpose, kind);
+            }
+            (Purpose::Execute(identity), Answer::Executed(result)) => {
+                self.executed(identity, result);
+            }
+            (Purpose::ReadState { link, request_id }, Answer::State(result)) => {
+                let event = ControlEvent::StateRead { request_id, result };
+                self.answers.push(control(link, event));
+            }
+            (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
+                let reading = GeometryReading {
+                    metrics,
+                    orientations: self.ports.orientations(),
+                };
+                let event = ControlEvent::GeometryRead {
+                    request_id,
+                    reading,
+                };
+                self.answers.push(control(link, event));
+            }
+            // `perform` gives every purpose its own answer.
+            _ => self.ports.perform(Effect::Report(Report::InternalDefect)),
+        }
+    }
+
+    fn executed(&mut self, identity: CommandIdentity, result: Result<CommandAck, ControlError>) {
+        let delivery = match result {
+            Ok(ack)
+                if (ack.control_epoch, ack.sequence)
+                    == (identity.control_epoch, identity.sequence) =>
+            {
+                if let Some(text) = ack.clipboard_text {
+                    self.ports.clipboard(identity, text);
+                }
+                ack.delivery
+            }
+            // Something ended, but nobody knows whether it was this command.
+            Ok(_) => {
+                self.ports.perform(Effect::Report(Report::InternalDefect));
+                Delivery::Unknown
+            }
+            Err(error) => error.delivery,
+        };
+        self.finished(identity, delivery);
+    }
+
+    fn answer_without_backend(&mut self, purpose: Purpose) {
+        match purpose {
+            Purpose::Release {
+                link,
+                cleanup_id,
+                attempt,
+            } => {
+                self.places.remove(purpose);
+                self.released(link, cleanup_id, attempt, Err(ErrorKind::TransportLost));
+            }
+            Purpose::Disconnect { reported, .. } => {
+                if reported {
+                    self.places.remove(purpose);
+                }
+                self.disconnected(purpose);
+            }
+            Purpose::Connect { .. } => {
+                self.places.remove(purpose);
+                self.connect_failed(purpose, ErrorKind::Internal);
+            }
+            Purpose::Execute(identity) => {
+                self.places.take_command(identity);
+                self.finished(identity, Delivery::NotSent);
+            }
+            Purpose::ReadState { .. } | Purpose::ReadGeometry { .. } => {
+                self.places.remove(purpose);
+                self.read_failed(purpose, ErrorKind::TransportLost);
+            }
+        }
+    }
+
+    // --- What the state hears -----------------------------------------------
+
+    fn finished(&mut self, identity: CommandIdentity, delivery: Delivery) {
+        let link = (identity.session_id, identity.control_epoch);
+        let sequence = identity.sequence;
+        let event = ControlEvent::CommandFinished { sequence, delivery };
+        self.answers.push(control(link, event));
+    }
+
+    fn released(
+        &mut self,
+        link: Link,
+        cleanup_id: u64,
+        attempt: u32,
+        result: Result<(), ErrorKind>,
+    ) {
+        let event = ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            result,
+        };
+        self.answers.push(control(link, event));
+    }
+
+    fn disconnected(&mut self, purpose: Purpose) {
+        self.link = None;
+        self.events = None;
+        self.is_dirty = false;
+        if let Purpose::Disconnect {
+            link,
+            reported: true,
+        } = purpose
+        {
+            self.answers.push(control(link, ControlEvent::Disconnected));
+        }
+    }
+
+    fn connect_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
+        if let Purpose::Connect { link, .. } = purpose {
+            self.answers
+                .push(control(link, ControlEvent::ConnectFailed(kind)));
+        }
+    }
+
+    fn read_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
+        let (link, event) = match purpose {
+            Purpose::ReadState { link, request_id } => {
+                let result = Err(kind);
+                (link, ControlEvent::StateRead { request_id, result })
+            }
+            Purpose::ReadGeometry { link, request_id } => {
+                let reading = GeometryReading::default();
+                let event = ControlEvent::GeometryRead {
+                    request_id,
+                    reading,
+                };
+                (link, event)
+            }
+            _ => return,
+        };
+        self.answers.push(control(link, event));
+    }
+}
+
+const fn control(link: Link, event: ControlEvent) -> Event {
+    Event::Control {
+        session_id: link.0,
+        control_epoch: link.1,
+        event,
+    }
+}
+
+fn observed(link: Link, snapshot: EventSnapshot) -> Event {
+    control(link, ControlEvent::Observed(Box::new(snapshot)))
+}

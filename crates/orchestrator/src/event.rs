@@ -160,7 +160,7 @@ pub enum Event {
 }
 
 /// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch).
-pub const MAX_BATCH_EVENTS: usize = 64;
+pub const MAX_BATCH_EVENTS: usize = 80;
 
 impl Event {
     /// The place of its source in a batch. See [`reduce_batch`](crate::reduce_batch).

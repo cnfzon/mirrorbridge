@@ -21,6 +21,8 @@ mirrorbridge-control = { path = "../control" }
 mirrorbridge-coord = { path = "../coord" }
 
 [dev-dependencies]
+# For a test backend that watches the calls of the mock.
+async-trait = "0.1.92"
 mirrorbridge-control = { path = "../control", features = ["test-fixtures"] }
 # Turns the fixtures on for this crate's own tests without a command-line flag.
 mirrorbridge-orchestrator = { path = ".", features = ["test-fixtures"] }

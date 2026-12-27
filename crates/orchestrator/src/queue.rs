@@ -462,7 +462,7 @@ impl CommandQueue {
 /// The window may hand over a short text in a large allocation. The queue counts what it
 /// keeps, so it keeps only the contents. A boxed slice cannot own more than its length,
 /// while `shrink_to_fit` promises nothing.
-fn discard_spare_memory(command: &mut ControlCommand) {
+pub(crate) fn discard_spare_memory(command: &mut ControlCommand) {
     match command {
         ControlCommand::Text { text } | ControlCommand::ClipboardWrite { text } => {
             *text = std::mem::take(text).into_boxed_str().into_string();

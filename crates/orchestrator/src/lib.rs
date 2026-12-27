@@ -51,6 +51,7 @@
 //! every way out of a [`Doubt`] belong to later steps of P1B-3. Until then, the state
 //! only says which reconnect is needed, and a doubt keeps input closed.
 
+mod actor;
 mod admission;
 mod cleanup;
 mod coalesce;
@@ -58,8 +59,10 @@ mod control;
 mod effect;
 mod event;
 mod evidence;
+mod executor;
 mod gate;
 mod geometry;
+mod inbox;
 mod liveness;
 mod pace;
 mod queue;
@@ -67,6 +70,7 @@ mod reducer;
 mod session;
 mod state;
 
+pub use actor::{Actor, Ports, Timer, Turn};
 pub use admission::{admit, may_dispatch, Refusal};
 pub use cleanup::ReleaseOwner;
 pub use coalesce::merge_relative;
@@ -81,6 +85,7 @@ pub use geometry::{
     GeometryReading, GeometrySnapshot, OrientationReading, OrientationSource, TransformValidity,
     BARRIER_REPORT_US, SETTLE_US,
 };
+pub use inbox::{inbox, Inbox, InboxCounters, InboxSender};
 #[cfg(feature = "test-fixtures")]
 pub use liveness::EvidenceView;
 pub use liveness::{

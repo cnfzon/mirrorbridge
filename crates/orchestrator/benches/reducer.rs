@@ -1,7 +1,7 @@
 //! CPU time of the reducer. Run it with `cargo bench -p mirrorbridge-orchestrator`.
 //!
 //! This is a baseline of pure computation on the machine that runs it. It contains
-//! no I/O, no queue, no thread switch and no phone, so it says nothing about the
+//! no I/O, no thread switch and no phone, so it says nothing about the
 //! delay between a click and the phone.
 //!
 //! Method: every sample times one call with the monotonic clock of the operating
@@ -16,14 +16,17 @@ mod support;
 use std::hint::black_box;
 use std::time::Instant;
 
-use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, SessionLifecycle};
+use mirrorbridge_contracts::{
+    BackendEventKind, CommandEnvelope, Contact, ControlCommand, CoordinateMode, Delivery, Phase,
+    SessionLifecycle,
+};
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event,
-    PartState, PipelineReport, State, StreamEvent, UiEvent, MAX_EFFECTS, PROBE_INTERVAL_US,
-    SLOW_PROBE_US,
+    PartState, PipelineReport, QueuedCommand, State, StreamEvent, UiEvent, MAX_EFFECTS, MAX_QUEUED,
+    PROBE_INTERVAL_US, SLOW_PROBE_US, TAP_TTL_US,
 };
-use support::{acknowledgement, dpi, motion, tap, Sim, BOTH, MS};
+use support::{acknowledgement, button, dpi, motion, scroll, tap, Sim, BOTH, CENTER, MS};
 
 const SAMPLES: usize = 200_000;
 const GROUP: u32 = 100;
@@ -224,29 +227,216 @@ fn main() {
     probes();
     replay();
     probe_replay();
+    commands();
+    mouse_replay();
 
     println!();
     println!("State: {} bytes", size_of::<State>());
     println!("Event: {} bytes", size_of::<Event>());
     println!("Effect: {} bytes", size_of::<Effect>());
+    println!("QueuedCommand: {} bytes", size_of::<QueuedCommand>());
     println!("Limit of effects in one transition: {MAX_EFFECTS}");
 }
 
-/// Replays the events of a long session: ten minutes with a probe every 200 ms, and
-/// a window that changes every five seconds.
-fn replay() {
-    let mut sim = Sim::active(CoordinateMode::Both);
+/// The next command of the window, as an event.
+fn command(sim: &Sim, gesture: Option<u64>, command: ControlCommand) -> Event {
+    Event::Command {
+        stream_epoch: sim.stream_epoch(),
+        input_id: u64::MAX,
+        envelope: Box::new(CommandEnvelope {
+            sequence: 0,
+            ..sim.envelope(gesture, command)
+        }),
+    }
+}
+
+fn finger(gesture_id: u64, phase: Phase) -> ControlCommand {
+    let contact = Contact {
+        id: 0,
+        point: CENTER,
+        phase,
+        offset_ms: 0,
+    };
+    ControlCommand::Touch {
+        gesture_id,
+        contact,
+    }
+}
+
+/// The queue. The backend is busy unless a name says something else.
+fn commands() {
+    let idle = {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        sim.wait(1);
+        sim
+    };
+    let busy = {
+        let mut sim = idle.clone();
+        sim.submit(None, tap());
+        assert!(sim.sent.len() == 1);
+        sim
+    };
+    let filled = |count: usize| {
+        let mut sim = busy.clone();
+        while sim.queue_len() < count {
+            sim.submit(None, tap());
+        }
+        sim
+    };
+    let gate_open = |state: &State| state.closing_causes().is_some_and(|c| c.is_empty());
+    let waiting = |state: &State| state.queued().count();
+
+    let event = command(&idle, None, tap());
+    transition(
+        "Queue: a command goes straight out",
+        &idle,
+        &event,
+        |_, e| matches!(e, [Effect::Dispatch(_)]),
+    );
+    for count in [0, MAX_QUEUED - 1] {
+        let sim = filled(count);
+        let event = command(&sim, None, tap());
+        let name = format!("Queue: a command waits behind {count}");
+        transition(&name, &sim, &event, |next, _| waiting(next) == count + 1);
+    }
+    let full = filled(MAX_QUEUED);
+    let event = command(&full, None, tap());
+    transition(
+        "Queue: a full queue refuses a command",
+        &full,
+        &event,
+        |s, _| waiting(s) == MAX_QUEUED,
+    );
+    for (name, count) in [("1 command waits", 1), ("64 commands wait", MAX_QUEUED)] {
+        let sim = filled(count);
+        let name = format!("Queue: {name} and nothing is due");
+        transition(&name, &sim, &Event::Tick, |s, _| waiting(s) == count);
+        // The backend answered, and the next slot of the rate begins.
+        let mut due = sim.clone();
+        due.finish(due.sequence, Delivery::BackendAcknowledged);
+        due.now += 8_334;
+        let name = format!("Queue: the first of {count} is sent");
+        transition(&name, &due, &Event::Tick, |s, e| {
+            waiting(s) == count - 1 && matches!(e, [Effect::Dispatch(_)])
+        });
+    }
+
+    let mut sim = busy.clone();
+    sim.submit(None, motion());
+    let event = command(&sim, None, motion());
+    transition(
+        "Queue: relative movements are added",
+        &sim,
+        &event,
+        |s, _| waiting(s) == 1,
+    );
+    let mut sim = busy.clone();
+    sim.submit(None, scroll(Some(CENTER)));
+    let event = command(&sim, None, scroll(Some(CENTER)));
+    transition("Queue: scrolls are added", &sim, &event, |s, _| {
+        waiting(s) == 1
+    });
+    let mut sim = busy.clone();
+    sim.submit(Some(9), finger(9, Phase::Down));
+    sim.submit(Some(9), finger(9, Phase::Move));
+    let event = command(&sim, Some(9), finger(9, Phase::Move));
+    transition("Queue: the newest position stays", &sim, &event, |s, _| {
+        waiting(s) == 2
+    });
+
+    let mut late = filled(1);
+    late.now += TAP_TTL_US;
+    transition("Queue: 1 command expires", &late, &Event::Tick, |s, _| {
+        waiting(s) == 0
+    });
+    let mut late = full.clone();
+    late.now += TAP_TTL_US;
+    transition("Queue: 64 commands expire", &late, &Event::Tick, |s, _| {
+        waiting(s) == 0
+    });
+    let event = Event::Ui {
+        session_id: full.session,
+        event: UiEvent::DpiChanged(dpi(144)),
+    };
+    transition(
+        "Queue: input closes with 64 commands",
+        &full,
+        &event,
+        |s, _| waiting(s) == 0 && s.results().len() == MAX_QUEUED,
+    );
+
+    // The end of a drag does not fit, so the drag is cancelled.
+    let mut drag = idle.clone();
+    drag.submit(Some(9), button(true));
+    while drag.queue_len() < MAX_QUEUED {
+        drag.submit(None, tap());
+    }
+    let event = command(&drag, Some(9), button(false));
+    transition("Queue: a lost end closes input", &drag, &event, |s, _| {
+        !gate_open(s) && s.results().len() == MAX_QUEUED + 1
+    });
+
+    // Nothing moved for 260 ms, so a tap needs a probe.
+    let mut quiet = probed();
+    quiet.now += 260 * MS;
+    quiet.send(Event::Tick);
+    let event = command(&quiet, None, tap());
+    transition(
+        "D4: a tap asks for a probe and waits",
+        &quiet,
+        &event,
+        |s, e| waiting(s) == 1 && matches!(e, [Effect::SendProbe { .. }]),
+    );
+    quiet.submit(None, tap());
+    let event = command(&quiet, None, tap());
+    transition(
+        "D4: another tap waits for the same probe",
+        &quiet,
+        &event,
+        |s, e| waiting(s) == 2 && e.is_empty(),
+    );
+    let (probe_id, sent_us) = (requested(&quiet), quiet.now);
+    quiet.stream(StreamEvent::ProbeSent { probe_id, sent_us });
+    quiet.now += 40 * MS;
+    let event = Event::Stream {
+        session_id: quiet.session,
+        stream_epoch: quiet.stream_epoch(),
+        event: StreamEvent::ProbeAnswered { probe_id },
+    };
+    transition("D4: the answer sends the tap", &quiet, &event, |s, e| {
+        waiting(s) == 0 && matches!(e, [Effect::Dispatch(_)])
+    });
+}
+
+/// A mouse with 1,000 Hz for one minute. The backend needs 1 ms for a command.
+fn mouse_replay() {
+    let mut sim = probed();
+    sim.backend_us = Some(MS);
     let start = sim.state.clone();
-    sim.keep_history = usize::MAX; // All of them.;
+    sim.keep_history = usize::MAX;
     let mut times = Vec::new();
-    for round in 0..120_u32 {
-        for _ in 0..25 {
-            sim.run(200 * MS);
+    for count in 0..60_000_u32 {
+        if count % 200 == 0 {
+            sim.frame();
+        }
+        sim.submit(None, motion());
+        times.resize(sim.history.len(), sim.now);
+        sim.wait(MS);
+        times.resize(sim.history.len(), sim.now);
+        let view = sim.state.evidence_view().expect("connected");
+        if view.requested_probe.is_some() {
+            serve(&mut sim);
             times.resize(sim.history.len(), sim.now);
         }
-        sim.ui(UiEvent::DpiChanged(dpi(96 + (round % 4) * 24)));
-        times.resize(sim.history.len(), sim.now);
     }
+    assert!(sim.is_open());
+    let sent = sim.sent.len();
+    print_replay("A mouse with 1,000 Hz", &start, &sim, times, 50);
+    println!("60000 movements became {sent} commands.");
+}
+
+/// Times the replay of everything that `sim` got since `start`.
+fn print_replay(name: &str, start: &State, sim: &Sim, times: Vec<u64>, samples: usize) {
     let events: Vec<(Event, u64)> = sim.history.iter().cloned().zip(times).collect();
     let replay = || {
         let mut state = start.clone();
@@ -256,7 +446,7 @@ fn replay() {
         state
     };
     let expected = replay();
-    let samples = (0..500)
+    let samples = (0..samples)
         .map(|_| {
             let started = Instant::now();
             let state = replay();
@@ -265,8 +455,26 @@ fn replay() {
             elapsed / events.len() as f64
         })
         .collect();
-    let name = format!("Replay of {} events, for each event", events.len());
+    let name = format!("{name}: {} events, for each event", events.len());
     print(&name, samples);
+}
+
+/// Replays the events of a long session: ten minutes with a probe every 200 ms, and
+/// a window that changes every five seconds.
+fn replay() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let start = sim.state.clone();
+    sim.keep_history = usize::MAX;
+    let mut times = Vec::new();
+    for round in 0..120_u32 {
+        for _ in 0..25 {
+            sim.run(200 * MS);
+            times.resize(sim.history.len(), sim.now);
+        }
+        sim.ui(UiEvent::DpiChanged(dpi(96 + (round % 4) * 24)));
+        times.resize(sim.history.len(), sim.now);
+    }
+    print_replay("Replay", &start, &sim, times, 500);
 }
 
 /// Input is open, and the receiver takes requests. The last probe was answered now.
@@ -418,27 +626,5 @@ fn probe_replay() {
         times.resize(sim.history.len(), sim.now);
     }
     assert!(sim.is_open());
-    let events: Vec<(Event, u64)> = sim.history.iter().cloned().zip(times).collect();
-    let replay = || {
-        let mut state = start.clone();
-        for (event, now_us) in &events {
-            state = reduce(&state, event.clone(), *now_us).next;
-        }
-        state
-    };
-    let expected = replay();
-    let samples = (0..200)
-        .map(|_| {
-            let started = Instant::now();
-            let state = replay();
-            let elapsed = started.elapsed().as_nanos() as f64;
-            assert!(state == expected, "a replay must give the same state");
-            elapsed / events.len() as f64
-        })
-        .collect();
-    let name = format!(
-        "One hour with probes: {} events, for each event",
-        events.len()
-    );
-    print(&name, samples);
+    print_replay("One hour with probes", &start, &sim, times, 200);
 }

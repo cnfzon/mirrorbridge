@@ -11,12 +11,13 @@
 
 #[path = "support/random.rs"]
 mod random;
+#[path = "support/runner.rs"]
+mod runner;
 mod support;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::time::Instant;
 
 use mirrorbridge_contracts::{
     ControlState, CoordinateMode, Delivery, ErrorKind, InputGate, SessionLifecycle, SessionState,
@@ -29,15 +30,14 @@ use mirrorbridge_orchestrator::{
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
-use proptest::test_runner::{FileFailurePersistence, RngAlgorithm, RngSeed, TestRunner};
 use random::{mode, step, Step, World};
+use runner::Met;
 use support::{acknowledgement, dpi, key, other_target, Sim, MS};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B02;
 const MAX_STEPS: usize = 24;
 
-/// Runs exactly `cases` cases and prints the count, so that a log proves it.
 fn check_cases<S: Strategy>(
     name: &str,
     cases: u32,
@@ -46,30 +46,7 @@ fn check_cases<S: Strategy>(
 ) where
     S::Value: Debug,
 {
-    let started = Instant::now(); // Only for the report, never for a result.
-    let passed = Cell::new(0_u32);
-    let mut runner = TestRunner::new(ProptestConfig {
-        cases,
-        rng_algorithm: RngAlgorithm::ChaCha,
-        rng_seed: RngSeed::Fixed(SEED),
-        source_file: Some(file!()),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
-        ..ProptestConfig::default()
-    });
-    let result = runner.run(&strategy, |value| {
-        test(value)?;
-        passed.set(passed.get() + 1);
-        Ok(())
-    });
-    if let Err(error) = result {
-        panic!("{name}: {error}");
-    }
-    println!(
-        "{name}: {} cases, seed {SEED:#x}, {:.1} s",
-        passed.get(),
-        started.elapsed().as_secs_f64()
-    );
-    assert!(passed.get() >= cases);
+    runner::check(file!(), SEED, name, cases, strategy, test);
 }
 
 fn check<S: Strategy>(name: &str, strategy: S, test: impl Fn(S::Value) -> Result<(), TestCaseError>)
@@ -77,25 +54,6 @@ where
     S::Value: Debug,
 {
     check_cases(name, CASES, strategy, test);
-}
-
-/// How often something interesting happened. A property that never meets its own
-/// condition would prove nothing.
-struct Met(&'static str, Cell<u32>);
-
-impl Met {
-    const fn new(what: &'static str) -> Self {
-        Self(what, Cell::new(0))
-    }
-
-    fn count(&self, met: bool) {
-        self.1.set(self.1.get() + u32::from(met));
-    }
-
-    fn at_least(&self, times: u32) {
-        println!("  {}: {} times", self.0, self.1.get());
-        assert!(self.1.get() >= times, "{} is too rare", self.0);
-    }
 }
 
 type Case = (CoordinateMode, bool, Vec<Step>);
@@ -228,7 +186,9 @@ fn forged(sim: &Sim) -> Vec<Event> {
         for event in [
             StreamEvent::Fatal,
             StreamEvent::TransportClosed,
-            StreamEvent::PeriodicMessage,
+            StreamEvent::PeriodicMessage {
+                received_us: sim.now,
+            },
             StreamEvent::Stopped,
         ] {
             events.push(Event::Stream {
@@ -705,17 +665,23 @@ struct Observer {
     /// Fast answers since then, to probes that were sent since then.
     fast: u32,
     evidence_us: u64,
+    /// Since when the pipeline is impaired without a break.
+    impaired_us: Option<u64>,
+    /// It was impaired for 2,000 ms while the connection was not dead (row 3).
+    broken: bool,
 }
 
 /// CR-10 and CR-11. Input is open only while the picture on the screen has the
 /// confirmed geometry, and it opens only after two fast answers to probes from after
-/// the last closure. The reconnect follows the newest evidence.
+/// the last closure. The reconnect follows the newest evidence, or a pipeline that stays
+/// impaired (ADR-0002, point 4, rows 1 and 3).
 #[test]
 fn p11_old_pictures_and_old_answers_never_open_input() {
     let old_picture = Met::new("an old picture closed open input");
     let crossed = Met::new("an answer crossed a closure while input was closed");
     let reopened = Met::new("the stream allowed input again");
     let lost = Met::new("the stream needed a reconnect");
+    let rebuilt = Met::new("a broken picture needed a reconnect while the iPhone answered");
     let steps = (mode(), vec(deliveries(), 1..=2 * MAX_STEPS));
     check("P11 old evidence", steps, |(mode, steps)| {
         let mut sim = Sim::active(mode);
@@ -726,6 +692,8 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
             closed: 0,
             fast: 0,
             evidence_us: sim.now,
+            impaired_us: None,
+            broken: false,
         };
         for step in steps.into_iter().flatten() {
             let was_open = sim.is_open();
@@ -746,7 +714,10 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
                         sim.probe_id += 1;
                         seen.waiting.insert(sim.probe_id, (seen.order, sim.now));
                         let probe_id = sim.probe_id;
-                        sim.stream(StreamEvent::ProbeSent { probe_id });
+                        sim.stream(StreamEvent::ProbeSent {
+                            probe_id,
+                            sent_us: sim.now,
+                        });
                     }
                     Delivered::Answered(age) => {
                         let probe_id = sim.probe_id.saturating_sub(age);
@@ -773,8 +744,16 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
                         old_picture.count(age > 0 && was_open && !sim.is_open());
                     }
                     Delivered::Turn => sim.set_picture(sim.frame_size),
-                    Delivered::Pipeline(health) => sim.pipeline(health),
+                    Delivered::Pipeline(health) => {
+                        let impaired = health == PipelineHealth::Impaired;
+                        seen.impaired_us = impaired.then(|| seen.impaired_us.unwrap_or(sim.now));
+                        sim.pipeline(health);
+                    }
                 }
+                let alive = sim.now < seen.evidence_us + 1_000 * MS;
+                seen.broken = seen
+                    .impaired_us
+                    .is_some_and(|since| seen.broken || (alive && sim.now >= since + 2_000 * MS));
                 let stale = sim.has(ClosingCause::StreamStale);
                 if stale && !was_stale {
                     (seen.closed, seen.fast) = (seen.order, 0);
@@ -795,7 +774,9 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
             }
             let expired = sim.now >= seen.evidence_us + 2_000 * MS;
             let needed = sim.state.needed_attempt(Subsystem::Stream).is_some();
-            prop_assert_eq!(needed, expired, "evidence at {}", seen.evidence_us);
+            let reason = expired || seen.broken;
+            prop_assert_eq!(needed, reason, "evidence at {}", seen.evidence_us);
+            rebuilt.count(seen.broken && !expired);
             if expired {
                 lost.count(true);
                 break; // The scheduler of P1B-3 takes over.
@@ -807,6 +788,7 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
     crossed.at_least(CASES / 100);
     reopened.at_least(CASES / 50);
     lost.at_least(CASES / 100);
+    rebuilt.at_least(CASES / 1_000);
 }
 
 /// RT-06-09, P1B2-P10-01 and P1B2-P10-03.

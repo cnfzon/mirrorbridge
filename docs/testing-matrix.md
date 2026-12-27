@@ -4,14 +4,14 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 58 | The complete contract is tested |
-| Partly implemented | 7 | The backend's part is tested. The part of a later phase is missing, so the contract counts as **not** implemented. |
-| Not implemented | 57 | No test exists |
+| Implemented | 67 | The complete contract is tested |
+| Partly implemented | 8 | One part is tested: the backend's, or for RT-02-02 the reducer's. The part of a later phase is missing, so the contract counts as **not** implemented. |
+| Not implemented | 47 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6).
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) are on the branch `feat/probe-scheduler`.
 
 ## Implemented contracts of P1B-1
 
@@ -87,6 +87,23 @@ The step is the one of the [readiness assessment](phase-1b2-readiness.md#order-o
 
 Three tests of the specification gained the orchestrator's part: UT-C09 (`geometry.rs`: `ut_c09_…`), UT-I10 (`geometry.rs`: `ut_i10_…`) and UT-C12 (RT-05-02). The orientation of a real phone still needs W4.
 
+## Contracts of P1B-3, step S1
+
+File names are in `crates/orchestrator/tests/`. Everything runs in virtual time with the [stream model](phase-1b3-s1-design.md#stream-model-for-tests).
+
+| Contract | State | Tests | Evidence and limit |
+|---|---|---|---|
+| RT-02-01 | PASS | `stream_model.rs`: `rt_02_01_…` | 10 s without a frame, probes answered: input stays open |
+| RT-02-02 | **PARTIAL** | `stream_model.rs`: `rt_02_02_…` (2) | Closing, `Dead` and the request at 2,000 ms are tested. The start comes from a stand-in for the scheduler of S5. |
+| RT-02-03 | PASS | `stream_model.rs`: `rt_02_03_…` | Closed exactly 250 ms after the frame began to wait |
+| RT-02-04 | PASS | `stream_model.rs`: `rt_02_04_…`, `probes.rs`: `a_part_that_…` (2) | Decoder, renderer and stream apart. The rebuild itself is modeled. |
+| RT-02-06 | PASS | `stream_model.rs`: `rt_02_06_…`, `late_evidence.rs`: `cr_11_…` | Earlier closure, old epoch, slow answer |
+| RT-02-08 | PASS | `stream_model.rs`: `rt_02_08_…` | The reason is `StreamStale` with its conditions. No window shows it yet. |
+| RT-02-10 | PASS | `stream_model.rs`: `rt_02_10_…` | Answers alone never open a damaged picture |
+| RT-02-11 | PASS | `stream_model.rs`: `rt_02_11_…` | 3 s of slow answers, no reconnect |
+| RT-02-22 | PASS | `stream_model.rs`: `rt_02_22_after_…`, `mock_backend.rs`: `rt_02_22_a_new_tap_…` | The reducer opens with the second answer. A new tap reaches the mock once. D4 at dispatch belongs to S2. |
+| RT-02-23 | PASS | `stream_model.rs`: `rt_02_23_…` | Documents a limit: input stays open. M4 is `UNVERIFIED`. |
+
 ## Partly implemented contracts
 
 | Contract | Tests of the backend's part, in `crates/control/tests/` | Missing |
@@ -105,17 +122,17 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 
 | Test | Responsible | Phase | Needs | Implemented | Execution | Device check |
 |---|---|---|---|---|---|---|
-| RT-02-01 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
-| RT-02-02 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
-| RT-02-03 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
-| RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
+| RT-02-01 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
+| RT-02-02 | orchestrator | P1B-3 | Reducer, stream model | Partly | PASS for the part | M4 |
+| RT-02-03 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
+| RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-05 | orchestrator | P1B-2 | Rotation barrier | Yes | PASS | No |
-| RT-02-06 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
+| RT-02-06 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-07 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-08 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
+| RT-02-08 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-09 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
-| RT-02-10 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
-| RT-02-11 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
+| RT-02-10 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
+| RT-02-11 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-12 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-13 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-14 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
@@ -126,8 +143,8 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 | RT-02-19 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
 | RT-02-20 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
 | RT-02-21 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-22 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | No |
-| RT-02-23 | orchestrator | P1B-3 | Reducer, stream model | No | UNVERIFIED | M4 |
+| RT-02-22 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
+| RT-02-23 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 
 ## ADR-0003: input gate and cleanup
 

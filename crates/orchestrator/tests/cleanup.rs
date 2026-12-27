@@ -73,7 +73,9 @@ fn rt_03_02_no_ordinary_event_removes_a_pending_release() {
         user(UserEvent::SelectControl(other_target())),
         ui(UiEvent::AreaChanged(Some(area(400.0, 400.0)))),
         ui(UiEvent::DpiChanged(dpi(96))),
-        stream(StreamEvent::PeriodicMessage),
+        stream(StreamEvent::PeriodicMessage {
+            received_us: base.now,
+        }),
         stream(StreamEvent::PipelineChanged(PipelineHealth::Healthy)),
         stream(StreamEvent::PipelineChanged(PipelineHealth::Impaired)),
         stream(StreamEvent::FramesMissing),

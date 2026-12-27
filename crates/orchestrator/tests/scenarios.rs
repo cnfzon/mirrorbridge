@@ -374,7 +374,10 @@ fn a_deadline_and_a_completion_at_the_same_moment() {
     let answered_at = sim.now;
     sim.probe_id += 1;
     let probe_id = sim.probe_id;
-    sim.stream(StreamEvent::ProbeSent { probe_id });
+    sim.stream(StreamEvent::ProbeSent {
+        probe_id,
+        sent_us: sim.now,
+    });
     let mut stale = sim.clone();
     stale.wait(5_000 * MS);
     let closes_at = stale.log.iter().find_map(|(at, effect)| {
@@ -425,7 +428,7 @@ fn a_recorded_trace_is_the_same_on_every_platform() {
     });
     assert_eq!(
         hash,
-        0xFE70_614D_869E_35A0,
+        0xF978_AFB8_A7EE_4056,
         "{hash:#x}, {} effects",
         sim.log.len()
     );

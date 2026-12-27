@@ -274,7 +274,10 @@ fn cr_10_a_lasting_old_picture_is_reported_once() {
 fn send_probe(sim: &mut Sim) -> u64 {
     sim.probe_id += 1;
     let probe_id = sim.probe_id;
-    sim.stream(StreamEvent::ProbeSent { probe_id });
+    sim.stream(StreamEvent::ProbeSent {
+        probe_id,
+        sent_us: sim.now,
+    });
     probe_id
 }
 

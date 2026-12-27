@@ -20,8 +20,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 339 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 13 for `orchestrator`, 100,000 cases each. One fixed grid of 163,216 cases, and 16 traces of 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 407 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 24 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1), 100,000 cases each. One fixed grid of 163,216 cases, and 16 traces of 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -46,17 +46,28 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 5 | 5 | 5 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 14 (1 partly) | 14 | 14 | 0 |
 | RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 7 | 7 | 7 | 0 |
 | RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 14 (7 partly) | 14 | 14 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 23 | 23 | 23 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **58** (7 partly) | **58** | **58** | **0** |
+| **Total** | | | | **122** | **67** (8 partly) | **67** | **67** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
 The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. Of the 38 that belong to P1B-2, 37 pass and one is partly implemented.
+
+## Tests of P1B-3, step S1
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 9 PASS, 1 PARTIAL | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s1), 12 test functions |
+| Boundary and adversarial tests | 44 test functions | `probes.rs` |
+| Properties | 11, with 100,000 cases each | `probe_properties.rs` |
+| Long replay | 75 minutes of virtual time, twice | `probe_properties.rs` |
+
+The properties use the seed `0x4D420B31` and up to 40 steps (P7 has 30 more). No property fails, so there is no smallest failing case. The failures during development were errors of the tests' own observers and not of the reducer. To run them again: `cargo test -p mirrorbridge-orchestrator --test probe_properties -- --nocapture`.
 
 ## Mutation tests of the orchestrator
 
@@ -77,6 +88,20 @@ They cover identities, attempts, the set of causes, the lifecycle, transform val
 - One mutant, a release after every event, made the tests crash in an endless exchange with the test support. It counts as killed.
 - After the fixes of CR-10 and CR-11, 16 of these mutants and 12 new ones ran again. 27 were killed. The other one is equivalent: without the line that resets the count after a slow answer, the evaluation after the same event resets it.
 - Mutants chosen by hand show that these rules are tested. They are no measure of the coverage of all code.
+
+### Mutation tests of P1B-3, step S1
+
+Run on 2026-12-27 in copies outside the repository: 49 mutants chosen by hand, first against the seven fast test files and, if they survived, against all tests of the crate.
+
+| Result | Mutants |
+|---|---|
+| Killed | 46. For 5 of them a test also ran into an endless loop. They count as killed because other tests had failed before the time limit. |
+| Equivalent | 3 |
+| Survived, invalid, not executed | 0 |
+
+- They cover the age of an answer, epochs, repeated answers and messages, earlier closures, every limit by one microsecond, the timeout and the reconnect, E2 as recent evidence, a frame that is shown again, the pipeline, static pictures, stops, repeated and unbounded requests, missing frames, unanswered probes, the second proof, overflow, times in the future, and rebuilds.
+- Five of the killed ones survived at first and showed gaps in the tests: the count after a lost probe, the count of messages after a silence, the timer after a stop, and two overflows at the end of the clock. Each has a test now. No defect in the code was behind them.
+- Equivalent: counting a slow answer (the same evaluation resets the count), an overflow in the timeout (the reconnect threshold ends at the same moment and closes input), and an overflow for a slow probe (`Dead` comes first there).
 
 ## GPU benchmark plan for P2
 

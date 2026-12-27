@@ -170,7 +170,15 @@ While a command waits:
 | Frame not fresh, neither E1 nor E2 | Three complete frames in a row presented after the closure, as in the original T11 |
 | Pipeline or frame problem, or a new stream epoch | In addition to the row for the receiver: a new complete frame was presented after the closure |
 
-A late answer to a probe that was sent before the closure, or in an older epoch, changes nothing. Input created before the reopening is discarded: the queue is emptied when the gate closes, and D2 rejects the rest.
+A late answer to a probe that was sent before the closure, or in an older epoch, changes nothing. [Clarified below.](#clarification-of-point-7) Input created before the reopening is discarded: the queue is emptied when the gate closes, and D2 rejects the rest.
+
+#### Clarification of point 7
+
+Added on 2026-12-27 with [ADR-0011](0011-late-probe-answers.md), option 1. The text above is unchanged.
+
+"Changes nothing" refers to the conditions of this point. The answer adds no step towards the reopening and removes no closing cause. As evidence it counts by points 2 to 4, with the time when its probe was sent. An answer from an older epoch is discarded completely.
+
+"The closure" is always the last one. A probe that was sent after an earlier closure and before the last one counts as sent before the closure.
 
 ### 8. Time budget
 

@@ -18,6 +18,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Accepted | [ADR-0001](adr/0001-architecture.md), [0002](adr/0002-static-screen-liveness.md), [0003](adr/0003-input-gate-and-release.md), [0004](adr/0004-control-contract-amendments.md), [0005](adr/0005-geometry-sources.md), [0006](adr/0006-session-derivation.md) |
 | Clarified by | [ADR-0009](adr/0009-event-sender-guarantee.md), accepted 2026-12-26. It settles the wording of ADR-0004, point 7, and changes no behavior, so the baseline keeps its number. |
 | Amended by | [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md), accepted 2026-12-26. It settles a conflict between ADR-0004, point 9, and ADR-0005, point 8, about the position of a `Scroll`. The existing code already agrees, so the baseline keeps its number. |
+| Clarified by | [ADR-0011](adr/0011-late-probe-answers.md), accepted 2026-12-27, option 1. It says what ADR-0002, point 7, means for a late probe answer. The existing code already agrees, so the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -74,7 +75,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. |
 
 ## Rules across several records
 
@@ -111,8 +112,9 @@ Each situation has exactly one result.
 | AM-13 | 2.7, 3.4 (T06), 3.10 | SR-07 | 0005 | Metrics always required | Rules that depend on the coordinate mode |
 | AM-14 | ADR-0004, point 7 | CR-07 | 0009 | "A sender never waits" can be read as a promise about any wait | A sender never waits for capacity or for the receiver. It may wait for the mutex, without a guaranteed upper limit. The critical section is restricted. |
 | AM-15 | 2.3, 2.6, ADR-0004, point 9, ADR-0005, point 8 | — | 0010 | The two records disagree about a `Scroll` with a position on a relative backend | `Scroll` is an explicit exception: a relative backend ignores the position. `Absolute` and `Both` need a `Valid` snapshot for it and never fall back to a relative scroll. |
+| AM-16 | 3.5, 3.6, ADR-0002, point 7 | CR-11 | 0011 | ADR-0002, points 2 and 7 can be read differently for a late probe answer | Point 7 speaks only about the reopening. As evidence, a late answer counts from the sending of its probe. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, and AM-15 was PP-11.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, and AM-16 was PP-12.
 
 ## Pending proposals
 
@@ -120,7 +122,6 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, and A
 |---|---|---|---|---|---|
 | PP-08 | Receiver, 5.8 | 0007 | Receiver left open | External process | Original |
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
-| PP-12 | 3.5, 3.6 | [0011](adr/0011-late-probe-answers.md) | ADR-0002, points 2 and 7 can be read differently for a late probe answer | Point 7 speaks only about the reopening | Points 2 to 4 of ADR-0002 |
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
 
@@ -139,7 +140,7 @@ The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies 
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0011](adr/0011-late-probe-answers.md) to [ADR-0013](adr/0013-user-confirmed-recovery.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
@@ -149,7 +150,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Done in P1B-2 | PASS, simulated. RT-X-02 and -06 are UNVERIFIED, P1B-4. |
 | AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2. The first-frame timeout is open, P1B-3. | RT-06-04 and -05 PASS, simulated. RT-06-03 is UNVERIFIED. |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
-| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2. Probes and dispatch policy are open, P1B-3 to P3. | RT-02-09, -12, -13 and -15 PASS, simulated. The rest is UNVERIFIED, also needs M4. |
+| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1. The dispatch policy is open, P1B-3 to P3. | RT-02-01, -03, -04, -06, -08 to -13, -15, -22 and -23 PASS, simulated. RT-02-02 is PARTIAL. The rest is UNVERIFIED, also needs M4. |
 | AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
 | AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor and the recovery are not started, P1B-3. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
@@ -158,9 +159,9 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-13 | UT-S01 to UT-S03 with a relative mock | RT-05-11, -12, -33 | Done in P1B-2 | PASS, simulated |
 | AM-14 | — | None. RT-04-10, -13 and -28 and the reentrancy tests cover it. | Done | PASS with the event channel and the mock |
 | AM-15 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Done in P1B-2 | PASS with the mock. Real scrolling needs B5 and the W tests. |
+| AM-16 | IT-03 | Listed in ADR-0011 (`cr_11_…`) | Done before the decision | PASS in virtual time |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
-| PP-12 | — | Listed in ADR-0011 | Waits for the maintainer. The code already behaves as proposed. | PASS in virtual time |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
 

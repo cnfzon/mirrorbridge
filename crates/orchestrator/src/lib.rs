@@ -24,7 +24,7 @@
 //!
 //! # Limits
 //!
-//! - Epochs, cleanup IDs and request IDs belong to the process. They are never
+//! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
 //!   reused and never wrap. When one ends, control fails and input stays closed.
 //! - The state has a fixed size, except for the pressed buttons and fingers of the
 //!   current gesture, which the backend's abilities limit.
@@ -32,9 +32,9 @@
 //!
 //! # Not implemented yet
 //!
-//! Scheduled probes, health checks, delays between reconnects, grace times, and
-//! every way out of a [`Doubt`] belong to P1B-3. Until then, the state only says
-//! which reconnect is needed, and a doubt keeps input closed.
+//! The command queue, health checks, delays between reconnects, grace times, and
+//! every way out of a [`Doubt`] belong to later steps of P1B-3. Until then, the state
+//! only says which reconnect is needed, and a doubt keeps input closed.
 
 mod admission;
 mod cleanup;
@@ -62,13 +62,16 @@ pub use geometry::{
     GeometryReading, GeometrySnapshot, OrientationReading, OrientationSource, TransformValidity,
     BARRIER_REPORT_US, SETTLE_US,
 };
+#[cfg(feature = "test-fixtures")]
+pub use liveness::EvidenceView;
 pub use liveness::{
-    Crop, EvidenceSupport, Frame, PipelineHealth, StreamAssessment, StreamConditions,
-    TransportEvidence, FRESH_FRAME_US, HEALTHY_PIPELINE_US, LIVENESS_TIMEOUT_US, SLOW_PROBE_US,
+    Crop, EvidenceSupport, Frame, PartState, PipelineFault, PipelineHealth, PipelineReport,
+    RecoveryTarget, StreamAssessment, StreamConditions, TransportEvidence, FRESH_FRAME_US,
+    HEALTHY_PIPELINE_US, LIVENESS_TIMEOUT_US, PIPELINE_WAIT_US, PROBE_INTERVAL_US, SLOW_PROBE_US,
     STREAM_RECONNECT_US,
 };
 pub use reducer::{next_deadline, reduce, Transition, RELEASE_LIMIT_US, STOP_LIMIT_US};
 pub use session::SessionInputs;
 #[cfg(feature = "test-fixtures")]
 pub use state::TestCounter;
-pub use state::{Doubt, EventCounters, State};
+pub use state::{Doubt, EventCounters, State, StreamReconnect};

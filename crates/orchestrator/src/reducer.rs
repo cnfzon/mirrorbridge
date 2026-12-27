@@ -14,9 +14,10 @@ use crate::event::{
 };
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Geometry, Request, Surroundings};
-use crate::liveness::{Frame, Liveness};
+use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::state::{
-    Core, Doubt, EndedSession, EventCounters, Session, State, Stream, StreamPhase, Teardown,
+    Core, Doubt, EndedSession, EventCounters, Session, State, Stream, StreamPhase, StreamReconnect,
+    Teardown,
 };
 
 /// How long the teardown waits for a release. `[ASSUMPTION]`
@@ -157,7 +158,7 @@ fn fit(state: &State, event: &Event) -> Fit {
             ..
         } => {
             let needed = match subsystem {
-                Subsystem::Stream => session.stream.attempt,
+                Subsystem::Stream => session.stream.attempt.map(|a| a.attempt_id),
                 Subsystem::Control => session.control.attempt,
             };
             Fit::when(needed == Some(*attempt_id), Fit::Stale)
@@ -250,8 +251,9 @@ fn stream_accepts(session: &Session, event: &StreamEvent) -> bool {
         StreamEvent::FramePresented(_)
         | StreamEvent::ProbeSent { .. }
         | StreamEvent::ProbeAnswered { .. }
-        | StreamEvent::PeriodicMessage
+        | StreamEvent::PeriodicMessage { .. }
         | StreamEvent::PipelineChanged(_)
+        | StreamEvent::PipelineReported(_)
         | StreamEvent::FramesMissing
         | StreamEvent::GeometryRevised { .. }
         | StreamEvent::TransportClosed => stream.liveness().is_some(),
@@ -495,6 +497,9 @@ impl Step<'_> {
             stream_stopped: false,
         });
         self.s.stream.attempt = None;
+        if let StreamPhase::Connected(liveness) = &mut self.s.stream.phase {
+            liveness.stop_probes();
+        }
         self.s.control.attempt = None;
         self.s.control.replacement = None;
         self.s.control.validation = Validation::NotNeeded;
@@ -584,11 +589,19 @@ impl Step<'_> {
             return;
         };
         let used = match event {
-            StreamEvent::ProbeSent { probe_id } => liveness.probe_sent(probe_id, now_us),
+            StreamEvent::ProbeSent { probe_id, sent_us } => {
+                liveness.probe_sent(probe_id, sent_us, now_us)
+            }
             StreamEvent::ProbeAnswered { probe_id } => liveness.probe_answered(probe_id, now_us),
-            StreamEvent::PeriodicMessage => liveness.periodic_message(now_us),
+            StreamEvent::PeriodicMessage { received_us } => {
+                liveness.periodic_message(received_us, now_us)
+            }
             StreamEvent::PipelineChanged(health) => {
-                liveness.report_pipeline(health, now_us);
+                liveness.pipeline_changed(health);
+                true
+            }
+            StreamEvent::PipelineReported(report) => {
+                liveness.pipeline_reported(report, now_us);
                 true
             }
             StreamEvent::FramesMissing => {
@@ -632,6 +645,8 @@ impl Step<'_> {
             return;
         };
         self.s.stream.epoch = epoch;
+        // A broken picture is rebuilt while the old connection still exists.
+        self.s.stream.phase = StreamPhase::Recovering;
         self.effects.push(Effect::StartReceiver {
             session_id: self.s.id,
             stream_epoch: epoch,
@@ -1109,11 +1124,71 @@ impl Step<'_> {
         };
         liveness.evaluate(now_us);
         if liveness.needs_reconnect(now_us) {
+            let failed_us = liveness.dead_since_us(now_us);
             self.s.stream.phase = StreamPhase::Recovering;
             if running {
-                self.s.stream.attempt = self.next_request_id();
+                self.need_stream_attempt(failed_us);
             }
+            return;
         }
+        if !running {
+            return;
+        }
+        if !liveness.is_broken() {
+            // The picture recovered before the reconnect started.
+            self.s.stream.attempt = None;
+        }
+        let probe_is_due = liveness.probe_is_due(now_us);
+        let recovery = if self.s.stream.attempt.is_none() {
+            liveness.take_recovery(now_us)
+        } else {
+            None // The whole stream is about to be rebuilt.
+        };
+        if probe_is_due {
+            self.request_probe();
+        }
+        let (session_id, stream_epoch) = (self.s.id, self.s.stream.epoch);
+        match recovery {
+            Some((RecoveryTarget::Decoder, _)) => self.effects.push(Effect::RebuildDecoder {
+                session_id,
+                stream_epoch,
+            }),
+            Some((RecoveryTarget::Renderer, _)) => self.effects.push(Effect::RebuildRenderer {
+                session_id,
+                stream_epoch,
+            }),
+            Some((RecoveryTarget::Stream, failed_us)) => self.need_stream_attempt(failed_us),
+            None => {}
+        }
+    }
+
+    /// Records that one reconnect of the stream is needed. A second reason does not
+    /// ask for a second one.
+    fn need_stream_attempt(&mut self, failed_us: u64) {
+        if self.s.stream.attempt.is_some() {
+            return;
+        }
+        let requested_us = self.core.now_us;
+        self.s.stream.attempt = self.next_request_id().map(|attempt_id| StreamReconnect {
+            attempt_id,
+            failed_us,
+            requested_us,
+        });
+    }
+
+    fn request_probe(&mut self) {
+        let Some(probe_id) = self.core.identifiers.probe_id.advance() else {
+            self.core.exhausted = true;
+            return;
+        };
+        if let StreamPhase::Connected(liveness) = &mut self.s.stream.phase {
+            liveness.probe_requested(probe_id, self.core.now_us);
+        }
+        self.effects.push(Effect::SendProbe {
+            session_id: self.s.id,
+            stream_epoch: self.s.stream.epoch,
+            probe_id,
+        });
     }
 
     fn advance_geometry(&mut self) {

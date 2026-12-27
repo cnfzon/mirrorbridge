@@ -1,6 +1,6 @@
 # mirrorbridge-orchestrator
 
-The deterministic core of a session, for phase P1B-2. It decides when input is open, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the [design record](../../docs/phase-1b2-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
+The deterministic core of a session, of phases P1B-2 and P1B-3 (step S1). It decides when input is open, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md) and [P1B-3 S1](../../docs/phase-1b3-s1-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
 
 It is a library without an executor. Nothing here has been tested with an iPhone, a receiver or a real control backend.
 
@@ -20,7 +20,7 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | `state` | The complete state as one value. It has no setter. |
 | `reducer` | Identity, time, order of the consequences, connections, teardown |
 | `session` | The table of ADR-0006 |
-| `liveness` | Evidence, eligibility and reopening of ADR-0002 |
+| `liveness` | Evidence, schedule of probes, limits of the pipeline, eligibility and reopening of ADR-0002 |
 | `gate` | The set of closing causes and the displayed gate |
 | `cleanup` | Release requests and attempts |
 | `geometry` | Barrier, snapshot, validity of the transform |
@@ -39,7 +39,7 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | Time that goes back | Replaced by the time of the last event |
 | Order inside one step | Event, stream, geometry, closing causes, cleanup, control, teardown |
 | Several news in one `EventSnapshot` | End of an operation, lock, lost authorization, disconnect, unlock, capabilities, geometry |
-| Order of the effects | Drop a command, release, disconnect, stop and start the receiver, connect, reads, presentation, reports |
+| Order of the effects | Drop a command, release, disconnect, stop and start the receiver, rebuild a part, request a probe, connect, reads, presentation, reports |
 | A counter ends | Never wraps. Control becomes `Failed`, input stays closed for the life of the process, and no session can start. Mirroring goes on until it needs a new number. |
 
 ## Invariants
@@ -133,10 +133,10 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 
 | Item | Limit |
 |---|---|
-| `State` | 1,536 bytes on x86-64 Linux |
+| `State` | 1,712 bytes on x86-64 Linux |
 | Heap in the state | Only the pressed buttons and fingers of the current gesture. The abilities of the backend limit them. |
 | `Event`, `Effect` | 112 bytes each. Large events are boxed. |
-| Waiting probes | 4 |
+| Probes | 1 requested, and the 4 newest unanswered ones |
 | Running commands, doubts, cleanup requests, reconnects for each side | 1 each |
 | Heap allocations in one transition | None without effects and gestures, one for the list of effects, and one more while a button or finger is pressed |
 
@@ -144,7 +144,7 @@ The CPU times are in the [performance baseline](../../docs/performance-baseline.
 
 ## Not in this phase
 
-- Actor, command queue, merging of events, probe schedule, health checks, delays and budgets of reconnects, grace times, and every way out of a doubt: P1B-3.
+- Actor, command queue, merging of events, health checks, delays and budgets of reconnects, grace times, and every way out of a doubt: later steps of P1B-3.
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
 - A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 
@@ -161,6 +161,9 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/geometry.rs` | Validity, barrier, admission |
 | `tests/lifecycle.rs` | Recovery, authorization, stop, doubt across sessions |
 | `tests/late_evidence.rs` | Pictures with an older geometry, late answers to probes (CR-10, CR-11) |
+| `tests/stream_model.rs` | The ten contracts of P1B-3 S1, with the model in `support/stream_model.rs` |
+| `tests/probes.rs` | Schedule, limits and faults of the probes, one microsecond around each limit |
+| `tests/probe_properties.rs` | Random sequences for the probes, and a long replay |
 | `tests/redaction.rs` | `Debug` output of everything that can hold a command |
 | `tests/mock_backend.rs` | The reducer drives the mock backend |
 | `tests/scenarios.rs` | Combined failures, end of counters, recorded trace |

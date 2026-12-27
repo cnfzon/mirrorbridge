@@ -134,6 +134,8 @@ struct Sent {
     id: u64,
     sent_us: u64,
     answered: bool,
+    /// Answered in less than 250 ms.
+    fast: bool,
 }
 
 /// Plays a case and keeps its own record.
@@ -263,6 +265,7 @@ impl Observer {
             id,
             sent_us,
             answered: false,
+            fast: false,
         });
         Some(id)
     }
@@ -285,6 +288,7 @@ impl Observer {
         if let Some(probe) = self.sent.iter_mut().find(|p| p.id == id) {
             if counts {
                 probe.answered = true;
+                probe.fast = self.sim.now - probe.sent_us < SLOW_PROBE_US;
                 self.evidence_us = self.evidence_us.max(probe.sent_us);
             }
         }
@@ -536,8 +540,10 @@ fn p4_only_probes_from_after_the_closure_open_input_again() {
             if closed_before && !o.was_closed {
                 reopened.count(true);
                 let epoch = o.sim.stream_epoch();
-                let after = |p: &&Sent| p.epoch == epoch && p.answered && p.sent_us >= o.closed_us;
-                prop_assert!(o.sent.iter().filter(after).count() >= 2);
+                let after = |p: &Sent| p.epoch == epoch && p.fast && p.sent_us >= o.closed_us;
+                // Two in a row, without a lost or slow one between them.
+                let pair = o.sent.windows(2).any(|w| after(&w[0]) && after(&w[1]));
+                prop_assert!(pair);
             }
         }
         Ok(())

@@ -9,7 +9,7 @@
 //! | State | Meaning | Limit |
 //! |---|---|---|
 //! | Due | The next request has a time | 1, or none while one is requested |
-//! | Requested | The reducer asked for it. It proves nothing, not even that it was sent. | 1 |
+//! | Requested | The reducer asked for it. It proves nothing, not even that it was sent. After 250 ms it counts as slow. | 1 |
 //! | Sent | The receiver reported when it left. It waits for its answer. | The newest 4 are remembered |
 //! | Slow | Sent 250 ms ago or more, without an answer | Still accepted, as old evidence |
 //! | Timed out | Sent 1,000 ms ago or more. Its answer cannot make the transport `Alive` or `Slow` by itself. | Still accepted, as old evidence |
@@ -47,6 +47,10 @@ pub const FRESH_FRAME_US: u64 = 250_000;
 pub const PIPELINE_WAIT_US: u64 = 250_000;
 /// How long the pipeline must be healthy before input can open again.
 pub const HEALTHY_PIPELINE_US: u64 = 250_000;
+
+/// A picture that has been good for this long clears the record of rebuilt parts. It is
+/// the time after which ADR-0006 resets the attempts of a connection.
+const STABLE_US: u64 = 30_000_000;
 
 /// Unanswered probes that are remembered. Requested probes are sent at least 500 ms
 /// apart, so a forgotten one is at least 2,000 ms old. As evidence, its answer could
@@ -389,9 +393,16 @@ struct Breakage {
     /// When the time until the next recovery started: at the beginning, or with the
     /// last request.
     waiting_since_us: u64,
-    /// Each part is rebuilt once at most, until the picture is good again.
-    decoder_requested: bool,
-    renderer_requested: bool,
+}
+
+/// The parts that were rebuilt already. A part gets one rebuild. If that does not help,
+/// or not for long, the stream follows, whose attempts have a budget (ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Rebuilt {
+    decoder: bool,
+    renderer: bool,
+    /// Since when the picture has been good.
+    good_since_us: Option<u64>,
 }
 
 /// When the next probe is requested.
@@ -457,6 +468,9 @@ pub(crate) struct Liveness {
     damaged: bool,
     /// Present as long as the shown picture is damaged or the pipeline is not healthy.
     breakage: Option<Breakage>,
+    rebuilt: Rebuilt,
+    /// The arrival of the last periodic message that counted.
+    last_message_us: Option<u64>,
     /// Present as long as the stream keeps input closed.
     reopening: Option<Reopening>,
 }
@@ -482,6 +496,8 @@ impl Liveness {
             frame: None,
             damaged: false,
             breakage: None,
+            rebuilt: Rebuilt::default(),
+            last_message_us: None,
             reopening: Some(Reopening {
                 closed_us: now_us,
                 needs_frame: true,
@@ -561,9 +577,8 @@ impl Liveness {
         self.add_evidence(probe.sent_us);
         self.proven = true;
         if let Some(reopening) = &mut self.reopening {
-            if slow {
-                reopening.fast_probes = 0;
-            } else if probe.after_closure {
+            // A slow answer makes the transport `Slow`, and that resets the count.
+            if !slow && probe.after_closure {
                 reopening.fast_probes = reopening.fast_probes.saturating_add(1);
             }
         }
@@ -578,8 +593,13 @@ impl Liveness {
         }
         self.add_evidence(received_us);
         self.proven = true;
+        // Messages have no ID. One that is not newer can be the same one again.
+        let newer = self.last_message_us.is_none_or(|last| received_us > last);
+        if newer {
+            self.last_message_us = Some(received_us);
+        }
         if let Some(reopening) = &mut self.reopening {
-            if received_us >= reopening.closed_us {
+            if newer && received_us >= reopening.closed_us {
                 reopening.messages = reopening.messages.saturating_add(1);
             }
         }
@@ -660,7 +680,8 @@ impl Liveness {
 
     /// Whether the newest probe with a result was slow. A probe that has waited
     /// for 250 ms has a result: it is slow. A probe that was just sent has none,
-    /// so it cannot hide the one before.
+    /// so it cannot hide the one before. A request that nobody has carried out for that
+    /// long counts too, or a stuck sender would hide a lost connection.
     fn is_slow(&self, now_us: u64) -> bool {
         let overdue = self
             .probes
@@ -668,9 +689,20 @@ impl Liveness {
             .flatten()
             .filter(|p| now_us >= p.sent_us.saturating_add(SLOW_PROBE_US))
             .map(|p| (p.id, true))
-            .max();
+            .max()
+            .max(self.unserved(now_us).map(|id| (id, true)));
         let answered = self.answered.map(|a| (a.id, a.slow));
         overdue.max(answered).is_some_and(|(_, slow)| slow)
+    }
+
+    /// The request that nobody has reported as sent for 250 ms.
+    fn unserved(&self, now_us: u64) -> Option<u64> {
+        match self.schedule {
+            Schedule::Requested { id, at_us } => {
+                (now_us >= at_us.saturating_add(SLOW_PROBE_US)).then_some(id)
+            }
+            Schedule::Off | Schedule::Due(_) => None,
+        }
     }
 
     /// The most certain cause of a broken picture.
@@ -709,10 +741,16 @@ impl Liveness {
             self.breakage.unwrap_or(Breakage {
                 since_us: now_us,
                 waiting_since_us: now_us,
-                decoder_requested: false,
-                renderer_requested: false,
             })
         });
+        let good_since_us = self.rebuilt.good_since_us;
+        if !broken {
+            self.rebuilt.good_since_us = Some(good_since_us.unwrap_or(now_us));
+        } else if good_since_us.is_some_and(|at| now_us >= at.saturating_add(STABLE_US)) {
+            self.rebuilt = Rebuilt::default();
+        } else {
+            self.rebuilt.good_since_us = None;
+        }
         if assessment.eligibility == StreamEligibility::Closed {
             if self.reopening.is_none() {
                 // Probes that are on their way were sent before this closure, also if
@@ -805,29 +843,25 @@ impl Liveness {
         {
             return None;
         }
-        // A pipeline that never says that it works has no known fault.
-        let unknown = self
-            .fault(now_us)
-            .is_none()
-            .then_some(RecoveryTarget::Stream);
+        // Without a known fault, or if no rebuild of a part is left, it is the stream.
         let target = self
             .faults(now_us)
             .map(PipelineFault::target)
-            .chain(unknown)
             .find(|target| match target {
-                RecoveryTarget::Decoder => !breakage.decoder_requested,
-                RecoveryTarget::Renderer => !breakage.renderer_requested,
+                RecoveryTarget::Decoder => !self.rebuilt.decoder,
+                RecoveryTarget::Renderer => !self.rebuilt.renderer,
                 RecoveryTarget::Stream => true,
-            })?;
-        if target != RecoveryTarget::Stream {
-            self.breakage = Some(Breakage {
-                waiting_since_us: now_us,
-                decoder_requested: breakage.decoder_requested || target == RecoveryTarget::Decoder,
-                renderer_requested: breakage.renderer_requested
-                    || target == RecoveryTarget::Renderer,
-                ..breakage
-            });
+            })
+            .unwrap_or(RecoveryTarget::Stream);
+        match target {
+            RecoveryTarget::Decoder => self.rebuilt.decoder = true,
+            RecoveryTarget::Renderer => self.rebuilt.renderer = true,
+            RecoveryTarget::Stream => {}
         }
+        self.breakage = Some(Breakage {
+            waiting_since_us: now_us,
+            ..breakage
+        });
         Some((target, breakage.since_us))
     }
 
@@ -858,7 +892,8 @@ impl Liveness {
             .map(|since| since.saturating_add(HEALTHY_PIPELINE_US));
         let schedule = match self.schedule {
             Schedule::Due(at_us) => Some(at_us),
-            Schedule::Off | Schedule::Requested { .. } => None,
+            Schedule::Requested { at_us, .. } => Some(at_us.saturating_add(SLOW_PROBE_US)),
+            Schedule::Off => None,
         };
         let recovery = self.breakage.map(|breakage| {
             breakage

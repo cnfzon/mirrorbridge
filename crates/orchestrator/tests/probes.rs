@@ -143,6 +143,36 @@ fn a_request_is_no_evidence_and_no_sending() {
     assert_eq!(requests(&sim)[1], (left + PROBE_INTERVAL_US, id + 1));
 }
 
+/// Nobody carries out the request. After 250 ms that is as bad as a slow answer.
+#[test]
+fn a_request_that_nobody_carries_out_closes_input() {
+    for support in [E1_ON_REQUEST, BOTH] {
+        let mut sim = by_hand(support);
+        let start = sim.now;
+        let slow_at = start + PROBE_INTERVAL_US + SLOW_PROBE_US;
+        while sim.now < slow_at - 1 {
+            // Everything else works: the picture moves, and messages arrive.
+            sim.frame();
+            let received_us = sim.now;
+            sim.stream(StreamEvent::PeriodicMessage { received_us });
+            let step = (50 * MS).min(slow_at - 1 - sim.now);
+            sim.wait(step);
+        }
+        assert!(sim.is_open());
+        assert_eq!(next_deadline(&sim.state), Some(slow_at));
+        sim.wait(1);
+        assert_eq!(transport(&sim), TransportEvidence::Slow);
+        assert_eq!(sim.gate(), InputGate::StreamStale);
+        // It leaves at last, and its answer is fast. That is the first of two proofs.
+        serve(&mut sim, MS);
+        assert_eq!(transport(&sim), TransportEvidence::Alive);
+        assert!(!sim.is_open());
+        sim.wait(PROBE_INTERVAL_US);
+        serve(&mut sim, MS);
+        assert!(sim.is_open(), "{:?}", sim.causes());
+    }
+}
+
 /// A stalled executor gets one request, not one every 500 ms.
 #[test]
 fn an_unserved_request_is_not_repeated() {
@@ -478,7 +508,14 @@ fn every_limit_applies_at_exactly_its_time() {
             let is_dead = transport(&sim) == TransportEvidence::Dead;
             assert_eq!(is_dead, dead, "{after}");
         }
-        assert_eq!(sim.is_open(), !dead, "{after}");
+        assert!(!sim.is_open(), "{after}");
+    }
+
+    // Nobody carried out the request, so input closed 250 ms after it already.
+    for (after, open) in [(749_999, true), (750_000, false), (750_001, false)] {
+        let mut sim = base.clone();
+        wait_until(&mut sim, start + after);
+        assert_eq!(sim.is_open(), open, "{after}");
     }
 
     // The same limits if the caller comes only then, and not at each deadline.
@@ -520,6 +557,50 @@ fn the_reference_case_of_adr_0011() {
 }
 
 // --- Answers ---------------------------------------------------------------------
+
+/// Two fast answers must follow each other. A lost one between them starts again.
+#[test]
+fn a_lost_probe_between_two_fast_ones_starts_the_count_again() {
+    let mut sim = by_hand(E1_ON_REQUEST);
+    sim.pipeline(PipelineHealth::Impaired);
+    sim.pipeline(PipelineHealth::Healthy);
+    sim.frame();
+    sim.wait(PROBE_INTERVAL_US);
+    serve(&mut sim, MS);
+    assert_eq!(view(&sim).fast_probes, Some(1));
+    sim.wait(PROBE_INTERVAL_US);
+    let lost = view(&sim).requested_probe.expect("requested");
+    let now = sim.now;
+    sent(&mut sim, lost, now);
+    sim.wait(PROBE_INTERVAL_US);
+    serve(&mut sim, MS);
+    assert_eq!(view(&sim).fast_probes, Some(1));
+    assert!(!sim.is_open());
+    sim.wait(PROBE_INTERVAL_US);
+    serve(&mut sim, MS);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+}
+
+/// A message has no ID. The same arrival twice, or an older one, is no second proof.
+#[test]
+fn a_message_that_arrives_twice_counts_once() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.support = E2;
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.confirm();
+    sim.wait(LIVENESS_TIMEOUT_US);
+    assert_eq!(sim.gate(), InputGate::StreamStale);
+    let closed = sim.now;
+    sim.wait(10);
+    for received_us in [closed + 5, closed + 5, closed + 4, closed + 5] {
+        sim.stream(StreamEvent::PeriodicMessage { received_us });
+        assert!(!sim.is_open());
+    }
+    let received_us = closed + 6;
+    sim.stream(StreamEvent::PeriodicMessage { received_us });
+    assert!(sim.is_open(), "{:?}", sim.causes());
+}
 
 #[test]
 fn answers_out_of_order_twice_and_in_a_burst() {
@@ -641,7 +722,7 @@ fn a_probe_from_an_earlier_closure_never_counts_whatever_closed_input() {
         }),
         ("Dead", |model| {
             model.sends_probes = false;
-            while model.sim.is_open() {
+            while transport(&model.sim) != TransportEvidence::Dead {
                 model.run(MS);
             }
             model.sends_probes = true;
@@ -899,6 +980,67 @@ fn a_recovery_is_requested_once_for_each_part() {
     assert_eq!(transport(&sim), TransportEvidence::Alive);
 }
 
+fn rebuilt(sim: &Sim) -> Vec<u64> {
+    let part = |e: &Effect| {
+        matches!(
+            e,
+            Effect::RebuildDecoder { .. } | Effect::RebuildRenderer { .. }
+        )
+    };
+    let log = sim.log.iter().filter(|(_, e)| part(e));
+    log.map(|(at, _)| *at).collect()
+}
+
+/// The rebuild does not help, and nothing else is wrong. The stream is the last way out.
+#[test]
+fn a_part_that_stays_broken_after_its_rebuild_needs_a_new_stream() {
+    let failed = PartState::Failed;
+    for (decoder, renderer) in [(failed, PartState::Working), (PartState::Working, failed)] {
+        let mut sim = by_hand(E1_ON_REQUEST);
+        let start = sim.now;
+        let broken = PipelineReport {
+            decoder,
+            renderer,
+            ..PipelineReport::default()
+        };
+        report(&mut sim, broken);
+        answer_probes(&mut sim, start + 4_000 * MS - 1);
+        assert_eq!(rebuilt(&sim), [start + 2_000 * MS]);
+        assert_eq!(sim.state.stream_reconnect(), None);
+        sim.wait(1);
+        let needed = sim.state.stream_reconnect().expect("needed");
+        assert_eq!(needed.requested_us, start + 4_000 * MS);
+        answer_probes(&mut sim, start + 60_000 * MS);
+        assert_eq!(rebuilt(&sim).len(), 1);
+        assert_eq!(sim.state.stream_reconnect(), Some(needed));
+    }
+}
+
+/// A part that works only for a moment after each rebuild gets no endless rebuilds. A
+/// part that worked for 30 s gets a new one.
+#[test]
+fn a_part_that_fails_again_and_again_needs_a_new_stream() {
+    let failed = PipelineReport {
+        renderer: PartState::Failed,
+        ..healthy()
+    };
+    for (good_for, again) in [(MS, false), (30_000 * MS - 1, false), (30_000 * MS, true)] {
+        let mut sim = by_hand(E1_ON_REQUEST);
+        report(&mut sim, failed);
+        let first = sim.now + 2_000 * MS;
+        answer_probes(&mut sim, first);
+        assert_eq!(rebuilt(&sim), [first]);
+        report(&mut sim, healthy());
+        answer_probes(&mut sim, first + good_for);
+        assert_eq!(sim.state.stream_reconnect(), None);
+        report(&mut sim, failed);
+        let second = sim.now + 2_000 * MS;
+        answer_probes(&mut sim, second);
+        assert_eq!(rebuilt(&sim).len(), 1 + usize::from(again), "{good_for}");
+        assert_eq!(sim.state.stream_reconnect().is_some(), !again);
+    }
+}
+
 /// The picture is good again before the reconnect started, so it is not needed.
 #[test]
 fn a_recovered_picture_cancels_the_reconnect() {
@@ -947,17 +1089,19 @@ fn a_dead_connection_and_a_broken_picture_need_one_reconnect() {
     assert_eq!(sim.count(|e| matches!(e, Effect::StartReceiver { .. })), 1);
     assert_eq!(sim.state.stream_reconnect(), None);
 
+    // The decoder is broken for 2,000 ms while the transport is `Dead`, and before the
+    // stream itself needs a reconnect.
     let mut sim = by_hand(E1_ON_REQUEST);
-    let start = sim.now;
-    wait_until(&mut sim, start + 100 * MS);
     let failed = PipelineReport {
         decoder: PartState::Failed,
         ..healthy()
     };
     report(&mut sim, failed);
+    sim.wait(PROBE_INTERVAL_US);
+    let start = sim.now;
+    serve(&mut sim, 0);
     sim.wait(10_000 * MS);
-    let rebuilt = |e: &Effect| matches!(e, Effect::RebuildDecoder { .. });
-    assert_eq!(sim.count(rebuilt), 0, "row 1 comes before row 3");
+    assert_eq!(rebuilt(&sim), [], "row 1 comes before row 3");
     let needed = sim.state.stream_reconnect().expect("needed");
     assert_eq!(needed.requested_us, start + STREAM_RECONNECT_US);
 }
@@ -1109,8 +1253,18 @@ fn a_stopped_session_requests_nothing_and_ignores_answers() {
         model.sim.user(UserEvent::Stop);
         model.clear();
         model.sends_probes = true;
+        let last = model.evidence_us();
+        let mut deadlines = Vec::new();
+        let mut world = model.sim.clone();
+        while let Some(at) = next_deadline(&world.state).filter(|at| *at < model.now + 1_999 * MS) {
+            deadlines.push(at);
+            world.now = at;
+            world.step(Event::Tick);
+        }
+        let wakes_for_a_probe = wait < 500 && deadlines.contains(&(last + PROBE_INTERVAL_US));
         model.run(1_999 * MS);
         assert_eq!(model.sim.view().lifecycle, SessionLifecycle::Stopping);
+        assert!(!wakes_for_a_probe, "the timer of the probe is gone");
         assert_eq!(requests(&model.sim), [], "while it stops");
         assert_eq!(model.sim.state.stream_reconnect(), None);
         model.run(60_000 * MS);

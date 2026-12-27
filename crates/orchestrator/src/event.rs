@@ -216,6 +216,10 @@ pub enum StreamEvent {
         probe_id: u64,
         /// When it left, in monotonic microseconds. A late report must not make the
         /// answer look younger.
+        ///
+        /// A time after the time of the transition is refused, here and in the other
+        /// events. So read the events first, and the clock after them. Report the
+        /// sending of a probe before its answer.
         sent_us: u64,
     },
     /// The iPhone answered a probe (E1). A late report only makes the answer look

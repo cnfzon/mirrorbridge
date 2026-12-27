@@ -6,12 +6,12 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{CoordinateMode, Delivery};
+use mirrorbridge_contracts::{CoordinateMode, Delivery, ErrorKind};
 use mirrorbridge_control::mock::{Fault, Outcome};
 use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, Event, OrientationRecords, PartState, PipelineHealth,
-    PipelineReport, SameDeviceProof, SenderAppearance, StreamEvent, Subsystem, TargetConfirmation,
-    UiEvent, UserEvent,
+    PipelineReport, Refusal, SameDeviceProof, SenderAppearance, StreamEvent, Subsystem,
+    TargetConfirmation, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Point, Rig, Stuck};
 use support::{
@@ -499,4 +499,135 @@ fn a_connection_that_waits_does_not_start_after_a_stop() {
     assert_eq!(rig.calls(Method::Connect), 0);
     assert!(!rig.is_live());
     rig.check();
+}
+
+/// The receiver runs again, and nobody is connected to it.
+fn discovering() -> Rig {
+    let mut rig = open();
+    rig.stream(StreamEvent::TransportClosed);
+    rig.settle();
+    let attempt_id = rig.state().needed_attempt(Subsystem::Stream);
+    rig.send(Event::AttemptDue {
+        session_id: SESSION,
+        subsystem: Subsystem::Stream,
+        attempt_id: attempt_id.expect("the stream has to come back"),
+    });
+    rig.run(MS);
+    rig
+}
+
+fn sender(same_device: Option<SameDeviceProof>) -> StreamEvent {
+    StreamEvent::SenderConnected {
+        support: E1_ON_REQUEST,
+        same_device,
+        appearance: SenderAppearance::default(),
+    }
+}
+
+/// H-F2: nobody was connected when the user confirmed the target.
+#[test]
+fn a_confirmation_does_not_count_for_a_phone_that_connects_after_it() {
+    for together in [false, true] {
+        let mut rig = discovering();
+        let events = vec![confirmation(&rig), stream(&rig, sender(None))];
+        play(&mut rig, together, events);
+        rig.stream(StreamEvent::PipelineChanged(PipelineHealth::Healthy));
+        rig.frame();
+        rig.run(1_500 * MS);
+        assert!(rig.has(ClosingCause::TargetUnconfirmed), "{together}");
+        let id = submit(&mut rig);
+        rig.settle();
+        assert!(rig.refusal(id).is_some());
+        rig.confirm();
+        rig.run(MS);
+        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+        rig.check();
+    }
+}
+
+/// H-F2: the same while control is connecting.
+#[test]
+fn a_confirmation_does_not_count_for_a_backend_that_connects_after_it() {
+    for together in [false, true] {
+        let mut rig = Rig::new(CoordinateMode::Relative, |script| {
+            script.connects.push_back(Outcome::SucceedAfterUs(500 * MS));
+        });
+        rig.start();
+        rig.go_live();
+        rig.run(499 * MS);
+        rig.confirm();
+        if together {
+            rig.clock.advance_by(5 * MS);
+        }
+        rig.settle();
+        rig.run(1_500 * MS);
+        assert!(rig.has(ClosingCause::TargetUnconfirmed), "{together}");
+        rig.check();
+    }
+}
+
+/// H-F3: before the sender, the state of the pipeline means nothing. A fault after it must
+/// not be added to a report from before.
+#[test]
+fn a_fault_after_the_sender_is_not_moved_before_it() {
+    use PipelineHealth::{Healthy, Impaired};
+    for together in [false, true] {
+        let mut rig = discovering();
+        let frame = StreamEvent::FramePresented(rig.next_frame());
+        let events = [
+            StreamEvent::PipelineChanged(Healthy),
+            sender(Some(SameDeviceProof::for_test())),
+            StreamEvent::PipelineChanged(Healthy),
+            frame,
+            StreamEvent::PipelineChanged(Impaired),
+            StreamEvent::PipelineChanged(Healthy),
+        ];
+        let events = events.map(|event| stream(&rig, event));
+        play(&mut rig, together, events.to_vec());
+        rig.run(1_900 * MS);
+        assert!(rig.has(ClosingCause::StreamStale), "no frame came since");
+        rig.check();
+    }
+}
+
+/// H-F1: the user answered a loss that the window showed. A lock in the same batch belongs to
+/// the connection that the answer ends, and nothing else knows of it.
+#[test]
+fn an_authorization_does_not_hide_a_lock() {
+    for together in [false, true] {
+        let mut rig = open();
+        rig.shared.lock().expect("no panic").hides_lock = true;
+        rig.fault(Fault::AuthenticationExpired);
+        rig.settle();
+        rig.fault(Fault::Reauthorized);
+        rig.fault(Fault::DeviceLocked);
+        if !together {
+            rig.settle();
+        }
+        play(&mut rig, together, vec![user(UserEvent::Reauthorized)]);
+        rig.run(MS);
+        rig.confirm();
+        rig.frame();
+        rig.run(200 * MS);
+        assert!(!rig.is_open(), "together: {together}");
+        assert!(rig.has(ClosingCause::DeviceLocked), "together: {together}");
+        rig.check();
+    }
+}
+
+/// H-F5: every command has exactly one result, also if its session never comes to be.
+#[test]
+fn a_command_before_its_session_runs_is_refused_at_once() {
+    let mut rig = Rig::new(CoordinateMode::Both, |_| {});
+    let start = |session_id| Event::Start {
+        session_id,
+        control: None,
+    };
+    rig.send(start(SESSION));
+    let refused = rig.submit(None, tap());
+    let stale = Refusal::Rejected(ErrorKind::StaleSession);
+    assert_eq!(refused, Err(stale));
+    rig.send(start(SESSION + 1));
+    rig.run(MS);
+    assert!(rig.shared.lock().expect("no panic").results.is_empty());
 }

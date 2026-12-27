@@ -50,9 +50,9 @@ const SESSIONS: usize = 3;
 /// reconnects.
 const PER_SESSION: usize = 1 + 2 + 2 + 1 + 1 + 2 + 2 + 1 + 2;
 /// Places for the events of the current stream, as in [`Kind::rule`]. Two senders, a
-/// revision, two of each kind of pipeline report, one gap, one periodic message, four
-/// frames, four probes, four answers and three kinds of end.
-const PER_STREAM: usize = 2 + 1 + 2 + 2 + 1 + 1 + 4 + 4 + 4 + 3;
+/// revision, two of each kind of pipeline report before and after each sender, one gap, one
+/// periodic message, four frames, four probes, four answers and three kinds of end.
+const PER_STREAM: usize = 2 + 1 + 3 * (2 + 2) + 1 + 1 + 4 + 4 + 4 + 3;
 /// Largest number of events that wait, without the commands: also one start, and two
 /// records and versions each.
 pub(crate) const MAX_WAITING: usize = SESSIONS * PER_SESSION + PER_STREAM + 1 + 2 + 2;
@@ -139,8 +139,8 @@ impl InboxSender {
     /// - [`Refusal::QueueFull`] or [`Refusal::TooLarge`] for a command that finds no room.
     ///   **This is the only result of the command.** The actor never hears of it, and its
     ///   number must not be used again.
-    /// - [`ErrorKind::StaleSession`] for a command of a session that is gone. This is its
-    ///   only result too.
+    /// - [`ErrorKind::StaleSession`] for a command of a session that does not run. This is
+    ///   its only result too.
     /// - [`ErrorKind::UnsupportedOperation`] for an event that only the actor may create:
     ///   [`Event::Control`] and [`Event::Tick`].
     /// - [`ErrorKind::TransportLost`] if the actor is gone.
@@ -196,7 +196,8 @@ impl InboxSender {
         if shared.receiver_dropped {
             return (Err(Refusal::Rejected(ErrorKind::TransportLost)), None);
         }
-        if !shared.knows(waiting.envelope.session_id) {
+        // Before a session runs, its window knows no geometry and no epoch for a command.
+        if shared.live != Some(waiting.envelope.session_id) {
             add(&mut shared.counters.stale);
             drop(shared);
             return (Err(Refusal::Rejected(ErrorKind::StaleSession)), None);
@@ -408,7 +409,8 @@ enum Full {
     KeepNewest,
     /// The newest one counts, and the last one that was different.
     KeepChange,
-    /// The newest one counts, and one that has the worst of all before it.
+    /// The newest one counts, and one that has the worst of all before it, back to the
+    /// last connected sender.
     KeepWorst,
     /// The first one counts. A further one says the same, or is a defect of its sender.
     KeepFirst,
@@ -530,7 +532,15 @@ impl Shared {
         let (places, full) = kind.rule();
         let session = event.session();
         let same = |other: &Event| Kind::of(other) == Some(kind) && other.session() == session;
-        let own = self.events.iter().enumerate();
+        // The reducer ignores the pipeline until a sender is connected. So a fault that comes
+        // later must not be added to a report from before.
+        let begins = if full == Full::KeepWorst {
+            let is_sender = |event: &Event| Kind::of(event) == Some(Kind::Sender);
+            self.events.iter().rposition(is_sender).unwrap_or(0)
+        } else {
+            0
+        };
+        let own = self.events.iter().enumerate().skip(begins);
         let own = own.filter(|(_, other)| same(other)).map(|(index, _)| index);
         let own: Vec<usize> = own.collect();
         if own.len() < places {
@@ -859,6 +869,11 @@ mod tests {
         for round in 0..200 {
             for session in [1, 2, SESSION] {
                 for event in everything(session, round) {
+                    // Reports wait before, between and after the two senders.
+                    let is_sender = Kind::of(&event) == Some(Kind::Sender);
+                    if is_sender && (session != 1 || round < 2 || round % 2 == 1) {
+                        continue;
+                    }
                     sender.send(event).expect("room");
                 }
             }

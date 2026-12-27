@@ -760,10 +760,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.places.remove(purpose);
                 self.released(link, cleanup_id, attempt, Err(ErrorKind::TransportLost));
             }
-            Purpose::Disconnect { reported, .. } => {
-                if reported {
-                    self.places.remove(purpose);
-                }
+            Purpose::Disconnect { .. } => {
+                self.places.remove(purpose);
                 self.disconnected(purpose);
             }
             Purpose::Connect { .. } => {
@@ -923,6 +921,17 @@ mod tests {
                 delivery: Delivery::NotSent,
             },
         )
+    }
+
+    /// Every call that no backend can take leaves its place, or the actor would spin.
+    #[test]
+    fn a_call_without_a_backend_ends() {
+        let (_sender, mut core) = core();
+        core.places.clear_up((7, 3));
+        let purpose = core.next_call().expect("the disconnect");
+        core.answer_without_backend(purpose);
+        assert!(core.next_call().is_none());
+        assert!(core.answers.is_empty(), "nobody hears of it");
     }
 
     const DEFECT: Effect = Effect::Report(Report::InternalDefect);

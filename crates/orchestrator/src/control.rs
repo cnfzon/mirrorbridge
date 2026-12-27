@@ -279,7 +279,7 @@ impl Control {
             let first_us = slot.first_unread_us.filter(|_| slot.new_events > 0);
             first_us.is_some_and(|at_us| now_us >= at_us.saturating_add(UNREAD_LIMIT_US))
         };
-        news.events_lost = news.lost_events > 0 || slots.into_iter().any(is_old);
+        news.events_lost = news.lost_events > 0 || (newer && slots.into_iter().any(is_old));
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
         // that reports it still exists.

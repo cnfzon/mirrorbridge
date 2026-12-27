@@ -208,3 +208,42 @@ fn a_healthy_session_uses_few_effects() {
     let sim = Sim::active(CoordinateMode::Both);
     assert!(effects(&sim.state, &pool(&sim), sim.now).len() <= MAX_BATCH_EFFECTS);
 }
+
+/// The inbox keeps more health reports than anything else of the stream. The count in the
+/// design record needs to know what one of them can cause.
+#[test]
+fn a_health_report_causes_few_effects() {
+    let most = Cell::new(0);
+    let case = (mode(), prop::collection::vec(step(), 0..25), step());
+    check(
+        file!(),
+        SEED,
+        "B3 health",
+        cases(20_000),
+        case,
+        |(mode, steps, last)| {
+            let mut world = World::new(mode, true);
+            world.play(&steps);
+            for health in [
+                PipelineHealth::Healthy,
+                PipelineHealth::Impaired,
+                PipelineHealth::Unknown,
+            ] {
+                let mut other = World::around(world.sim.clone());
+                other.sim.auto = Auto::NONE;
+                other.apply(last);
+                let state = reduce(&other.sim.state, Event::Tick, other.sim.now).next;
+                other.sim.history.clear();
+                other.apply(Step::Pipeline(health));
+                let Some(event) = other.sim.history.pop_front() else {
+                    continue;
+                };
+                let count = reduce(&state, event, other.sim.now).effects.len();
+                most.set(most.get().max(count));
+                prop_assert!(count <= 1, "{health:?}: {count}");
+            }
+            Ok(())
+        },
+    );
+    println!("most effects of a health report: {}", most.get());
+}

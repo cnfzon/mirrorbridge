@@ -89,6 +89,9 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
 ///    events of one source keep the order in which it sent them.
 /// 4. At most one command is dispatched, after the last event.
 ///
+/// A confirmed target and "authorized again" are answers of the user to what the window
+/// showed. So they count only if they also fit the state before the batch.
+///
 /// If the next session starts in the batch, whatever ends the old one comes before the
 /// start.
 ///
@@ -164,7 +167,11 @@ fn transition(
             is_last: Some(index) == last,
             command_ended: false,
         };
-        let event = match fit(&next, &event) {
+        let mut fits = fit(&next, &event);
+        if fits == Fit::Current && event.answers_the_window() {
+            fits = fit(state, &event);
+        }
+        let event = match fits {
             Fit::Current => Some(event),
             Fit::Stale => {
                 count_stale(&mut next, &event);

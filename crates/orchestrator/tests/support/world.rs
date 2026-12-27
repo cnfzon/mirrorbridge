@@ -912,7 +912,7 @@ impl World {
         rule!(heard == dispatched, "P12: a dispatch without an end");
         rule!(stage.overlaps == 0, "P1: two calls at once");
         for turn in &stage.turns {
-            rule!(turn.events <= 84, "P13: {} events", turn.events);
+            rule!(turn.events <= 92, "P13: {} events", turn.events);
             rule!(turn.effects <= 96, "P13: {} effects", turn.effects);
             tally.crowded_batches += u64::from(turn.events >= 3);
         }

@@ -160,7 +160,7 @@ pub enum Event {
 }
 
 /// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch).
-pub const MAX_BATCH_EVENTS: usize = 84;
+pub const MAX_BATCH_EVENTS: usize = 92;
 
 impl Event {
     /// The session of an event. Records and versions belong to the process.
@@ -198,32 +198,40 @@ impl Event {
                 event: ControlEvent::Connected { .. },
                 ..
             } => 3,
-            // The user cannot mean a loss that no snapshot has shown yet.
-            Self::User {
-                event: UserEvent::Reauthorized,
-                ..
-            } => 4,
             Self::Control {
                 event: ControlEvent::Observed(_),
                 ..
-            } => 5,
-            Self::InputLost { .. } => 6,
-            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 7,
+            } => 4,
+            Self::InputLost { .. } => 5,
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 6,
             // What can open input comes after everything that closes it. Otherwise it
             // would open and close again, with one more cleanup.
             Self::Ui {
                 event: UiEvent::GeometryPresented { .. },
                 ..
-            } => 13,
-            Self::Ui { .. } => 8,
-            Self::User { .. } => 9,
-            Self::Stream { .. } => 10,
-            Self::AttemptDue { .. } => 11,
-            Self::Control { .. } => 12,
-            Self::TargetConfirmed(_) => 14,
-            Self::Tick => 15,
-            Self::Command { .. } => 16,
+            } => 12,
+            Self::Ui { .. } => 7,
+            Self::User { .. } => 8,
+            Self::Stream { .. } => 9,
+            Self::AttemptDue { .. } => 10,
+            Self::Control { .. } => 11,
+            Self::TargetConfirmed(_) => 13,
+            Self::Tick => 14,
+            Self::Command { .. } => 15,
         }
+    }
+
+    /// The user answers what the window showed before the batch. Whatever else is in the
+    /// batch cannot be meant: a loss that nobody has seen, or a phone that connects only now.
+    pub(crate) const fn answers_the_window(&self) -> bool {
+        matches!(
+            self,
+            Self::TargetConfirmed(_)
+                | Self::User {
+                    event: UserEvent::Reauthorized,
+                    ..
+                }
+        )
     }
 }
 

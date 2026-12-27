@@ -129,6 +129,8 @@ pub struct Stage {
     pub stuck: Stuck,
     /// How long a call of `disconnect` takes at least.
     pub disconnect_us: u64,
+    /// The backend knows the lock only from its events.
+    pub hides_lock: bool,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -329,12 +331,13 @@ impl ControlBackend for Watched {
     }
 
     async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
-        visit!(
-            self,
-            Method::Health,
-            |s| s.health,
-            self.inner.health_check()
-        )
+        visit!(self, Method::Health, |s| s.health, async {
+            let hides_lock = enter(&self.shared).hides_lock;
+            self.inner.health_check().await.map(|report| HealthReport {
+                device_locked: report.device_locked.filter(|_| !hides_lock),
+                ..report
+            })
+        })
     }
 
     async fn device_metrics(&mut self) -> Result<Option<DeviceMetrics>, ControlError> {
@@ -668,6 +671,7 @@ impl Rig {
         clock.advance_to(start_us);
         let (outbox, inbox) = inbox();
         let shared: Shared = Arc::new(Mutex::new(Stage {
+            hides_lock: false,
             receiver_stops: true,
             shows_geometry: true,
             keeps_batches: true,

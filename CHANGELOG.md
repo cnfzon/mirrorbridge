@@ -30,13 +30,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Plan for phase P1B-3, and proposed ADR-0011 to ADR-0013 about late probe answers, the origin of a pending release, and recovery confirmed by the user.
 - ADR-0011, accepted: the evidence of a late probe answer has the age of the sending.
 - Orchestrator: schedule of liveness probes, limits of the video pipeline by facts and their times, requests to rebuild the decoder, the renderer or the stream, and a deterministic stream model for tests.
+- Orchestrator: a bounded command queue with merging, deadlines, a rate limit, the dispatch policy of ADR-0002, and probes on demand. Every submitted command gets one result.
 
 ### Changed
 
 - Orchestrator: `ProbeSent` and `PeriodicMessage` carry the time at which it happened. A time in the future is refused.
+- Orchestrator: only the queue can record a dispatch. `ControlEvent::CommandDispatched` exists only for tests.
 
 ### Fixed
 
 - Orchestrator: a picture with an older geometry than the confirmed one now closes input until the current picture is back.
 - Orchestrator: a probe that was sent after an earlier closure of the input no longer counts for the reopening after a later one.
 - Orchestrator: a periodic message that is reported twice counts once for the reopening.
+- Orchestrator: a probe that is due together with a stop of the receiver is no longer requested.

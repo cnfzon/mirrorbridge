@@ -1,6 +1,6 @@
 # Phase 1B-3 plan
 
-The maintainer authorized **step S1** on 2026-12-27 (Master Task 007.1), as the first of six pull requests. **S2 to S6 are not authorized.** Status of 2026-12-27. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
+The maintainer authorized **step S1** (Master Task 007.1) and **step S2** (Master Task 007.2) on 2026-12-27, as the first two of six pull requests. **S3 to S6 are not authorized.** Status of 2026-12-27. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
 
 P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effects, sends probes and health checks, queues commands and starts reconnects. It still uses the mock and virtual time. It contains no real backend, receiver, window or file.
 
@@ -38,7 +38,7 @@ flowchart LR
 
 ### 1. Actor
 
-- One task owns the state, the queue, the schedulers and the control backend. Nothing else calls the backend, so at most one call with side effects runs (ADR-0004, point 3).
+- One task owns the state with its queue, the schedulers and the control backend. Nothing else calls the backend, so at most one call with side effects runs (ADR-0004, point 3).
 - Each time it wakes up, it takes everything that is ready, applies it in the order of ADR-0004, point 3, and then calls `reduce`. The order in which the operating system wakes it has no effect.
 - The future of a running backend call is polled next to the event receiver, the inbox and the timer. It is never only awaited.
 - It is a plain `Future` with an injected clock and timer. The crate needs no async runtime, and a test can poll it step by step. The desktop shell chooses the runtime.
@@ -66,6 +66,8 @@ flowchart LR
 - The rules for old probes are tested in P1B-2 (CR-11). [ADR-0011](adr/0011-late-probe-answers.md) decides what a late answer changes.
 
 ### 5. Command queue
+
+Sections 5, 6 and 9 are done in S2, see its [design](phase-1b3-s2-design.md). It wins where the two differ: the queue belongs to the state and not to the actor.
 
 - 64 entries, in order. The sequence is given after coalescing.
 - An `Up`, key-up or `CancelGesture` that does not fit cancels the gesture and requests cleanup (ADR-0003, G3). A full queue first drops moves that can be merged.
@@ -124,7 +126,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is ready for review: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S1 and S2 stay in the reducer and need no actor. S3 comes before S4 to S6.
+S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is ready for review: 10 contracts `PASS`. Both stay in the reducer and need no actor. What S3 has to do for them is in its [integration contract](phase-1b3-s2-design.md#12-s3-integration-contract). S3 comes before S4 to S6.
 
 ## Exit criteria
 
@@ -145,8 +147,9 @@ S1 is ready for review: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 star
 
 | Decision | Before | Without it |
 |---|---|---|
-| Authorize S2 to S6, one after the other | Each step | No start |
-| [Delay of the first reconnect](phase-1b3-s1-design.md#reconnect-threshold-and-backoff): counted from the failure | S5 | RT-02-02 stays `PARTIAL` |
+| Authorize S3 to S6, one after the other | Each step | No start |
+| KI-22: whether the first attempt waits after the transport reported its end | S5 | ADR-0002 and ADR-0006 contradict each other |
+| KI-23: the time to live of movements behind a press that waits for a probe | P3, after M4 | The specification's 50 ms |
 | KI-14: how a backend proves `NotSent` for a dropped future | S3 | Always `Unknown` |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

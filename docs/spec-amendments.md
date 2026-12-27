@@ -145,12 +145,12 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
 | AM-01 | UT-S04, UT-I12 | RT-03-01, -02, -11 | Done in P1B-2 | PASS, simulated |
-| AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Reducer done in P1B-2. The scheduler is open, P1B-3. | RT-03-03 and -06 PASS, simulated. The rest is UNVERIFIED. |
+| AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Done in P1B-2 and P1B-3 S2 | RT-03-03 to -06 PASS, simulated |
 | AM-03 | UT-I08, UT-S11, IT-15 | RT-03-07 to -10, RT-X-03 | Requests and attempts done in P1B-2. Actor and recovery are open, P1B-3 and P3. | RT-03-07 and -08 PASS, simulated. The rest is UNVERIFIED. |
 | AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Done in P1B-2 | PASS, simulated. RT-X-02 and -06 are UNVERIFIED, P1B-4. |
 | AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2. The first-frame timeout is open, P1B-3. | RT-06-04 and -05 PASS, simulated. RT-06-03 is UNVERIFIED. |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
-| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1. The dispatch policy is open, P1B-3 to P3. | RT-02-01, -03, -04, -06, -08 to -13, -15, -22 and -23 PASS, simulated. RT-02-02 is PARTIAL. The rest is UNVERIFIED, also needs M4. |
+| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2. Reconnects are open, S5. | RT-02-01, -03, -04 and -06 to -23 PASS, simulated. RT-02-02 is PARTIAL, and RT-X-09 is UNVERIFIED. The times also need M4. |
 | AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
 | AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor and the recovery are not started, P1B-3. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
@@ -191,7 +191,7 @@ Status: **Accepted** means that the contract is settled but not implemented. **P
 | SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Partly done |
 | SR-17 | Six error kinds without a strategy | S2 | Documented defaults; the command is never resent | `contracts`, `orchestrator` | P1B | None needed | One reducer test for each kind | Planned |
 | SR-18 | Scroll position, two gesture IDs | S5 | Optional position, IDs compared where both exist | `control` | P1B | 0004 | RT-04-15, -16 | Done |
-| SR-19 | First sequence number undefined | S2 | Starts at 1 | `orchestrator` | P1B | None needed | Test of the first command | Partly done |
+| SR-19 | First sequence number undefined | S2 | Starts at 1 | `orchestrator` | P1B | None needed | Test of the first command | Done |
 | SR-20 | Audio drift from 80 to 200 ms, shorter than 500 ms | S2 | Keep adjusting the presentation time | `stream` | P2 | None needed | IT-09 | Planned |
 
 Totals: 1 done, 4 partly done, 10 accepted, 5 planned.

@@ -20,8 +20,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 407 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 24 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1), 100,000 cases each. One fixed grid of 163,216 cases, and 16 traces of 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 528 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 36 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 12 of P1B-3 S2), 100,000 cases each. One fixed grid of 163,216 cases, and two groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -46,17 +46,17 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 14 (1 partly) | 14 | 14 | 0 |
-| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 7 | 7 | 7 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 9 | 9 | 9 | 0 |
 | RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 14 (7 partly) | 14 | 14 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 23 | 23 | 23 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **67** (8 partly) | **67** | **67** | **0** |
+| **Total** | | | | **122** | **77** (8 partly) | **77** | **77** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
-The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. Of the 38 that belong to P1B-2, 37 pass and one is partly implemented.
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. Of the 38 that belong to P1B-2, 37 pass and one is partly implemented. D3-13 of P1B-3 passes since step S2.
 
 ## Tests of P1B-3, step S1
 
@@ -68,6 +68,32 @@ The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the 
 | Long replay | 75 minutes of virtual time, twice | `probe_properties.rs` |
 
 The properties use the seed `0x4D420B31` and up to 40 steps (P7 has 30 more). No property fails, so there is no smallest failing case. The failures during development were errors of the tests' own observers and not of the reducer. To run them again: `cargo test -p mirrorbridge-orchestrator --test probe_properties -- --nocapture`.
+
+## Tests of P1B-3, step S2
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 10 PASS | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s2), 10 test functions in `dispatch.rs` |
+| Additional test P1B2-D3-13 | PASS | 1 test function in `dispatch.rs` |
+| Boundary and adversarial tests | 41 test functions | `queue.rs` |
+| Tests of the review findings | 27 test functions | `queue_review.rs` |
+| Consequences and simultaneous events | 16 test functions | `dispatch.rs`, `simultaneous.rs` |
+| Properties | 12, with 100,000 cases each | `queue_properties.rs` |
+| Long sequences | 16 with 20,000 steps each | `queue_properties.rs` |
+| Long replay | 76 minutes of virtual time, twice | `queue_properties.rs` |
+| Fast mouse with faults | 60,000 movements | `queue_properties.rs` |
+
+The properties use the seed `0x4D420B32` and 1 to 16 steps, where one step can be a burst of up to 79 commands. The [design record](phase-1b3-s2-design.md#generator-and-judge) describes the generator and the judge. CI runs only the fixed seed.
+
+The twelve properties also ran once with 100,000 cases for each of eight other seeds. The seed 987654321 found CR2-16, which the fixed seed had missed. After the fix, all eight pass: 1, 7, 20261227, 42424242, 987654321, 1311768467, 3735928559 and 18446744073709551615.
+
+Three older tests changed, none became weaker:
+
+| Test | Change | Reason |
+|---|---|---|
+| `probes.rs`: a stop that arrives late | Now expects no request for a probe | It had recorded the defect of S1 that this step fixes |
+| `scenarios.rs`: `a_recorded_trace_…` | New hash | The printed state has new fields. The effects are the same as before. |
+| `redaction.rs` | Covers the queue too | New types |
 
 ## Mutation tests of the orchestrator
 
@@ -102,6 +128,27 @@ Run on 2026-12-27 in copies outside the repository: 49 mutants chosen by hand, f
 - They cover the age of an answer, epochs, repeated answers and messages, earlier closures, every limit by one microsecond, the timeout and the reconnect, E2 as recent evidence, a frame that is shown again, the pipeline, static pictures, stops, repeated and unbounded requests, missing frames, unanswered probes, the second proof, overflow, times in the future, and rebuilds.
 - Five of the killed ones survived at first and showed gaps in the tests: the count after a lost probe, the count of messages after a silence, the timer after a stop, and two overflows at the end of the clock. Each has a test now. No defect in the code was behind them.
 - Equivalent: counting a slow answer (the same evaluation resets the count), an overflow in the timeout (the reconnect threshold ends at the same moment and closes input), and an overflow for a slow probe (`Dead` comes first there).
+
+### Mutation tests of P1B-3, step S2
+
+Run on 2026-12-27 in copies outside the repository: 96 mutants chosen by hand. They ran first against the unit tests and all example tests of the crate, and then, if they survived, against `queue_properties.rs` with 5,000 cases for each property. The replay hashes were left out, because a different hash alone is no real detection.
+
+| Result | First run | At the end |
+|---|---|---|
+| Killed | 88 | 95 |
+| Survived | 5 | 0 |
+| Equivalent | 0 | 1 |
+| Timeout | 1 | 0 |
+| Invalid | 1 | 0 |
+| Not executed | 1 | 0 |
+
+- They cover the limits, every part of the dispatch guard and of the check at submission, one microsecond around each deadline, D4, the wait for a probe, merging, lost movements and ends, eviction, overtaking, modifiers, the sequence, the rate, simultaneous events and cleanup.
+- Three survivors showed gaps in the tests, and no defect in the code: a command from the exact moment of the opening, the gesture as a border of merging, and the end of a finger behind the end of a finger whose press still waits. Each has a test now.
+- One survivor did not change the behavior because of a mistake in its text. The corrected one is killed.
+- Equivalent: without the check of the capability revision at submission, the validator of `control` compares the same numbers and gives the same refusal. Only if a command also has a second mistake can the other reason be reported.
+- The timeout came from an endless loop in a test. Four other tests fail for this mutant without it, so it counts as killed. Some other mutants also caused an endless loop, but another test had failed for each of them.
+- The invalid one had an outdated text. It ran again with the text of today. The one that was not executed is new, and covers the last fix (CR2-16).
+- The mutants ran after the last change of the code. Since then, only tests were added.
 
 ## GPU benchmark plan for P2
 

@@ -15,6 +15,7 @@ mod support;
 
 use std::cell::RefCell;
 use std::hint::black_box;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mirrorbridge_contracts::{BackendEventKind, CommandEnvelope, ControlCommand, CoordinateMode};
@@ -23,7 +24,7 @@ use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{
     Effect, Event, PipelineHealth, State, StreamEvent, UiEvent, UserEvent, MAX_QUEUED,
 };
-use rig::{finish, Method, Rig};
+use rig::{finish, Method, Point, Rig};
 use support::{dpi, key, scroll, tap, CENTER, MS, SESSION};
 
 fn print(name: &str, mut samples: Vec<u64>) {
@@ -248,10 +249,44 @@ fn main() {
         assert!(stage.performed.iter().any(asks));
     });
 
+    gap();
     full(&mut quiet());
     channel();
     replay();
     sizes();
+}
+
+/// From the last look at the clock, which decides whether the evidence is recent, to the
+/// moment in which the backend is called (CR-15). Nothing else can hold up the command
+/// there but the scheduler, whose pauses are in the last columns if there were any. The
+/// notes of the rig are in all of it.
+fn gap() {
+    let samples: Arc<Mutex<Vec<u64>>> = Arc::default();
+    for _ in 0..FEW {
+        let mut rig = quiet();
+        let samples = Arc::clone(&samples);
+        let mut looked = Instant::now();
+        rig.stage().hook = Some(Box::new(move |point, _| match point {
+            Point::Clock => looked = Instant::now(),
+            Point::Called(Method::Execute(_)) => {
+                let elapsed = u64::try_from(looked.elapsed().as_nanos());
+                samples
+                    .lock()
+                    .expect("no panic")
+                    .push(elapsed.unwrap_or(u64::MAX));
+            }
+            _ => {}
+        }));
+        rig.submit(None, tap()).expect("room");
+        rig.poll_once();
+        assert_eq!(rig.executions(), 1);
+    }
+    let samples = std::mem::take(&mut *samples.lock().expect("no panic"));
+    assert_eq!(samples.len(), FEW);
+    print(
+        "The last look at the evidence, until `execute` is called",
+        samples,
+    );
 }
 
 fn envelope(rig: &Rig, command: ControlCommand) -> Event {

@@ -16,8 +16,8 @@ use mirrorbridge_control::mock::{
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Refusal, Report, StateReading, Subsystem, UiEvent,
-    UserEvent,
+    ClosingCause, ControlEvent, Effect, Refusal, Report, StateReading, Subsystem,
+    TransportEvidence, UiEvent, UserEvent,
 };
 use support::{
     button, capabilities, dpi, key, motion, scroll, tap, target, Auto, Sim, ALL_VERIFIED, CENTER,
@@ -419,4 +419,32 @@ fn a_stop_releases_disconnects_and_ends_in_time() {
             usize::from(hangs)
         );
     }
+}
+
+/// RT-02-22, the part after the reducer: the connection was dead, input opens with the
+/// second answer, and a new tap reaches the phone once. The mock stands for the backend,
+/// and this test for the actor of a later step. The model of the stream has the
+/// first part in `stream_model.rs`.
+#[test]
+fn rt_02_22_a_new_tap_after_the_recovery_reaches_the_phone_once() {
+    let mut rig = Rig::active(CoordinateMode::Absolute, |_| {});
+    let taps = rig.count(TraceStep::RemoteExecuted);
+    rig.sim.wait(1_000 * MS);
+    rig.settle();
+    assert!(!rig.sim.is_open());
+    let transport = rig.sim.state.stream_conditions().map(|c| c.transport);
+    assert_eq!(transport, Some(TransportEvidence::Dead));
+    assert!(rig.send(None, tap()).is_err(), "dead");
+    rig.sim.probe(20 * MS);
+    rig.settle();
+    assert!(rig.send(None, tap()).is_err(), "one answer");
+    rig.sim.probe(20 * MS);
+    rig.settle();
+    assert_eq!(rig.count(TraceStep::RemoteExecuted), taps);
+    assert!(rig.sim.state.has_recent_evidence(rig.sim.now));
+    assert_eq!(rig.send(None, tap()), Ok(Delivery::BackendAcknowledged));
+    assert_eq!(rig.count(TraceStep::RemoteExecuted), taps + 1);
+    rig.sim.run(1_000 * MS);
+    rig.settle();
+    assert_eq!(rig.count(TraceStep::RemoteExecuted), taps + 1, "once");
 }

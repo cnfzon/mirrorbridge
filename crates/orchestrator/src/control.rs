@@ -82,8 +82,8 @@ struct Seen {
 pub(crate) struct News {
     pub ended: bool,
     pub authorization_lost: bool,
-    /// The phone was locked, even if it is unlocked again.
-    pub locked: bool,
+    /// The phone was locked at this time or, if it is unlocked again, before it.
+    pub locked_us: Option<u64>,
     /// The last word is that the phone is unlocked, since this time.
     pub unlocked_us: Option<u64>,
     pub capabilities: Option<u64>,
@@ -131,9 +131,9 @@ pub(crate) struct Control {
     pub locked: bool,
     /// No unlock was reported yet, so a health check would be useless.
     pub awaits_unlock: bool,
-    /// When a command failed because the phone is locked. An unlock that was seen earlier
-    /// may be older than that lock, so it is no proof of the opposite.
-    pub lock_proven_us: Option<u64>,
+    /// Only an unlock that was seen at this time or later ends the lock. A backend may report
+    /// an older one, for example from another connection.
+    pub unlock_from_us: Option<u64>,
     /// The user left a locked phone, so every later target of this session has to prove that
     /// its phone is not locked.
     left_locked: bool,
@@ -181,7 +181,7 @@ impl Control {
             },
             locked: false,
             awaits_unlock: false,
-            lock_proven_us: None,
+            unlock_from_us: None,
             left_locked: false,
             target_confirmed: false,
             last_sequence: 0,
@@ -195,15 +195,26 @@ impl Control {
     ///
     /// Only an unlock and a health check after it end a lock (ADR-0003). Nobody hears of an
     /// unlock of a phone that was left, and a target need not name its phone. So once a locked
-    /// phone was left, a health check that cannot tell is not enough for any target.
-    pub fn change_target(&mut self, next: ControlTarget) {
-        self.left_locked |= self.locked || self.awaits_unlock || self.lock_proven_us.is_some();
+    /// phone was left, a health check that cannot tell is not enough for any target. Neither
+    /// is an unlock from before the change, which may have been another phone.
+    pub fn change_target(&mut self, next: ControlTarget, now_us: u64) {
+        self.left_locked |= self.is_locked();
         self.locked = self.left_locked;
         self.awaits_unlock = self.left_locked;
-        self.lock_proven_us = None;
+        self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
         self.target = Some(next);
         self.replacement = None;
         self.target_confirmed = false;
+    }
+
+    /// Nothing has proven yet that a lock ended.
+    pub const fn is_locked(&self) -> bool {
+        self.locked || self.awaits_unlock || self.unlock_from_us.is_some()
+    }
+
+    /// Nobody will check the state of this connection again.
+    pub const fn is_given_up(&self) -> bool {
+        !self.connected || self.replacement.is_some() || self.needs_user()
     }
 
     /// Starts a connection that is not open yet. Everything of the old one ends.
@@ -296,8 +307,10 @@ impl Control {
             let latest = snapshot.lock.latest;
             let unlock = latest.filter(|event| event.kind == BackendEventKind::DeviceUnlocked);
             news.unlocked_us = unlock.map(|event| event.observed_us);
-            // An overwritten event may have been a lock.
-            news.locked = locks > 1 || unlock.is_none();
+            // An overwritten event may have been a lock. It was not later than the unlock.
+            let is_locked = locks > 1 || unlock.is_none();
+            let latest = latest.filter(|_| is_locked);
+            news.locked_us = latest.map(|event| event.observed_us);
         }
         if fresh(&snapshot.capabilities, &mut seen.capabilities) > 0 {
             if let Some(BackendEventKind::CapabilitiesChanged {

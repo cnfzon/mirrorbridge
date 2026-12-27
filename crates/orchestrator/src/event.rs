@@ -423,3 +423,23 @@ pub enum ControlEvent {
     /// `disconnect` returned.
     Disconnected,
 }
+
+impl ControlEvent {
+    /// The answer to a request says that the phone is locked.
+    pub(crate) fn shows_lock(&self) -> bool {
+        match self {
+            Self::StateRead {
+                result: Ok(reading),
+                ..
+            } => reading.health.device_locked == Some(true),
+            Self::StateRead {
+                result: Err(kind), ..
+            }
+            | Self::CleanupFinished {
+                result: Err(kind), ..
+            }
+            | Self::ConnectFailed(kind) => *kind == ErrorKind::DeviceLocked,
+            _ => false,
+        }
+    }
+}

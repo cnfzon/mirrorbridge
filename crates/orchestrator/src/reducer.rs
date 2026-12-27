@@ -139,7 +139,9 @@ fn transition(
     let mut effects = Vec::new();
     let is_stale = |event: &Option<Event>| {
         let event = event.as_ref();
-        event.is_some_and(|event| fit(state, event) == Fit::Stale)
+        event.is_some_and(|event| {
+            fit(state, event) == Fit::Stale && !is_late_lock(state, state, event)
+        })
     };
     if !events.is_empty() && events.iter().all(is_stale) {
         for event in events.iter().flatten() {
@@ -159,16 +161,18 @@ fn transition(
             at_us,
             is_last: false,
             command_ended: end.is_some(),
+            shows_lock: false,
         };
         advance(&mut next, moment, result, &mut effects);
     }
     let last = events.iter().rposition(Option::is_some);
     for (index, event) in events.iter_mut().enumerate() {
         let Some(event) = event.take() else { continue };
-        let moment = Moment {
+        let mut moment = Moment {
             at_us: now_us,
             is_last: Some(index) == last,
             command_ended: false,
+            shows_lock: false,
         };
         let mut fits = fit(&next, &event);
         if fits == Fit::Current && event.answers_the_window() {
@@ -177,6 +181,7 @@ fn transition(
         let event = match fits {
             Fit::Current => Some(event),
             Fit::Stale => {
+                moment.shows_lock = is_late_lock(state, &next, &event);
                 count_stale(&mut next, &event);
                 None
             }
@@ -185,7 +190,7 @@ fn transition(
                 None
             }
         };
-        if event.is_some() || moment.is_last {
+        if event.is_some() || moment.is_last || moment.shows_lock {
             advance(&mut next, moment, event, &mut effects);
         }
     }
@@ -194,6 +199,7 @@ fn transition(
             at_us: now_us,
             is_last: true,
             command_ended: false,
+            shows_lock: false,
         };
         advance(&mut next, moment, None, &mut effects);
     }
@@ -213,6 +219,32 @@ fn ends_command(state: &State, event: &Option<Event>) -> bool {
         );
         is_end && fit(state, event) == Fit::Current
     })
+}
+
+/// An answer that nobody waits for any more can still show that the phone is locked. It
+/// changes nothing else, but only a proof ends a lock (ADR-0003).
+///
+/// It counts if nobody asks this connection again, or if the connection was replaced in the
+/// same batch. Otherwise a newer check follows and decides.
+fn is_late_lock(before: &State, state: &State, event: &Event) -> bool {
+    let Event::Control {
+        session_id,
+        control_epoch,
+        event: answer,
+    } = event
+    else {
+        return false;
+    };
+    let session = state.core.session.as_ref();
+    let session = session.filter(|s| s.id == *session_id && s.teardown.is_none());
+    answer.shows_lock()
+        && session.is_some_and(|session| {
+            if session.control.epoch == *control_epoch {
+                session.control.is_given_up()
+            } else {
+                fit(before, event) == Fit::Current
+            }
+        })
 }
 
 /// Counts an event of another session, epoch or request.
@@ -521,6 +553,8 @@ struct Moment {
     /// The result of the running command waits in the same transition, so its limit does
     /// not count any more.
     command_ended: bool,
+    /// A late answer shows that the phone is locked.
+    shows_lock: bool,
 }
 
 /// One moment: an event or a deadline, and all its consequences.
@@ -560,6 +594,9 @@ fn advance(state: &mut State, moment: Moment, event: Option<Event>, effects: &mu
         };
         if let Some(event) = event {
             step.apply(event);
+        }
+        if moment.shows_lock {
+            step.device_locked(moment.at_us);
         }
         let ended = step.settle(was_open, moment);
         let session = step.s;
@@ -911,7 +948,10 @@ impl Step<'_> {
                 control.connected = true;
                 control.capabilities = Some(*capabilities);
                 control.validator = Some(validator);
-                control.validation = Validation::Needed;
+                // Without authorization, only the user can go on.
+                if !control.needs_user() {
+                    control.validation = Validation::Needed;
+                }
                 // Something may still be pressed from before.
                 self.begin_cleanup();
                 self.restart_geometry();
@@ -980,10 +1020,7 @@ impl Step<'_> {
     fn command_failed(&mut self, kind: ErrorKind) {
         let is_leaving = self.s.control.replacement.is_some();
         match kind {
-            ErrorKind::DeviceLocked => {
-                self.device_locked(false);
-                self.s.control.lock_proven_us = Some(self.core.now_us);
-            }
+            ErrorKind::DeviceLocked => self.device_locked(self.core.now_us),
             ErrorKind::AuthExpired => self.authorization_lost(),
             ErrorKind::TransportLost => self.connection_failed(),
             // The backend works with another connection than the state.
@@ -998,10 +1035,7 @@ impl Step<'_> {
             }
             // Nobody knows when it changed, so the picture may be older than that, even if
             // the next reading looks the same.
-            ErrorKind::StaleGeometry => {
-                self.s.geometry.phone_changed(self.core.now_us);
-                self.restart_geometry();
-            }
+            ErrorKind::StaleGeometry => self.phone_changed(),
             // The abilities are not the ones that the command was made for.
             ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
             ErrorKind::Internal => {
@@ -1168,7 +1202,7 @@ impl Step<'_> {
             }
         };
         if kind == ErrorKind::DeviceLocked {
-            self.device_locked(false);
+            self.device_locked(self.core.now_us);
         }
         // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
         let in_doubt = failed == Failed::Cleanup && self.core.doubt.is_some();
@@ -1207,13 +1241,21 @@ impl Step<'_> {
         }
     }
 
-    fn device_locked(&mut self, unlocked_again: bool) {
+    /// The backend said at `at_us` that the phone is locked. An answer is not exact about its
+    /// time, so an unlock from the same moment may be older.
+    fn device_locked(&mut self, at_us: u64) {
+        self.locked_from(at_us.saturating_add(1));
+    }
+
+    /// The phone is locked until an unlock that was seen at `unlock_from_us` or later.
+    fn locked_from(&mut self, unlock_from_us: u64) {
         if !self.s.control.locked {
             self.report(Report::DeviceLocked);
         }
         let control = &mut self.s.control;
         control.locked = true;
-        control.awaits_unlock = !unlocked_again;
+        control.awaits_unlock = true;
+        control.unlock_from_us = control.unlock_from_us.max(Some(unlock_from_us));
         // A check that already runs may have seen the time before the lock.
         if matches!(control.validation, Validation::Reading { .. }) {
             control.validation = Validation::Needed;
@@ -1258,11 +1300,19 @@ impl Step<'_> {
             }
             self.s.cleanup.repeat();
         }
-        if news.locked {
-            self.device_locked(news.unlocked_us.is_some());
+        // The channel keeps the order, so an unlock after a lock can have the same time.
+        if let Some(at_us) = news.locked_us {
+            self.locked_from(at_us);
+        }
+        if let Some(at_us) = news.unlocked_us {
+            self.device_unlocked(at_us);
         }
         if news.authorization_lost {
             self.authorization_lost();
+        }
+        // The next connection sees the same phone, so this counts also if the link ended.
+        if news.geometry || news.events_lost {
+            self.phone_changed();
         }
         if news.ended {
             // A repeated read of the same end changes nothing.
@@ -1270,9 +1320,6 @@ impl Step<'_> {
                 self.connection_ended();
             }
             return;
-        }
-        if let Some(at_us) = news.unlocked_us {
-            self.device_unlocked(at_us);
         }
         if !self.s.control.connected || !self.is_running() {
             return;
@@ -1284,14 +1331,12 @@ impl Step<'_> {
         if news.events_lost || news.capabilities.is_some() {
             self.check_again();
         }
-        if news.geometry || news.events_lost {
-            self.phone_changed();
-        }
     }
 
-    /// The size or the orientation of the phone is not the known one any more.
+    /// The size or the orientation of the phone is not the known one any more. That is a fact
+    /// about the phone, so it does not end with the connection that reported it.
     fn phone_changed(&mut self) {
-        if self.s.control.connected && self.is_running() {
+        if self.is_running() {
             self.s.geometry.phone_changed(self.core.now_us);
             self.restart_geometry();
         }
@@ -1312,12 +1357,9 @@ impl Step<'_> {
         let running = self.is_running();
         let control = &mut self.s.control;
         control.awaits_unlock = false;
-        if control
-            .lock_proven_us
-            .is_some_and(|at_us| observed_us > at_us)
-        {
-            control.lock_proven_us = None;
-        }
+        control
+            .unlock_from_us
+            .take_if(|from_us| observed_us >= *from_us);
         // A check that already runs may still answer with the lock from before.
         let is_read = matches!(control.validation, Validation::Reading { .. });
         if !running {
@@ -1373,16 +1415,16 @@ impl Step<'_> {
         }
 
         match health.device_locked {
-            Some(true) => self.device_locked(false),
+            Some(true) => self.device_locked(self.core.now_us),
             Some(false) => {
                 self.s.control.locked = false;
                 self.s.control.awaits_unlock = false;
-                self.s.control.lock_proven_us = None;
+                self.s.control.unlock_from_us = None;
             }
             // It cannot tell. Only a reported unlock counts then.
             None => {
                 let control = &mut self.s.control;
-                control.locked &= control.awaits_unlock || control.lock_proven_us.is_some();
+                control.locked &= control.awaits_unlock || control.unlock_from_us.is_some();
             }
         }
 
@@ -1656,7 +1698,7 @@ impl Step<'_> {
         let control = &mut self.s.control;
         if let Some(next) = control.replacement {
             if !is_busy {
-                control.change_target(next);
+                control.change_target(next, self.core.now_us);
                 self.connect();
             }
             return;

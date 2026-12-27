@@ -1193,3 +1193,68 @@ fn a_result_without_a_command_changes_nothing() {
     sim.control(ControlEvent::CommandFinished { sequence, delivery });
     assert!(sim.state.same_core(&before));
 }
+
+// --- A finger that comes back -------------------------------------------------------
+
+/// Two fingers are down on the phone, and the backend is busy with a third command.
+fn two_fingers_down() -> Sim {
+    let mut sim = open_sim();
+    sim.backend_us = Some(0);
+    for finger in [0, 1] {
+        sim.submit(DRAG, touch(finger, Phase::Down, 0.1));
+        sim.wait(SLOT);
+    }
+    sim.backend_us = None;
+    sim.submit(DRAG, touch(1, Phase::Move, 0.2));
+    assert_eq!(sim.sent.len(), 3);
+    sim
+}
+
+/// The finger goes up, down and moves again within the same gesture. That movement does
+/// not replace the lost one from before.
+#[test]
+fn a_movement_after_the_next_press_replaces_no_lost_one() {
+    let mut sim = two_fingers_down();
+    let lost = sim.submit(DRAG, touch(0, Phase::Move, 0.3));
+    let up = sim.submit(DRAG, touch(0, Phase::Up, 0.3));
+    sim.wait(20 * MS);
+    sim.submit(DRAG, touch(0, Phase::Down, 0.6));
+    sim.submit(DRAG, touch(0, Phase::Move, 0.7));
+    sim.wait(30 * MS);
+    assert_eq!(sim.refusal(lost), Some(EXPIRED));
+    assert!(!sim.was_dispatched(up), "the last position never arrived");
+    assert_eq!(sim.releases(), 1);
+}
+
+/// The same for a full queue: the last movement before the end is no candidate.
+#[test]
+fn a_full_queue_keeps_the_last_movement_of_every_press() {
+    let mut sim = two_fingers_down();
+    let last = sim.submit(DRAG, touch(0, Phase::Move, 0.3));
+    sim.submit(DRAG, touch(0, Phase::Up, 0.3));
+    sim.submit(DRAG, touch(0, Phase::Down, 0.6));
+    sim.submit(DRAG, touch(0, Phase::Move, 0.7));
+    while sim.queue_len() < MAX_QUEUED {
+        sim.submit(None, tap());
+    }
+    let more = sim.submit(None, tap());
+    assert_eq!(sim.refusal(more), Some(Refusal::QueueFull));
+    assert_eq!(sim.outcome(last), None);
+}
+
+/// A cancelled contact needs no last position, and neither does the next one.
+#[test]
+fn a_cancelled_contact_leaves_no_mark() {
+    let mut sim = two_fingers_down();
+    let lost = sim.submit(DRAG, touch(0, Phase::Move, 0.3));
+    sim.wait(50 * MS);
+    assert_eq!(sim.refusal(lost), Some(EXPIRED));
+    let cancel = sim.submit(DRAG, touch(0, Phase::Cancel, 0.3));
+    let down = sim.submit(DRAG, touch(0, Phase::Down, 0.6));
+    let up = sim.submit(DRAG, touch(0, Phase::Up, 0.6));
+    drain(&mut sim);
+    for id in [cancel, down, up] {
+        assert!(sim.was_dispatched(id), "{:?}", sim.outcome(id));
+    }
+    assert_eq!(sim.releases(), 0);
+}

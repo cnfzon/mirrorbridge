@@ -338,35 +338,33 @@ impl CommandQueue {
         self.entries.iter().position(free).or_else(|| {
             (0..self.entries.len()).find(|index| {
                 let movement = self.entries[*index].envelope().gesture_move();
-                movement.is_some_and(|m| self.moves_after(index + 1, m))
+                movement.is_some_and(|m| self.next_for(index + 1, m) == Some(Next::Move))
             })
         })
     }
 
-    /// Another movement of the same finger waits at `from` or behind it.
-    pub fn moves_after(&self, from: usize, movement: GestureMove) -> bool {
+    /// What comes next for the finger or button of a movement, at `from` or behind it.
+    /// Whatever follows its end belongs to another press.
+    pub fn next_for(&self, from: usize, movement: GestureMove) -> Option<Next> {
         let mut later = self.entries.iter().skip(from);
-        later.any(|entry| entry.envelope().gesture_move() == Some(movement))
-    }
-
-    /// The end of the same finger or button waits at `from` or behind it.
-    pub fn ends_after(&self, from: usize, movement: GestureMove) -> bool {
-        let mut later = self.entries.iter().skip(from);
-        later.any(|entry| ends_movement(entry.envelope(), movement))
+        later.find_map(|entry| Next::of(entry.envelope(), movement))
     }
 
     pub fn mark_lost(&mut self, movement: GestureMove) {
         self.lost_moves.insert(movement);
     }
 
-    /// A newer movement brings the finger or pointer to where it belongs.
-    pub fn moved(&mut self, movement: GestureMove) {
-        self.lost_moves.remove(&movement);
+    /// A newer movement brings the finger or pointer to where it belongs, and a
+    /// cancelled contact belongs nowhere.
+    pub fn forgive(&mut self, envelope: &CommandEnvelope) {
+        self.lost_moves
+            .retain(|m| !matches!(Next::of(envelope, *m), Some(Next::Move | Next::Cancel)));
     }
 
     /// The command would end a gesture whose last movement was lost.
     pub fn ends_lost_move(&self, envelope: &CommandEnvelope) -> bool {
-        self.lost_moves.iter().any(|m| ends_movement(envelope, *m))
+        let mut lost = self.lost_moves.iter();
+        lost.any(|m| Next::of(envelope, *m) == Some(Next::End))
     }
 
     pub fn keep_lost_moves(&mut self, is_open: impl Fn(u64) -> bool) {
@@ -381,17 +379,37 @@ impl CommandQueue {
     }
 }
 
-/// The command lifts the finger or button of this movement. A cancellation needs no
-/// last position.
-fn ends_movement(envelope: &CommandEnvelope, (gesture_id, finger): GestureMove) -> bool {
-    match &envelope.command {
-        ControlCommand::PointerButton { pressed: false, .. } => {
-            finger.is_none() && envelope.gesture_id == Some(gesture_id)
+/// What a command does with the finger or button of an earlier movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// It moves on, so the earlier position does not matter.
+    Move,
+    /// It goes up, at the position of its last movement.
+    End,
+    /// It is cancelled, at no position.
+    Cancel,
+}
+
+impl Next {
+    fn of(envelope: &CommandEnvelope, movement: GestureMove) -> Option<Self> {
+        if envelope.gesture_move() == Some(movement) {
+            return Some(Self::Move);
         }
-        ControlCommand::Touch {
-            gesture_id: id,
-            contact,
-        } => contact.phase == Phase::Up && *id == gesture_id && finger == Some(contact.id),
-        _ => false,
+        let (gesture_id, finger) = movement;
+        match &envelope.command {
+            ControlCommand::PointerButton { pressed: false, .. } => {
+                let same = finger.is_none() && envelope.gesture_id == Some(gesture_id);
+                same.then_some(Self::End)
+            }
+            ControlCommand::Touch {
+                gesture_id: id,
+                contact,
+            } if *id == gesture_id && finger == Some(contact.id) => match contact.phase {
+                Phase::Up => Some(Self::End),
+                Phase::Cancel => Some(Self::Cancel),
+                Phase::Down | Phase::Move => None,
+            },
+            _ => None,
+        }
     }
 }

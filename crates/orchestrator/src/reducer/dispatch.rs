@@ -15,8 +15,8 @@ use crate::effect::Effect;
 use crate::liveness::Liveness;
 use crate::pace::dispatch_rate;
 use crate::queue::{
-    CommandOutcome, CommandResult, Entry, GestureMove, Held, Keys, QueuedCommand, Rules, Wait,
-    EVIDENCE_WAIT_US, MAX_QUEUED_BYTES,
+    CommandOutcome, CommandResult, Entry, GestureMove, Held, Keys, Next, QueuedCommand, Rules,
+    Wait, EVIDENCE_WAIT_US, MAX_QUEUED_BYTES,
 };
 
 /// What to do about the queue now.
@@ -87,7 +87,7 @@ impl Step<'_> {
             self.conclude(input_id, CommandOutcome::NotSent(Refusal::GestureEnded));
             return self.lose(&envelope, usize::MAX);
         }
-        let movement = envelope.gesture_move();
+        self.s.queue.forgive(&envelope); // If it does not fit, it is lost itself.
         if !self.coalesce(input_id, &envelope) {
             let payload = envelope.payload();
             if self.s.queue.lacks_a_place(payload) {
@@ -115,9 +115,6 @@ impl Step<'_> {
             } else {
                 self.s.queue.push(entry);
             }
-        }
-        if let Some(movement) = movement {
-            self.s.queue.moved(movement);
         }
     }
 
@@ -316,13 +313,10 @@ impl Step<'_> {
     /// The last movement of a gesture must arrive before its end, or the gesture is
     /// cancelled (spec section 3.7).
     fn lose_move(&mut self, movement: GestureMove, from: usize) {
-        if self.s.queue.moves_after(from, movement) {
-            return;
-        }
-        if self.s.queue.ends_after(from, movement) {
-            self.abandon(Held::Gesture(movement.0), from);
-        } else {
-            self.s.queue.mark_lost(movement);
+        match self.s.queue.next_for(from, movement) {
+            Some(Next::Move | Next::Cancel) => {}
+            Some(Next::End) => self.abandon(Held::Gesture(movement.0), from),
+            None => self.s.queue.mark_lost(movement),
         }
     }
 

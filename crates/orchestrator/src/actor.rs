@@ -857,9 +857,10 @@ fn observed(link: Link, snapshot: EventSnapshot) -> Event {
 /// What the reducer never does, so that only a defect could lead there.
 #[cfg(test)]
 mod tests {
-    use mirrorbridge_contracts::ControlCommand;
+    use mirrorbridge_contracts::{BackendKind, ControlCommand};
 
     use super::*;
+    use crate::event::StreamEvent;
     use crate::inbox::{inbox, InboxSender};
 
     struct Still;
@@ -932,6 +933,73 @@ mod tests {
         core.answer_without_backend(purpose);
         assert!(core.next_call().is_none());
         assert!(core.answers.is_empty(), "nobody hears of it");
+    }
+
+    /// A receiver that reports a sender while it is being started.
+    struct Eager(InboxSender);
+
+    impl Ports for Eager {
+        fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
+            Err(ErrorKind::HardwareUnsupported)
+        }
+
+        fn device_ref(&mut self, _: &ControlTarget) -> String {
+            String::new()
+        }
+
+        fn perform(&mut self, _: Effect) {
+            let sent = self.0.send(Event::Stream {
+                session_id: 7,
+                stream_epoch: 2,
+                event: StreamEvent::FramesMissing,
+            });
+            assert!(sent.is_ok());
+        }
+    }
+
+    #[test]
+    fn the_first_event_of_a_new_receiver_counts() {
+        let (sender, inbox) = inbox();
+        let ports = Eager(sender.clone());
+        let mut core = Actor::new(State::new(), inbox, Still, Still, ports).core;
+        let start = Effect::StartReceiver {
+            session_id: 7,
+            stream_epoch: 2,
+        };
+        core.perform(start, &mut None);
+        assert_eq!(sender.counters().stale, 0);
+    }
+
+    fn attempt() -> Effect {
+        Effect::Connect {
+            session_id: 7,
+            control_epoch: 3,
+            target: ControlTarget {
+                backend: BackendKind::Mock,
+                device: None,
+                allow_experimental: false,
+            },
+        }
+    }
+
+    /// The disconnect that follows would replace the call too. This is the first guard.
+    #[test]
+    fn a_stop_forgets_every_call_that_opens_or_reads() {
+        let (_sender, mut core) = core();
+        core.perform(attempt(), &mut None);
+        let read = Effect::ReadState {
+            session_id: 7,
+            control_epoch: 3,
+            request_id: 1,
+        };
+        core.perform(read, &mut None);
+        assert!(!core.places.is_empty());
+        let stop = Effect::StopReceiver {
+            session_id: 7,
+            stream_epoch: 1,
+        };
+        core.perform(stop, &mut None);
+        assert!(core.places.is_empty());
     }
 
     const DEFECT: Effect = Effect::Report(Report::InternalDefect);

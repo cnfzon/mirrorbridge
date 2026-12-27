@@ -1070,6 +1070,54 @@ mod tests {
         assert_eq!(received + refused.load(Ordering::SeqCst), 3 * EACH);
     }
 
+    /// Each event waits until the one before was taken, so every single wakeup counts.
+    #[test]
+    fn a_single_event_always_wakes_the_actor() {
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        const EVENTS: u32 = 20_000;
+        let (sender, inbox) = live();
+        let taken = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let progress = &taken;
+            scope.spawn(move || {
+                for id in 0..EVENTS {
+                    sender.send(dpi(96 + id % 2)).expect("room");
+                    while progress.load(Ordering::SeqCst) <= u64::from(id) {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+            let cx = Context::from_waker(&waker);
+            let mut lost = 0;
+            loop {
+                let readiness = inbox.poll(&cx);
+                if readiness.events {
+                    taken.fetch_add(take(&inbox).len() as u64, Ordering::SeqCst);
+                } else if readiness.closed {
+                    break;
+                } else {
+                    let start = std::time::Instant::now();
+                    let limit = std::time::Duration::from_secs(2);
+                    std::thread::park_timeout(limit);
+                    // Nobody called, although something waits.
+                    let slept = start.elapsed() >= limit;
+                    lost += u32::from(slept && inbox.poll(&cx).events);
+                    if lost > 0 {
+                        // Lets the other thread end, so that the test can fail.
+                        taken.store(u64::MAX / 2, Ordering::SeqCst);
+                    }
+                }
+            }
+            assert_eq!(lost, 0, "a wakeup is lost");
+        });
+    }
+
     /// A waker may do anything, for example send again. It never runs under the mutex.
     #[test]
     fn a_waker_can_use_the_inbox() {

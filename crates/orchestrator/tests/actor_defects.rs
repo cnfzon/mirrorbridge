@@ -7,9 +7,11 @@ mod support;
 
 use mirrorbridge_contracts::{CommandIdentity, CoordinateMode, Delivery, ErrorKind};
 use mirrorbridge_control::mock::{CommandScript, Fault, Outcome};
-use mirrorbridge_orchestrator::{ClosingCause, Report, State, Subsystem, UserEvent};
+use mirrorbridge_orchestrator::{
+    ClosingCause, Event, Report, State, Subsystem, UiEvent, UserEvent,
+};
 use rig::{Mark, Method, Point, Rig, Stuck};
-use support::{button, other_target, tap, MS, SESSION};
+use support::{button, dpi, other_target, tap, MS, SESSION};
 
 fn first_command(change: CommandScript) -> Rig {
     Rig::active(CoordinateMode::Both, |script| {
@@ -243,4 +245,72 @@ fn a_clipboard_answer_reaches_only_its_port() {
     assert_eq!(rig.stage().clipboard.len(), 1);
     assert!(!format!("{:?}", rig.state()).contains("synthetic"));
     assert!(!rig.story().contains("synthetic"));
+}
+
+/// The last look before `execute` reads the clock again. Whatever read of the clock sees the
+/// jump, no command starts after its deadline.
+#[test]
+fn no_command_starts_after_its_deadline() {
+    let mut starts = 0;
+    for jump_at in 0..8 {
+        let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+        rig.frame();
+        rig.run(1);
+        rig.clear();
+        let id = rig.submit(None, tap()).expect("room");
+        let deadline = rig.now() + 200 * MS;
+        let clock = rig.clock.clone();
+        let (mut is_decided, mut reads) = (false, 0);
+        rig.stage().hook = Some(Box::new(move |point, _| {
+            is_decided |= point == Point::Transitioned;
+            if is_decided && point == Point::Clock {
+                if reads == jump_at {
+                    clock.advance_by(201 * MS);
+                }
+                reads += 1;
+            }
+        }));
+        rig.settle();
+        rig.stage().hook = None;
+        let called = rig.times(|m| matches!(m, Method::Execute(_)), Mark::Called);
+        assert!(called.iter().all(|at| *at < deadline), "read {jump_at}");
+        if called.is_empty() {
+            assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "read {jump_at}");
+        }
+        starts += called.len();
+    }
+    assert!(starts > 0, "a late jump comes after the start");
+}
+
+/// News hold a decided command back for four more turns, and not only for one.
+#[test]
+fn a_command_waits_for_four_turns_with_news() {
+    for noisy_turns in 0..8_u32 {
+        let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+        rig.frame();
+        rig.run(1);
+        rig.clear();
+        let id = rig.submit(None, tap()).expect("room");
+        let mut turn = 0;
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            if point == Point::Transitioned && turn < noisy_turns {
+                turn += 1;
+                let outbox = shared.lock().expect("no panic").outbox.clone();
+                let event = UiEvent::DpiChanged(dpi(96)); // It is 96 already.
+                let session_id = SESSION;
+                let outbox = outbox.expect("a sender");
+                outbox.send(Event::Ui { session_id, event }).expect("room");
+            }
+        }));
+        rig.settle();
+        rig.stage().hook = None;
+        let is_sent = noisy_turns <= 4;
+        assert_eq!(
+            rig.executions(),
+            usize::from(is_sent),
+            "{noisy_turns} turns"
+        );
+        let was_refused = rig.delivery(id) == Some(Delivery::NotSent);
+        assert_eq!(was_refused, !is_sent, "{noisy_turns} turns");
+    }
 }

@@ -410,3 +410,32 @@ fn a_batch_without_events_is_a_tick_and_one_event_is_reduce() {
     let one = reduce(&sim.state, stop.clone(), at);
     assert_eq!(reduce_batch(&sim.state, [stop], at), one);
 }
+
+/// The end of another command says nothing about the one that runs.
+#[test]
+fn only_the_end_of_the_running_command_counts() {
+    let mut sim = gesture();
+    let finished = |sim: &Sim, sequence| Event::Control {
+        session_id: sim.session,
+        control_epoch: sim.control_epoch(),
+        event: ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::BackendAcknowledged,
+        },
+    };
+    let sequence = 1;
+    for other in [0, sequence + 1, u64::MAX] {
+        let before = sim.state.counters().stale;
+        sim.send(finished(&sim, other));
+        assert_eq!(sim.state.counters().stale, before + 1, "{other}");
+    }
+    change_geometry(&mut sim, 144);
+    sim.wait(500 * MS);
+    assert_eq!(
+        sim.log
+            .iter()
+            .filter(|(_, e)| matches!(e, Effect::DropCommand(_)))
+            .count(),
+        1
+    );
+}

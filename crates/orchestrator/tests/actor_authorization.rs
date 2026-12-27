@@ -427,6 +427,17 @@ fn cr_15_a_fresh_frame_and_a_fresh_probe_replace_each_other() {
         let reason = (!is_sent).then_some(Refusal::NoRecentEvidence);
         assert_eq!(rig.withheld(1), reason);
     }
+    // To the microsecond, like the probe.
+    for (age, is_sent) in [(249_999, true), (250_000, false)] {
+        let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+        rig.run_until(sent + 200 * MS);
+        rig.frame();
+        rig.settle();
+        let created = sent + 300 * MS;
+        let times = [created, created + 10 * MS, sent + 200 * MS + age];
+        let fate = send(&mut rig, (None, tap()), times);
+        assert_eq!(fate.executed_us.is_some(), is_sent, "{age}");
+    }
     // The frame that opened input is old, and the probe is not.
     let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
     let conditions = rig.state().stream_conditions().expect("a stream");

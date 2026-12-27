@@ -15,7 +15,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, ControlEvent, Event, OtherTraffic, Refusal, StreamEvent, UiEvent, UserEvent,
 };
 use rig::{Method, Point, Rig, Shared};
-use support::{button, dpi, key, motion, tap, E1_ON_REQUEST, MS, SESSION};
+use support::{button, dpi, key, motion, other_target, tap, E1_ON_REQUEST, MS, SESSION};
 
 /// So often the actor lets news go first.
 const MOST_DEFERRALS: usize = 4;
@@ -320,6 +320,45 @@ fn a_lock_and_a_stop_behind_news_count() {
             }
             assert!(rig.identity(id).is_some());
         }
+    }
+}
+
+/// The user stops or chooses another phone after the decision to send the command. The command
+/// is over in the same moment. It waits neither for the release nor for the end of the link,
+/// and the next backend never sees it.
+#[test]
+fn a_stop_and_another_target_take_the_command_back_at_once() {
+    for event in [UserEvent::Stop, UserEvent::SelectControl(other_target())] {
+        let mut rig = open();
+        rig.stage().stuck.release = true;
+        let id = rig.submit(None, tap()).expect("room");
+        let mut is_sent = false;
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            if point == Point::Transitioned && !is_sent {
+                is_sent = true;
+                let session_id = SESSION;
+                send(shared, Event::User { session_id, event });
+            }
+        }));
+        let start = rig.now();
+        rig.settle();
+        rig.stage().hook = None;
+        assert_eq!(rig.now(), start);
+        assert!(rig.identity(id).is_some(), "{event:?}: it was dispatched");
+        assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{event:?}");
+        assert_eq!(rig.withheld(id), None, "{event:?}: the state knew it first");
+        rig.stage().stuck.release = false;
+        rig.run(3_000 * MS);
+        if event != UserEvent::Stop {
+            rig.confirm();
+            rig.frame();
+            rig.run(1_000 * MS);
+            assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+        }
+        assert_eq!(rig.executions(), 0, "{event:?}");
+        assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{event:?}");
+        rig.check();
+        rig.check_replay();
     }
 }
 

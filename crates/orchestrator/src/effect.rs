@@ -13,8 +13,8 @@ use crate::event::ControlTarget;
 pub const MAX_EFFECTS: usize = 16;
 
 /// Upper limit for the effects of one call of [`reduce_batch`](crate::reduce_batch).
-/// `docs/phase-1b3-s3-design.md` counts at most 87 for what an actor can collect, and
-/// `tests/bounds.rs` looks for more.
+/// The limit has a reserve: `docs/phase-1b3-s3-design.md` derives at most 39 for what an
+/// actor can collect, and `tests/bounds.rs` looks for more of every kind.
 pub const MAX_BATCH_EFFECTS: usize = 96;
 
 /// An output of [`reduce`](crate::reduce). The executor performs it.

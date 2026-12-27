@@ -46,10 +46,10 @@ use mirrorbridge_control::{BackendEventReceiver, ControlBackend, EventSnapshot};
 
 use crate::admission::Refusal;
 use crate::effect::{Effect, Report};
-use crate::event::{ControlEvent, ControlTarget, Event, UserEvent};
+use crate::event::{ControlEvent, ControlTarget, Event, UserEvent, MAX_BATCH_EVENTS};
 use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
 use crate::geometry::{GeometryReading, OrientationReading};
-use crate::inbox::Inbox;
+use crate::inbox::{Inbox, MAX_WAITING};
 use crate::reducer::{next_deadline, reduce_batch, Transition};
 use crate::state::State;
 
@@ -63,6 +63,16 @@ use crate::state::State;
 const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
+/// Results that can wait for one turn. After a turn, a command in its place can go back
+/// without a start, and the running call can be given up. Nothing new begins before the next
+/// turn has taken both. Otherwise there is only one: a call that ended, or one that nobody
+/// can make any more.
+const MAX_ANSWERS: usize = 2;
+/// The most that one turn can collect: the inbox, one command, one read of the channel, the
+/// results, and the stop that follows the last sender. The rest up to the limit of a batch
+/// is a reserve.
+const MOST_EVENTS: usize = MAX_WAITING + 1 + 1 + MAX_ANSWERS + 1;
+const _: () = assert!(MOST_EVENTS <= MAX_BATCH_EVENTS);
 
 /// The one timer of the actor.
 pub trait Timer {
@@ -378,6 +388,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     }
 
     fn turn(&mut self, mut batch: Vec<Event>) {
+        debug_assert!(self.answers.len() <= MAX_ANSWERS);
         batch.append(&mut self.answers);
         if self.must_stop() {
             batch.extend(self.state.live_session().map(|session_id| Event::User {
@@ -388,6 +399,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let now_us = self.clock.now_us();
         let due_us = next_deadline(&self.state).unwrap_or(now_us);
         let events = batch.len();
+        debug_assert!(events <= MOST_EVENTS);
         self.ports.reducing(&batch, now_us);
         let old_session = self.state.live_session();
         let Transition { next, effects } = reduce_batch(&self.state, batch.drain(..), now_us);
@@ -923,8 +935,9 @@ mod tests {
         fn set(&mut self, _: Option<u64>, _: &Waker) {}
     }
 
+    /// The effects, and the size of each batch.
     #[derive(Default)]
-    struct Heard(Vec<Effect>);
+    struct Heard(Vec<Effect>, Vec<usize>);
 
     impl Ports for Heard {
         fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
@@ -937,6 +950,10 @@ mod tests {
 
         fn perform(&mut self, effect: Effect) {
             self.0.push(effect);
+        }
+
+        fn reducing(&mut self, events: &[Event], _: u64) {
+            self.1.push(events.len());
         }
     }
 
@@ -1115,6 +1132,38 @@ mod tests {
         );
         assert!(core.places.is_empty());
         assert_eq!(core.answers, [not_sent(5)]);
+    }
+
+    /// The largest batch, built and not only calculated: the full inbox, one command, one read
+    /// of the channel, two results, and the stop after the last sender.
+    #[test]
+    fn the_largest_batch_is_smaller_than_the_limit() {
+        let (sender, inbox) = crate::inbox::tests::crowded();
+        let start = Event::Start {
+            session_id: 1,
+            control: None,
+        };
+        let state = reduce_batch(&State::new(), [start], 0).next;
+        let mut core = Actor::new(state, inbox, Still, Still, Heard::default()).core;
+        let mut envelope = command(0);
+        envelope.session_id = 1;
+        let waiting = Event::Command {
+            stream_epoch: 1,
+            input_id: 1,
+            envelope,
+        };
+        sender.send(waiting).expect("room");
+        let (events, receiver) = mirrorbridge_control::backend_events(1, 1);
+        events.report_lost(1);
+        core.events = Some(((1, 1), receiver));
+        core.answers.extend([not_sent(1), not_sent(2)]);
+        drop(sender);
+        assert!(core.is_ready(&mut Context::from_waker(Waker::noop())));
+        let batch = core.collect();
+        core.turn(batch);
+        assert_eq!(core.ports.1, [MOST_EVENTS]);
+        assert_eq!(MOST_EVENTS, 84);
+        assert!(core.state.live_session().is_some(), "the new one waits");
     }
 
     /// `execute` was not polled yet, so `NotSent` is proven. After the first poll it is not

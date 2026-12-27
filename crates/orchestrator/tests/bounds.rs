@@ -14,13 +14,14 @@ use std::cell::Cell;
 
 use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Delivery, ErrorKind};
 use mirrorbridge_orchestrator::{
-    next_deadline, reduce, reduce_batch, Effect, Event, PipelineHealth, State, Subsystem,
-    MAX_BATCH_EFFECTS, MAX_BATCH_EVENTS, MAX_EFFECTS, MAX_QUEUED,
+    next_deadline, reduce, reduce_batch, Effect, Event, PartState, PipelineHealth, PipelineReport,
+    Report, State, StreamEvent, Subsystem, UserEvent, MAX_BATCH_EFFECTS, MAX_BATCH_EVENTS,
+    MAX_EFFECTS, MAX_QUEUED,
 };
 use proptest::prelude::*;
-use random::{mode, step, Step, World};
+use random::{any_step, mode, step, Step, World};
 use runner::check;
-use support::{tap, Auto, Sim, MS};
+use support::{tap, Auto, Sim, E1_ON_REQUEST, ERROR_KINDS, MS};
 
 const SEED: u64 = 0x4D42_0B34;
 
@@ -150,6 +151,280 @@ fn no_batch_has_more_effects_than_the_limit() {
     );
     println!("most effects: {}", most.get());
     assert!(most.get() > MAX_EFFECTS, "the search finds large batches");
+}
+
+/// One kind of effect, and how many of them one batch of the actor can cause. The design
+/// record says why. Every reason needs the same rule: nothing in a batch can answer a request
+/// that the same batch makes.
+type Limit = (&'static str, usize, fn(&Effect) -> bool);
+
+const LIMITS: [Limit; 18] = [
+    ("DropCommand", 1, |e| matches!(e, Effect::DropCommand(_))),
+    ("Release", 3, |e| matches!(e, Effect::Release { .. })),
+    ("Disconnect", 4, |e| matches!(e, Effect::Disconnect { .. })),
+    ("StopReceiver", 2, |e| {
+        matches!(e, Effect::StopReceiver { .. })
+    }),
+    ("StartReceiver", 2, |e| {
+        matches!(e, Effect::StartReceiver { .. })
+    }),
+    ("RebuildDecoder", 1, |e| {
+        matches!(e, Effect::RebuildDecoder { .. })
+    }),
+    ("RebuildRenderer", 1, |e| {
+        matches!(e, Effect::RebuildRenderer { .. })
+    }),
+    ("SendProbe", 3, |e| matches!(e, Effect::SendProbe { .. })),
+    ("Connect", 3, |e| matches!(e, Effect::Connect { .. })),
+    ("ReadState", 4, |e| matches!(e, Effect::ReadState { .. })),
+    ("ReadGeometry or PresentGeometry", 4, |e| {
+        matches!(e, Effect::ReadGeometry { .. } | Effect::PresentGeometry(_))
+    }),
+    ("Dispatch", 1, |e| matches!(e, Effect::Dispatch(_))),
+    ("UnknownResult", 1, |e| {
+        *e == Effect::Report(Report::UnknownResult)
+    }),
+    ("DeviceLocked", 3, |e| {
+        *e == Effect::Report(Report::DeviceLocked)
+    }),
+    ("InternalDefect", 2, |e| {
+        *e == Effect::Report(Report::InternalDefect)
+    }),
+    ("ReleaseUnconfirmed", 2, |e| {
+        *e == Effect::Report(Report::ReleaseUnconfirmed)
+    }),
+    ("GeometryMismatch", 1, |e| {
+        *e == Effect::Report(Report::GeometryMismatch)
+    }),
+    ("GeometryDelayed", 1, |e| {
+        *e == Effect::Report(Report::GeometryDelayed)
+    }),
+];
+
+/// All that the inbox, the channel and the calls can hold at once, in every variant that
+/// matters. Whatever has the same number excludes each other, or has only that many places.
+fn choices(world: &Sim) -> Vec<(u8, Event)> {
+    const ANSWER: u8 = 1;
+    const CHANNEL: u8 = 2;
+    const TARGET: u8 = 3;
+    const AREA: u8 = 4;
+    const SCALING: u8 = 5;
+    const FREE: u8 = 0;
+    let mut choices = Vec::new();
+    let mut add = |place: u8, step: Step| {
+        let mut other = World::around(world.clone());
+        other.sim.auto = Auto::NONE;
+        other.sim.history.clear();
+        other.apply(step);
+        choices.extend(other.sim.history.pop_front().map(|event| (place, event)));
+    };
+    for step in steps() {
+        let place = match step {
+            Step::Finish(_)
+            | Step::Connected
+            | Step::ConnectFailed(_)
+            | Step::AnswerState(_)
+            | Step::AnswerGeometry
+            | Step::AnswerRelease(_)
+            | Step::Disconnected => ANSWER,
+            Step::Report(_) | Step::LoseEvents => CHANNEL,
+            Step::Select { .. } => TARGET,
+            Step::Area(_) => AREA,
+            Step::Dpi(_) => SCALING,
+            _ => FREE,
+        };
+        add(place, step);
+    }
+    for kind in ERROR_KINDS {
+        add(ANSWER, Step::Fail(Delivery::BackendAcknowledged, kind));
+        add(ANSWER, Step::Fail(Delivery::Unknown, kind));
+        add(ANSWER, Step::AnswerRelease(Err(kind)));
+        add(ANSWER, Step::ConnectFailed(kind));
+        add(ANSWER, Step::AnswerState(Err(kind)));
+    }
+    add(CHANNEL, Step::Report(BackendEventKind::AuthorizationLost));
+    add(CHANNEL, Step::Report(BackendEventKind::DeviceUnlocked));
+    add(FREE, Step::InputLost);
+    // The next session, and all that can already be there for it.
+    let session_id = world.session + 1;
+    let control = Some(support::target());
+    choices.push((
+        FREE,
+        Event::Start {
+            session_id,
+            control,
+        },
+    ));
+    for event in [
+        UserEvent::Stop,
+        UserEvent::SelectControl(support::other_target()),
+        UserEvent::SelectControl(support::target()),
+        UserEvent::RetryControl,
+        UserEvent::Reauthorized,
+    ] {
+        choices.push((FREE, Event::User { session_id, event }));
+    }
+    choices.push((FREE, Event::InputLost { session_id }));
+    let mut other = world.clone();
+    other.auto = Auto::NONE;
+    other.keep_history = 1;
+    other.history.clear();
+    other.submit(None, tap());
+    choices.extend(other.history.pop_front().map(|event| (FREE, event)));
+    // The probe that the executor was asked for before.
+    let requested = world.log.iter().rev().find_map(|(_, effect)| match effect {
+        Effect::SendProbe { probe_id, .. } => Some(*probe_id),
+        _ => None,
+    });
+    for sent_us in [world.now, world.now.saturating_sub(MS)] {
+        choices.extend(requested.map(|probe_id| {
+            let event = Event::Stream {
+                session_id: world.session,
+                stream_epoch: world.stream_epoch(),
+                event: StreamEvent::ProbeSent { probe_id, sent_us },
+            };
+            (FREE, event)
+        }));
+    }
+    choices
+}
+
+/// How many choices with this number one batch can have. See `PER_SESSION` in `inbox.rs` and
+/// `MAX_ANSWERS` in `actor.rs`.
+fn room(place: u8) -> usize {
+    match place {
+        0 => usize::MAX,
+        2 => 1,
+        _ => 2,
+    }
+}
+
+/// What random steps rarely reach.
+#[derive(Debug, Clone, Copy)]
+enum Scene {
+    Any,
+    /// A rebuild is due 500 ms later.
+    BrokenDecoder,
+    BrokenRenderer,
+    /// The second reading of a barrier is missing, and it will not fit the picture.
+    OtherShape,
+}
+
+impl Scene {
+    fn set(self, world: &mut World) {
+        let (decoder, renderer) = match self {
+            Self::Any => return,
+            Self::BrokenDecoder => (PartState::Failed, PartState::Working),
+            Self::BrokenRenderer => (PartState::Working, PartState::Failed),
+            Self::OtherShape => {
+                world.recover();
+                world.sim.metrics = Some(support::landscape());
+                world.sim.auto.read_geometry = false;
+                world.apply(Step::Area(Some(700)));
+                world.sim.run(60 * MS);
+                world.apply(Step::AnswerGeometry);
+                return world.sim.run(10 * MS);
+            }
+        };
+        let report = PipelineReport {
+            decoder,
+            renderer,
+            ..PipelineReport::default()
+        };
+        world.sim.stream(StreamEvent::PipelineReported(report));
+        // The rebuild comes after 2,000 ms, and only while the connection lives.
+        world.sim.run(1_500 * MS);
+    }
+}
+
+/// The counts of the design record hold for each kind alone, and their sum is the limit
+/// that is derived there. The search tries to break one kind at a time.
+#[test]
+fn every_kind_of_effect_has_its_own_limit() {
+    let most: [Cell<usize>; LIMITS.len()] = std::array::from_fn(|_| Cell::new(0));
+    let most_of_all = Cell::new(0);
+    let case = (
+        mode(),
+        any::<bool>(),
+        prop::collection::vec(any_step(), 0..25),
+        prop::sample::select(vec![
+            Scene::Any,
+            Scene::Any,
+            Scene::Any,
+            Scene::BrokenDecoder,
+            Scene::BrokenRenderer,
+            Scene::OtherShape,
+        ]),
+        prop::sample::select(vec![0, 0, 1, 300 * MS, 600 * MS, 2_000 * MS, 60_000 * MS]),
+        0..LIMITS.len(),
+        prop::collection::vec(
+            (any::<prop::sample::Index>(), any::<prop::sample::Index>()),
+            120,
+        ),
+    );
+    check(
+        file!(),
+        SEED,
+        "B4 effects of each kind",
+        cases(10_000),
+        case,
+        |(mode, on_request, steps, scene, late, goal, changes)| {
+            let mut world = World::new(mode, true);
+            if on_request {
+                world.sim.support = E1_ON_REQUEST;
+                for step in [Step::TransportClosed, Step::Wait(2_000 * MS), Step::Recover] {
+                    world.apply(step);
+                }
+            }
+            world.play(&steps);
+            scene.set(&mut world);
+            let sim = &world.sim;
+            let choices = choices(sim);
+            let now = sim.now + late;
+            let judge = |batch: &[usize]| {
+                let batch: Vec<Event> = batch.iter().map(|i| choices[*i].1.clone()).collect();
+                let effects = effects(&sim.state, &batch, now);
+                for ((name, limit, is_one), most) in LIMITS.iter().zip(&most) {
+                    let count = effects.iter().filter(|effect| is_one(effect)).count();
+                    prop_assert!(count <= *limit, "{name}: {count} in {batch:#?}");
+                    most.set(most.get().max(count));
+                }
+                most_of_all.set(most_of_all.get().max(effects.len()));
+                let count = effects.iter().filter(|e| LIMITS[goal].2(e)).count();
+                Ok((count, effects.len()))
+            };
+            let mut batch: Vec<usize> = Vec::new();
+            let mut best = judge(&batch)?;
+            for (place, choice) in &changes {
+                let mut other = batch.clone();
+                let choice = choice.index(choices.len());
+                if let Some(old) = other.iter().position(|i| *i == choice) {
+                    other.remove(old);
+                } else {
+                    let kind = choices[choice].0;
+                    let is_same = |i: &usize| choices[*i].0 == kind;
+                    if other.iter().filter(|i| is_same(i)).count() >= room(kind) {
+                        let old = other.iter().position(is_same).expect("counted");
+                        other.remove(old);
+                    }
+                    other.insert(place.index(other.len() + 1), choice);
+                }
+                let count = judge(&other)?;
+                if count >= best {
+                    (batch, best) = (other, count);
+                }
+            }
+            Ok(())
+        },
+    );
+    for ((name, limit, _), most) in LIMITS.iter().zip(&most) {
+        println!("  {name}: at most {limit}, found {}", most.get());
+        assert!(most.get() > 0, "the search never met {name}");
+    }
+    let sum: usize = LIMITS.iter().map(|(_, limit, _)| limit).sum();
+    println!("  sum {sum}, found {}", most_of_all.get());
+    assert_eq!(sum, 39);
+    assert!(sum <= MAX_BATCH_EFFECTS);
 }
 
 /// The number of moments that one very late call can hold.

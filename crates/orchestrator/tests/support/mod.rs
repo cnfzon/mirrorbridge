@@ -64,6 +64,27 @@ pub const VERSIONS: Versions = Versions {
 /// W4 "passed" in all four directions, with frames that are always upright.
 pub const ALL_VERIFIED: [Option<Rotation>; 4] = [Some(Rotation::R0); 4];
 
+/// Every kind of an error that a backend can return.
+#[allow(dead_code)] // Not every test binary uses it.
+pub const ERROR_KINDS: [ErrorKind; 16] = [
+    ErrorKind::Transient,
+    ErrorKind::AuthExpired,
+    ErrorKind::HardwareUnsupported,
+    ErrorKind::TransportLost,
+    ErrorKind::PermissionDenied,
+    ErrorKind::UnsupportedOperation,
+    ErrorKind::InvalidArgument,
+    ErrorKind::InvalidSequence,
+    ErrorKind::StaleSession,
+    ErrorKind::StaleGeometry,
+    ErrorKind::CapabilityChanged,
+    ErrorKind::DeviceLocked,
+    ErrorKind::Timeout,
+    ErrorKind::Cancelled,
+    ErrorKind::ProtocolMismatch,
+    ErrorKind::Internal,
+];
+
 pub const ORIENTATIONS: [Orientation; 4] = [
     Orientation::Portrait,
     Orientation::PortraitUpsideDown,

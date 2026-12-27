@@ -37,7 +37,7 @@ use std::task::{Context, Waker};
 use mirrorbridge_contracts::{CommandEnvelope, ErrorKind};
 
 use crate::admission::Refusal;
-use crate::event::{Event, StreamEvent, Subsystem, UiEvent, UserEvent, MAX_BATCH_EVENTS};
+use crate::event::{Event, StreamEvent, Subsystem, UiEvent, UserEvent};
 use crate::liveness::{Frame, PartState, PipelineHealth};
 use crate::queue::{discard_spare_memory, Rules, MAX_QUEUED, MAX_QUEUED_BYTES};
 
@@ -56,9 +56,6 @@ const PER_STREAM: usize = 2 + 1 + 3 * (2 + 2) + 1 + 1 + 4 + 4 + 4 + 3;
 /// Largest number of events that wait, without the commands: also one start, and two
 /// records and versions each.
 pub(crate) const MAX_WAITING: usize = SESSIONS * PER_SESSION + PER_STREAM + 1 + 2 + 2;
-/// What the actor adds: one command, one read of the channel, the results of calls, and
-/// one stop. See `Core::turn`.
-const _: () = assert!(MAX_WAITING + 12 <= MAX_BATCH_EVENTS);
 
 /// Creates the inbox of one actor.
 #[must_use]
@@ -682,7 +679,7 @@ fn add(counter: &mut u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::Wake;
 
@@ -857,9 +854,9 @@ mod tests {
         all
     }
 
-    /// The largest number of waiting events, reached and not only calculated.
-    #[test]
-    fn the_events_have_a_fixed_number_of_places() {
+    /// The largest number of waiting events. Session 1 runs, session 2 starts, and the last
+    /// one waits for its start.
+    pub(crate) fn crowded() -> (InboxSender, Inbox) {
         let (sender, inbox) = inbox();
         let start = |session_id| Event::Start {
             session_id,
@@ -882,6 +879,13 @@ mod tests {
                 }
             }
         }
+        (sender, inbox)
+    }
+
+    /// The limit is reached and not only calculated.
+    #[test]
+    fn the_events_have_a_fixed_number_of_places() {
+        let (sender, inbox) = crowded();
         let (events, commands, payload) = inbox.len();
         assert_eq!((commands, payload), (0, 0));
         assert_eq!(events, MAX_WAITING);

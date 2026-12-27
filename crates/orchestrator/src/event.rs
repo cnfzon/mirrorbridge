@@ -159,7 +159,8 @@ pub enum Event {
     VersionsChanged(Option<Versions>),
 }
 
-/// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch).
+/// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch). The actor
+/// can collect 84 at most, so 8 are a reserve.
 pub const MAX_BATCH_EVENTS: usize = 92;
 
 impl Event {

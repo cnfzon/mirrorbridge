@@ -262,6 +262,13 @@ impl World {
         Self { sim, channel: None }
     }
 
+    /// Goes on from any state.
+    #[allow(dead_code)] // Only for `bounds.rs`.
+    pub fn around(mut sim: Sim) -> Self {
+        sim.keep_history = HISTORY;
+        Self { sim, channel: None }
+    }
+
     /// Runs the steps. Every transition checks the invariants.
     pub fn play(&mut self, steps: &[Step]) {
         for step in steps {

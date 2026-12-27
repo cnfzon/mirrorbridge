@@ -103,3 +103,85 @@ fn add_same_direction(a: i32, b: i32) -> Option<i32> {
     }
     a.checked_add(b)
 }
+
+#[cfg(test)]
+mod tests {
+    use mirrorbridge_contracts::Contact;
+
+    use super::*;
+
+    fn envelope(command: ControlCommand) -> CommandEnvelope {
+        CommandEnvelope {
+            session_id: 1,
+            control_epoch: 1,
+            geometry_epoch: 1,
+            capability_revision: 1,
+            sequence: 0,
+            gesture_id: Some(1),
+            created_us: 1,
+            deadline_us: 2,
+            command,
+        }
+    }
+
+    fn motion() -> ControlCommand {
+        let motion = RelativeMotion {
+            dx_counts: 1,
+            dy_counts: -1,
+        };
+        ControlCommand::MoveRelative { motion }
+    }
+
+    fn touch(phase: Phase) -> ControlCommand {
+        let contact = Contact {
+            id: 0,
+            point: NormalizedPoint { x: 0.5, y: 0.5 },
+            phase,
+            offset_ms: 0,
+        };
+        ControlCommand::Touch {
+            gesture_id: 1,
+            contact,
+        }
+    }
+
+    fn merges(older: &CommandEnvelope, newer: &CommandEnvelope) -> bool {
+        merge(older, newer, CoordinateMode::Both).is_some()
+    }
+
+    /// The queue never holds two neighbors with different numbers, because every change
+    /// empties it. The rule holds without that.
+    #[test]
+    fn every_number_separates_two_movements() {
+        type Change = fn(&mut CommandEnvelope);
+        let changes: [Change; 6] = [
+            |e| e.session_id = 2,
+            |e| e.control_epoch = 2,
+            |e| e.geometry_epoch = 2,
+            |e| e.capability_revision = 2,
+            |e| e.gesture_id = Some(2),
+            |e| e.gesture_id = None,
+        ];
+        for command in [motion(), touch(Phase::Move)] {
+            let older = envelope(command);
+            assert!(merges(&older, &older));
+            for change in changes {
+                let mut newer = older.clone();
+                change(&mut newer);
+                assert!(!merges(&older, &newer) && !merges(&newer, &older));
+            }
+        }
+    }
+
+    #[test]
+    fn only_two_movements_of_a_finger_become_one() {
+        let phases = [Phase::Down, Phase::Move, Phase::Up, Phase::Cancel];
+        for older in phases {
+            for newer in phases {
+                let both = (older, newer) == (Phase::Move, Phase::Move);
+                let (older, newer) = (envelope(touch(older)), envelope(touch(newer)));
+                assert_eq!(merges(&older, &newer), both);
+            }
+        }
+    }
+}

@@ -754,3 +754,20 @@ fn cr2_16_a_mark_does_not_outlive_its_finger() {
         assert!(sim.is_open());
     }
 }
+
+/// CR2-02. The end of a finger that is down passes, also behind the end of one whose
+/// press still waits.
+#[test]
+fn cr2_02_a_waiting_finger_does_not_hold_back_another_one() {
+    let mut model = quiet(100 * MS, 40 * MS);
+    submit(&mut model, DRAG, touch(0, Phase::Down));
+    go(&mut model, 160 * MS);
+    let down = submit(&mut model, DRAG, touch(1, Phase::Down));
+    let up = submit(&mut model, DRAG, touch(1, Phase::Up));
+    let last = submit(&mut model, DRAG, touch(0, Phase::Up));
+    assert!(model.sim.was_dispatched(last));
+    for id in [down, up] {
+        assert_eq!(model.sim.refusal(id), Some(Refusal::GestureEnded));
+    }
+    assert_eq!(model.sim.releases(), 0);
+}

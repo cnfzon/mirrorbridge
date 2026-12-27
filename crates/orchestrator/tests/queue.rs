@@ -1255,3 +1255,22 @@ fn a_cancelled_contact_leaves_no_mark() {
     }
     assert_eq!(sim.releases(), 0);
 }
+
+/// The user saw closed input until the moment of the opening, so a command of exactly
+/// that moment is refused.
+#[test]
+fn a_command_from_the_moment_of_the_opening_is_refused() {
+    let mut sim = Sim::new(CoordinateMode::Both);
+    sim.verify(ALL_VERIFIED);
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.confirm();
+    assert!(sim.is_open());
+    let envelope = sim.envelope(None, tap());
+    assert_eq!(sim.admit(&envelope), Err(Refusal::CreatedBeforeOpening));
+    let id = sim.submit(None, tap());
+    assert_eq!(sim.refusal(id), Some(Refusal::CreatedBeforeOpening));
+    sim.wait(1);
+    let id = sim.submit(None, tap());
+    assert!(sim.was_dispatched(id));
+}

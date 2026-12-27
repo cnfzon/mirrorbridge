@@ -1299,8 +1299,9 @@ fn a_stopped_session_requests_nothing_and_ignores_answers() {
     }
 }
 
-/// A stop that arrives late: the probe that was due before it comes first, as with a
-/// punctual loop, and none comes after it.
+/// A stop that arrives late: the probe that was due before it is not requested any more,
+/// because the receiver stops in the same transition. (Until P1B-3 S2 the request came
+/// before the stop, so an executor would have sent it through a receiver that stops.)
 #[test]
 fn a_late_stop_has_no_probe_after_it() {
     let sim = by_hand(E1_ON_REQUEST);
@@ -1309,12 +1310,9 @@ fn a_late_stop_has_no_probe_after_it() {
         event: UserEvent::Stop,
     };
     let result = reduce(&sim.state, stop, sim.now + 700 * MS);
-    let position = |find: fn(&Effect) -> bool| result.effects.iter().position(find);
-    let probe = position(|e| matches!(e, Effect::SendProbe { .. })).expect("due before");
-    let stopped = position(|e| matches!(e, Effect::StopReceiver { .. })).expect("stopped");
-    assert!(probe < stopped);
-    let probes = |e: &&Effect| matches!(e, Effect::SendProbe { .. });
-    assert_eq!(result.effects.iter().filter(probes).count(), 1);
+    let count = |find: fn(&Effect) -> bool| result.effects.iter().filter(|e| find(e)).count();
+    assert_eq!(count(|e| matches!(e, Effect::StopReceiver { .. })), 1);
+    assert_eq!(count(|e| matches!(e, Effect::SendProbe { .. })), 0);
 }
 
 // --- Time -------------------------------------------------------------------------

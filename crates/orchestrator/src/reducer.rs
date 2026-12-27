@@ -80,8 +80,22 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
         }
     };
     advance(&mut next, now_us, event, &mut effects);
+    drop_pointless_probe(&next, &mut effects);
     debug_assert!(effects.len() <= MAX_EFFECTS, "{effects:?}");
     Transition { next, effects }
+}
+
+/// A probe can be due before an event of the same transition that stops the receiver or
+/// starts another one. Nobody may send it then.
+fn drop_pointless_probe(state: &State, effects: &mut Vec<Effect>) {
+    let session = state.core.session.as_ref();
+    let current = session.filter(|session| session.teardown.is_none());
+    effects.retain(|effect| match effect {
+        Effect::SendProbe { stream_epoch, .. } => {
+            current.is_some_and(|session| session.stream.epoch == *stream_epoch)
+        }
+        _ => true,
+    });
 }
 
 /// When the state changes next without an event, in monotonic microseconds.

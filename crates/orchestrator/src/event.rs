@@ -199,10 +199,23 @@ impl Event {
                 event: ControlEvent::Connected { .. },
                 ..
             } => 3,
+            // The phone is locked. That is remembered, also if the end of the link is in the
+            // snapshot, or if the user leaves the phone in the same batch.
+            Self::Control {
+                event:
+                    ControlEvent::ConnectFailed(ErrorKind::DeviceLocked)
+                    | ControlEvent::CleanupFinished {
+                        result: Err(ErrorKind::DeviceLocked),
+                        ..
+                    },
+                ..
+            } => 3,
             Self::Control {
                 event: ControlEvent::Observed(_),
                 ..
             } => 4,
+            // The same, but an unlock in the snapshot can be newer than the check.
+            Self::Control { event, .. } if event.shows_lock() => 5,
             Self::InputLost { .. } => 5,
             Self::RecordsChanged(_) | Self::VersionsChanged(_) => 6,
             // What can open input comes after everything that closes it. Otherwise it
@@ -425,20 +438,16 @@ pub enum ControlEvent {
 }
 
 impl ControlEvent {
-    /// The answer to a request says that the phone is locked.
-    pub(crate) fn shows_lock(&self) -> bool {
+    /// The answer of a health check says that the phone is locked. It never opens input.
+    pub(crate) const fn shows_lock(&self) -> bool {
         match self {
             Self::StateRead {
                 result: Ok(reading),
                 ..
-            } => reading.health.device_locked == Some(true),
+            } => matches!(reading.health.device_locked, Some(true)),
             Self::StateRead {
                 result: Err(kind), ..
-            }
-            | Self::CleanupFinished {
-                result: Err(kind), ..
-            }
-            | Self::ConnectFailed(kind) => *kind == ErrorKind::DeviceLocked,
+            } => matches!(kind, ErrorKind::DeviceLocked),
             _ => false,
         }
     }

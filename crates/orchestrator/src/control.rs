@@ -19,7 +19,11 @@ const UNREAD_LIMIT_US: u64 = 1_000_000;
 pub(crate) enum Validation {
     NotNeeded,
     Needed,
-    Reading { request_id: u64 },
+    /// The request was made at `since_us`.
+    Reading {
+        request_id: u64,
+        since_us: u64,
+    },
 }
 
 /// A command that was handed to the backend and has not ended.
@@ -134,6 +138,9 @@ pub(crate) struct Control {
     /// Only an unlock that was seen at this time or later ends the lock. A backend may report
     /// an older one, for example from another connection.
     pub unlock_from_us: Option<u64>,
+    /// The answers of health checks up to this number say nothing about a lock any more. They
+    /// were heard, or the phone was unlocked while they ran.
+    pub old_checks: u64,
     /// The user left a locked phone, so every later target of this session has to prove that
     /// its phone is not locked.
     left_locked: bool,
@@ -182,6 +189,7 @@ impl Control {
             locked: false,
             awaits_unlock: false,
             unlock_from_us: None,
+            old_checks: 0,
             left_locked: false,
             target_confirmed: false,
             last_sequence: 0,
@@ -212,9 +220,10 @@ impl Control {
         self.locked || self.awaits_unlock || self.unlock_from_us.is_some()
     }
 
-    /// Nobody will check the state of this connection again.
-    pub const fn is_given_up(&self) -> bool {
-        !self.connected || self.replacement.is_some() || self.needs_user()
+    /// This is the answer to the last health check, and nothing happened since that makes it
+    /// useless.
+    pub fn awaits_state(&self, answer: u64) -> bool {
+        matches!(self.validation, Validation::Reading { request_id, .. } if request_id == answer)
     }
 
     /// Starts a connection that is not open yet. Everything of the old one ends.
@@ -307,10 +316,15 @@ impl Control {
             let latest = snapshot.lock.latest;
             let unlock = latest.filter(|event| event.kind == BackendEventKind::DeviceUnlocked);
             news.unlocked_us = unlock.map(|event| event.observed_us);
-            // An overwritten event may have been a lock. It was not later than the unlock.
+            // An overwritten event may have been a lock. If the backend tells the truth about
+            // the order, it was not later than the unlock.
             let is_locked = locks > 1 || unlock.is_none();
-            let latest = latest.filter(|_| is_locked);
-            news.locked_us = latest.map(|event| event.observed_us);
+            let latest_us = latest.filter(|_| is_locked).map(|event| event.observed_us);
+            // A time in the future would keep the phone locked after it was unlocked.
+            news.locked_us = latest_us.map(|at_us| {
+                let first_us = snapshot.lock.first_unread_us;
+                at_us.max(first_us.unwrap_or(at_us)).min(now_us)
+            });
         }
         if fresh(&snapshot.capabilities, &mut seen.capabilities) > 0 {
             if let Some(BackendEventKind::CapabilitiesChanged {

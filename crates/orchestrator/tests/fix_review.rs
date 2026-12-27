@@ -11,15 +11,16 @@ use mirrorbridge_contracts::{
     BackendEventKind, BackendKind, ControlCommand, ControlError, ControlState, CoordinateMode,
     Delivery, ErrorKind, Orientation, RecoveryReason,
 };
-use mirrorbridge_control::backend_events;
 use mirrorbridge_control::mock::{Fault, MockScript, Outcome};
+use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
-    reduce_batch, ClosingCause, ControlEvent, ControlTarget, Effect, Event, Report, StreamEvent,
-    Subsystem, UiEvent, UserEvent,
+    reduce_batch, ClosingCause, ControlEvent, ControlTarget, Effect, Event, Report, StateReading,
+    StreamEvent, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Point, Rig, Shared};
 use support::{
-    button, dpi, key, landscape, motion, other_target, tap, target, Sim, CENTER, MS, SESSION,
+    assert_transition, button, dpi, key, landscape, motion, other_target, tap, target, Auto, Sim,
+    CENTER, MS, SESSION,
 };
 
 fn ready(change: impl FnOnce(&mut MockScript)) -> Rig {
@@ -303,22 +304,93 @@ fn the_user_can_have_a_locked_phone_checked_again() {
     }
 }
 
-/// What the event channel of the running connection reports, in one read.
-fn report(sim: &mut Sim, events: &[(BackendEventKind, u64)]) {
-    let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
-    for &(kind, at_us) in events {
-        sender.send(kind, at_us);
+/// The event channel of the running connection. Its counters go on, as in a backend.
+struct Channel {
+    sender: BackendEventSender,
+    receiver: BackendEventReceiver,
+}
+
+impl Channel {
+    fn of(sim: &Sim) -> Self {
+        let (sender, receiver) = backend_events(sim.session, sim.control_epoch());
+        Self { sender, receiver }
     }
-    sim.observe(receiver.read());
+
+    /// The event of one read of everything that the backend saw at these times.
+    fn read(&mut self, sim: &Sim, events: &[(BackendEventKind, u64)]) -> Event {
+        for &(kind, at_us) in events {
+            self.sender.send(kind, at_us);
+        }
+        control_event(sim, ControlEvent::Observed(Box::new(self.receiver.read())))
+    }
+
+    fn report(&mut self, sim: &mut Sim, events: &[(BackendEventKind, u64)]) {
+        let event = self.read(sim, events);
+        sim.send(event);
+    }
+}
+
+fn control_event(sim: &Sim, event: ControlEvent) -> Event {
+    Event::Control {
+        session_id: sim.session,
+        control_epoch: sim.control_epoch(),
+        event,
+    }
+}
+
+/// The only read of a channel.
+fn report(sim: &mut Sim, events: &[(BackendEventKind, u64)]) {
+    Channel::of(sim).report(sim, events);
+}
+
+/// The answer of the health check that runs: what it says about the lock, or its error.
+fn answer(sim: &Sim, says: Result<Option<bool>, ErrorKind>) -> Event {
+    let request_id = sim.state_request();
+    let mut reading = sim.state_reading();
+    let result = says.map(|locked| {
+        reading.health.device_locked = locked;
+        Box::new(reading)
+    });
+    control_event(sim, ControlEvent::StateRead { request_id, result })
+}
+
+/// The user chooses this target.
+fn select(sim: &Sim, target: ControlTarget) -> Event {
+    Event::User {
+        session_id: sim.session,
+        event: UserEvent::SelectControl(target),
+    }
+}
+
+/// Everything arrives in one turn of the actor, or one after another.
+fn arrive(sim: &mut Sim, in_one_batch: bool, events: Vec<Event>) {
+    if in_one_batch {
+        let transition = reduce_batch(&sim.state, events, sim.now);
+        assert_transition(&sim.state, &transition.next, &transition.effects);
+        sim.state = transition.next;
+    } else {
+        for event in events {
+            sim.send(event);
+        }
+    }
+}
+
+/// The connection to the target that was chosen comes up, whoever started it.
+fn finish_connecting(sim: &mut Sim) {
+    sim.auto = Auto::ALL;
+    if sim.view().control.state == ControlState::Pairing {
+        sim.connected();
+    }
+    wait_and_confirm(sim);
 }
 
 /// The state of the connection has to be read again.
-fn check_again(sim: &mut Sim) {
+fn check_again(sim: &mut Sim, channel: &mut Channel) {
     let kind = BackendEventKind::CapabilitiesChanged {
         capability_revision: 1,
     };
-    let at_us = sim.now;
-    report(sim, &[(kind, at_us)]);
+    let now = sim.now;
+    channel.report(sim, &[(kind, now)]);
 }
 
 /// Everything except the lock lets input open.
@@ -337,196 +409,369 @@ fn second_backend() -> ControlTarget {
     }
 }
 
+const LOCKED: BackendEventKind = BackendEventKind::DeviceLocked;
+const UNLOCKED: BackendEventKind = BackendEventKind::DeviceUnlocked;
+
 /// A backend may report what it saw long ago. An unlock from before the lock, or from before
 /// the change of the target, says nothing about the phone of this connection.
 #[test]
 fn an_unlock_that_is_older_than_the_lock_proves_nothing() {
+    // The lock is an event, or an answer that has no exact time.
     for is_event in [false, true] {
         for next in [None, Some(second_backend()), Some(other_target())] {
             let mut sim = Sim::active(CoordinateMode::Both);
             let sequence = sim.dispatch(None, tap());
-            let error = (!is_event).then_some(ErrorKind::DeviceLocked);
+            let locked_us = sim.now;
             if is_event {
-                let at_us = sim.now;
-                report(&mut sim, &[(BackendEventKind::DeviceLocked, at_us)]);
+                report(&mut sim, &[(LOCKED, locked_us)]);
             }
             sim.control(ControlEvent::CommandFinished {
                 sequence,
                 delivery: Delivery::BackendAcknowledged,
-                error,
+                error: (!is_event).then_some(ErrorKind::DeviceLocked),
             });
-            let locked_us = sim.now;
             sim.locked = None;
             sim.run(10 * MS);
             let left_us = sim.now;
             sim.user(next.map_or(UserEvent::RetryControl, UserEvent::SelectControl));
             wait_and_confirm(&mut sim);
             assert!(sim.has(ClosingCause::DeviceLocked));
-            let latest_us = if next.is_some() {
-                left_us
-            } else {
-                locked_us - 1
+            // The last moment that is too early.
+            let latest_us = match next {
+                Some(_) => left_us,
+                None if is_event => locked_us - 1,
+                None => locked_us,
             };
+            let mut channel = Channel::of(&sim);
             for (at_us, opens) in [
-                (locked_us - 900 * MS, false),
-                (locked_us - 1, false),
+                (latest_us - 200 * MS, false),
                 (latest_us, false),
-                (sim.now, true),
+                (latest_us + 1, true),
             ] {
-                let mut events = vec![(BackendEventKind::DeviceUnlocked, at_us)];
-                if opens {
-                    // The counters of the channel go on.
-                    events = vec![events[0]; 5];
-                }
-                report(&mut sim, &events);
+                sim.clear();
+                channel.report(&mut sim, &[(UNLOCKED, at_us)]);
                 wait_and_confirm(&mut sim);
                 let context = format!("event {is_event}, {next:?}, unlocked {at_us}");
+                assert_eq!(checks(&sim), 1, "{context}: the report is news");
                 assert_eq!(sim.is_open(), opens, "{context}");
             }
         }
     }
 }
 
+fn checks(sim: &Sim) -> usize {
+    sim.count(|effect| matches!(effect, Effect::ReadState { .. }))
+}
+
+/// The order of the reports is not the order of what they say.
+#[test]
+fn the_time_of_a_lock_counts_and_not_its_place() {
+    let start = |sim: &mut Sim| {
+        sim.locked = None;
+        sim.now
+    };
+    // Both in one read. The snapshot keeps only the later report.
+    for (early_us, opens) in [(0, true), (1, false), (500 * MS, false)] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let now = start(&mut sim);
+        report(&mut sim, &[(LOCKED, now), (UNLOCKED, now - early_us)]);
+        wait_and_confirm(&mut sim);
+        assert_eq!(sim.is_open(), opens, "{early_us} us before the lock");
+    }
+    // An older lock is reported after a newer one.
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let now = start(&mut sim);
+    let mut channel = Channel::of(&sim);
+    channel.report(&mut sim, &[(LOCKED, now)]);
+    channel.report(&mut sim, &[(LOCKED, now - 20)]);
+    channel.report(&mut sim, &[(UNLOCKED, now - 10)]);
+    wait_and_confirm(&mut sim);
+    assert!(!sim.is_open());
+    // A clock that is ahead must not keep the phone locked for ever.
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let now = start(&mut sim);
+    let mut channel = Channel::of(&sim);
+    channel.report(&mut sim, &[(LOCKED, now + 3_600_000 * MS)]);
+    sim.run(100 * MS);
+    let now = sim.now;
+    channel.report(&mut sim, &[(UNLOCKED, now)]);
+    wait_and_confirm(&mut sim);
+    assert!(sim.is_open());
+}
+
+/// The phone was unlocked just before its link ended. The next connection only has to check.
+#[test]
+fn an_unlock_counts_although_the_link_ended() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let mut channel = Channel::of(&sim);
+    let now = sim.now;
+    channel.report(&mut sim, &[(LOCKED, now)]);
+    sim.locked = None;
+    let end = BackendEventKind::Disconnected;
+    channel.report(&mut sim, &[(UNLOCKED, now), (end, now)]);
+    assert!(!sim.is_open());
+    sim.attempt(Subsystem::Control);
+    wait_and_confirm(&mut sim);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+}
+
 /// The answer of a call that nobody waits for any more opens nothing, but it can still show
-/// that the phone is locked. The actor finds both in one turn, or the answer comes after the
-/// authorization was lost.
+/// that the phone is locked. The user then chooses another backend of the same phone, which
+/// cannot tell.
 #[test]
 fn a_late_answer_can_still_show_a_lock() {
-    let user = |event| {
-        move |sim: &Sim| Event::User {
-            session_id: sim.session,
-            event,
-        }
-    };
-    let backend = |kind| {
-        move |sim: &Sim| {
-            let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
-            sender.send(kind, sim.now);
-            Event::Control {
-                session_id: sim.session,
-                control_epoch: sim.control_epoch(),
-                event: ControlEvent::Observed(Box::new(receiver.read())),
-            }
-        }
-    };
-    type Way = (&'static str, Box<dyn Fn(&Sim) -> Event>, &'static [bool]);
-    let ways: [Way; 3] = [
-        // A new connection gives up on the call, so its answer is never late by more.
-        (
-            "another target",
-            Box::new(user(UserEvent::SelectControl(second_backend()))),
-            &[true],
-        ),
-        (
-            "the end of the link",
-            Box::new(backend(BackendEventKind::Disconnected)),
-            &[true, false],
-        ),
-        (
-            "no authorization",
-            Box::new(backend(BackendEventKind::AuthorizationLost)),
-            &[true, false],
-        ),
-    ];
-    // The error of the answer, or what it says about the lock.
     let answers = [
-        (Ok(true), true),
-        (Ok(false), false),
+        (Ok(Some(true)), true),
+        (Ok(Some(false)), false),
+        (Ok(None), false),
         (Err(ErrorKind::DeviceLocked), true),
         (Err(ErrorKind::Timeout), false),
     ];
-    for (way, leave, in_one_batch) in &ways {
-        for in_one_batch in *in_one_batch {
-            for (says, is_locked) in answers {
+    for (says, is_locked) in answers {
+        // What makes the answer late, in the same batch or one before.
+        for reason in [
+            None,
+            Some(BackendEventKind::Disconnected),
+            Some(BackendEventKind::AuthorizationLost),
+            Some(BackendEventKind::CapabilitiesChanged {
+                capability_revision: 2,
+            }),
+        ] {
+            for reason_comes_before in [false, true] {
+                for in_one_batch in [false, true] {
+                    let mut sim = Sim::active(CoordinateMode::Both);
+                    sim.auto.read_state = false;
+                    let mut channel = Channel::of(&sim);
+                    check_again(&mut sim, &mut channel);
+                    sim.auto.connect = false;
+                    let answer = answer(&sim, says);
+                    let now = sim.now;
+                    let news = reason.map(|kind| channel.read(&sim, &[(kind, now)]));
+                    let mut events = Vec::from_iter(news);
+                    if reason_comes_before {
+                        arrive(&mut sim, false, std::mem::take(&mut events));
+                    }
+                    // The order of the inbox means nothing.
+                    events.insert(0, answer);
+                    events.insert(0, select(&sim, second_backend()));
+                    if !in_one_batch {
+                        events.reverse();
+                    }
+                    arrive(&mut sim, in_one_batch, events);
+                    let context =
+                        format!("{says:?}, {reason:?} {reason_comes_before} {in_one_batch}");
+                    assert!(!sim.is_open(), "{context}");
+                    assert_eq!(sim.has(ClosingCause::DeviceLocked), is_locked, "{context}");
+                    sim.locked = None;
+                    finish_connecting(&mut sim);
+                    assert_eq!(sim.is_open(), !is_locked, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// The lock of the phone that is left counts for every later target, not only for the next one.
+#[test]
+fn a_lock_that_is_heard_while_the_user_leaves_is_remembered() {
+    for says in [Ok(Some(true)), Err(ErrorKind::DeviceLocked)] {
+        for in_one_batch in [false, true] {
+            let mut sim = Sim::active(CoordinateMode::Both);
+            sim.auto.read_state = false;
+            let mut channel = Channel::of(&sim);
+            check_again(&mut sim, &mut channel);
+            sim.auto.connect = false;
+            let events = vec![answer(&sim, says), select(&sim, other_target())];
+            arrive(&mut sim, in_one_batch, events);
+            sim.locked = Some(false);
+            finish_connecting(&mut sim);
+            assert!(sim.is_open(), "the other phone proves it");
+            sim.locked = None;
+            sim.user(UserEvent::SelectControl(second_backend()));
+            wait_and_confirm(&mut sim);
+            assert!(
+                sim.has(ClosingCause::DeviceLocked),
+                "{says:?} {in_one_batch}"
+            );
+        }
+    }
+}
+
+/// A connection or a release that fails because the phone is locked. The end of the link and
+/// the choice of the user are found in the same turn.
+#[test]
+fn a_failed_call_can_show_a_lock_too() {
+    let release = |sim: &mut Sim, kind| {
+        let mut channel = Channel::of(sim);
+        sim.auto = Auto::NONE;
+        check_again(sim, &mut channel);
+        let (_, cleanup_id, attempt) = sim.release();
+        ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            result: Err(kind),
+        }
+    };
+    let connect = |sim: &mut Sim, kind| {
+        sim.auto = Auto::NONE;
+        sim.auto.release = true;
+        sim.user(UserEvent::SelectControl(other_target()));
+        ControlEvent::ConnectFailed(kind)
+    };
+    type Fail<'a> = &'a dyn Fn(&mut Sim, ErrorKind) -> ControlEvent;
+    let calls: [(&str, Fail); 2] = [("release", &release), ("connect", &connect)];
+    for (name, fail) in calls {
+        for kind in [ErrorKind::DeviceLocked, ErrorKind::Transient] {
+            for news in [
+                None,
+                Some(BackendEventKind::Disconnected),
+                Some(BackendEventKind::AuthorizationLost),
+            ] {
                 let mut sim = Sim::active(CoordinateMode::Both);
-                sim.auto.read_state = false;
-                check_again(&mut sim);
-                sim.locked = says.ok();
-                let answer = Event::Control {
-                    session_id: sim.session,
-                    control_epoch: sim.control_epoch(),
-                    event: ControlEvent::StateRead {
-                        request_id: sim.state_request(),
-                        result: says.map(|_| Box::new(sim.state_reading())),
-                    },
-                };
-                let left = leave(&sim);
-                sim.auto.connect = false;
-                if *in_one_batch {
-                    let transition = reduce_batch(&sim.state, [answer, left], sim.now);
-                    sim.state = transition.next;
-                } else {
-                    sim.send(left);
-                    sim.send(answer);
+                let event = fail(&mut sim, kind);
+                let failed = control_event(&sim, event);
+                // The order of the inbox means nothing.
+                let mut events = vec![select(&sim, target())];
+                if let Some(news) = news {
+                    let now = sim.now;
+                    events.push(Channel::of(&sim).read(&sim, &[(news, now)]));
                 }
-                let context = format!("{way}, {says:?}, one batch {in_one_batch}");
-                assert!(!sim.is_open(), "{context}");
-                assert_ne!(sim.view().control.state, ControlState::Ready, "{context}");
-                assert_eq!(sim.has(ClosingCause::DeviceLocked), is_locked, "{context}");
-                // The second backend of the same phone cannot tell.
-                sim.auto = support::Auto::ALL;
+                events.push(failed);
+                arrive(&mut sim, true, events);
                 sim.locked = None;
-                if *way == "another target" {
-                    sim.connected();
-                } else {
-                    sim.user(UserEvent::SelectControl(second_backend()));
-                }
+                sim.auto = Auto::ALL;
+                sim.user(UserEvent::SelectControl(second_backend()));
                 wait_and_confirm(&mut sim);
+                let is_locked = kind == ErrorKind::DeviceLocked;
+                let context = format!("{name}, {kind:?}, {news:?}");
+                assert_eq!(sim.has(ClosingCause::DeviceLocked), is_locked, "{context}");
                 assert_eq!(sim.is_open(), !is_locked, "{context}");
             }
         }
     }
 }
 
-/// If a newer check follows, it decides. An answer from before the unlock would close input
-/// for ever, because nobody unlocks the phone twice.
+/// The release has to be repeated, so the result of this attempt does not count. What it says
+/// about the phone does.
 #[test]
-fn an_answer_from_before_the_unlock_locks_nothing() {
-    for in_one_batch in [false, true] {
+fn a_release_that_is_repeated_can_show_a_lock() {
+    for kind in [ErrorKind::DeviceLocked, ErrorKind::Transient] {
         let mut sim = Sim::active(CoordinateMode::Both);
-        sim.auto.read_state = false;
-        let at_us = sim.now;
-        report(&mut sim, &[(BackendEventKind::DeviceLocked, at_us)]);
-        report(&mut sim, &[(BackendEventKind::DeviceUnlocked, at_us); 5]);
-        let request_id = sim.state_request();
-        sim.locked = Some(true);
-        let answer = Event::Control {
-            session_id: sim.session,
-            control_epoch: sim.control_epoch(),
-            event: ControlEvent::StateRead {
-                request_id,
-                result: Ok(Box::new(sim.state_reading())),
-            },
+        sim.auto.release = false;
+        let sequence = sim.lose_a_command();
+        let (epoch, cleanup_id, attempt) = sim.release();
+        // The lost command was still running, and may have pressed again.
+        let ended = BackendEventKind::OperationEnded {
+            command_sequence: sequence,
         };
-        let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
-        for _ in 0..9 {
-            sender.send(BackendEventKind::DeviceUnlocked, sim.now);
-        }
-        let unlocked = Event::Control {
-            session_id: sim.session,
-            control_epoch: sim.control_epoch(),
-            event: ControlEvent::Observed(Box::new(receiver.read())),
-        };
-        sim.locked = Some(false);
-        sim.auto = support::Auto::ALL;
-        if in_one_batch {
-            let transition = reduce_batch(&sim.state, [answer, unlocked], sim.now);
-            sim.state = transition.next;
-            let request_id = transition.effects.iter().find_map(|effect| match effect {
-                Effect::ReadState { request_id, .. } => Some(*request_id),
-                _ => None,
-            });
+        let now = sim.now;
+        report(&mut sim, &[(ended, now)]);
+        sim.finish_cleanup(epoch, cleanup_id, attempt, Err(kind));
+        assert_eq!(sim.release(), (epoch, cleanup_id, attempt + 1));
+        assert_eq!(
+            sim.has(ClosingCause::DeviceLocked),
+            kind == ErrorKind::DeviceLocked
+        );
+    }
+}
+
+/// A newer check replaced the one that said "locked", and it cannot tell.
+#[test]
+fn a_check_that_was_replaced_can_still_show_a_lock() {
+    for (says, is_locked) in [
+        (Ok(Some(true)), true),
+        (Err(ErrorKind::DeviceLocked), true),
+        (Ok(Some(false)), false),
+    ] {
+        for in_one_batch in [false, true] {
+            let mut sim = Sim::active(CoordinateMode::Both);
+            sim.auto.read_state = false;
+            let mut channel = Channel::of(&sim);
+            check_again(&mut sim, &mut channel);
+            let answer = answer(&sim, says);
+            let old = sim.state_request();
+            let now = sim.now;
+            let changed = BackendEventKind::CapabilitiesChanged {
+                capability_revision: 2,
+            };
+            let news = channel.read(&sim, &[(changed, now)]);
+            // Twice: what was heard once says nothing new.
+            arrive(&mut sim, in_one_batch, vec![news, answer.clone()]);
+            let context = format!("{says:?} {in_one_batch}");
+            assert_eq!(sim.has(ClosingCause::DeviceLocked), is_locked, "{context}");
+            sim.capabilities.capability_revision = 2;
+            sim.auto = Auto::ALL;
+            sim.locked = None;
+            let request_id = old + 1;
             let result = Ok(Box::new(sim.state_reading()));
-            sim.control(ControlEvent::StateRead {
-                request_id: request_id.expect("a newer check"),
-                result,
-            });
-        } else {
-            sim.send(unlocked);
+            sim.control(ControlEvent::StateRead { request_id, result });
+            wait_and_confirm(&mut sim);
+            assert_eq!(sim.is_open(), !is_locked, "{context}");
+            let now = sim.now;
+            channel.report(&mut sim, &[(UNLOCKED, now)]);
+            wait_and_confirm(&mut sim);
+            assert!(sim.is_open(), "{context}: unlocked");
             sim.send(answer);
+            assert!(sim.is_open(), "{context}: an old answer locks nothing");
         }
-        wait_and_confirm(&mut sim);
-        assert!(sim.is_open(), "{in_one_batch}: {:?}", sim.causes());
+    }
+}
+
+/// A reading that ends the connection for another reason says "locked" too.
+#[test]
+fn a_bad_reading_can_show_a_lock() {
+    type Fault = fn(&mut StateReading);
+    let faults: [(&str, Fault); 3] = [
+        ("authorization", |reading| {
+            reading.health.authenticated = false
+        }),
+        ("link", |reading| reading.health.connected = false),
+        ("revision", |reading| {
+            reading.capabilities.capability_revision = 0;
+        }),
+    ];
+    for (name, fault) in faults {
+        for is_locked in [false, true] {
+            let mut sim = Sim::active(CoordinateMode::Both);
+            sim.auto.read_state = false;
+            let mut channel = Channel::of(&sim);
+            check_again(&mut sim, &mut channel);
+            sim.locked = Some(is_locked);
+            let mut reading = sim.state_reading();
+            fault(&mut reading);
+            let request_id = sim.state_request();
+            let result = Ok(Box::new(reading));
+            sim.control(ControlEvent::StateRead { request_id, result });
+            assert!(!sim.view().control.state.eq(&ControlState::Ready), "{name}");
+            sim.auto = Auto::ALL;
+            sim.locked = None;
+            sim.user(UserEvent::SelectControl(second_backend()));
+            wait_and_confirm(&mut sim);
+            assert_eq!(sim.is_open(), !is_locked, "{name}");
+        }
+    }
+}
+
+/// An answer from before the unlock would close input for ever, because nobody unlocks the
+/// phone twice. But an unlock from before the check says nothing about its answer.
+#[test]
+fn an_unlock_makes_only_older_answers_useless() {
+    for in_one_batch in [false, true] {
+        for early_us in [0, 1] {
+            let mut sim = Sim::active(CoordinateMode::Both);
+            sim.auto.read_state = false;
+            let mut channel = Channel::of(&sim);
+            check_again(&mut sim, &mut channel);
+            let requested_us = sim.now;
+            sim.wait(10 * MS);
+            let answer = answer(&sim, Ok(Some(true)));
+            let events = [(UNLOCKED, requested_us - early_us)];
+            let unlocked = channel.read(&sim, &events);
+            arrive(&mut sim, in_one_batch, vec![unlocked, answer]);
+            let is_older = early_us > 0;
+            let context = format!("{early_us} us before the check, {in_one_batch}");
+            assert_eq!(sim.has(ClosingCause::DeviceLocked), is_older, "{context}");
+        }
     }
 }
 
@@ -543,14 +788,14 @@ fn a_locked_phone_without_a_name_is_not_forgotten() {
         sim.user(UserEvent::SelectControl(unnamed(other_target())));
         wait_and_confirm(&mut sim);
         assert!(sim.is_open());
-        let at_us = sim.now;
-        report(&mut sim, &[(BackendEventKind::DeviceLocked, at_us)]);
+        let now = sim.now;
+        report(&mut sim, &[(LOCKED, now)]);
         sim.locked = None;
         sim.user(UserEvent::SelectControl(next));
         wait_and_confirm(&mut sim);
         assert!(sim.has(ClosingCause::DeviceLocked), "{next:?}");
-        let at_us = sim.now;
-        report(&mut sim, &[(BackendEventKind::DeviceUnlocked, at_us)]);
+        let now = sim.now;
+        report(&mut sim, &[(UNLOCKED, now)]);
         wait_and_confirm(&mut sim);
         assert!(sim.is_open(), "{next:?}");
     }
@@ -563,9 +808,9 @@ fn a_connection_without_authorization_checks_nothing() {
     let mut sim = Sim::active(CoordinateMode::Both);
     sim.auto.connect = false;
     sim.user(UserEvent::SelectControl(other_target()));
-    let at_us = sim.now;
-    report(&mut sim, &[(BackendEventKind::AuthorizationLost, at_us)]);
-    sim.auto = support::Auto::ALL;
+    let now = sim.now;
+    report(&mut sim, &[(BackendEventKind::AuthorizationLost, now)]);
+    sim.auto = Auto::ALL;
     sim.connected();
     wait_and_confirm(&mut sim);
     assert!(sim.has(ClosingCause::AuthorizationRequired));

@@ -139,9 +139,7 @@ fn transition(
     let mut effects = Vec::new();
     let is_stale = |event: &Option<Event>| {
         let event = event.as_ref();
-        event.is_some_and(|event| {
-            fit(state, event) == Fit::Stale && !is_late_lock(state, state, event)
-        })
+        event.is_some_and(|event| fit(state, event) == Fit::Stale)
     };
     if !events.is_empty() && events.iter().all(is_stale) {
         for event in events.iter().flatten() {
@@ -161,18 +159,16 @@ fn transition(
             at_us,
             is_last: false,
             command_ended: end.is_some(),
-            shows_lock: false,
         };
         advance(&mut next, moment, result, &mut effects);
     }
     let last = events.iter().rposition(Option::is_some);
     for (index, event) in events.iter_mut().enumerate() {
         let Some(event) = event.take() else { continue };
-        let mut moment = Moment {
+        let moment = Moment {
             at_us: now_us,
             is_last: Some(index) == last,
             command_ended: false,
-            shows_lock: false,
         };
         let mut fits = fit(&next, &event);
         if fits == Fit::Current && event.answers_the_window() {
@@ -181,7 +177,6 @@ fn transition(
         let event = match fits {
             Fit::Current => Some(event),
             Fit::Stale => {
-                moment.shows_lock = is_late_lock(state, &next, &event);
                 count_stale(&mut next, &event);
                 None
             }
@@ -190,7 +185,7 @@ fn transition(
                 None
             }
         };
-        if event.is_some() || moment.is_last || moment.shows_lock {
+        if event.is_some() || moment.is_last {
             advance(&mut next, moment, event, &mut effects);
         }
     }
@@ -199,7 +194,6 @@ fn transition(
             at_us: now_us,
             is_last: true,
             command_ended: false,
-            shows_lock: false,
         };
         advance(&mut next, moment, None, &mut effects);
     }
@@ -219,32 +213,6 @@ fn ends_command(state: &State, event: &Option<Event>) -> bool {
         );
         is_end && fit(state, event) == Fit::Current
     })
-}
-
-/// An answer that nobody waits for any more can still show that the phone is locked. It
-/// changes nothing else, but only a proof ends a lock (ADR-0003).
-///
-/// It counts if nobody asks this connection again, or if the connection was replaced in the
-/// same batch. Otherwise a newer check follows and decides.
-fn is_late_lock(before: &State, state: &State, event: &Event) -> bool {
-    let Event::Control {
-        session_id,
-        control_epoch,
-        event: answer,
-    } = event
-    else {
-        return false;
-    };
-    let session = state.core.session.as_ref();
-    let session = session.filter(|s| s.id == *session_id && s.teardown.is_none());
-    answer.shows_lock()
-        && session.is_some_and(|session| {
-            if session.control.epoch == *control_epoch {
-                session.control.is_given_up()
-            } else {
-                fit(before, event) == Fit::Current
-            }
-        })
 }
 
 /// Counts an event of another session, epoch or request.
@@ -512,10 +480,11 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
         #[cfg(feature = "test-fixtures")]
         ControlEvent::CommandDispatched(_) => Fit::Current,
         ControlEvent::StateRead { request_id, .. } => {
-            let expected = Validation::Reading {
-                request_id: *request_id,
-            };
-            Fit::when(control.validation == expected, Fit::Stale)
+            // An answer that nobody waits for any more can still show a lock, and only a
+            // proof ends one (ADR-0003). A newer check may not be able to tell.
+            let is_late_lock = event.shows_lock() && *request_id > control.old_checks;
+            let is_awaited = control.awaits_state(*request_id);
+            Fit::when(is_awaited || is_late_lock, Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
             Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
@@ -553,8 +522,6 @@ struct Moment {
     /// The result of the running command waits in the same transition, so its limit does
     /// not count any more.
     command_ended: bool,
-    /// A late answer shows that the phone is locked.
-    shows_lock: bool,
 }
 
 /// One moment: an event or a deadline, and all its consequences.
@@ -594,9 +561,6 @@ fn advance(state: &mut State, moment: Moment, event: Option<Event>, effects: &mu
         };
         if let Some(event) = event {
             step.apply(event);
-        }
-        if moment.shows_lock {
-            step.device_locked(moment.at_us);
         }
         let ended = step.settle(was_open, moment);
         let session = step.s;
@@ -961,8 +925,14 @@ impl Step<'_> {
                 self.control_failed(kind, Failed::Connect);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
-            ControlEvent::StateRead { result, .. } => {
-                self.s.control.validation = Validation::NotNeeded;
+            ControlEvent::StateRead { request_id, result } => {
+                let control = &mut self.s.control;
+                control.old_checks = control.old_checks.max(request_id);
+                if !control.awaits_state(request_id) {
+                    // Nothing else of this answer counts.
+                    return self.device_locked(self.core.now_us);
+                }
+                control.validation = Validation::NotNeeded;
                 match result {
                     Ok(reading) => self.state_read(*reading),
                     Err(kind) => self.control_failed(kind, Failed::Read),
@@ -1360,8 +1330,14 @@ impl Step<'_> {
         control
             .unlock_from_us
             .take_if(|from_us| observed_us >= *from_us);
-        // A check that already runs may still answer with the lock from before.
-        let is_read = matches!(control.validation, Validation::Reading { .. });
+        // A check that began before the unlock may still answer with the lock.
+        let is_read = matches!(
+            control.validation,
+            Validation::Reading { since_us, .. } if observed_us >= since_us
+        );
+        if is_read {
+            control.old_checks = self.core.identifiers.request_id.last();
+        }
         if !running {
             return;
         }
@@ -1389,6 +1365,10 @@ impl Step<'_> {
 
     fn state_read(&mut self, reading: StateReading) {
         let health = reading.health;
+        // Whatever else is wrong with the connection, the phone is locked.
+        if health.device_locked == Some(true) {
+            self.device_locked(self.core.now_us);
+        }
         if !health.connected {
             return self.control_failed(ErrorKind::TransportLost, Failed::Read);
         }
@@ -1415,7 +1395,7 @@ impl Step<'_> {
         }
 
         match health.device_locked {
-            Some(true) => self.device_locked(self.core.now_us),
+            Some(true) => {} // Known already.
             Some(false) => {
                 self.s.control.locked = false;
                 self.s.control.awaits_unlock = false;
@@ -1475,6 +1455,10 @@ impl Step<'_> {
     }
 
     fn cleanup_finished(&mut self, result: Result<(), ErrorKind>) {
+        // Also if only the next attempt counts.
+        if result == Err(ErrorKind::DeviceLocked) {
+            self.device_locked(self.core.now_us);
+        }
         match self.s.cleanup.returned(result.is_ok()) {
             Returned::Released => {}
             Returned::Failed => {
@@ -1723,7 +1707,10 @@ impl Step<'_> {
             && !self.s.cleanup.is_pending()
         {
             if let Some(request_id) = self.next_request_id() {
-                self.s.control.validation = Validation::Reading { request_id };
+                self.s.control.validation = Validation::Reading {
+                    request_id,
+                    since_us: self.core.now_us,
+                };
                 self.effects.push(Effect::ReadState {
                     session_id: self.s.id,
                     control_epoch: self.s.control.epoch,

@@ -1,0 +1,1042 @@
+//! The real actor in virtual time, with the mock backend and simulated ports.
+//!
+//! Nothing here is evidence about a phone, a network or the scheduler of an operating
+//! system. The rig writes down every call of the backend, every input of the reducer and
+//! every effect, and checks what must hold in every run.
+#![allow(dead_code)] // Each test binary uses only a part.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
+
+use async_trait::async_trait;
+use mirrorbridge_contracts::{
+    BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext,
+    ControlCommand, ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport,
+    InputGate, OperationIsolation, Orientation, Reliability, SessionLifecycle,
+};
+use mirrorbridge_control::mock::{
+    Fault, MockBackend, MockHandle, MockScript, Sleep, TraceStep, VirtualClock,
+};
+use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
+use mirrorbridge_orchestrator::{
+    inbox, reduce_batch, Actor, ClosingCause, CommandOutcome, CommandResult, ControlEvent,
+    ControlTarget, Crop, Effect, Event, EvidenceSupport, Frame, InboxSender, InputIdentity,
+    OrientationReading, OrientationRecords, OrientationSource, PipelineHealth, Ports, Refusal,
+    Report, SenderAppearance, State, StreamEvent, TargetConfirmation, Timer, Transition, Turn,
+    UiEvent, UserEvent,
+};
+
+use crate::support::{
+    acknowledgement, area, capabilities, check_invariants, dpi, target, ALL_VERIFIED,
+    E1_ON_REQUEST, MS, PORTRAIT_FRAME, SESSION, VERSIONS,
+};
+
+/// A method of the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    Connect,
+    Health,
+    Metrics,
+    Execute(CommandIdentity),
+    Release,
+    Disconnect,
+}
+
+/// What happened to a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// The method was called.
+    Called,
+    /// Its future returned.
+    Returned,
+    /// Its future was dropped before.
+    Dropped,
+}
+
+/// What a backend does that ignores its own time limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stuck {
+    pub connect: bool,
+    pub health: bool,
+    pub metrics: bool,
+    pub execute: bool,
+    pub release: bool,
+    pub disconnect: bool,
+}
+
+/// Everything that the test, the ports and the backend share.
+#[derive(Default)]
+pub struct Stage {
+    pub calls: Vec<(u64, Method, Mark)>,
+    active: Option<Method>,
+    pub overlaps: u32,
+
+    /// The input of every transition.
+    pub batches: Vec<(u64, Vec<Event>)>,
+    pub turns: Vec<Turn>,
+    /// Only the effects that reached a port.
+    pub performed: Vec<(u64, Effect)>,
+    pub results: Vec<(u64, CommandResult)>,
+    pub clipboard: Vec<String>,
+    pub state: State,
+    /// When input opened and closed.
+    pub gates: Vec<(u64, bool)>,
+    was_open: bool,
+    /// When a session ended. The snapshot of an ended session says `Stopped`.
+    pub ends: Vec<(u64, u128)>,
+    pub keeps_batches: bool,
+
+    pub stuck: Stuck,
+    /// The receiver confirms its end.
+    pub receiver_stops: bool,
+    pub shows_geometry: bool,
+    /// `None`: no probe is answered.
+    pub probe_latency: Option<u64>,
+    pub orientation: Option<Orientation>,
+    pub scripts: VecDeque<MockScript>,
+    pub phones: Vec<MockHandle>,
+    /// The next backends cannot be created.
+    pub no_backend: Option<ErrorKind>,
+    /// Runs whenever the actor reaches a [`Point`], without any lock of the rig.
+    pub hook: Option<Hook>,
+    /// Commands end only after `finish` was set. Otherwise the mock decides.
+    pub is_manual: bool,
+    finish: bool,
+    finish_waker: Option<Waker>,
+    pub outbox: Option<InboxSender>,
+}
+
+pub type Shared = Arc<Mutex<Stage>>;
+
+/// A place in the code of the actor at which something else can happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Point {
+    /// A call of the backend is about to begin.
+    Called(Method),
+    /// The future of a command was polled and is still pending. No waker of the inbox or the
+    /// channel is registered for this poll yet.
+    Polled,
+    /// The clock is read: after the cutoff, after the registration of the wakers, or right
+    /// before a command starts.
+    Clock,
+    /// The timer is set. The actor looked at everything and is about to sleep.
+    Timer,
+    /// The cutoff is over, and the reducer is about to run.
+    Reducing,
+    /// The reducer decided, and nothing was performed yet.
+    Transitioned,
+    /// A port performs an effect.
+    Performing,
+}
+
+pub type Hook = Box<dyn FnMut(Point, &Shared) + Send>;
+
+fn reach(shared: &Shared, point: Point) {
+    let hook = enter(shared).hook.take();
+    if let Some(mut hook) = hook {
+        hook(point, shared); // Points within it do not count.
+        enter(shared).hook.get_or_insert(hook);
+    }
+}
+
+/// Lets the running command end.
+pub fn finish(shared: &Shared) {
+    let waker = {
+        let mut stage = enter(shared);
+        stage.finish = true;
+        stage.finish_waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// Pending until [`finish`].
+async fn finished(shared: &Shared) {
+    poll_fn(|cx| {
+        {
+            let mut stage = enter(shared);
+            if std::mem::take(&mut stage.finish) {
+                return Poll::Ready(());
+            }
+            stage.finish_waker = Some(cx.waker().clone());
+        }
+        reach(shared, Point::Polled);
+        Poll::Pending
+    })
+    .await;
+}
+
+/// The clock of the actor.
+pub struct Watch {
+    clock: VirtualClock,
+    shared: Shared,
+}
+
+impl Clock for Watch {
+    fn now_us(&self) -> u64 {
+        reach(&self.shared, Point::Clock);
+        self.clock.now_us()
+    }
+}
+
+fn enter(shared: &Shared) -> MutexGuard<'_, Stage> {
+    // After a failed assertion, the calls still end.
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// --- The backend --------------------------------------------------------------------
+
+/// Watches every call of the mock from outside.
+struct Watched {
+    inner: MockBackend,
+    clock: VirtualClock,
+    shared: Shared,
+}
+
+/// Notes the end of a call, also if its future is dropped.
+struct Visit {
+    clock: VirtualClock,
+    shared: Shared,
+    method: Method,
+    returned: bool,
+}
+
+impl Visit {
+    fn begin(watched: &Watched, method: Method) -> Self {
+        {
+            let mut stage = enter(&watched.shared);
+            let now = watched.clock.now_us();
+            stage.calls.push((now, method, Mark::Called));
+            stage.overlaps += u32::from(stage.active.replace(method).is_some());
+        }
+        reach(&watched.shared, Point::Called(method));
+        Self {
+            clock: watched.clock.clone(),
+            shared: Arc::clone(&watched.shared),
+            method,
+            returned: false,
+        }
+    }
+
+    fn end<T>(mut self, value: T) -> T {
+        self.returned = true;
+        value
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        let mark = if self.returned {
+            Mark::Returned
+        } else {
+            Mark::Dropped
+        };
+        let mut stage = enter(&self.shared);
+        stage.calls.push((self.clock.now_us(), self.method, mark));
+        stage.active = None;
+    }
+}
+
+impl Watched {
+    fn is_stuck(&self, which: fn(&Stuck) -> bool) -> bool {
+        which(&enter(&self.shared).stuck)
+    }
+}
+
+/// Runs a call of the mock. A stuck one does nothing at all and never returns.
+macro_rules! visit {
+    ($self:ident, $method:expr, $stuck:expr, $call:expr) => {{
+        let visit = Visit::begin($self, $method);
+        let is_stuck = $self.is_stuck($stuck);
+        if is_stuck {
+            std::future::pending::<()>().await;
+        }
+        let result = $call.await;
+        visit.end(result)
+    }};
+}
+
+#[async_trait]
+impl ControlBackend for Watched {
+    fn kind(&self) -> BackendKind {
+        self.inner.kind()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {
+        visit!(
+            self,
+            Method::Connect,
+            |s| s.connect,
+            self.inner.connect(context)
+        )
+    }
+
+    async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
+        visit!(
+            self,
+            Method::Health,
+            |s| s.health,
+            self.inner.health_check()
+        )
+    }
+
+    async fn device_metrics(&mut self) -> Result<Option<DeviceMetrics>, ControlError> {
+        visit!(
+            self,
+            Method::Metrics,
+            |s| s.metrics,
+            self.inner.device_metrics()
+        )
+    }
+
+    async fn execute(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
+        let method = Method::Execute(command.identity());
+        let visit = Visit::begin(self, method);
+        let (is_stuck, is_manual) = {
+            let stage = enter(&self.shared);
+            (stage.stuck.execute, stage.is_manual)
+        };
+        let result = self.inner.execute(command).await;
+        if is_stuck {
+            std::future::pending::<()>().await;
+        }
+        if is_manual {
+            finished(&self.shared).await;
+        }
+        visit.end(result)
+    }
+
+    async fn release_all(&mut self) -> Result<(), ControlError> {
+        visit!(
+            self,
+            Method::Release,
+            |s| s.release,
+            self.inner.release_all()
+        )
+    }
+
+    async fn disconnect(&mut self) -> Result<(), ControlError> {
+        visit!(
+            self,
+            Method::Disconnect,
+            |s| s.disconnect,
+            self.inner.disconnect()
+        )
+    }
+
+    fn take_events(&mut self) -> Option<BackendEventReceiver> {
+        self.inner.take_events()
+    }
+
+    fn operation_isolation(&self) -> OperationIsolation {
+        self.inner.operation_isolation()
+    }
+}
+
+// --- The ports ----------------------------------------------------------------------
+
+pub struct Alarm {
+    clock: VirtualClock,
+    sleep: Option<Sleep>,
+    shared: Shared,
+    /// The timer fires this much too late.
+    pub late_us: Arc<Mutex<u64>>,
+}
+
+impl Timer for Alarm {
+    fn set(&mut self, at_us: Option<u64>, waker: &Waker) {
+        let late = *self.late_us.lock().expect("no panic");
+        self.sleep = at_us.map(|at| self.clock.sleep_until(at.saturating_add(late)));
+        if let Some(sleep) = &mut self.sleep {
+            let mut cx = Context::from_waker(waker);
+            if Pin::new(sleep).poll(&mut cx).is_ready() {
+                waker.wake_by_ref();
+            }
+        }
+        reach(&self.shared, Point::Timer);
+    }
+}
+
+pub struct Desk {
+    clock: VirtualClock,
+    shared: Shared,
+    mode: CoordinateMode,
+}
+
+impl Desk {
+    fn send(&self, event: Event) {
+        send(&self.shared, event);
+    }
+}
+
+/// Sends without holding the lock of the rig, because the inbox wakes the actor.
+fn send(shared: &Shared, event: Event) {
+    let outbox = enter(shared).outbox.clone();
+    if let Some(outbox) = outbox {
+        let _ = outbox.send(event);
+    }
+}
+
+impl Ports for Desk {
+    fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
+        let mut stage = enter(&self.shared);
+        if let Some(kind) = stage.no_backend {
+            return Err(kind);
+        }
+        let script = stage.scripts.pop_front().unwrap_or(MockScript {
+            capabilities: capabilities(self.mode),
+            ..MockScript::default()
+        });
+        let (inner, phone) = MockBackend::new(script, &self.clock);
+        stage.phones.push(phone);
+        drop(stage);
+        Ok(Box::new(Watched {
+            inner,
+            clock: self.clock.clone(),
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    fn device_ref(&mut self, _: &ControlTarget) -> String {
+        "synthetic-device".into()
+    }
+
+    fn orientations(&mut self) -> [Option<OrientationReading>; 2] {
+        let orientation = enter(&self.shared).orientation;
+        let observed_us = self.clock.now_us();
+        let reading = orientation.map(|orientation| OrientationReading {
+            source: OrientationSource::Interface,
+            orientation,
+            reliability: Reliability::Reported,
+            observed_us,
+        });
+        [None, reading]
+    }
+
+    fn perform(&mut self, effect: Effect) {
+        reach(&self.shared, Point::Performing);
+        let now = self.clock.now_us();
+        let (stops, shows, latency) = {
+            let mut stage = enter(&self.shared);
+            stage.performed.push((now, effect));
+            (
+                stage.receiver_stops,
+                stage.shows_geometry,
+                stage.probe_latency,
+            )
+        };
+        match effect {
+            Effect::StopReceiver {
+                session_id,
+                stream_epoch,
+            } if stops => self.send(Event::Stream {
+                session_id,
+                stream_epoch,
+                event: StreamEvent::Stopped,
+            }),
+            Effect::PresentGeometry(request) if shows => self.send(acknowledgement(&request)),
+            Effect::SendProbe {
+                session_id,
+                stream_epoch,
+                probe_id,
+            } => {
+                let event = |event| Event::Stream {
+                    session_id,
+                    stream_epoch,
+                    event,
+                };
+                self.send(event(StreamEvent::ProbeSent {
+                    probe_id,
+                    sent_us: now,
+                }));
+                if let Some(latency) = latency {
+                    let shared = Arc::clone(&self.shared);
+                    let answer = event(StreamEvent::ProbeAnswered { probe_id });
+                    self.clock
+                        .schedule(now + latency, move |_| send(&shared, answer));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clipboard(&mut self, _: CommandIdentity, text: String) {
+        enter(&self.shared).clipboard.push(text);
+    }
+
+    fn reducing(&mut self, events: &[Event], now_us: u64) {
+        {
+            let mut stage = enter(&self.shared);
+            if stage.keeps_batches {
+                stage.batches.push((now_us, events.to_vec()));
+            }
+        }
+        reach(&self.shared, Point::Reducing);
+    }
+
+    fn transitioned(&mut self, state: &State, turn: &Turn) {
+        if let Err(broken) = check_invariants(state) {
+            panic!("{broken}: {state:#?}");
+        }
+        let mut stage = enter(&self.shared);
+        stage.turns.push(*turn);
+        let results = state.results().iter().map(|result| (turn.now_us, *result));
+        stage.results.extend(results);
+        let open = is_open(state);
+        if std::mem::replace(&mut stage.was_open, open) != open {
+            stage.gates.push((turn.now_us, open));
+        }
+        let ended = |state: &State| {
+            let view = state.snapshot()?;
+            (view.lifecycle == SessionLifecycle::Stopped).then_some(view.session_id)
+        };
+        if let Some(session) = ended(state).filter(|_| ended(&stage.state) != ended(state)) {
+            stage.ends.push((turn.now_us, session));
+        }
+        stage.state = state.clone();
+        drop(stage);
+        reach(&self.shared, Point::Transitioned);
+    }
+}
+
+fn is_open(state: &State) -> bool {
+    let view = state.snapshot();
+    view.is_some_and(|view| view.control.gate == InputGate::Open)
+}
+
+// --- The rig ------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Wakes(AtomicU32);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub struct Rig {
+    pub clock: VirtualClock,
+    pub shared: Shared,
+    pub outbox: InboxSender,
+    pub late_us: Arc<Mutex<u64>>,
+    actor: Pin<Box<dyn Future<Output = State> + Send>>,
+    wakes: Arc<Wakes>,
+    pub polls: u64,
+    /// Looks for lost wakeups whenever the actor sleeps.
+    pub is_strict: bool,
+    pub ended: Option<State>,
+    pub session: u128,
+    pub input_id: u64,
+    pub frame_id: u64,
+    pub support: EvidenceSupport,
+    pub orientation: Option<Orientation>,
+}
+
+impl Rig {
+    pub fn new(mode: CoordinateMode, change: impl FnOnce(&mut MockScript)) -> Self {
+        Self::resume(State::new(), 1_000_000, mode, change)
+    }
+
+    pub fn resume(
+        state: State,
+        start_us: u64,
+        mode: CoordinateMode,
+        change: impl FnOnce(&mut MockScript),
+    ) -> Self {
+        let mut script = MockScript {
+            capabilities: capabilities(mode),
+            ..MockScript::default()
+        };
+        change(&mut script);
+        let clock = VirtualClock::new();
+        clock.advance_to(start_us);
+        let (outbox, inbox) = inbox();
+        let shared: Shared = Arc::new(Mutex::new(Stage {
+            receiver_stops: true,
+            shows_geometry: true,
+            keeps_batches: true,
+            probe_latency: Some(20 * MS),
+            orientation: Some(Orientation::Portrait),
+            scripts: VecDeque::from([script]),
+            outbox: Some(outbox.clone()),
+            ..Stage::default()
+        }));
+        let late_us = Arc::new(Mutex::new(0));
+        let timer = Alarm {
+            clock: clock.clone(),
+            shared: Arc::clone(&shared),
+            sleep: None,
+            late_us: Arc::clone(&late_us),
+        };
+        let ports = Desk {
+            clock: clock.clone(),
+            shared: Arc::clone(&shared),
+            mode,
+        };
+        let watch = Watch {
+            clock: clock.clone(),
+            shared: Arc::clone(&shared),
+        };
+        let actor = Actor::new(state, inbox, watch, timer, ports);
+        Self {
+            clock,
+            shared,
+            outbox,
+            late_us,
+            actor: Box::pin(actor.run()),
+            wakes: Arc::default(),
+            polls: 0,
+            is_strict: false,
+            ended: None,
+            session: SESSION,
+            input_id: 0,
+            frame_id: 0,
+            support: E1_ON_REQUEST,
+            orientation: Some(Orientation::Portrait),
+        }
+    }
+
+    /// A session in which everything works and input is open.
+    pub fn active(mode: CoordinateMode, change: impl FnOnce(&mut MockScript)) -> Self {
+        let mut rig = Self::new(mode, change);
+        rig.open();
+        rig
+    }
+
+    pub fn open(&mut self) {
+        self.send(Event::VersionsChanged(Some(VERSIONS)));
+        let records = OrientationRecords::for_test(VERSIONS, ALL_VERIFIED);
+        self.send(Event::RecordsChanged(Some(records)));
+        self.start();
+        self.go_live();
+        self.run(1_000 * MS);
+        self.confirm();
+        self.run(MS);
+        assert!(
+            self.is_open(),
+            "{:?}\n{}",
+            self.state().closing_causes(),
+            self.story()
+        );
+    }
+
+    /// The last inputs and effects, for a failure. It contains only synthetic data.
+    pub fn story(&self) -> String {
+        let stage = self.stage();
+        let skipped = stage.batches.len().saturating_sub(12);
+        let batches = stage.batches.iter().skip(skipped);
+        let batches = batches.map(|(at, events)| format!("{at}: {events:?}\n"));
+        let skipped = stage.calls.len().saturating_sub(12);
+        let calls = stage.calls.iter().skip(skipped);
+        let calls = calls.map(|(at, method, mark)| format!("{at}: {method:?} {mark:?}\n"));
+        let skipped = stage.performed.len().saturating_sub(12);
+        let effects = stage.performed.iter().skip(skipped);
+        let effects = effects.map(|(at, effect)| format!("{at}: {effect:?}\n"));
+        batches.chain(calls).chain(effects).collect()
+    }
+
+    pub fn start(&mut self) {
+        let session_id = self.session;
+        self.send(Event::Start {
+            session_id,
+            control: Some(target()),
+        });
+        self.ui(UiEvent::AreaChanged(Some(area(800.0, 1200.0))));
+        self.ui(UiEvent::DpiChanged(dpi(96)));
+        self.settle();
+    }
+
+    pub fn go_live(&mut self) {
+        self.run(MS); // The picture is younger than every change before.
+        self.stream(StreamEvent::SenderConnected {
+            support: self.support,
+            same_device: None,
+            appearance: SenderAppearance::default(),
+        });
+        self.stream(StreamEvent::PipelineChanged(PipelineHealth::Healthy));
+        self.frame();
+        self.settle();
+    }
+
+    pub fn next_frame(&mut self) -> Frame {
+        self.frame_id += 1;
+        Frame {
+            frame_id: self.frame_id,
+            received_us: self.now(),
+            geometry_revision: 1,
+            size: PORTRAIT_FRAME,
+            crop: Crop {
+                left_px: 0,
+                top_px: 0,
+                size: PORTRAIT_FRAME,
+            },
+            random_access: true,
+        }
+    }
+
+    pub fn frame(&mut self) {
+        let frame = self.next_frame();
+        self.stream(StreamEvent::FramePresented(frame));
+    }
+
+    // --- Time ---------------------------------------------------------------
+
+    pub fn now(&self) -> u64 {
+        self.clock.now_us()
+    }
+
+    /// One poll, whether or not somebody woke the actor.
+    pub fn poll_once(&mut self) {
+        if self.ended.is_some() {
+            return;
+        }
+        self.polls += 1;
+        let waker = Waker::from(Arc::clone(&self.wakes));
+        let mut cx = Context::from_waker(&waker);
+        if let Poll::Ready(state) = self.actor.as_mut().poll(&mut cx) {
+            self.ended = Some(state);
+        }
+    }
+
+    /// How often the actor was woken since the last call.
+    pub fn take_wakes(&self) -> u32 {
+        self.wakes.0.swap(0, Ordering::SeqCst)
+    }
+
+    /// Polls as long as somebody wakes the actor. The time stays.
+    pub fn settle(&mut self) {
+        if self.polls == 0 {
+            self.poll_once();
+        }
+        let mut rounds = 0;
+        while self.take_wakes() > 0 {
+            self.poll_once();
+            rounds += 1;
+            assert!(rounds < 10_000, "the actor runs hot");
+        }
+        if self.is_strict {
+            // Whoever finds something to do without a wakeup has lost one.
+            let hook = self.stage().hook.take();
+            let turns = self.stage().turns.len();
+            self.poll_once();
+            self.stage().hook = hook;
+            let found = self.stage().turns.len() - turns;
+            assert_eq!(found, 0, "a lost wakeup\n{}", self.story());
+            assert_eq!(self.take_wakes(), 0, "an idle actor wakes itself");
+        }
+    }
+
+    /// Lets the time pass. The actor is polled only when somebody wakes it.
+    pub fn run(&mut self, duration: u64) {
+        let end = self.now() + duration;
+        self.run_until(end);
+    }
+
+    pub fn run_until(&mut self, end: u64) {
+        self.settle();
+        while let Some(at) = self.next_timer(end) {
+            self.clock.advance_to(at);
+            self.settle();
+        }
+        self.clock.advance_to(end);
+        self.settle();
+    }
+
+    /// The time of the next timer of anybody, found without running it.
+    fn next_timer(&self, end: u64) -> Option<u64> {
+        self.clock.next_timer_us().filter(|at| *at <= end)
+    }
+
+    /// The process sleeps. The world goes on, and nobody polls the actor.
+    pub fn stall(&mut self, duration: u64) {
+        self.clock.advance_by(duration);
+        self.settle();
+    }
+
+    // --- Events -------------------------------------------------------------
+
+    pub fn send(&self, event: Event) {
+        self.outbox.send(event).expect("the inbox takes it");
+    }
+
+    pub fn user(&self, event: UserEvent) {
+        self.send(Event::User {
+            session_id: self.session,
+            event,
+        });
+    }
+
+    pub fn ui(&self, event: UiEvent) {
+        self.send(Event::Ui {
+            session_id: self.session,
+            event,
+        });
+    }
+
+    pub fn stream(&self, event: StreamEvent) {
+        self.send(Event::Stream {
+            session_id: self.session,
+            stream_epoch: self.state().stream_epoch().unwrap_or(1),
+            event,
+        });
+    }
+
+    pub fn confirm(&self) {
+        let state = self.state();
+        self.send(Event::TargetConfirmed(TargetConfirmation::for_test(
+            self.session,
+            state.stream_epoch().expect("a stream"),
+            state.control_epoch().expect("a connection"),
+        )));
+    }
+
+    pub fn fault(&self, fault: Fault) {
+        self.phone().inject(fault);
+    }
+
+    // --- Commands -----------------------------------------------------------
+
+    pub fn envelope(&self, gesture_id: Option<u64>, command: ControlCommand) -> CommandEnvelope {
+        let state = self.state();
+        CommandEnvelope {
+            session_id: self.session,
+            control_epoch: state.control_epoch().unwrap_or(1),
+            geometry_epoch: state.geometry_epoch().unwrap_or(1),
+            capability_revision: state.capability_revision().unwrap_or(1),
+            sequence: 0,
+            gesture_id,
+            created_us: self.now(),
+            deadline_us: u64::MAX,
+            command,
+        }
+    }
+
+    /// The window submits a command that it just created. The actor is not polled.
+    pub fn submit(
+        &mut self,
+        gesture_id: Option<u64>,
+        command: ControlCommand,
+    ) -> Result<u64, Refusal> {
+        self.input_id += 1;
+        let envelope = Box::new(self.envelope(gesture_id, command));
+        let event = Event::Command {
+            stream_epoch: self.state().stream_epoch().unwrap_or(1),
+            input_id: self.input_id,
+            envelope,
+        };
+        self.outbox.send(event).map(|()| self.input_id)
+    }
+
+    /// Submits a command and lets the actor take it.
+    pub fn give(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
+        self.run(1); // Not in the moment in which input opened.
+        let id = self.submit(gesture_id, command).expect("there is room");
+        self.settle();
+        id
+    }
+
+    /// Submits a command and waits until it runs. It may need a fresh picture first.
+    pub fn begin(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
+        let id = self.give(gesture_id, command);
+        for _ in 0..60 {
+            if self.outcome(id).is_some() {
+                break;
+            }
+            self.run(MS);
+        }
+        assert!(self.identity(id).is_some(), "{:?}", self.outcome(id));
+        id
+    }
+
+    // --- Results ------------------------------------------------------------
+
+    pub fn stage(&self) -> MutexGuard<'_, Stage> {
+        enter(&self.shared)
+    }
+
+    pub fn state(&self) -> State {
+        self.stage().state.clone()
+    }
+
+    /// The phone behind the newest backend.
+    pub fn phone(&self) -> MockHandle {
+        self.stage().phones.last().expect("a backend").clone()
+    }
+
+    pub fn is_open(&self) -> bool {
+        is_open(&self.stage().state)
+    }
+
+    pub fn is_live(&self) -> bool {
+        let view = self.stage().state.snapshot();
+        view.is_some_and(|view| view.lifecycle != SessionLifecycle::Stopped)
+    }
+
+    pub fn has(&self, cause: ClosingCause) -> bool {
+        self.stage().state.is_closed_by(cause)
+    }
+
+    pub fn outcome(&self, input_id: u64) -> Option<CommandOutcome> {
+        let input = InputIdentity {
+            session_id: self.session,
+            input_id,
+        };
+        let stage = self.stage();
+        let mut own = stage.results.iter().filter(|(_, r)| r.input == input);
+        let outcome = own.next().map(|(_, result)| result.outcome);
+        assert!(own.next().is_none(), "one result for each command");
+        outcome
+    }
+
+    pub fn refusal(&self, input_id: u64) -> Option<Refusal> {
+        match self.outcome(input_id) {
+            Some(CommandOutcome::NotSent(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    pub fn identity(&self, input_id: u64) -> Option<CommandIdentity> {
+        match self.outcome(input_id) {
+            Some(CommandOutcome::Dispatched(identity)) => Some(identity),
+            _ => None,
+        }
+    }
+
+    /// What the reducer heard about the end of a dispatched command.
+    pub fn delivery(&self, input_id: u64) -> Option<Delivery> {
+        let identity = self.identity(input_id)?;
+        let mut all = self.stage().deliveries().remove(&identity)?;
+        assert_eq!(all.len(), 1, "one end for each command");
+        all.pop()
+    }
+
+    /// The times of the calls of a method, after `clear`.
+    pub fn times(&self, matches: impl Fn(Method) -> bool, mark: Mark) -> Vec<u64> {
+        let stage = self.stage();
+        let calls = stage.calls.iter();
+        let own = calls.filter(|(_, method, m)| matches(*method) && *m == mark);
+        own.map(|(at, ..)| *at).collect()
+    }
+
+    pub fn calls(&self, method: Method) -> usize {
+        self.times(|m| m == method, Mark::Called).len()
+    }
+
+    /// The cleanup IDs and attempts whose end the reducer heard of since `start`.
+    pub fn cleanups(&self, start: u64) -> Vec<(u64, u32)> {
+        let stage = self.stage();
+        let batches = stage.batches.iter().filter(|(at, _)| *at >= start);
+        let events = batches.flat_map(|(_, events)| events);
+        let ends = events.filter_map(|event| match event {
+            Event::Control {
+                event:
+                    ControlEvent::CleanupFinished {
+                        cleanup_id,
+                        attempt,
+                        ..
+                    },
+                ..
+            } => Some((*cleanup_id, *attempt)),
+            _ => None,
+        });
+        ends.collect()
+    }
+
+    pub fn executions(&self) -> usize {
+        self.times(|m| matches!(m, Method::Execute(_)), Mark::Called)
+            .len()
+    }
+
+    pub fn reports(&self, report: Report) -> usize {
+        let stage = self.stage();
+        let own = stage.performed.iter();
+        own.filter(|(_, e)| *e == Effect::Report(report)).count()
+    }
+
+    pub fn steps(&self) -> Vec<TraceStep> {
+        let trace = self.phone().trace();
+        trace.iter().map(|entry| entry.step).collect()
+    }
+
+    /// Forgets the calls and effects so far, but not the input of the reducer.
+    pub fn clear(&self) {
+        let mut stage = self.stage();
+        stage.calls.clear();
+        stage.performed.clear();
+        stage.gates.clear();
+        stage.turns.clear();
+    }
+
+    /// What must hold at the end of every run.
+    pub fn check(&self) {
+        let stage = self.stage();
+        assert_eq!(stage.overlaps, 0, "two calls at the same time");
+        for phone in &stage.phones {
+            let counters = phone.counters();
+            assert_eq!(counters.duplicate_dispatches, 0);
+            assert_eq!(counters.expired_dispatches, 0);
+        }
+        let mut executed = HashMap::new();
+        for (_, method, mark) in &stage.calls {
+            if let (Method::Execute(identity), Mark::Called) = (method, mark) {
+                let count = executed.entry(*identity).or_insert(0);
+                *count += 1;
+                assert_eq!(*count, 1, "sent twice");
+            }
+        }
+        for deliveries in stage.deliveries().values() {
+            assert_eq!(deliveries.len(), 1, "one end for each command");
+        }
+        for turn in &stage.turns {
+            assert!(turn.events <= mirrorbridge_orchestrator::MAX_BATCH_EVENTS);
+            assert!(turn.effects <= mirrorbridge_orchestrator::MAX_BATCH_EFFECTS);
+        }
+    }
+
+    /// The same inputs at the same times give the same state, without the actor.
+    pub fn check_replay(&self) {
+        let stage = self.stage();
+        let mut state = State::new();
+        for (now_us, events) in &stage.batches {
+            let Transition { next, effects } = reduce_batch(&state, events.clone(), *now_us);
+            let dispatches = effects.iter().filter(|e| matches!(e, Effect::Dispatch(_)));
+            assert!(dispatches.count() <= 1);
+            state = next;
+        }
+        let _ = state.take_outgoing();
+        assert!(state.same_core(&stage.state), "the replay ends elsewhere");
+        assert_eq!(state.results(), stage.state.results());
+    }
+}
+
+impl Stage {
+    pub fn deliveries(&self) -> HashMap<CommandIdentity, Vec<Delivery>> {
+        let mut all: HashMap<CommandIdentity, Vec<Delivery>> = HashMap::new();
+        for event in self.batches.iter().flat_map(|(_, events)| events) {
+            if let Event::Control {
+                session_id,
+                control_epoch,
+                event: ControlEvent::CommandFinished { sequence, delivery },
+            } = event
+            {
+                let identity = CommandIdentity {
+                    session_id: *session_id,
+                    control_epoch: *control_epoch,
+                    sequence: *sequence,
+                };
+                all.entry(identity).or_default().push(*delivery);
+            }
+        }
+        all
+    }
+}

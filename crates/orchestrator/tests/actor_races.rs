@@ -4,7 +4,7 @@
 //! [`Point`] lists the places. One run of a scenario counts them, and then the scenario runs
 //! again for each place and each event. The actor is polled only if somebody wakes it, and
 //! after every pause a further poll must find nothing. This enumerates the interleavings of
-//! one thread. Real threads are tested in `actor_inbox.rs`, and no run of theirs is complete.
+//! one thread. Real threads are tested in `src/inbox.rs`, and no run of theirs is complete.
 
 #[path = "support/rig.rs"]
 mod rig;
@@ -254,6 +254,29 @@ fn rt_04_03_every_event_at_every_point_of_the_actor() {
     println!("{points} points, {runs} runs, {dropped} dropped futures");
 }
 
+/// A command that ended before the other event arrived has its real result (KI-14, rule 5).
+fn check_finished(rig: &Rig, id: u64, log: &Log, plan: &[(usize, News); 2]) {
+    let place = |finish| {
+        plan.iter()
+            .position(|(_, news)| (*news == News::Finish) == finish)
+    };
+    let (Some(finish), Some(other)) = (place(true), place(false)) else {
+        return;
+    };
+    let is_start = |p: &Point| matches!(p, Point::Called(Method::Execute(_)));
+    let Some(start) = log.points.iter().position(is_start) else {
+        return;
+    };
+    let comes_first = (plan[finish].0, finish) < (plan[other].0, other);
+    // The mock itself needs 2 ms for a tap.
+    let has_ended =
+        plan[finish].0 < log.times.len() && log.times[plan[finish].0] > log.times[start] + 2 * MS;
+    if comes_first && has_ended {
+        let expected = Some(Delivery::BackendAcknowledged);
+        assert_eq!(rig.delivery(id), expected, "{plan:?}\n{}", rig.story());
+    }
+}
+
 #[test]
 fn two_events_at_any_two_points() {
     let points = play(&[], |_, _, _| {});
@@ -272,7 +295,8 @@ fn two_events_at_any_two_points() {
                     [(early, first), (late, second)],
                     [(early, second), (late, first)],
                 ] {
-                    play(&plan, |rig, _, log| {
+                    play(&plan, |rig, ids, log| {
+                        check_finished(rig, ids[0], log, &plan);
                         for (at, news) in plan {
                             // The first event can make the run shorter.
                             if news.closes() && at < log.points.len() {

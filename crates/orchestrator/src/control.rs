@@ -10,6 +10,10 @@ use crate::event::{ControlTarget, DeviceHandle};
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
 
+/// An event that nobody read for so long counts as lost (ADR-0004, point 7).
+/// `[ASSUMPTION]`
+const UNREAD_LIMIT_US: u64 = 1_000_000;
+
 /// Whether the state of the connection has to be read before control is `Ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Validation {
@@ -208,6 +212,7 @@ impl Control {
         snapshot: &EventSnapshot,
         session_id: u128,
         doubt: Option<CommandIdentity>,
+        now_us: u64,
     ) -> News {
         let epoch = self.epoch;
         let mut stale = 0;
@@ -262,7 +267,19 @@ impl Control {
             news.lost_events = snapshot.lost_events;
             news.dropped_notices = snapshot.dropped_notices;
         }
-        news.events_lost = news.lost_events > 0;
+        let slots = [
+            &snapshot.connection,
+            &snapshot.lock,
+            &snapshot.authorization,
+            &snapshot.capabilities,
+            &snapshot.geometry,
+            &snapshot.operation,
+        ];
+        let is_old = |slot: &SlotReading| {
+            let first_us = slot.first_unread_us.filter(|_| slot.new_events > 0);
+            first_us.is_some_and(|at_us| now_us >= at_us.saturating_add(UNREAD_LIMIT_US))
+        };
+        news.events_lost = news.lost_events > 0 || slots.into_iter().any(is_old);
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
         // that reports it still exists.

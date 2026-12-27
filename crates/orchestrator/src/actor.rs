@@ -9,8 +9,9 @@
 //! 2. The wakers are registered, and only then the actor looks for something to do. So
 //!    whatever arrives later wakes it again.
 //! 3. If there is something, everything is collected: all events of the inbox, one read of
-//!    the backend's channel, the result of the call, and at most one new command. **This is
-//!    the cutoff.** What arrives later belongs to the next turn.
+//!    the backend's channel, and at most one new command. Then the call is polled again, so
+//!    that a command that finished before one of these events is known to have finished.
+//!    **This is the cutoff.** What arrives later belongs to the next turn.
 //! 4. The clock is read, once and after the cutoff, so that no event is from the future.
 //! 5. [`reduce_batch`] decides, once.
 //! 6. The effects are performed. None of them blocks.
@@ -29,6 +30,9 @@
 //!
 //! A backend, a port or a driver that blocks the thread stops the actor. No future can
 //! interrupt that. The desktop shell needs a watchdog for it (P5).
+//!
+//! The 2,000 ms of a stop count from the turn that takes the stop out of the inbox. The
+//! inbox does not know the time.
 
 use std::future::poll_fn;
 use std::pin::pin;
@@ -48,8 +52,8 @@ use crate::inbox::Inbox;
 use crate::reducer::{next_deadline, reduce_batch, Transition};
 use crate::state::State;
 
-/// How often the actor looks for news after it decided to send a command. Every look that
-/// finds some takes one more turn. More looks could hold the command back for ever.
+/// How many more turns the actor takes for news after it decided to send a command. If there
+/// is still some, the command is not sent, because more turns could hold it back for ever.
 const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
@@ -57,7 +61,8 @@ const MAX_TURNS: u32 = 8;
 /// The one timer of the actor.
 pub trait Timer {
     /// Wakes `waker` once the clock shows `at_us` or later, and at once if it already does.
-    /// It replaces the time before. `None` means that no time matters.
+    /// It replaces the time before. `None` means that no time matters. The actor calls it
+    /// before every pause, also if the time is the same.
     ///
     /// A wakeup that comes too early or too often is harmless. One that never comes stops
     /// every time limit.
@@ -98,7 +103,8 @@ pub trait Ports {
     }
 
     /// A turn is over. The state has the results of the commands and the snapshot for the
-    /// window. The next turn replaces the results.
+    /// window. The next turn replaces the results. Sensitive: the commands that wait
+    /// contain text.
     fn transitioned(&mut self, state: &State, turn: &Turn) {
         let _ = (state, turn);
     }
@@ -140,7 +146,6 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 places: Places::default(),
                 current: None,
                 link: None,
-                is_dirty: false,
                 answers: Vec::new(),
                 batch: Vec::new(),
                 turns: 0,
@@ -236,8 +241,6 @@ struct Core<C, T, P> {
     current: Option<Current>,
     /// The connection that is open.
     link: Option<Link>,
-    /// A connection attempt was given up, so the backend may hold half a link.
-    is_dirty: bool,
 
     /// Results of calls that the state does not know yet. They come before anything new
     /// starts.
@@ -266,29 +269,44 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let mut has_ended = false;
-            if let (Some(call), Some(current)) = (&mut call, &mut self.current) {
-                current.is_started = true;
-                if let Poll::Ready(answer) = call.as_mut().poll(cx) {
-                    let purpose = current.purpose;
-                    self.current = None;
-                    self.answered(purpose, answer);
-                    has_ended = true;
-                }
-            }
+            let mut has_ended = self.poll_call(cx, &mut call);
             if !self.is_ready(cx) {
                 if call.is_none() && self.is_over() {
                     return Poll::Ready(Next::Over);
                 }
+                // An end without an answer still makes room for the next call. And a call
+                // that has to make room began only now.
+                if call.is_some() && (has_ended || self.gives_up()) {
+                    return Poll::Ready(Next::Call);
+                }
                 self.turns = 0;
                 return Poll::Pending;
             }
-            self.turn();
+            let batch = self.collect();
+            // The completion counts first (ADR-0004, point 3), so nothing that was
+            // collected can be older than this look.
+            has_ended |= self.poll_call(cx, &mut call);
+            self.turn(batch);
             self.turns += 1;
             if call.is_none() || has_ended || self.gives_up() {
                 return Poll::Ready(Next::Call);
             }
         }
+    }
+
+    /// Returns whether the call ended now. It is never polled after its end.
+    fn poll_call(&mut self, cx: &mut Context<'_>, call: &mut Option<&mut Running<'_>>) -> bool {
+        let (Some(call), Some(current)) = (call, &mut self.current) else {
+            return false;
+        };
+        current.is_started = true;
+        let Poll::Ready(answer) = call.as_mut().poll(cx) else {
+            return false;
+        };
+        let purpose = current.purpose;
+        self.current = None;
+        self.answered(purpose, answer);
+        true
     }
 
     /// Registers every waker and looks for something to do, in this order. Sets the timer if
@@ -323,10 +341,15 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         self.is_closed && self.state.live_session().is_none() && self.places.is_empty()
     }
 
-    fn turn(&mut self) {
+    /// The cutoff: takes everything but the result of the call.
+    fn collect(&mut self) -> Vec<Event> {
         let mut batch = std::mem::take(&mut self.batch);
         self.inbox.take(&mut batch);
         self.read_channel(&mut batch);
+        batch
+    }
+
+    fn turn(&mut self, mut batch: Vec<Event>) {
         batch.append(&mut self.answers);
         if self.must_stop() {
             batch.extend(self.state.live_session().map(|session_id| Event::User {
@@ -520,10 +543,6 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.read_failed(purpose, ErrorKind::TransportLost);
                 None
             }
-            Purpose::Connect { link, .. } if self.is_dirty => Some(Purpose::Disconnect {
-                link,
-                reported: false,
-            }),
             Purpose::Execute(identity) => self.may_start(identity).then_some(purpose),
             _ => Some(purpose),
         }
@@ -532,17 +551,16 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     /// The last look before `execute`. After it, a command can no longer be `NotSent` without
     /// the word of the backend.
     fn may_start(&mut self, identity: CommandIdentity) -> bool {
-        if self.looks < MAX_LOOKS {
-            // A lock or a stop that is already here comes first.
+        // A lock or a stop that is already here comes first.
+        let has_news = self.has_news();
+        if has_news && self.looks < MAX_LOOKS {
             self.looks += 1;
-            if self.has_news() {
-                return false;
-            }
+            return false;
         }
         let now_us = self.clock.now_us();
         let command = self.places.command();
         let fits = command.is_some_and(|command| self.state.may_start(command, now_us));
-        if !fits || self.link != Some((identity.session_id, identity.control_epoch)) {
+        if has_news || !fits || self.link != Some((identity.session_id, identity.control_epoch)) {
             self.places.take_command(identity);
             self.finished(identity, Delivery::NotSent);
             return false;
@@ -556,16 +574,15 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let mut cx = Context::from_waker(Waker::noop());
         let channel = self.events.as_mut();
         let channel = channel.is_some_and(|(_, events)| events.poll_changed(&mut cx).is_ready());
-        self.inbox.poll(&cx).events || channel
+        let inbox = self.inbox.poll(&cx);
+        self.is_closed = inbox.closed;
+        inbox.events || channel || self.must_stop()
     }
 
     /// The call begins. Returns its command.
     fn begin(&mut self, purpose: Purpose) -> Option<Box<CommandEnvelope>> {
         let command = match purpose {
             Purpose::Execute(identity) => self.places.take_command(identity),
-            Purpose::Disconnect {
-                reported: false, ..
-            } => None, // It has no place.
             _ => {
                 self.places.remove(purpose);
                 None
@@ -606,7 +623,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             return current.is_dropped;
         }
         let is_over = self.clock.now_us() >= current.until_us;
-        if !is_over && !self.places.preempts(purpose) {
+        // On a link that is gone, a release or a read can do nothing any more.
+        let is_useless = match purpose {
+            Purpose::Release { link, .. }
+            | Purpose::ReadState { link, .. }
+            | Purpose::ReadGeometry { link, .. } => !self.state.has_link(link.0, link.1),
+            _ => false,
+        };
+        if !is_over && !is_useless && !self.places.preempts(purpose) {
             return false;
         }
         match purpose {
@@ -628,8 +652,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     current.is_broken = true;
                 }
             }
-            Purpose::Connect { .. } => {
-                self.is_dirty = true;
+            Purpose::Connect { link, .. } => {
+                // The backend may hold half a link, also if nobody connects again.
+                self.places.clear_up(link);
                 if is_over {
                     self.connect_failed(purpose, ErrorKind::Timeout);
                 }
@@ -639,7 +664,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             // It changes nothing on the phone, so it can begin again.
             Purpose::ReadState { link, .. } | Purpose::ReadGeometry { link, .. } => {
-                if self.places.keeps(link) {
+                if !is_useless && self.places.keeps(link) {
                     self.places.put_back(purpose);
                 }
             }
@@ -783,7 +808,6 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn disconnected(&mut self, purpose: Purpose) {
         self.link = None;
         self.events = None;
-        self.is_dirty = false;
         if let Purpose::Disconnect {
             link,
             reported: true,

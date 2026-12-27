@@ -3,7 +3,9 @@
 
 mod support;
 
-use mirrorbridge_contracts::{BackendEventKind, ControlCommand, CoordinateMode, Delivery};
+use mirrorbridge_contracts::{
+    BackendEventKind, ControlCommand, CoordinateMode, Delivery, SessionLifecycle,
+};
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     next_deadline, reduce, reduce_batch, ControlEvent, Effect, Event, State, StreamEvent, UiEvent,
@@ -36,6 +38,12 @@ fn report(sim: &mut Sim, kind: BackendEventKind) {
     let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
     sender.send(kind, sim.now);
     sim.observe(receiver.read());
+}
+
+/// The session that has not ended.
+fn live(state: &State) -> Option<u128> {
+    let view = state.snapshot()?;
+    (view.lifecycle != SessionLifecycle::Stopped).then_some(view.session_id)
 }
 
 /// When the command was given up, after `start`.
@@ -184,6 +192,63 @@ fn a_command_that_ends_with_its_own_limit_keeps_its_result() {
         assert_eq!(dropped(&sim, 0), [], "{late}");
         assert!(sim.state.doubt().is_none(), "it finished");
     }
+}
+
+/// The time of the teardown is over, and the result is here too. It is heard before the
+/// session ends, or nobody would ever hear of it.
+#[test]
+fn a_command_that_ends_with_the_session_keeps_its_result() {
+    for (delivery, is_doubt) in [
+        (Delivery::BackendAcknowledged, false),
+        (Delivery::Unknown, true),
+    ] {
+        let mut sim = gesture();
+        sim.auto.stop_receiver = false;
+        sim.auto.disconnect = false;
+        sim.user(UserEvent::Stop);
+        sim.wait(1_999 * MS);
+        assert!(live(&sim.state).is_some());
+        let finished = Event::Control {
+            session_id: sim.session,
+            control_epoch: sim.control_epoch(),
+            event: ControlEvent::CommandFinished {
+                sequence: sim.sequence,
+                delivery,
+            },
+        };
+        let end = reduce_batch(&sim.state, [Event::Tick, finished], sim.now + MS).next;
+        assert!(live(&end).is_none());
+        assert_eq!(end.doubt().is_some(), is_doubt);
+    }
+}
+
+/// The last thing that the old session waits for comes together with the next start.
+#[test]
+fn a_start_in_the_batch_that_ends_the_old_session_counts() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    sim.auto.stop_receiver = false;
+    sim.user(UserEvent::Stop);
+    sim.wait(100 * MS);
+    let stopped = Event::Stream {
+        session_id: sim.session,
+        stream_epoch: sim.stream_epoch(),
+        event: StreamEvent::Stopped,
+    };
+    let start = Event::Start {
+        session_id: sim.session + 1,
+        control: None,
+    };
+    let next = Some(sim.session + 1);
+    for batch in [
+        [stopped.clone(), start.clone()],
+        [start.clone(), stopped.clone()],
+    ] {
+        let together = reduce_batch(&sim.state, batch, sim.now);
+        assert_eq!(live(&together.next), next);
+    }
+    // Without the last answer, the old session goes on.
+    let alone = reduce_batch(&sim.state, [start], sim.now);
+    assert_eq!(live(&alone.next), Some(sim.session));
 }
 
 /// Its own limit comes first if less than the grace time is left.

@@ -4,13 +4,17 @@
 //! of an older one, whose answer would be stale. The order of the places is the order of
 //! the calls, so a read never delays a release that waits.
 //!
-//! | Call | Waits while | Its place is cleared by | It is given up when | The state hears |
-//! |---|---|---|---|---|
-//! | Release | A command runs | A newer release | 1,000 ms passed, or its link has to close | `CleanupFinished`, always |
-//! | Disconnect | A command runs, or a release waits | A newer disconnect | 800 ms passed | `Disconnected`, always |
-//! | Connect | Any of the above | A newer connect, a disconnect, a stop | 5,000 ms passed, or one of these | `Connected` or `ConnectFailed` |
-//! | Execute | Nothing: a read is given up for it | `DropCommand` | `DropCommand` | `CommandFinished`, always |
-//! | Reads | Any of the above | A newer read, a new link, a stop | 1,500 ms passed, or anything else waits | The reading or an error |
+//! Every call waits while another one runs, and while one above it in this table waits.
+//!
+//! | Call | Its place is cleared by | It is given up when | The state hears |
+//! |---|---|---|---|
+//! | Release | A newer release | 1,000 ms passed, its link has to close or is gone | `CleanupFinished` |
+//! | Disconnect | A newer disconnect | 800 ms passed | `Disconnected`, unless it only clears up |
+//! | Connect | A newer connect, a disconnect, a stop | 5,000 ms passed, or one of these | `Connected`; `ConnectFailed` if it failed by itself or in time |
+//! | Execute | `DropCommand`, closed input, news before the start | `DropCommand` | `CommandFinished`, always |
+//! | Reads | A newer read, a new link, a stop | 1,500 ms passed, any other call waits, or its link is gone | The reading or an error; nothing if it begins again or its link is gone |
+//!
+//! Only a command and a disconnect are never given up for another call.
 
 use std::future::Future;
 
@@ -119,7 +123,21 @@ impl Places {
         self.waiting[purpose.rank()] = Some(purpose);
     }
 
+    /// A connection attempt was given up, so its link is closed before anything else
+    /// happens. The state already knows that it failed.
+    pub fn clear_up(&mut self, link: Link) {
+        let purpose = Purpose::Disconnect {
+            link,
+            reported: false,
+        };
+        self.waiting[purpose.rank()].get_or_insert(purpose);
+    }
+
     /// Puts a read back that had to make room. A newer one is already in its place.
+    ///
+    /// The reducer reads only while input is closed, and then no release and no command
+    /// follows. So only a read that belongs to an open input, such as a heartbeat (S5),
+    /// can come here.
     pub fn put_back(&mut self, purpose: Purpose) {
         self.waiting[purpose.rank()].get_or_insert(purpose);
     }

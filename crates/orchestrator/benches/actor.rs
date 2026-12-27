@@ -1,7 +1,8 @@
 //! CPU time of the actor. Run it with `cargo bench -p mirrorbridge-orchestrator --bench actor`.
 //!
-//! The real actor runs in virtual time with the mock backend and ports that do nothing. A
-//! sample is the time of the polls that one thing needs, on the machine that runs them. It
+//! The real actor runs in virtual time with the mock backend and the ports of the test rig,
+//! which only write down the effects. A sample is the time of the polls that one thing
+//! needs, and of sending it where the name says so, on the machine that runs them. It
 //! contains no I/O, no thread switch, no timer of an operating system and no phone. So it is
 //! no latency of Windows or an iPhone, and nothing can be concluded about those.
 //!
@@ -162,12 +163,9 @@ fn main() {
         rig.submit(None, tap()).expect("room");
         rig
     };
-    sample(
-        "Batch with everything that closes input",
-        FEW,
-        crowd,
-        |rig| rig.poll_once(),
-    );
+    sample("Batch with many closing reasons", FEW, crowd, |rig| {
+        rig.poll_once()
+    });
 
     sample("Send a command and start it", FEW, quiet, |rig| {
         rig.submit(None, tap()).expect("room");
@@ -193,7 +191,7 @@ fn main() {
     one.poll_once();
     assert!(!one.stage().is_calling(), "the sample above really ends it");
     sample(
-        "Lock: drop the future, start the release",
+        "Send a lock: drop the future, start the release",
         FEW,
         long,
         |rig| {
@@ -214,7 +212,7 @@ fn main() {
         assert!(is_called(rig, Method::Release));
     });
     sample(
-        "Lost input: request and start the release",
+        "Send a lost input: request and start the release",
         FEW,
         quiet,
         |rig| {
@@ -225,11 +223,16 @@ fn main() {
             assert!(is_called(rig, Method::Release));
         },
     );
-    sample("UserStop during a command", FEW, long, |rig| {
-        rig.user(UserEvent::Stop);
-        rig.poll_once();
-        assert!(is_called(rig, Method::Release));
-    });
+    sample(
+        "Send UserStop during a command: start the release",
+        FEW,
+        long,
+        |rig| {
+            rig.user(UserEvent::Stop);
+            rig.poll_once();
+            assert!(is_called(rig, Method::Release));
+        },
+    );
     let old_evidence = || {
         let mut rig = Rig::active(CoordinateMode::Both, |_| {});
         rig.run(300 * MS);
@@ -273,7 +276,7 @@ fn full(rig: &mut Rig) {
     );
     let event = envelope(rig, key(false));
     sample(
-        "Full inbox: refuse an end, ask for the release",
+        "Full inbox: refuse an end that is lost already",
         MANY,
         || Some(event.clone()),
         refuse,
@@ -327,7 +330,7 @@ fn channel() {
     );
 }
 
-/// Ten minutes of a user who taps and moves, with a fault every few seconds.
+/// Ten minutes of a user who taps and scrolls, and changes the scaling every few seconds.
 fn replay() {
     let mut rig = quiet();
     let start = rig.now();

@@ -83,13 +83,18 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
 ///    more, however late the caller is. A command that finished never becomes `Unknown`.
 /// 2. Every deadline up to now is processed at its own time.
 /// 3. The events follow, all of them at `now_us` and in a fixed order: the end of the
-///    running command, `UserStop`, what the backend reported, everything else that can
-///    close input, and then what can open it. Commands come last. So the order in which
+///    running command, `UserStop`, a new connection, what the backend reported, everything
+///    else that can close input, and then what can open it. Commands come last. So the order in which
 ///    the caller found the events of different sources cannot change the result. The
 ///    events of one source keep the order in which it sent them.
 /// 4. At most one command is dispatched, after the last event.
 ///
-/// The caller limits the number of events to [`MAX_BATCH_EVENTS`].
+/// If the next session starts in the batch, whatever ends the old one comes before the
+/// start.
+///
+/// The caller limits the number of events to [`MAX_BATCH_EVENTS`]. The inbox and the channel
+/// of the backend hold no more, so only a debug build checks it. A larger batch gives a
+/// correct result, but no longer within [`MAX_BATCH_EFFECTS`].
 #[must_use]
 pub fn reduce_batch(
     state: &State,
@@ -98,8 +103,13 @@ pub fn reduce_batch(
 ) -> Transition<State, Effect> {
     let mut events: Vec<Option<Event>> = events.into_iter().map(Some).collect();
     debug_assert!(events.len() <= MAX_BATCH_EVENTS, "{}", events.len());
+    // The next session can start only after everything of the one that ends.
+    let old = state.live_session();
+    let starts = |event: &Event| matches!(event, Event::Start { .. });
+    let old = old.filter(|_| events.iter().flatten().any(starts));
+    let is_old = |event: &Event| old.is_some() && event.session() == old && !starts(event);
     // Stable, so that the events of one source keep their order.
-    events.sort_by_key(|event| event.as_ref().map(Event::rank));
+    events.sort_by_key(|event| event.as_ref().map(|event| (!is_old(event), event.rank())));
     let transition = transition(state, &mut events, now_us);
     debug_assert!(
         transition.effects.len() <= MAX_BATCH_EFFECTS,
@@ -349,7 +359,9 @@ fn fit(state: &State, event: &Event) -> Fit {
                 return Fit::Stale;
             }
             let both_present = session.control.connected && session.stream.liveness().is_some();
-            Fit::when(both_present, Fit::Ignored)
+            // The user has chosen another target since, so this one is not meant any more.
+            let is_leaving = session.control.replacement.is_some();
+            Fit::when(both_present && !is_leaving, Fit::Ignored)
         }
         // A command with an old epoch is refused with a reason.
         Event::Command { .. }
@@ -1122,7 +1134,8 @@ impl Step<'_> {
     /// of ADR-0004, point 3.
     fn observe(&mut self, snapshot: &EventSnapshot) {
         let doubt = self.core.doubt.map(|doubt| doubt.command());
-        let news = self.s.control.observe(snapshot, self.s.id, doubt);
+        let now_us = self.core.now_us;
+        let news = self.s.control.observe(snapshot, self.s.id, doubt, now_us);
         let counters = &mut *self.counters;
         counters.stale = counters.stale.saturating_add(news.stale);
         counters.lost = counters.lost.saturating_add(news.lost_events);
@@ -1495,6 +1508,7 @@ impl Step<'_> {
         if control.replacement.is_some() {
             if !self.s.cleanup.is_calling() {
                 control.target = control.replacement.take();
+                control.target_confirmed = false;
                 // The new backend decides whether the phone is still locked.
                 control.awaits_unlock = false;
                 self.connect();

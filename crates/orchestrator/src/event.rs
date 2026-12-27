@@ -160,9 +160,25 @@ pub enum Event {
 }
 
 /// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch).
-pub const MAX_BATCH_EVENTS: usize = 80;
+pub const MAX_BATCH_EVENTS: usize = 84;
 
 impl Event {
+    /// The session of an event. Records and versions belong to the process.
+    pub(crate) const fn session(&self) -> Option<u128> {
+        match self {
+            Self::Start { session_id, .. }
+            | Self::User { session_id, .. }
+            | Self::Ui { session_id, .. }
+            | Self::Stream { session_id, .. }
+            | Self::AttemptDue { session_id, .. }
+            | Self::InputLost { session_id }
+            | Self::Control { session_id, .. } => Some(*session_id),
+            Self::TargetConfirmed(confirmation) => Some(confirmation.session_id),
+            Self::Command { envelope, .. } => Some(envelope.session_id),
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) | Self::Tick => None,
+        }
+    }
+
     /// The place of its source in a batch. See [`reduce_batch`](crate::reduce_batch).
     pub(crate) const fn rank(&self) -> u8 {
         match self {
@@ -176,22 +192,37 @@ impl Event {
                 event: UserEvent::Stop,
                 ..
             } => 2,
+            // What the backend reported while it connected belongs to this connection. It
+            // opens nothing by itself.
+            Self::Control {
+                event: ControlEvent::Connected { .. },
+                ..
+            } => 3,
+            // The user cannot mean a loss that no snapshot has shown yet.
+            Self::User {
+                event: UserEvent::Reauthorized,
+                ..
+            } => 4,
             Self::Control {
                 event: ControlEvent::Observed(_),
                 ..
-            } => 3,
-            Self::InputLost { .. } => 4,
-            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 5,
-            Self::Ui { .. } => 6,
-            Self::User { .. } => 7,
-            Self::Stream { .. } => 8,
-            Self::AttemptDue { .. } => 9,
+            } => 5,
+            Self::InputLost { .. } => 6,
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 7,
             // What can open input comes after everything that closes it. Otherwise it
             // would open and close again, with one more cleanup.
-            Self::Control { .. } => 10,
-            Self::TargetConfirmed(_) => 11,
-            Self::Tick => 12,
-            Self::Command { .. } => 13,
+            Self::Ui {
+                event: UiEvent::GeometryPresented { .. },
+                ..
+            } => 13,
+            Self::Ui { .. } => 8,
+            Self::User { .. } => 9,
+            Self::Stream { .. } => 10,
+            Self::AttemptDue { .. } => 11,
+            Self::Control { .. } => 12,
+            Self::TargetConfirmed(_) => 14,
+            Self::Tick => 15,
+            Self::Command { .. } => 16,
         }
     }
 }

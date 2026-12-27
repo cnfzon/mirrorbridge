@@ -1,8 +1,9 @@
-//! Random worlds for the actor, and a judge that knows only the journal.
+//! Random worlds for the actor, and a judge outside of it.
 //!
 //! A world is the user, the phone, the receiver and the clock around one real actor. The
-//! judge reads what happened from outside: calls of the backend, results, and what the
-//! test did. It uses no code of the reducer or the actor, and it has its own constants.
+//! judge reads the journal: calls of the backend, results, and what the test did. For a few
+//! rules it also reads the counters, the size of each turn and the last state. It uses no
+//! code of the reducer or the actor for a rule, and it has its own constants.
 #![allow(dead_code)] // Each test binary uses only a part.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -268,9 +269,11 @@ pub struct World {
     press: u64,
     /// Whether the next change of the scaling makes it smaller.
     is_large: Arc<AtomicBool>,
-    /// No wakeup can be later than this.
-    slack_us: u64,
-    /// `Recover` does nothing with it, for comparisons that need the same steps.
+    /// When the process slept, and for how long.
+    stalls: Vec<(u64, u64)>,
+    /// The greatest lateness of the timer.
+    late_us: u64,
+    /// `Stale` does nothing with it, for comparisons that need the same steps.
     pub ignores_stale: bool,
 }
 
@@ -293,7 +296,8 @@ impl World {
             gesture: 0,
             press: 0,
             is_large: Arc::default(),
-            slack_us: 0,
+            stalls: Vec::new(),
+            late_us: 0,
             ignores_stale: false,
         };
         world.rig.is_strict = true;
@@ -349,11 +353,11 @@ impl World {
             Step::Manual(is_manual) => self.rig.stage().is_manual = is_manual,
             Step::Wait(time) => self.rig.run(time),
             Step::Stall(time) => {
-                self.slack_us += time;
+                self.stalls.push((self.rig.now(), time));
                 self.rig.stall(time);
             }
             Step::Late(late) => {
-                self.slack_us = self.slack_us.max(3 * late);
+                self.late_us = self.late_us.max(late);
                 self.set_late(late);
             }
             Step::Stale => {
@@ -364,6 +368,14 @@ impl World {
             Step::Poll => self.rig.poll_once(),
             Step::Recover => self.recover(),
         }
+    }
+
+    /// How late something can be that should happen between the two moments: every sleep
+    /// of the process that touches them, and up to three timers one after another.
+    fn slack(&self, from_us: u64, to_us: u64) -> u64 {
+        let stalls = self.stalls.iter();
+        let own = stalls.filter(|(start, time)| *start <= to_us && start + time >= from_us);
+        own.map(|(_, time)| time).sum::<u64>() + 3 * self.late_us
     }
 
     fn set_late(&mut self, late: u64) {
@@ -531,9 +543,10 @@ impl World {
         self.rig.stage().hook = None;
         finish(&self.rig.shared);
         self.rig.stage().is_manual = false;
-        let end = self.rig.now() + DRAIN + self.slack_us;
+        let slack = self.slack(0, u64::MAX);
+        let end = self.rig.now() + DRAIN + slack;
         let is_busy = |rig: &Rig| rig.stage().is_calling() || rig.state().queued().count() > 0;
-        self.rig.run(STOP + 200 * MS + self.slack_us);
+        self.rig.run(STOP + 200 * MS + slack);
         while is_busy(&self.rig) && self.rig.now() < end {
             self.rig.run(250 * MS);
         }
@@ -682,6 +695,7 @@ macro_rules! rule {
 /// A command between its call and its end.
 struct Running {
     identity: CommandIdentity,
+    since_us: u64,
     /// The earliest moment at which it has to be given up.
     limit_us: u64,
     /// A reason came that did not shorten the time, or that did.
@@ -711,6 +725,7 @@ impl World {
         let mut has_unknown = false;
         let mut last_cleanup: Option<(u64, u32)> = None;
         let mut is_new_request = true;
+        let mut is_clean = false;
         for (at, note) in &stage.journal {
             let at = *at;
             let was_gap = std::mem::take(&mut is_gap);
@@ -743,7 +758,7 @@ impl World {
                             let limit = running.limit_us;
                             // A late turn finds out that input closed in the past, so the
                             // grace time began before the note of it.
-                            let slack = self.slack_us;
+                            let slack = self.slack(running.since_us, at);
                             rule!(
                                 at + slack >= limit && at <= limit.saturating_add(slack),
                                 "P6: given up at {at} instead of {limit} ({:?})",
@@ -753,7 +768,14 @@ impl World {
                         }
                     }
                     if let (Method::Execute(_), Mark::Returned) = (method, mark) {
-                        running = None;
+                        if let Some(running) = running.take() {
+                            let latest = running.limit_us + self.slack(running.since_us, at);
+                            rule!(
+                                at <= latest,
+                                "P6: {:?} still ran at {at}, after {latest}",
+                                running.identity
+                            );
+                        }
                     }
                 }
                 Note::Began(identity, own_us) => {
@@ -764,6 +786,7 @@ impl World {
                     }
                     running = Some(Running {
                         identity: *identity,
+                        since_us: at,
                         limit_us,
                         reasons: 0,
                     });
@@ -775,8 +798,10 @@ impl World {
                 Note::Gate(opens) => {
                     is_open = *opens;
                     if *opens {
+                        rule!(is_clean, "P8: input opens at {at} without a release");
                         (is_blocked, is_useless) = (false, false);
                         is_new_request = true;
+                        is_clean = false;
                     } else if let Some(running) = &mut running {
                         tally.grace_ends += u64::from(at + GRACE < running.limit_us);
                         running.limit_us = running.limit_us.min(at + GRACE);
@@ -786,7 +811,10 @@ impl World {
                 Note::Ended(session) => {
                     if let Some(start) = open_stops.remove(session) {
                         let time = at - start;
-                        rule!(time <= STOP + self.slack_us, "P15: a stop took {time}");
+                        rule!(
+                            time <= STOP + self.slack(start, at),
+                            "P15: a stop took {time}"
+                        );
                         tally.slow_stops += u64::from(time > 500 * MS);
                     }
                 }
@@ -809,7 +837,8 @@ impl World {
                     tally.unknown += u64::from(*delivery == Delivery::Unknown);
                     tally.not_sent += u64::from(*delivery == Delivery::NotSent);
                 }
-                Note::Cleaned(id, attempt, _) => {
+                Note::Cleaned(id, attempt, has_worked) => {
+                    is_clean |= *has_worked;
                     match last_cleanup {
                         Some((last, tries)) if last == *id => {
                             rule!(*attempt == tries + 1, "P8: attempt {attempt} after {tries}");
@@ -871,8 +900,8 @@ impl World {
         rule!(heard == dispatched, "P12: a dispatch without an end");
         rule!(stage.overlaps == 0, "P1: two calls at once");
         for turn in &stage.turns {
-            rule!(turn.events <= 80, "P13: {} events", turn.events);
-            rule!(turn.effects <= 64, "P13: {} effects", turn.effects);
+            rule!(turn.events <= 84, "P13: {} events", turn.events);
+            rule!(turn.effects <= 96, "P13: {} effects", turn.effects);
             tally.crowded_batches += u64::from(turn.events >= 3);
         }
         rule!(stage.state.queued().count() <= 64, "P13: the queue");

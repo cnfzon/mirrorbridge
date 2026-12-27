@@ -1496,7 +1496,6 @@ impl Desk {
             held && waiting.any(|acts| matches!(acts, Acts::Ends(p) if p.track() == track));
     }
 
-    /// The backend says what became of the running command.
     /// A command is given up at its limit: never before, never twice, and never when its
     /// result is there.
     fn judge_limit(&mut self, moment: &Moment) -> Result<(), TestCaseError> {
@@ -1569,6 +1568,7 @@ impl Desk {
         Ok(())
     }
 
+    /// The backend says what became of the running command.
     fn judge_delivery(&mut self, moment: &Moment, delivery: Delivery) -> Result<(), TestCaseError> {
         let Some(id) = self.running.take() else {
             return Ok(()); // It belonged to an older connection.

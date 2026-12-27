@@ -188,6 +188,22 @@ fn a_storm_of_events_does_not_starve_a_time_limit() {
     rig.check_replay();
 }
 
+/// The actor reports how late it was. The shell can warn about a machine that is too slow.
+#[test]
+fn the_actor_measures_its_lateness() {
+    for late_ms in [0, 1, 49, 100] {
+        let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+        set_late(&rig, late_ms);
+        rig.run(1_000 * MS); // The timers from before are gone.
+        rig.clear();
+        rig.run(10_000 * MS);
+        let turns = rig.stage().turns.clone();
+        let late: Vec<u64> = turns.iter().map(|turn| turn.late_us).collect();
+        assert_eq!(late.iter().max(), Some(&(late_ms * MS)));
+        assert!(late.contains(&0), "a turn for an event is not late");
+    }
+}
+
 /// Lateness does not add up over many probes, and an idle actor does little.
 #[test]
 fn an_idle_hour_drifts_by_one_lateness_for_each_probe_and_does_not_spin() {

@@ -127,6 +127,8 @@ pub struct Stage {
     pub is_quiet: bool,
 
     pub stuck: Stuck,
+    /// How long a call of `disconnect` takes at least.
+    pub disconnect_us: u64,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -381,12 +383,11 @@ impl ControlBackend for Watched {
     }
 
     async fn disconnect(&mut self) -> Result<(), ControlError> {
-        visit!(
-            self,
-            Method::Disconnect,
-            |s| s.disconnect,
-            self.inner.disconnect()
-        )
+        visit!(self, Method::Disconnect, |s| s.disconnect, async {
+            let duration = enter(&self.shared).disconnect_us;
+            self.clock.sleep(duration).await;
+            self.inner.disconnect().await
+        })
     }
 
     fn take_events(&mut self) -> Option<BackendEventReceiver> {

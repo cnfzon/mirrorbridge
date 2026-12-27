@@ -6,7 +6,7 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{Contact, ControlCommand, CoordinateMode, Delivery, Phase};
+use mirrorbridge_contracts::{Contact, ControlCommand, CoordinateMode, Delivery, ErrorKind, Phase};
 use mirrorbridge_control::mock::{Fault, TraceStep};
 use mirrorbridge_orchestrator::{ClosingCause, Event, Refusal, UserEvent, MAX_QUEUED};
 use rig::{Mark, Method, Rig};
@@ -274,12 +274,17 @@ fn a_lost_end_of_an_old_session_does_not_reach_the_next_one() {
     let start = rig.now();
     fill(&mut rig);
     old.created_us = start;
+    let counters = rig.outbox.counters();
     let event = Event::Command {
         stream_epoch: 1,
         input_id: 1_000,
         envelope: Box::new(old),
     };
-    assert_eq!(rig.outbox.send(event), Err(Refusal::QueueFull));
+    // It is refused for its session, before it could need room.
+    let stale = Refusal::Rejected(ErrorKind::StaleSession);
+    assert_eq!(rig.outbox.send(event), Err(stale));
+    assert_eq!(rig.outbox.counters().stale, counters.stale + 1);
+    assert_eq!(rig.outbox.counters().refused, counters.refused);
     rig.run(MS);
     assert_eq!(rig.cleanups(start), []);
     assert_eq!(rig.phone().pressed(), 1, "the key of the new session");

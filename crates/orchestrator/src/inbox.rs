@@ -10,9 +10,9 @@
 //!
 //! - **A state that was passed on the way** stays visible. If a value goes from A to B and
 //!   back to A, B is kept next to the last value, because the reducer has to close input
-//!   for it. The same holds for a pipeline that was impaired for a moment.
+//!   for it. The same holds for a pipeline that had a fault for a moment.
 //! - **An end is final.** `UserStop`, a closed transport, a fatal error and a stopped
-//!   receiver have places of their own, and nothing replaces them.
+//!   receiver have places of their own. Only the same end again can take such a place.
 //! - **A command that finds no room** is refused at once with
 //!   [`Refusal::QueueFull`]. If it was the end of something pressed, a movement or a
 //!   modifier, [`Event::InputLost`] takes its place. That closes input, releases everything
@@ -44,14 +44,15 @@ use crate::queue::{discard_spare_memory, Rules, MAX_QUEUED, MAX_QUEUED_BYTES};
 /// Sessions that can have events in the inbox at the same time: the one that runs, the one
 /// that the reducer is about to start, and the one that waits to be started.
 const SESSIONS: usize = 3;
-/// Places for the events of one session, without its commands: `UserStop`, three other
-/// decisions of the user, the lost input, the confirmed target, the area and the scaling
-/// with one earlier value each, the picture that was shown, and two reconnects.
-const PER_SESSION: usize = 1 + 3 + 1 + 1 + 2 + 2 + 1 + 2;
-/// Places for the events of the current stream, as in [`Kind::rule`]. A sender and a
+/// Places for the events of one session, without its commands: `UserStop`, two chosen
+/// targets, two other decisions of the user, the lost input, the confirmed target, the area
+/// and the scaling with one earlier value each, the picture that was shown, and two
+/// reconnects.
+const PER_SESSION: usize = 1 + 2 + 2 + 1 + 1 + 2 + 2 + 1 + 2;
+/// Places for the events of the current stream, as in [`Kind::rule`]. Two senders, a
 /// revision, two of each kind of pipeline report, one gap, one periodic message, four
 /// frames, four probes, four answers and three kinds of end.
-const PER_STREAM: usize = 1 + 1 + 2 + 2 + 1 + 1 + 4 + 4 + 4 + 3;
+const PER_STREAM: usize = 2 + 1 + 2 + 2 + 1 + 1 + 4 + 4 + 4 + 3;
 /// Largest number of events that wait, without the commands: also one start, and two
 /// records and versions each.
 pub(crate) const MAX_WAITING: usize = SESSIONS * PER_SESSION + PER_STREAM + 1 + 2 + 2;
@@ -138,6 +139,8 @@ impl InboxSender {
     /// - [`Refusal::QueueFull`] or [`Refusal::TooLarge`] for a command that finds no room.
     ///   **This is the only result of the command.** The actor never hears of it, and its
     ///   number must not be used again.
+    /// - [`ErrorKind::StaleSession`] for a command of a session that is gone. This is its
+    ///   only result too.
     /// - [`ErrorKind::UnsupportedOperation`] for an event that only the actor may create:
     ///   [`Event::Control`] and [`Event::Tick`].
     /// - [`ErrorKind::TransportLost`] if the actor is gone.
@@ -192,6 +195,11 @@ impl InboxSender {
         let mut shared = lock(&self.shared);
         if shared.receiver_dropped {
             return (Err(Refusal::Rejected(ErrorKind::TransportLost)), None);
+        }
+        if !shared.knows(waiting.envelope.session_id) {
+            add(&mut shared.counters.stale);
+            drop(shared);
+            return (Err(Refusal::Rejected(ErrorKind::StaleSession)), None);
         }
         let has_room =
             shared.commands.len() < MAX_QUEUED && shared.payload + payload <= MAX_QUEUED_BYTES;
@@ -400,6 +408,8 @@ enum Full {
     KeepNewest,
     /// The newest one counts, and the last one that was different.
     KeepChange,
+    /// The newest one counts, and one that has the worst of all before it.
+    KeepWorst,
     /// The first one counts. A further one says the same, or is a defect of its sender.
     KeepFirst,
     /// See [`Shared::drop_frame`].
@@ -453,53 +463,43 @@ impl Kind {
     const fn rule(self) -> (usize, Full) {
         match self {
             Self::Start
-            | Self::Select
             | Self::Retry
             | Self::Reauthorized
             | Self::Confirmed
             | Self::Presented
             | Self::ReconnectStream
             | Self::ReconnectControl
-            | Self::Sender
             | Self::Revision
             | Self::Missing
             | Self::Periodic
-            // The sender can come back by itself, so the last word counts.
+            // The end of the connection stays, at the time of the last report.
             | Self::Closed => (1, Full::KeepNewest),
-            Self::Area
-            | Self::Dpi
-            | Self::Records
-            | Self::Versions
-            | Self::Pipeline
-            | Self::Report => (2, Full::KeepChange),
+            Self::Select | Self::Area | Self::Dpi | Self::Records | Self::Versions => {
+                (2, Full::KeepChange)
+            }
+            Self::Pipeline | Self::Report => (2, Full::KeepWorst),
+            // The reducer takes the first sender. Another one counts only after the first
+            // connection closed.
+            Self::Sender => (2, Full::KeepFirst),
             Self::Stop
             | Self::InputLost
             | Self::Fatal
             | Self::Stopped => (1, Full::KeepFirst),
-            // Not more than four probes are open (S1).
+            // The reducer has not more than four probes open. A receiver with a schedule of
+            // its own can have more after a stall. Then evidence is missing, which only
+            // closes.
             Self::ProbeSent | Self::ProbeAnswered => (4, Full::KeepFirst),
             Self::Frame => (4, Full::DropFrame),
         }
     }
 }
 
-/// The session of an event. Records and versions belong to the process.
-fn session_of(event: &Event) -> Option<u128> {
-    match event {
-        Event::Start { session_id, .. }
-        | Event::User { session_id, .. }
-        | Event::Ui { session_id, .. }
-        | Event::Stream { session_id, .. }
-        | Event::AttemptDue { session_id, .. }
-        | Event::InputLost { session_id }
-        | Event::Control { session_id, .. } => Some(*session_id),
-        Event::TargetConfirmed(confirmation) => Some(confirmation.session_id),
-        Event::Command { envelope, .. } => Some(envelope.session_id),
-        Event::RecordsChanged(_) | Event::VersionsChanged(_) | Event::Tick => None,
-    }
-}
-
 impl Shared {
+    /// The session runs, or is about to.
+    fn knows(&self, session_id: u128) -> bool {
+        [self.live, self.starting, self.requested].contains(&Some(session_id))
+    }
+
     /// The event belongs to something that exists or is about to.
     fn is_current(&self, event: &Event) -> bool {
         match event {
@@ -509,9 +509,7 @@ impl Shared {
                 stream_epoch,
                 ..
             } => self.stream == Some((*session_id, *stream_epoch)),
-            event => session_of(event).is_none_or(|session_id| {
-                [self.live, self.starting, self.requested].contains(&Some(session_id))
-            }),
+            event => event.session().is_none_or(|id| self.knows(id)),
         }
     }
 
@@ -530,8 +528,8 @@ impl Shared {
             return add(&mut self.counters.stale);
         };
         let (places, full) = kind.rule();
-        let session = session_of(&event);
-        let same = |other: &Event| Kind::of(other) == Some(kind) && session_of(other) == session;
+        let session = event.session();
+        let same = |other: &Event| Kind::of(other) == Some(kind) && other.session() == session;
         let own = self.events.iter().enumerate();
         let own = own.filter(|(_, other)| same(other)).map(|(index, _)| index);
         let own: Vec<usize> = own.collect();
@@ -545,10 +543,12 @@ impl Shared {
                 self.events.remove(*oldest);
             }
             (Full::KeepChange, [first, last]) => {
-                // What the value was before it became the newest one.
-                let (was, is) = (&self.events[*first], &self.events[*last]);
-                let keeps_first = !is_fault(is) && (is_fault(was) || same_value(is, &event));
+                let keeps_first = self.events[*last] == event;
                 self.events.remove(if keeps_first { *last } else { *first });
+            }
+            (Full::KeepWorst, [first, last]) => {
+                let last = self.events.remove(*last);
+                add_faults(&mut self.events[*first], &last);
             }
             (Full::DropFrame, _) => self.drop_frame(),
             _ => return,
@@ -624,37 +624,42 @@ impl Shared {
     }
 }
 
-/// The event says that the picture cannot be trusted.
-const fn is_fault(event: &Event) -> bool {
-    let Event::Stream { event, .. } = event else {
-        return false;
+/// Whatever was wrong in `new` is wrong in `old` too. The reducer sees every fault that
+/// was passed on the way, whatever its place is.
+fn add_faults(old: &mut Event, new: &Event) {
+    let (Event::Stream { event: old, .. }, Event::Stream { event: new, .. }) = (old, new) else {
+        return;
     };
-    match event {
-        StreamEvent::PipelineChanged(health) => !matches!(health, PipelineHealth::Healthy),
-        StreamEvent::PipelineReported(report) => {
-            matches!(report.decoder, PartState::Failed)
-                || matches!(report.renderer, PartState::Failed)
-                || report.queue_over_limit
+    match (old, new) {
+        (StreamEvent::PipelineChanged(old), StreamEvent::PipelineChanged(new)) => {
+            *old = match (*old, *new) {
+                (PipelineHealth::Impaired, _) | (_, PipelineHealth::Impaired) => {
+                    PipelineHealth::Impaired
+                }
+                (PipelineHealth::Unknown, _) | (_, PipelineHealth::Unknown) => {
+                    PipelineHealth::Unknown
+                }
+                (PipelineHealth::Healthy, PipelineHealth::Healthy) => PipelineHealth::Healthy,
+            };
         }
-        _ => false,
+        (StreamEvent::PipelineReported(old), StreamEvent::PipelineReported(new)) => {
+            old.decoder = worse_part(old.decoder, new.decoder);
+            old.renderer = worse_part(old.renderer, new.renderer);
+            old.queue_over_limit |= new.queue_over_limit;
+            let earlier = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+            old.partial_since_us = earlier(old.partial_since_us, new.partial_since_us);
+            old.undecoded_since_us = earlier(old.undecoded_since_us, new.undecoded_since_us);
+            old.unpresented_since_us = earlier(old.unpresented_since_us, new.unpresented_since_us);
+        }
+        _ => {}
     }
 }
 
-/// Both events of the same kind say the same.
-fn same_value(a: &Event, b: &Event) -> bool {
+const fn worse_part(a: PartState, b: PartState) -> PartState {
     match (a, b) {
-        // The times in a report differ, although nothing changed.
-        (
-            Event::Stream {
-                event: StreamEvent::PipelineReported(_),
-                ..
-            },
-            Event::Stream {
-                event: StreamEvent::PipelineReported(_),
-                ..
-            },
-        ) => is_fault(a) == is_fault(b),
-        _ => a == b,
+        (PartState::Failed, _) | (_, PartState::Failed) => PartState::Failed,
+        (PartState::Unknown, _) | (_, PartState::Unknown) => PartState::Unknown,
+        (PartState::Working, PartState::Working) => PartState::Working,
     }
 }
 
@@ -667,12 +672,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::Wake;
 
-    use mirrorbridge_contracts::{ControlCommand, ErrorKind};
+    use mirrorbridge_contracts::{BackendKind, ControlCommand, ErrorKind};
     use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 
     use super::*;
     use crate::liveness::{EvidenceSupport, PipelineReport};
-    use crate::{Crop, SenderAppearance, TargetConfirmation, Versions};
+    use crate::{ControlTarget, Crop, SenderAppearance, TargetConfirmation, Versions};
 
     const SESSION: u128 = 7;
     const EPOCH: u64 = 3;
@@ -774,6 +779,11 @@ mod tests {
         let health = [PipelineHealth::Healthy, PipelineHealth::Impaired][round as usize % 2];
         let mut all = vec![
             user(UserEvent::Stop),
+            user(UserEvent::SelectControl(ControlTarget {
+                backend: BackendKind::Mock,
+                device: None,
+                allow_experimental: round.is_multiple_of(2),
+            })),
             user(UserEvent::RetryControl),
             user(UserEvent::Reauthorized),
             Event::InputLost { session_id },
@@ -855,8 +865,7 @@ mod tests {
         }
         let (events, commands, payload) = inbox.len();
         assert_eq!((commands, payload), (0, 0));
-        // `SelectControl` is missing here, and it has one place for each session.
-        assert_eq!(events + SESSIONS, MAX_WAITING);
+        assert_eq!(events, MAX_WAITING);
         assert_eq!(sender.counters().stale, 0);
         assert_eq!(take(&inbox).len(), events, "one batch takes all of it");
         assert_eq!(inbox.len(), (0, 0, 0));

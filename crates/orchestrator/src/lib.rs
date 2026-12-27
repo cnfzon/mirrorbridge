@@ -3,8 +3,9 @@
 //! [`reduce`] takes a [`State`], an [`Event`] and the time, and returns the next
 //! state and a bounded list of [`Effect`]s. It performs no I/O, reads no clock
 //! and creates no random value, so the same events at the same times always give
-//! the same result. An executor performs the effects and reports their results
-//! as new events.
+//! the same result. [`reduce_batch`] does the same for everything that is ready at one
+//! moment. The [`Actor`] owns the state and the backend: it collects the events of its
+//! [`inbox`](inbox()), performs the effects and reports their results as new events.
 //!
 //! # One transition
 //!
@@ -22,15 +23,16 @@
 //!    deadline and within the event. A request to the receiver is left out if a later
 //!    moment of the transition ended its stream.
 //!
-//! There are no timer effects. The executor sends [`Event::Tick`] at
-//! [`next_deadline`].
+//! There are no timer effects. The actor sets its [`Timer`] to [`next_deadline`], and a
+//! batch without events lets the time pass. Whoever drives [`reduce`] without the actor
+//! sends [`Event::Tick`] then.
 //!
 //! # Commands
 //!
 //! The window submits commands with [`Event::Command`]. They wait in a queue, are merged
 //! with their neighbors where that keeps the meaning, and go to the backend one at a
-//! time with [`Effect::Dispatch`]. The command itself is in [`State::outgoing`]. Every
-//! command of the current and of the last session gets exactly one [`CommandResult`] in
+//! time with [`Effect::Dispatch`]. The command itself is in [`State::outgoing`], and
+//! [`State::take_outgoing`] hands it out once. Every command of the current and of the last session gets exactly one [`CommandResult`] in
 //! [`State::results`], under its [`InputIdentity`]. A closed gate empties the queue, so
 //! nothing survives a reconnect, a rotation or a stop.
 //!
@@ -43,13 +45,14 @@
 //!   window allocated. At most [`MAX_PRESSED_KEYS`] keys are pressed. The backend's abilities
 //!   limit the buttons and fingers of the open gestures. Everything else in the state
 //!   has a fixed size.
-//! - A transition returns at most [`MAX_EFFECTS`] effects.
+//! - A transition for one event returns at most [`MAX_EFFECTS`] effects, and one for a
+//!   batch of [`MAX_BATCH_EVENTS`] events at most [`MAX_BATCH_EFFECTS`].
 //!
 //! # Not implemented yet
 //!
-//! The executor, health checks, delays between reconnects, grace times, and
-//! every way out of a [`Doubt`] belong to later steps of P1B-3. Until then, the state
-//! only says which reconnect is needed, and a doubt keeps input closed.
+//! Regular health checks, delays between reconnects and every way out of a [`Doubt`]
+//! belong to later steps of P1B-3. Until then, the state only says which reconnect is
+//! needed, and a doubt keeps input closed.
 
 mod actor;
 mod admission;

@@ -684,3 +684,25 @@ fn changed_abilities_need_a_reading_that_is_new_enough() {
     assert!(sim.state.geometry_epoch() > before, "another mode");
     sim.run(200 * MS);
 }
+
+/// A snapshot that was processed before is no gap, however old it is.
+#[test]
+fn an_old_snapshot_that_comes_twice_closes_nothing() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let (sender, mut receiver) = channel(&sim);
+    let notice = BackendEventKind::OperationEnded {
+        command_sequence: 99,
+    };
+    sender.send(notice, sim.now);
+    let snapshot = receiver.read();
+    sim.observe(snapshot.clone());
+    assert!(sim.is_open(), "{:?}", sim.state.closing_causes());
+    for _ in 0..15 {
+        sim.wait(100 * MS);
+        sim.frame();
+    }
+    sim.clear();
+    sim.observe(snapshot);
+    assert!(sim.is_open(), "{:?}", sim.state.closing_causes());
+    assert_eq!(sim.releases(), 0);
+}

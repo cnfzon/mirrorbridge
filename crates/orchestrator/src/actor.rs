@@ -935,6 +935,18 @@ mod tests {
         assert!(core.answers.is_empty(), "nobody hears of it");
     }
 
+    /// Whatever the old connection still reports is of no use (ADR-0004, point 6).
+    #[test]
+    fn a_new_connection_gives_up_the_old_channel() {
+        let (_sender, mut core) = core();
+        let (_events, receiver) = mirrorbridge_control::backend_events(7, 2);
+        core.events = Some(((7, 2), receiver));
+        core.perform(attempt(), &mut None);
+        let purpose = core.next_call().expect("the attempt");
+        core.begin(purpose);
+        assert!(core.events.is_none());
+    }
+
     /// A receiver that reports a sender while it is being started.
     struct Eager(InboxSender);
 

@@ -1,16 +1,18 @@
-# Phase 1B-3, step S3: design of the actor and the executor
+# Phase 1B-3, step S3: the actor and the executor
 
-**Design only. S3 is not authorized, and nothing on this page is implemented.** Written on 2026-12-27 for Master Task 007.2.1, after the external review of S2. It changes no accepted record. Names of types are proposals. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
+Record of what step S3 implements, authorized by Master Task 007.3 on 2026-12-27. It replaces the plan that stood here before. Everything on this page was tested in virtual time with the mock only. **No result says anything about Windows, a receiver or an iPhone.** All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 
-S3 adds the part that performs effects: one actor, one executor for calls of the backend, grace times, and a stop with a limit. Not part of it: the heartbeat (S4), starting reconnects (S5), and every way out of a doubt (S6).
+S3 adds the part that performs effects: batches of events, time limits and grace times, one owner of the state and the backend, a bounded inbox, and a stop with a limit. Not part of it: the heartbeat (S4), starting reconnects (S5), and every way out of a doubt (S6).
 
-## 1. Verdict
+## 1. Decisions of the maintainer
 
-| Question | Answer |
-|---|---|
-| Can S3 be built on the reducer of S2? | Yes, with four additions to the core: a batch, a grace time in the state, a way to take the outgoing command, and `DropCommand` also when a grace time or a time limit ends |
-| What must be decided first? | The [points for the maintainer](#17-open-points-for-the-maintainer). The batch is the important one. |
-| What would go wrong without the batch? | A command could be recorded as sent although a lock was already waiting to be read. [Section 6](#6-simultaneous-ready-events) shows it with the real reducer. |
+| Topic | Ruling in Master Task 007.3 | Where |
+|---|---|---|
+| Several ready events | Option A, `reduce_batch()`, is accepted | [Section 6](#6-simultaneous-ready-events) |
+| RT-04-06 | Stays `PARTIAL`, because "recover" needs S6. No recovery is simulated. | [Section 16](#16-contracts) |
+| KI-14 | `NotSent` only if `execute` was never called, or if the backend says so. The contract of `ControlBackend` does not change. | [Section 9](#9-cancellation-and-proof-of-delivery) |
+| ADR-0008, -0012, -0013, -0014 | Stay proposed, nothing of them is implemented | — |
+| KI-23 | The 50 ms of a movement and D4 stay | [M4](hardware-validation.md#m4-input-measurements) |
 
 ## 2. One owner
 
@@ -21,380 +23,333 @@ flowchart LR
     T[One timer] --> A
     subgraph A[Actor, one future]
       direction TB
-      C[Collect] --> R[Reduce once] --> E[Executor]
+      C[Collect] --> R[reduce_batch once] --> E[Executor]
     end
     E -->|one call at a time| B
     E -->|other effects| P[Ports: receiver, window, diagnostics]
 ```
 
-- One future owns the `State`, the backend and the running call. Nobody else has a reference to them, so no lock is needed and `&mut self` of the backend proves that one call runs.
-- The actor decides nothing about input. Every decision is an event that goes into the reducer.
-- It is a plain `Future` without a runtime. The desktop shell drives it.
-- **Order in one turn:** collect, read the clock, reduce once, perform the effects, poll the running call and the timer. A new call is polled in the same turn, so it starts without another wake-up.
+- `Actor::run()` is one `async fn` that owns the `State`, the backend, the running call and the outgoing command. It needs no runtime, starts no thread and has no `unsafe`. The shell drives it (P5).
+- A call borrows the backend in an inner scope. Leaving the scope drops the future and keeps the backend. **The compiler proves that no second call exists at that time.**
+- The actor decides nothing about input. Every decision is an event that goes into the reducer. Two exceptions make a command `NotSent` before its start, see [section 9](#9-cancellation-and-proof-of-delivery).
+- `Clock`, `Timer` and `Ports` come from outside. The crate still depends on no runtime and no Windows API.
 
-## 3. Clock and timer
+## 3. Terms
 
-| Port | Contract |
+| Term | Meaning |
 |---|---|
-| `Clock::now_us()` | The `MonotonicClock` of `contracts`. Never goes backwards. |
-| `Timer::set(at_us)` | One timer. It replaces the last time, and wakes the actor at or after it. |
+| Actor turn | One pass through the steps below. A poll of the actor has at most 8 turns, then it wakes itself and returns. |
+| Ready event | Something that is in the inbox, in the channel of the backend or in the list of answers, or a call that returns `Ready`, when the actor looks |
+| Batch | Everything that one turn collects, and the input of one `reduce_batch()` |
+| Batch cutoff | The second look at the running call, directly after the inbox and the channel were read. What arrives later belongs to the next turn. |
+| Observation time | When something happened, in the event itself: a frame, a probe, a periodic message, an event of the backend. It decides how old evidence is. |
+| Evaluation time | One reading of the clock after the cutoff. All events of the batch are processed at this time. So no event is from the future. |
+| Deadline order | Every deadline up to the evaluation time comes before the events, each at its own time |
+| Completion arbitration | If the running command ended, its own limit and its grace time do not count any more, however late the turn is |
 
-- The only source of times is `next_deadline(&state)`. The grace time and the limits of the calls belong to it too, see [section 8](#8-grace-time).
-- The clock is read **after** the events, because the reducer refuses an event from the future.
-- A timer that fires early is harmless: `Tick` finds no deadline, and the timer is set again.
+**One turn:**
+
+1. Poll the running call.
+2. Register every waker, then look for something to do. If there is nothing, set the timer and pause.
+3. Collect the inbox, the channel and at most one new command.
+4. Poll the running call again. This is the cutoff.
+5. Read the clock once.
+6. Reduce once.
+7. Move the outgoing command out of the state, and perform the effects.
+
+**Events that arrive during a turn.**
+
+| Moment | What happens |
+|---|---|
+| Before the cutoff, in a source that was not read yet | It belongs to the batch |
+| Before the cutoff, in a source that was read already | Its waker is registered, so the actor takes another turn |
+| During `reduce_batch` or the effects | The same |
+| Between the last look and `execute` | One read of the clock and the call itself lie between them, and nobody can close this gap from outside. The command starts, and the next turn, still in the same poll, drops or limits it. |
+
+**A completion can never be younger than the events next to it.** Without the second poll in step 4, a command that ended just before a stop in the same turn would be recorded as `Unknown`. A review found this (A1).
 
 ## 4. Bounded inbox
 
-Every sender has its own slots, so none can push out another. A slot of the kind "latest" keeps the newest value. The sender never waits for capacity (ADR-0009).
+Every kind of event has places of its own, so no kind can push out another. A sender never waits for room.
 
-| Slot | Kind | Bound | If it is full |
-|---|---|---|---|
-| `UserStop` | Flag | 1 | Already set |
-| Other user events | Latest of each kind | 4 | The newer choice wins |
-| Backend events | Channel of P1B-1 (`EventSnapshot`) | Fixed slots | As in ADR-0004, point 6 |
-| Result of the running call | Value | 1 | Impossible, one call runs |
-| Area, scaling, presented geometry, confirmed target | Latest of each kind | 4 | The newer value wins |
-| Stream: connected, closed, fatal, stopped, gap, geometry revision | Latest of each kind, with the stream epoch | 6 | The newer value wins. A closed or fatal flag of an epoch is never replaced by something weaker. |
-| Stream: pipeline report, periodic message | Latest | 2 | The newer value wins |
-| Stream: frames | Latest 3 in order | 3 | The oldest goes. `Limited` counts three frames, so a single slot could keep input closed for ever. |
-| Stream: probe sent, probe answered | In order | 4 + 4 | Impossible, because at most 4 probes are open (S1). A further one is counted as dropped. |
-| Commands | In order | 64, and 64 KiB of variable data | `NotSent(QueueFull)` directly to the window, without the reducer |
+| Kind | Places | If they are full |
+|---|---|---|
+| `UserStop`, lost input, `Fatal`, `Stopped` | 1 | The first one stays. Another one says the same. |
+| `TransportClosed`, start, retry, authorized again, confirmed target, presented geometry, reconnect of each side, geometry revision, periodic message, gap in the frames | 1 | The newest one stays |
+| Chosen target, area, scaling, records, versions | 2 | The newest one and the last one that was different stay. So a value that goes away and comes back is still a change. |
+| Health and report of the pipeline | 2 before, between and after the connected senders | The newest one stays, and the one before it gets every fault that was reported since the last sender |
+| Connected sender | 2 | The first two stay. The reducer takes the first sender of a connection. |
+| Frames | 4 | One between two others with the same geometry goes. If each shows another geometry, a gap is reported. |
+| Probe sent, probe answered | 4 each | The first four stay, because the reducer has four open probes at most. Missing evidence only closes input. |
+| Commands | 64, and 64 KiB of variable data | Refused at once with `QueueFull` |
 
-**Bytes count too.** CR-13 showed that the queue of the reducer is bounded only for what it has accepted. A text of 1 GiB in the inbox would exist before the reducer can refuse it. The inbox therefore checks the size **before** it stores a command, with the same limit, and gives up spare capacity in the same way. The window should limit the size before it builds the command.
+- Three sessions can have events at the same time: the running one, the one that starts, and the one that waits. All other events are refused and counted.
+- Commands are only for the running session. Any other one gets `StaleSession` at once, so it always has a result, also if its session never starts.
+- **No emergency queue for releases.** If the end of a press, a movement or a modifier finds no room, `InputLost` takes its place. It closes input, empties the queue and asks for one release of everything (ADR-0003, G3). This is safe for any number of lost ends and needs one place.
+- ADR-0003 names only `Up`. A lost movement or modifier changes the meaning of the commands behind it, so it counts too. This is stricter.
+- The inbox has one mutex. It is held for a short copy, and no waker runs under it. So the inbox is **not** lock-free and not wait-free, and a sender can wait for the mutex.
 
-A command that the inbox refuses has used its `input_id`. The window sees one result for it, as for every other command.
+## 5. What the backend reports
 
-## 5. The running call
+The channel of P1B-1 keeps the newest value of each kind. The snapshot also has the number of new events and the highest sequence, so a state that was passed on the way is still seen: lock and unlock, authorization lost and restored, geometry there and back.
 
-```rust
-enum Running {
-    Idle,
-    // The future borrows the backend, so both live in one self-contained task slot.
-    Busy { purpose: Purpose, started: bool, call: BoxedCall },
-}
-enum Purpose { Execute(CommandIdentity), Release(Call), Read(..), Connect(..), Disconnect(..) }
-```
-
-`async_trait` gives a boxed future that borrows the backend. Owning both without `unsafe` (the workspace forbids it) is possible in one way: the call is an `async` block that **owns** the `Box<dyn ControlBackend>` and returns it together with the result.
-
-**Consequence.** Dropping such a call would also drop the backend. S3 must be able to drop the inner future and keep the backend. Two candidates, to be tried first in S3:
-
-| | How | For | Against |
-|---|---|---|---|
-| **1** | One `async fn` drives both: it holds `&mut backend`, and an inner loop polls `call`, inbox, channel and timer with `poll_fn`. Leaving the inner scope drops only the call. | Safe Rust, no additional allocation, the borrow checker proves the single owner | The whole actor is one function with an inner loop |
-| 2 | The owning block above also gets a signal "give up", and returns the backend | The actor stays a plain struct | A backend that ignores its own future cannot be interrupted before the block is polled |
-
-Recommended: 1.
+| Rule | Reason |
+|---|---|
+| A slot with more news than its value explains counts as a change | The reducer closes input and checks the health |
+| An event that nobody read for 1,000 ms counts as a gap | ADR-0004, point 7. A review found that it was missing (A3). |
+| A proof of an ended operation that another one replaced proves nothing | KI-16. The doubt stays. |
+| News that arrived while `connect` ran belong to the new connection | They are processed after `Connected`. A review found that they were lost (C-1). |
 
 ## 6. Simultaneous ready events
 
 ### The problem
 
-ADR-0004, point 3, asks for the completion first, and then for **all** causes that are ready. The reducer takes one event at a time, and may dispatch after each of them. So the completion of command A frees the place, and command B is dispatched before the reducer hears of the lock that was ready at the same moment.
+ADR-0004, point 3, asks for the completion first, and then for **all** causes that are ready. `reduce` may dispatch after each event. So the completion of command A frees the place, and command B would be dispatched before the reducer hears of the lock that was ready at the same moment. The test `single_transitions_would_dispatch_between_ready_events` still shows it.
 
-Checked on 2026-12-27 with the real reducer, in a throwaway test outside the repository. A tap runs, a key-down waits, and all events of the set are ready at the same time:
+### The solution
 
-| Ready set | Orders | Different results | Orders in which the waiting command is dispatched |
-|---|---|---|---|
-| Completion, lock | 2 | 2 | 1: completion first |
-| Completion, geometry change | 2 | 2 | 1: completion first |
-| Completion, `UserStop` | 2 | 2 | 1: completion first |
-| Completion, disconnect | 2 | 2 | 1: completion first |
-| Completion, lock, geometry change, `UserStop` | 24 | 4 | 6: all that begin with the completion |
+`reduce_batch(&State, events, now)` is one transition for all of them. `reduce` is the same function with one event, so there is one state machine and no test changed its meaning.
 
-So the order that the ADR requires is exactly the one that dispatches. This is no defect of S2, where every event has its own moment. It **is** a defect if S3 calls today's `reduce` once for each ready event. RT-04-22 would fail.
+The events are sorted by their source, whatever the order in which the actor found them. The sort is stable.
 
-The actor cannot repair it afterwards. The command has a sequence, the books count it as pressed, and the window was told `Dispatched`. If the actor reports `NotSent`, one more cleanup follows. If it reports nothing, everything waits for ever.
+| Order | Event | Why here |
+|---|---|---|
+| 0 | `Start` | A session has to exist. If an old session still lives, everything of the old one comes before it. |
+| 1 | End of the running command | Its real result must be heard before a disconnect or the end of a stop |
+| 2 | `UserStop` | Highest priority of the causes |
+| 3 | `Connected` | The events of its channel belong to it |
+| 4 | Snapshot of the backend | Disconnect, authorization, lock, capabilities, geometry |
+| 5 to 11 | Lost input, records and versions, window, other decisions of the user, stream, reconnect, other answers of the backend | Everything that can close input |
+| 12, 13 | Presented geometry, confirmed target | What can open input comes last |
+| 14, 15 | `Tick`, command | Only the last moment of the batch may dispatch |
 
-### The options
+- **An answer of the user means what the window showed.** A confirmed target and "authorized again" count only if they also fit the state before the batch. So a confirmation never counts for a phone that connects in the same batch, and "authorized again" never for a loss that nobody has seen.
+- **Every** cause of the batch enters the set of closing causes. The priority only decides which one is shown.
+- At most one dispatch, one cleanup request for each obligation, and none after a disconnect.
+- No dispatch is ever taken back. It is not made before everything is known.
+- A replay needs only the recorded batches and times.
 
-| | Option | For | Against |
-|---|---|---|---|
-| **A** | **Batch: `reduce_batch(&State, events, now)`** | One transition, one output, one dispatch. The reducer already has the needed switch: only its last moment may dispatch. A replay records exactly what the actor saw. | The bound of the effects must be proven again |
-| B | A flag "do not dispatch" on each event except the last | Small change | A wrong flag is a silent defect, and several outputs have to be put together. Results of the first transitions are lost if the actor forgets one. |
-| C | Two functions: `absorb(event)` without a dispatch, and `decide(now)` | Clear types, and no wrong flag | Two kinds of transitions. Every existing test and replay uses `reduce`. A decision that is forgotten stops all input. |
-| D | Causes first, completion last | No change of the core | Contradicts ADR-0004. After a disconnect or at the end of a stop, the real result would find no running command and be lost as `Unknown`. |
-| E | Dispatch at once, and take it back in the actor | No change of the core | Wrong results, needless cleanups, see above |
+### Is a batch as safe as one event after another?
 
-**Recommended: A.** `reduce(state, event, now)` stays and means a batch with one event, so no test changes its meaning.
+`actor_together.rs` plays every sequence of three events out of 33 twice: apart and in one batch, each through the real actor. It starts from an open session, from one without a sender and from one without authorization, which makes 107,811 sequences. 50,000 random sequences of four to nine events follow. In none of them does the batch leave input open where the single events close it.
 
-### Rules of the batch
+One combination is left out on purpose, because apart it is another story: the user answers a lost authorization, and then the link is lost. Apart, the loss hits the new connection. In one batch, the new connection does not exist yet, so the loss belongs to the old one.
 
-1. First all deadlines that are due, each at its own time, as today.
-2. Then the events, all at `now`, in this order: completion; `UserStop`; the backend snapshot (it already contains disconnect, authorization, lock, capabilities and geometry in the order of the ADR); stream events; window and user events; at most **one** new command.
-3. The core sorts the events itself, by a total order over the kinds. The order in which the actor collected them cannot matter then, also if the actor has a mistake.
-4. No dispatch before the last event was applied. A command timeout is a deadline of the state, so rule 1 would put it before a completion of the same moment. **The reducer must therefore look for a completion in the batch first**, see [section 7](#7-completion-first).
-5. At the end, `is_of_use` removes requests for a stream that is gone, as it does today for several deadlines.
-
-| Bound | With a batch |
-|---|---|
-| Events | At most the number of slots in section 4 |
-| Dispatches | 1 |
-| Results | 65, because of the limit of one command. More commands wait for the next turn, which follows at once. |
-| Effects | To be proven in S3. Each kind of effect can be made at most once for each epoch, and a batch changes an epoch at most once for each cause. The bound of 16 is **not** claimed here. |
-
-### Required properties for S3
-
-- For every subset of the ready events and every order of collecting them: same state, same effects, same results (RT-04-22).
-- The real result of the completion is always recorded.
-- No dispatch if any event of the batch closes input.
-- Every closing cause of the batch is in the set, and the reason that is shown follows the priority.
-- One cleanup request at most.
+Before the fixes of the first review, 137 of the sequences from an open session failed. Before the fixes of the second one, two without a sender and some of the longer ones failed.
 
 ## 7. Completion first
 
-- The actor polls the running call **before** it collects anything else, once in each turn. If it is ready, its result is in the batch.
-- Within the batch, the completion is applied at `now`, but before every deadline that belongs to the same command: its time limit and its grace time. A deadline of `t` and a completion that is found at `t + 3 ms` in the same turn give the real result.
-- All other deadlines keep their place, so that input still closes at the right time.
-- After the drop of a call, no completion can arrive any more. The two cases exclude each other, because the actor either polls the call to its end or drops it.
-- `CommandFinished` carries session, control epoch and sequence. The reducer takes it only for the running command. A late one is stale and changes nothing. This exists since P1B-2.
+- With the end of the running command in the batch, neither its limit nor its grace time counts, also if the turn is late by any time.
+- All other deadlines keep their time, so input still closes at the right moment.
+- After a drop, no completion can arrive any more.
+- `CommandFinished` counts only with the session, the control epoch and the sequence of the running command.
 
-## 8. Grace time
+## 8. Limits and grace time
 
-The state gets one value for the running command: `drop_at_us: Option<u64>`.
+A running command has one time at which it is given up. It is set at the dispatch to `duration + 1,500 ms` (`ControlCommand::timeout_ms`, ADR-0004, point 1), and afterwards it can only become earlier.
 
-| Event while a command runs | `drop_at_us` |
+| Cause | Time left |
 |---|---|
-| `UserStop`, disconnect, lost authorization, lock | `now` |
-| Its time limit: its duration plus 1,500 ms (ADR-0004, point 1; `ControlCommand::timeout_ms`) | The limit itself, set at the dispatch |
-| Capability change, geometry change, stream unsafe | `now + 500 ms` |
+| `UserStop`, disconnect, lost authorization, lock | 0 |
+| Change of capabilities or geometry, unsafe stream | At most 500 ms |
+| **Lost input, lost events of the backend, change of the target, exhausted counter** | At most 500 ms. `[ASSUMPTION]` ADR-0004 does not list them, see [section 17](#17-open-points-for-the-maintainer). |
 
-- It is only ever replaced by an **earlier** time. That is the whole rule of ADR-0004, "a later cause can shorten and never extend it", and RT-04-23.
-- When it is due, the reducer returns `DropCommand`. Today only a stop and a lost connection do.
+- A later cause can shorten the time and never extend it (RT-04-23). The limit of the command can end the grace time earlier.
+- When the time is over, one transition closes input, empties the queue, drops the command and asks for one release. The result follows from the actor.
 - It is one of the deadlines of `next_deadline()`, so nothing has to be cancelled.
 
 ## 9. Cancellation and proof of delivery
 
-The [ruling on KI-14](spec-amendments.md#ruling-on-ki-14-for-step-s3) applied to every moment of a call:
-
-| Moment of the drop | What is known | Delivery |
+| Moment | What is known | Delivery |
 |---|---|---|
-| The command is in `State::outgoing()` or in the executor, and `execute` was not called | Nothing ran | `NotSent` |
-| `execute` was called, its future was **never polled** | A Rust future does nothing before its first poll, and `async_trait` boxes a lazy `async` block. But a backend may write the method by hand and act in the call itself. | `Unknown`. `NotSent` only if the contract of `ControlBackend` forbids work before the first poll, which needs an ADR. |
+| Input closed, or the command expired, before `execute` was called | Nothing ran | `NotSent` |
+| `execute` was called, its future was never polled | A backend may act in the call itself | `Unknown` |
 | Polled at least once, no result | Anything can have happened | `Unknown` |
-| The backend returned an error with a delivery | The backend's own statement | As stated |
-| The result is ready in the same turn as the drop | It finished | The real result |
-| The connection ended during the call | No proof | `Unknown` |
+| The backend returned a result, also in the same turn as the drop | Its own statement | As stated |
+| An answer with another identity | A defect of the backend | `Unknown`, and `InternalDefect` |
 
-`Running::started` is set directly before `execute` is called. That makes the first row exact, and it is the only `NotSent` that the actor may state by itself.
+- `Current::is_started` becomes true directly before the first poll of the block that calls `execute`. Until then, the actor can still take the command back.
+- Dropping a future stops only the local work. It is no cancellation on the phone.
+- An `Unknown` command is never sent again. It starts a doubt, and nothing in S3 ends one.
 
-A `NotSent` from the actor for a press causes a cleanup, because the books of the state count it as pressed. That is correct and costs one release.
+**The last look.** Between the decision and `execute`, the actor looks for news again. If there is some, it takes another turn first. After 4 such looks with news each time, the command is taken back as `NotSent`. So a lock behind a stream of harmless events is never overtaken, and a stream of events cannot hold a command back for ever.
 
-## 10. Effects: order and serialization
+## 10. Calls of the backend
 
-The executor has one place for each kind, and not a queue:
+There is one place for each kind of call, and no queue. The table is also in `executor.rs`.
 
-| Place | Filled by | If it is already filled |
-|---|---|---|
-| Release | `Release` | The newer call replaces a waiting one. One that runs goes on, and the reducer repeats it if needed. |
-| Disconnect | `Disconnect` | Same epoch: nothing. |
-| Connect | `Connect` | The newer epoch replaces it |
-| State, geometry | `ReadState`, `ReadGeometry` | The newer request replaces it. The old answer would be stale. |
-| Command | `Dispatch` | Impossible |
+| Turn | Call | Owner and identity | Limit | Given up for | Reports |
+|---|---|---|---|---|---|
+| 1 | `release_all` | Session, control epoch, cleanup ID, attempt | 1,000 ms | A disconnect that waits, or a lost link | `CleanupFinished` |
+| 2 | `disconnect` | Session, control epoch | 800 ms | Nothing. After its limit, the backend itself is dropped, so that nothing of it can go on. | `Disconnected` |
+| 3 | `connect` | Session, control epoch, target | 5,000 ms | A disconnect, another connection, a stop | `Connected` or `ConnectFailed` |
+| 4 | `execute` | Session, control epoch, sequence | Of the command | Only `DropCommand` | `CommandFinished` |
+| 5, 6 | `health_check`, `device_metrics` | Session, control epoch, request ID | 1,500 ms | Everything above | A reading or an error |
 
-The next call is taken in this order: **release, disconnect, connect, dispatch, state, geometry**. An old read can therefore never delay a release that waits.
+- `release_all` and `execute` can never overlap, because only one call exists. A release waits until the command ended or was dropped.
+- A connection attempt that is given up may leave half a link. The actor then calls `disconnect` once by itself, also at a stop. Nobody hears of that call.
+- A release or a read on a link that is gone is not called, and one that runs ends at once.
 
-- A `Release` waits until `execute` has ended or was dropped, as ADR-0004 requires. The state sees to it that this happens within the grace time.
-- An effect of the backend with an old control epoch is dropped, except `Disconnect`.
-- `StopReceiver`, `StartReceiver`, rebuilds, `SendProbe`, `PresentGeometry` and `Report` go to ports that never block. They need no place.
+**All effects:**
 
-**A read that runs when a release comes.** In S3 this happens only while input is closed: a read starts after a connection, a geometry change or a doubt about the state, and each of them closes input. Nothing new is pressed then. S3 still has to handle it, for example a stop during a health check. The read is dropped, because it changes nothing on the phone. Its answer must not be reported as an error, or the reducer would start to rebuild the control connection. S4 brings heartbeats while input is open and needs this rule for every tap.
+| Effect | Performed by | Valid as long as | If it cannot be performed | Side effect |
+|---|---|---|---|---|
+| `Dispatch` | Executor, place 4 | The envelope has the same identity, input is open, the deadline has not passed | `NotSent`, and `InternalDefect` for a wrong identity | Input on the phone, once |
+| `DropCommand` | Executor | The command waits or runs | `InternalDefect` | Drops the future |
+| `Release` | Executor, place 1 | The link exists | `CleanupFinished` with an error | Releases everything |
+| `Disconnect`, `Connect` | Executor, places 2 and 3 | Until a newer epoch | `ConnectFailed`. A failed disconnect still ends the link. | Opens or closes the link |
+| `ReadState`, `ReadGeometry` | Executor, places 5 and 6 | Until a newer request | An error in the reading | None on the phone |
+| `StartReceiver`, `StopReceiver`, `RebuildDecoder`, `RebuildRenderer`, `SendProbe`, `PresentGeometry`, `Report` | `Ports::perform` | The stream epoch in the effect | The port reports it as an event, or never answers. The deadlines of the reducer cover that. | Outside of this crate |
 
-**A dispatch while a read runs.** The same argument: input is closed while a read is needed. That is a claim about the whole reducer and **not proven**. S3 has to add it to the property tests. If it does not hold, the reducer needs to know that a call runs, so that a command does not wait in the executor past its deadline. The executor checks the deadline again directly before `execute`, and reports `NotSent` if it has passed.
+**Four things that are easy to confuse:**
+
+| Term | Meaning |
+|---|---|
+| Cleanup obligation | Something could still be pressed: `ReleasePending` is set |
+| Cleanup request | One `cleanup_id` for one obligation |
+| Cleanup attempt | A further try of the same request, after a command in doubt has ended (ADR-0004) |
+| Call of `release_all` | At most one for each attempt, and none if the link is gone or a disconnect came first |
 
 ## 11. `UserStop` with a limit
 
-| Time after the stop | Who | What |
-|---|---|---|
-| 0 | Reducer | `DropCommand`, `StopReceiver`; the queue is emptied |
-| 0 | Executor | Drops the call, reports `NotSent` or `Unknown`, calls `release_all()` |
-| Up to 1,000 ms | Reducer, `release_until_us` | Without an answer, `Disconnect` is ordered |
-| Up to 1,800 ms | Executor | `disconnect()` has 800 ms |
-| 2,000 ms | Reducer, `deadline_us` | The session ends. An open release is reported as `CTL-002`. |
+| Time after the stop | What |
+|---|---|
+| 0 | The queue is emptied, the receiver gets `StopReceiver`, the command is dropped and recorded, `release_all` starts |
+| Up to 1,000 ms | Without an answer, the release is given up |
+| Up to 1,800 ms | `disconnect` has 800 ms |
+| 2,000 ms | The session ends, whatever is missing. An unconfirmed release is reported as `CTL-002`. |
 
-- When the limit of the release is over, the executor drops that call, or `disconnect()` could never start. This is new: today the reducer orders the disconnect, and nobody drops the release.
-- After the session ended, the executor drops whatever still runs. The next session connects again with a new epoch.
-- A release that is running when the stop comes is used, and no second one starts (RT-04-08). The 1,000 ms count from the stop.
-- **A backend that blocks the thread** cannot be interrupted by any future. The state would be right, but the actor would not run. The contract forbids blocking. A watchdog in the desktop shell (P5) has to end the session for the user if the actor does not answer within 2,000 ms.
+- The time counts from the turn that takes the stop out of the inbox. The inbox has no clock.
+- If the last sender is gone, the actor stops the session by itself.
+- A release that already runs is used. A doubt stays. A new start waits for the end of the old session.
+- **A backend that blocks the thread stops the actor, and no future can interrupt that.** The limit of 2,000 ms does not hold then. The contract of the trait forbids blocking, and the shell needs a watchdog (P5).
+- After a pause of the whole process, all of these limits can be over at once. The session then ends in the first turn.
 
 ## 12. The outgoing command
 
-| Requirement | Solution |
-|---|---|
-| Used once | `State::take_outgoing(&mut self) -> Option<CommandEnvelope>` moves it out. A second call gives `None`. |
-| Not lost | The actor takes it in the same turn, before anything else can call `reduce`. A debug check fails if `reduce` meets a command that nobody took. |
-| Not repeated | `Dispatch(identity)` and the envelope must have the same identity. Without a match, nothing is executed, and the actor reports `NotSent` and a defect. |
-| Not executed after other events | With a batch, no event of the same turn can come between. Everything that arrives later meets a running command. |
-| No second copy of a text | Moving instead of cloning. With 64 KiB of text, a clone would also double what a crash dump contains. |
-
-The output is no input of `reduce`, so taking it does not change a replay. A test has to show that two runs, with and without taking, give the same trace.
-
-Three identities stay separate, as in the review of CR-12:
-
-| Identity | Fields | Purpose |
-|---|---|---|
-| Input | session, `input_id` | From the window to exactly one result |
-| Dispatch | session, epochs, sequence | One I/O operation, and its `CommandFinished` |
-| Cleanup | session, control epoch, `cleanup_id`, attempt | One call of `release_all()` |
+- `State::take_outgoing()` moves the command out. A second call gives `None`. The actor calls it in every turn, before anybody else sees the state.
+- The envelope runs only with an effect `Dispatch` of the same identity. Without a match, it is dropped, and `InternalDefect` is reported.
+- It is an output and no input of `reduce`, so taking it does not change a replay. A test compares both.
+- The text of a command exists once outside the state. It is moved and never copied on this way.
 
 ## 13. Progress and starvation
 
-- **Every command ends.** A dispatched command has a time limit, so `CommandFinished` always comes, at the latest after the drop. This removes the endless wait of KI-19 for the queue and the release. The doubt stays.
-- **Nothing starves.** Each turn takes everything that is ready, so no sender waits for another one. Only commands wait for the next turn, and the queue has its own limit.
-- **The actor does not run hot.** If events are still ready after a turn, it wakes itself once and returns, so other tasks run too.
-- **Back pressure.** Nobody waits for the actor. A full slot drops something according to section 4, visibly and counted.
-- **Time.** A turn is limited: a bounded batch, one transition (below 0.1 ms in the [baseline](performance-baseline.md) for a full queue, on Linux), and effects that do not block.
+- **Every command ends.** It has a limit, so `CommandFinished` always comes. The doubt after `Unknown` stays until S6.
+- **No source starves.** Each turn takes everything but the commands, of which it takes one. The order in a batch is fixed, so a flood of one kind cannot delay another one.
+- **No time limit starves.** Every turn looks at the clock, also if the timer never fires.
+- **The actor does not run hot.** After 8 turns it wakes itself and returns. An idle hour needs at most 8 polls for each probe.
+- **No wakeup is lost.** The wakers are registered before the last look. The test rig polls once more after every pause and fails if there was something to do.
 
 ## 14. Time budget
 
-S1 found that every delay adds directly to the time until input closes: 850 ms in ideal conditions, `500 + 250 + 100`. The S2 contract asks for less than 50 ms in total for everything that the design does not count.
+The lateness of the timer was injected in virtual time (`actor_timing.rs`). The network is cut at 57 different moments between two probes, on a quiet screen, and the longest time until input closes counts.
 
-| Part | Budget | Basis |
+| Lateness of every timer | Longest time until input closes | Within 850 ms |
 |---|---|---|
-| Resolution of the timer | 16 ms | `[ASSUMPTION]` The classic Windows timer works in steps of up to about 15.6 ms. [`timeBeginPeriod`](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timebeginperiod) or a high-resolution waitable timer makes them smaller, which P5 decides. |
-| Lateness of the scheduler | 15 ms | `[ASSUMPTION]` Normal load. No upper limit exists on Windows. |
-| Waiting in the inbox | 5 ms | One turn that was already running |
-| Poll of the backend | 5 ms | A backend may not block. Not enforced. |
-| `reduce` | 1 ms | Measured far below, on Linux only |
-| Until the effect starts | 5 ms | Ports that do not block |
-| **Sum** | **47 ms** | **Below 50 ms, without a reserve worth the name** |
+| 0 ms | 750 ms | Yes |
+| 1, 5, 10, 20, 40, 47, 49 ms | 750 ms + 2 × lateness, up to 848 ms | Yes |
+| 50 ms | 850 ms | Exactly |
+| 51 ms | 852 ms | **No** |
+| 100 ms | 949 ms | **No** |
+| 250 ms and more | — | Input does not stay open on a working link either |
 
-- This is a budget and **no guarantee** for Windows or an iPhone. A PC under load will exceed it.
-- What a late turn costs: input closes later, but nothing wrong is sent. D1 evaluates the stream again in every transition, before each dispatch, with the current time.
-- S3 can test the logic with an artificial delay in virtual time. The real numbers need P5 and a Windows PC. The actor should record the lateness of each wake-up as a number without contents.
+- The formula is `probe interval + slow-probe limit + 2 × lateness`, because two timers follow each other. So **the budget holds up to 50 ms and has no reserve beyond it.**
+- A user who taps during the cut makes it shorter, because a tap asks for a probe.
+- A stop, a limit and a grace time are late by one lateness at most.
+- One pause of the process delays the closure by its own length at most. Then nothing wrong is sent either, because the time is evaluated before each dispatch.
+- The actor reports its lateness for every turn in `Turn::late_us`, without any contents.
+- **These numbers follow from the design. They are no measurement of Windows**, whose timers and scheduler are unknown here `[VERIFY_ON_DEVICE]`. No time of an ADR was relaxed.
 
-## 15. Privacy
+## 15. Resource bounds
 
-- The actor holds the only copy of a text outside the state. Its `Debug` output shows the purpose of a call and never the command.
-- Reports carry codes, counts, times and identities. Never a text, a key, a length, a coordinate, a device or an error text of the transport (ADR-0004, point 10).
-- Results for the window go to the window and not into the log.
-- The size of a refused command is not reported either, because the length of a password is a secret (CR2-01).
+### One turn
 
-## 16. Contracts of the step
+| What | Limit | Where it comes from |
+|---|---|---|
+| Events in a batch | 92 (`MAX_BATCH_EVENTS`) | 79 in the inbox, and at most 12 from the actor: one command, one snapshot, the answers of the calls, one stop. Checked at compile time. |
+| Effects | 96 (`MAX_BATCH_EFFECTS`) | **The old limit of 16 does not hold for a batch.** Counted by hand for each kind of effect: 87 for the events and the deadlines of one batch. An adversarial search (`bounds.rs`) found 21 at most. |
+| Effects for one event | 16 | Unchanged |
+| Results | 65 | The queue, and one new command |
+| Dispatches | 1 | Only the last moment dispatches |
+| Transitions | 1 | |
+| Polls of the running call | 2 | Before and after collecting |
+| New calls of the backend | 1 | |
+| Deadlines in one transition | 68 in the longest case that was found | A late turn with 64 waiting commands. Each deadline removes itself. |
 
-None of them is `PASS` because of this page. The [test matrix](testing-matrix.md) lists RT-04-03, -07 and -22 as partly implemented since P1B-1, for the backend's part.
+One poll of the actor has at most 8 turns, and up to 4 more if a command is about to start.
 
-### RT-03-10
+### Memory
 
-| | |
+| Part | Limit |
 |---|---|
-| Source | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests); T20; ADR-0004, point 4 |
-| Preconditions | Control connected, input open |
-| Initial state | A button is held, no command runs |
-| Events | `UserStop`. Nothing else ever arrives. |
-| Expected effects | `StopReceiver`, one `Release`; after 1,000 ms `Disconnect`; at 2,000 ms `Report(ReleaseUnconfirmed)` |
-| Expected delivery | None is open. Waiting commands are `NotSent(GateClosed)`. |
-| Mock | `release_all`, `disconnect`: `Hang` |
-| Safety invariant | The session is `Disconnected` at 2,000 ms at the latest, and no new input is sent after the stop |
-| Test file | `actor_stop.rs` |
-| Open | Does the receiver count? If it does not report `Stopped`, the session also ends at 2,000 ms. Proposed: a second case. |
+| `State`, and the state before it during a transition | 2 × (1,920 bytes, 64 commands of 160 bytes, 65 results of 80 bytes, 64 KiB of variable data) |
+| Inbox, events | 79 × 112 bytes. The boxed ones are small and of fixed size. |
+| Inbox, commands | 64, and 64 KiB of variable data. The limit is checked before anything is stored, and spare capacity is given up. |
+| Channel of the backend | Fixed places (P1B-1) |
+| Batch and effects | 92 events twice, and 96 effects: below 32 KB |
+| Command that waits in the executor or runs | 1, with 64 KiB of text at most |
+| Answers of calls, timer, places | A few events, 1 and 6 |
+| The future of the actor | 5,728 bytes with the ports of the benchmark |
+| Recording for a replay | None. `Ports::reducing` only shows the input. Whoever records it has to limit it. |
 
-### RT-04-03
+With one text of 64 KiB running, one in the queue and one in the inbox, the measured peak was 262,433 bytes above the running one. **The variable data is the main part**, because a transition copies the queue. The numbers are in the [baseline](performance-baseline.md#actor).
 
-| | |
-|---|---|
-| Source | ADR-0004, point 2; ruling on KI-14 |
-| Preconditions | Input open, one command |
-| Initial state | (a) the command is taken, `execute` was not called; (b) `execute` runs, before the mock's I/O; (c) after it |
-| Events | A stop at each of the moments |
-| Expected effects | `DropCommand`, one `Release` |
-| Expected delivery | (a) `NotSent`; (b) and (c) `Unknown` |
-| Mock | A trace of the I/O. Its own proof for (b) stays unused, because the trait cannot carry it. |
-| Safety invariant | Never `NotSent` for a command that the mock received |
-| Test file | `actor_drop.rs`, next to `mock.rs` of P1B-1 |
-| Open | With a batch, can (a) happen at all? Only if the executor finds the deadline over or a call still running. If S3 proves that it cannot, (a) becomes a unit test of the executor. |
+## 16. Contracts
 
-### RT-04-06
+| Contract | State | Tests in `crates/orchestrator/tests/` | Limit |
+|---|---|---|---|
+| RT-03-10 | PASS | `actor_stop.rs`: `rt_03_10_case_11_…`, `rt_03_10_case_13_…` | The receiver counts too: without `Stopped` the session also ends at 2,000 ms |
+| RT-04-03 | PASS | `actor_races.rs`: `rt_04_03_…`, `actor_defects.rs`: `rt_04_03_…` (2) | 13 events at every place of the actor's code at which something can arrive |
+| RT-04-06 | **PARTIAL** | `actor_grace.rs`: `rt_04_06_…`, `grace.rs`: `rt_04_06_…` | Closing, discarding, dropping, recording and releasing are tested in this order. "Recover" needs S6. |
+| RT-04-07 | PASS | `actor_grace.rs`: `rt_04_07_…` (3), `grace.rs`: `rt_04_07_…` | |
+| RT-04-08 | PASS | `actor_stop.rs`: `case_01_…`, `case_03_…`, `case_08_…` | Requests are counted, not calls |
+| RT-04-22 | PASS | `batch.rs`: `rt_04_22_…` (2), `actor_simultaneous.rs`: `rt_04_22_…` | All 1,957 ordered subsets of the six events of the ADR, with a judge of its own. Also all ordered subsets of all nine: lost authorization, changed capabilities and an unsafe stream too. |
+| RT-04-23 | PASS | `actor_grace.rs`: `rt_04_23_…` (2), `grace.rs`: `rt_04_23_…` (2) | |
 
-| | |
-|---|---|
-| Source | ADR-0004, point 4 |
-| Preconditions | Input open, two commands: one runs, one waits |
-| Initial state | The first one runs and never answers |
-| Events | The time limit of the command |
-| Expected effects | In this order: the gate closes, the queue is emptied, `DropCommand`, result recorded, `Release`, recovery |
-| Expected delivery | Running: `Unknown`. Waiting: `NotSent(GateClosed)`. |
-| Mock | `execute`: `Hang` |
-| Safety invariant | `release_all()` starts after the future was dropped, never before |
-| Test file | `actor_timeout.rs` |
-| Open | The last word of the contract, "recover", needs S6. S3 can show everything up to the release, so the contract would be `PARTIAL` until then. The mock also ends a call at the same limit, so the actor meets both at the same moment. The answer of the backend comes first then. |
-
-### RT-04-07
-
-| | |
-|---|---|
-| Source | ADR-0004, points 3 and 4 |
-| Preconditions | Input open |
-| Initial state | A `LongPress` of 5 s runs |
-| Events | (a) `DeviceLocked`; (b) `GeometryChanged` |
-| Expected effects | (a) `DropCommand` in the same transition; (b) `DropCommand` 500 ms later, or none if the command ends before. One `Release` each, after that. |
-| Expected delivery | `Unknown` after a drop; the real result if it ended within the grace time |
-| Mock | An operation of 5 s, and the two faults |
-| Safety invariant | `execute` and `release_all` never overlap; one cleanup request |
-| Test file | `actor_grace.rs` |
-| Open | None |
-
-### RT-04-08
-
-| | |
-|---|---|
-| Source | ADR-0004, point 4, "UserStop" |
-| Preconditions | A session with control |
-| Initial state | (a) a gesture of 5 s runs; (b) a release runs since 300 ms; (c) a doubt exists |
-| Events | `UserStop` |
-| Expected effects | (a) `DropCommand`, one `Release`; (b) no second `Release`; (c) no wait for the doubt |
-| Expected delivery | (a) `Unknown` |
-| Mock | A long operation, a slow release, a lost answer |
-| Safety invariant | `Disconnected` within 2,000 ms, one cleanup request at most, the doubt stays |
-| Test file | `actor_stop.rs` |
-| Open | (b) if the running release was superseded by `repeat()`, a second **call** of the same request is correct. The contract speaks of a second cleanup, so requests are counted and not calls. |
-
-### RT-04-22
-
-| | |
-|---|---|
-| Source | ADR-0004, point 3 |
-| Preconditions | Input open, one command runs, one waits |
-| Initial state | Everything of a subset is ready before the actor is polled |
-| Events | All 64 subsets of completion, timeout, lock, disconnect, stop and geometry change, in every order of arrival (at most 720) |
-| Expected effects | The same for every order. No `Dispatch` if anything closes input. At most one `Release`, and none after a disconnect. |
-| Expected delivery | With completion: its result. Otherwise `Unknown` after a drop. Waiting: `NotSent(GateClosed)`, or `Dispatched` if only the completion was ready. |
-| Mock | An answer at the same virtual microsecond as each fault |
-| Safety invariant | A command that finished never becomes `Unknown` |
-| Test file | `actor_simultaneous.rs`, and a property of `reduce_batch` |
-| Open | Needs the decision about the batch. The geometry change alone does not drop at once, so "same result" includes the grace time. |
-
-### RT-04-23
-
-| | |
-|---|---|
-| Source | ADR-0004, point 3, "a later cause can shorten a running grace time" |
-| Preconditions | Input open |
-| Initial state | A gesture of 5 s runs |
-| Events | `GeometryChanged` at 0, `DeviceLocked` at 100 ms |
-| Expected effects | `DropCommand` at 100 ms and not at 500 ms. One cleanup request, from the geometry change. |
-| Expected delivery | `Unknown` |
-| Mock | The two faults at their times |
-| Safety invariant | `drop_at_us` never increases |
-| Test file | `actor_grace.rs`, and a property over random sequences of causes |
-| Open | None |
+The mock and virtual time give this evidence. No device was involved.
 
 ## 17. Open points for the maintainer
 
 | # | Question | Recommendation | Needed |
 |---|---|---|---|
-| 1 | Batch of events in one transition | Option A. It changes the internal interface of the reducer and no contract. | Before S3 |
-| 2 | May the contract of `ControlBackend` forbid work before the first poll? | Yes, in a later ADR together with a proof from the backend (KI-14). S3 works without it. | Later |
-| 3 | RT-04-06 stays `PARTIAL` after S3 | Accept it, because recovery is S6 | With S3 |
-| 4 | [ADR-0014](adr/0014-first-reconnect-after-a-close.md) | Accept option B | Before S5 |
+| 1 | Which grace time do causes have that ADR-0004 does not list: lost input, lost events, another target, an exhausted counter? | Up to 500 ms, as implemented, because the link is still good and a cut gesture becomes `Unknown` | With this review |
+| 2 | Limits of 5,000 ms for `connect` and 1,500 ms for a read | Keep them until P4 measures them | With this review |
+| 3 | `InputLost` also for a lost movement and a lost modifier, which is stricter than ADR-0003, G3 | Accept it | With this review |
+| 4 | `NotSent` after 4 looks with news each time | Accept it. The window can submit the command again. | With this review |
+| 5 | The kind of an error of `execute` is not used (KI-24) | Decide it with the heartbeat, which also has to recognize a lost connection | S4 |
+| 6 | [ADR-0014](adr/0014-first-reconnect-after-a-close.md) | Accept option B | Before S5 |
+| 7 | A proof from the backend that a dropped command was never sent (KI-14) | An ADR of its own, with the first real backend | P4 |
 
-## 18. Order of work, if S3 is authorized
+## 18. What the review found
 
-1. `reduce_batch` with the property "every order gives the same", without an actor.
-2. `drop_at_us` and the time limit in the state.
-3. `take_outgoing`.
-4. The executor with its places, against the mock.
-5. The actor with inbox and timer, polled step by step in virtual time.
-6. The seven contracts, then random sequences with artificial delays.
+Seven AI contexts, each without the notes of the author, read the code or tried to break it. **This is no human review.** An eighth one read the fixes, and found six more defects, two of them serious. Every confirmed defect was reproduced by a test that failed before the fix. The sequences are in `actor_review.rs`.
 
-Steps 1 to 3 change the reducer and can be reviewed without the actor.
+| Finding | Severity | Before | Now |
+|---|---|---|---|
+| D-1, C-2 | P1 | A confirmation for target A next to the choice of B opened input to B. The reducer of P1B-2 had this too. Only test fixtures can confirm a target today. | The confirmation is ignored while the target changes, and a change removes it |
+| C-1 | P1 | A lost authorization or a changed geometry during `connect` was lost | Processed after `Connected` |
+| D-2, D-3, D-4, D-5 | P1 | The inbox could hide a sender without proof, a fault between two good reports, an impaired pipeline behind an unknown one, and a target that was chosen and taken back | New rules, see [section 4](#4-bounded-inbox) |
+| B-P1 | P1 | After a connection attempt that ran out of time, the next one could wait for ever | An ended call without an answer makes room at once |
+| E-1 | P1 | A stop after such an attempt left half a link open | `disconnect` is always called |
+| A1 | P1 | A command that ended just before a stop in the same turn became `Unknown` | Second poll at the cutoff |
+| A2 | P1 | `execute` could start although a lock was waiting, after several looks | The command is taken back |
+| A3 | P1 | The rule of 1,000 ms of ADR-0004, point 7, was missing | Implemented |
+| B, C-3, D-6, E-2, E-3 | P2 | A command after the last sender was gone; a start lost in the batch that ends the old session; commands of an old session that take room; a dead release that delays the next session; a release that begins too late | Fixed |
+| F-1, F-4 | P1, P2 | The judge of the property tests added up lateness and accepted a late return and a failed cleanup | The judge is stricter now |
+| H-F1 | **P0** | A fix of the first round put "authorized again" before the snapshot. A lock in the same batch then belonged to the old connection and was lost. If the backend does not know its lock at the next check, input opened on a locked phone. | The normal order, and the answer has to fit the state before the batch |
+| H-F2 | **P0** | A confirmation next to a sender or a backend that connects in the same batch counted for the new phone | The same rule |
+| H-F3 | P1 | A fault after the sender was added to a report from before it, where the reducer ignores it | Places before, between and after the senders |
+| H-F4 | P2 | A `disconnect` for which no backend exists kept its place, so the actor would have spun. No way there is known. | The place is always cleared |
+| H-F5 | P2 | A command for a session whose start was replaced had no result | Commands only for the running session |
+| H-F6 | P3 | An old snapshot could count as a gap | Only a newer one can |
+| A5 | P2 | The kind of an error of `execute` is discarded | Open, KI-24 |
+
+Three defects were found by the author's own tests before the review: a dispatched command that survived a cleanup, a release on a lost link, and only one look before `execute`.
+
+## 19. What S4 has to do
+
+- **A heartbeat reads while input is open.** A tap that waits must end the read (the executor does it), and the read begins again. This path exists, has a unit test for the places, and cannot be reached before S4. It needs a test with the actor then.
+- Failures belong to the state, so that a replay shows them. The executor only reports `StateRead` with an error.
+- A failed `execute` says something about the connection. S3 ignores its kind (KI-24).
+- The heartbeat is one more effect and deadline. The table in [section 15](#15-resource-bounds) has to be counted again.
+- Never start a reconnect from the actor. S5 sends `AttemptDue`.

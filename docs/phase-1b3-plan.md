@@ -1,6 +1,6 @@
 # Phase 1B-3 plan
 
-The maintainer authorized **step S1** (Master Task 007.1) and **step S2** (Master Task 007.2) on 2026-12-27, as the first two of six pull requests. **S3 to S6 are not authorized.** Status of 2026-12-27. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
+The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. **S4 to S6 are not authorized.** Status of 2026-12-27. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
 
 P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effects, sends probes and health checks, queues commands and starts reconnects. It still uses the mock and virtual time. It contains no real backend, receiver, window or file.
 
@@ -126,7 +126,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is ready for review: 10 contracts `PASS`. Both stay in the reducer and need no actor. What S3 has to do for them is in its [integration contract](phase-1b3-s2-design.md#12-s3-integration-contract). The [design of S3](phase-1b3-s3-design.md) is written, and wins over [Architecture](#architecture) where the two differ. S3 comes before S4 to S6.
+S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is merged: 10 contracts `PASS`. S3 is ready for review: 6 contracts `PASS`, and RT-04-06 `PARTIAL` until S6 recovers. The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ, and says [what S4 has to do](phase-1b3-s3-design.md#19-what-s4-has-to-do).
 
 ## Exit criteria
 
@@ -138,19 +138,18 @@ S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconne
    - `ReleasePending` stays until a cleanup of the new connection succeeds
    - the stream is not touched
 3. P1B2-D3-13, D4-04, D4-06, P08-03 and P08-04 are `PASS`.
-4. The property tests of P1B-2 also run with the actor, with 100,000 cases for each property.
+4. The property tests of P1B-2 also run with the actor, with 100,000 cases for each property. S3 covers the ones that need no later step, see the [mapping](testing.md#properties-of-p1b-2-with-the-actor).
 5. Every queue, loop and time limit has a test of its bound.
 6. The mutation tests cover the queue, the schedulers and every path that ends a doubt.
 7. Nothing of the actor uses a real clock or an unseeded random value.
 
 ## Needed from the maintainer
 
-Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), and KI-23 (50 ms and D4 stay, measured in M4).
+Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`).
 
 | Decision | Before | Without it |
 |---|---|---|
-| Authorize S3 to S6, one after the other | Each step | No start |
-| Several ready events in one transition, see the [S3 design](phase-1b3-s3-design.md#17-open-points-for-the-maintainer) | S3 | RT-04-22 cannot pass |
+| Authorize S4 to S6, one after the other | Each step | No start |
 | [ADR-0014](adr/0014-first-reconnect-after-a-close.md): no delay for the first attempt after a reported close (KI-22) | S5 | ADR-0002 and ADR-0006 contradict each other |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

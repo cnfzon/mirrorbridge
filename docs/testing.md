@@ -20,8 +20,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 557 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 39 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of P1B-3 S2), 100,000 cases each. One fixed grid of 163,216 cases, and two groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 725 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 55 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -47,12 +47,12 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
 | RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
-| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 9 | 9 | 9 | 0 |
-| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 14 (7 partly) | 14 | 14 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 10 | 10 | 10 | 0 |
+| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 19 (5 partly) | 19 | 19 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 23 | 23 | 23 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **77** (8 partly) | **77** | **77** | **0** |
+| **Total** | | | | **122** | **83** (6 partly) | **83** | **83** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
@@ -120,6 +120,88 @@ Three older tests changed, none became weaker:
 | `probes.rs`: a stop that arrives late | Now expects no request for a probe | It had recorded the defect of S1 that this step fixes |
 | `scenarios.rs`: `a_recorded_trace_…` | New hash | The printed state has new fields. The effects are the same as before. |
 | `redaction.rs` | Covers the queue too | New types |
+
+## Tests of P1B-3, step S3
+
+Every test of this step polls the real actor by hand, with a virtual clock and the mock. No test sleeps. **The times prove the logic and no property of Windows.**
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 6 PASS, 1 PARTIAL | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s3) |
+| Batches and grace time without the actor | 20 test functions | `batch.rs`, `grace.rs` |
+| Number of effects and deadlines | 4 | `bounds.rs`, an adversarial search |
+| The rules of the actor, one by one | 52 | `actor.rs`, `actor_defects.rs`, `actor_grace.rs`, `actor_simultaneous.rs`, `actor_slots.rs`, `actor_stop.rs` |
+| Races: every event at every point, and two events at any two points | 2 | `actor_races.rs` |
+| Overflow of the inbox | 10 | `actor_overflow.rs` |
+| Late timers | 7 | `actor_timing.rs` |
+| Findings of the review | 20 | `actor_review.rs` |
+| One batch against single events | 107,811 sequences, and 50,000 random ones | `actor_together.rs` |
+| Properties | 16, with 100,000 cases each | `actor_properties.rs` |
+| Long sequences | 16 with 20,000 steps each | `actor_properties.rs` |
+| Long replay with every kind of fault | More than one hour of virtual time, twice, with a fixed hash | `actor_properties.rs` |
+| Inbox, places and wakers | Unit tests | `src/inbox.rs`, `src/actor.rs`, `src/executor.rs` |
+
+### Properties of the actor
+
+- **Generator.** 1 to 30 steps for each case: commands and bursts, news of the phone, the receiver and the window, news hidden at any point of a turn, stuck calls, stops, late timers, old events, and time. Each property gives more weight to the steps that matter for it.
+- **Judge.** `support/world.rs` reads the journal of the calls, the results and what the test did. It has its own constants and uses no code of the actor or the reducer for a rule. It checks **all** rules in every case, so each property is also tested by the cases of the others.
+- **Not vacuous.** Each property counts how often its situation occurred and fails below the number in the table.
+- **Preconditions.** None. No case is filtered out.
+- **Shrinking.** `proptest` shrinks the list of steps. Failing cases stay in `actor_properties.regressions` and run first.
+
+| Property | What the judge compares | Must occur at least |
+|---|---|---|
+| P1, one call with a side effect at a time | Begin and end of every call in the journal | 50,000 commands, 50,000 releases, 2,000 closures during a command |
+| P2, a command is executed at most once | Identities that reached the phone | 80,000 commands |
+| P3, nothing after `Unknown` | Calls after the first `Unknown` | 10,000 unknown results |
+| P4, a finished command keeps the word of the backend | The result and what the phone returned | 50,000 answers, 2,000 closures during a command |
+| P5, a dropped future is `Unknown` | Dropped calls and their results | 10,000 drops, 300 `NotSent` |
+| P6, a later cause never extends the grace time | The judge's own time for each cause | 1,000 ends, 500 shortened |
+| P7, no release next to a command | The journal | 3,000 closures during a command, 50,000 releases |
+| P8, one obligation has one request | Closures and cleanup IDs | 50,000 requests, 100 second attempts |
+| P9, old results change nothing | The same world without the old events | 50,000 worlds with old events |
+| P10, the order within a batch does not matter | The same news in another order | 100,000 closures during a command, 20,000 full batches |
+| P11, no command starts between ready events | What was ready before each start | 20,000 closures with waiting commands, 100 in the last look |
+| P12, every command has one end | Submissions and results | 100,000 commands, 5,000 drops |
+| P13, everything has its limit | Events, effects, results, turns, inbox | 50,000 full batches, 100,000 refusals |
+| P14, an overflow loses no release | Lost ends and the releases after them | 50,000 lost ends |
+| P15, a stop ends within 2,000 ms | Time from the stop to the end | 10,000 stops, 2,000 with stuck calls |
+| P16, the same input replays to the same result | The whole journal, and the reducer alone with the recorded batches | Every case |
+
+The fixed seed is `0x4D420B34`. All of it also passes with the seeds 1001 and 20261227. To run it again:
+
+```sh
+cargo test -p mirrorbridge-orchestrator --test actor_properties -- --nocapture
+ACTOR_SEED=1001 ACTOR_CASES=100000 cargo test -p mirrorbridge-orchestrator --test actor_properties
+```
+
+### Properties of P1B-2 with the actor
+
+The invariants of the [crate](../crates/orchestrator/README.md#invariants) are checked after every transition of the actor. For the rest:
+
+| Property of P1B-2 | With the actor | Waits for |
+|---|---|---|
+| P1, P2, the gate and the invariants | After every transition of every test here | — |
+| P3, old identities | P9 | — |
+| P4, replay | P16 | — |
+| P5, limits | P13 | — |
+| P6, one cleanup | P8 | — |
+| P7, P11, geometry and late evidence | P9 with old layouts, answers and pictures | — |
+| P8, doubts | P3 | The end of a doubt, S6 |
+| P9, order of closing causes | `actor_together.rs`, P10 | — |
+| P10, repeated events | Partly: P9 and the inbox | Repeated reconnects, S5 |
+| RT-06-09, a stop | P15 | — |
+| Long traces | The long sequences | Reconnects after a backoff, S5, and heartbeats, S4 |
+
+### Older tests that changed in step S3
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `dispatch.rs`: `rt_03_05_…` | The backend hung for 2 s, and a release ended while the command still ran | The release waits until the command is given up, exactly after the grace time of 500 ms. Also checks one `DropCommand`, one release, and that input opens again. | The actor never runs two calls at once. The old order was impossible. |
+| `support/desk.rs`, the judge of S2 | Knew no time limit of a running command | Checks it with constants of its own, and counts the ends | Stricter, new rule |
+| `queue_properties.rs` | Old hash | New hash, and the long run must see more than 10 limits and 10 grace times | A command that never ends is given up now |
+
+No other test changed, and none lost an assertion. The 557 tests of `main` are all still there.
 
 ## Mutation tests of the orchestrator
 
@@ -192,6 +274,30 @@ Run on 2026-12-27 in copies outside the repository, in the same way: first all e
 - Equivalent: without the comparison of the stream epoch, a request of an old epoch still finds no connected stream, because a new epoch begins without one.
 - In the first run, `queue_properties.rs` failed also without a mutant. Its judge expected no result for a command of the session before, which is wrong for a new number. The judge was wrong and not the code. It is corrected, and every mutant that had been killed only by the property tests ran again.
 - The 96 mutants of step S2 ran again on the new code: 94 killed, 1 equivalent as before, and 1 not applicable, because its line was replaced. The new mutants cover the line that took its place.
+
+### Mutation tests of P1B-3, step S3
+
+Run on 2026-12-27 in copies outside the repository: 84 mutants chosen by hand. The copy without a mutation passed with the same settings, before the first and after the last round. Each mutant ran against the unit tests and the example tests, then the races, batches and sequences, and then, if it survived, `actor_properties.rs` with 6,000 cases for each property.
+
+| Result | First run | At the end |
+|---|---|---|
+| Killed | 70 | 79 |
+| Survived | 13 | 0 |
+| Equivalent | 0 | 5 |
+| Timeout, invalid, not executed | 0 | 0 |
+| **Mutants** | **83** | **84** |
+
+- They cover the order of a batch, the end of the running command, every grace time, dispatches in the middle of a batch, the session, epochs and sequence, `NotSent` and `Unknown`, ownership of the outgoing command, calls side by side, the inbox with its limits and merging, wakeups, the timer, the last look, every time limit, clearing up after half a connection, answers of the user, and the end of the last sender.
+- Eight survivors showed gaps in the tests, and no defect in the code: the sequence of a completion, a wakeup between looking and registering, four looks instead of one, the last check of the deadline, calls that wait at a stop, the first event of a new receiver, the channel of an old connection, and an old snapshot that comes twice. Each has a test now, and each of these mutants is killed.
+- Some mutants made a test use memory without limit, and the system ended two test processes. Those mutants count as killed because another test had failed by itself.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| The deadline of a command that has ended is still visited | The visit itself knows that the command ended, and does nothing. The mutant without that second check is killed. |
+| A confirmation counts while the target changes | The change of the target removes it again |
+| The change of the target does not remove a confirmation | None can be accepted meanwhile. The 84th mutant removes both guards and is killed. |
+| The end of a call without an answer is no reason to look for the next one | `gives_up()` also says so when no call runs |
+| A read that was interrupted for a command is forgotten | Cannot happen before the heartbeat of S4, which must [test it](phase-1b3-s3-design.md#19-what-s4-has-to-do) |
 
 ## GPU benchmark plan for P2
 

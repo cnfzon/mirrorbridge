@@ -85,6 +85,18 @@ Record for each run: the backend and receiver with their versions, the Wi-Fi ban
 | M4-7 | Lost packets | Probes without an answer within 1,000 ms. Repeat with 1%, 2% and 5% added loss. | Share, and how often input closed |
 | M4-8 | Differences between backends | M4-2 to M4-5 for each backend that exists (BLE HID, WDA) and each coordinate mode | One table for each backend |
 
+| M4-9 | Unintended taps | Of the presses that were sent and then cancelled, how many the phone treated as a tap. Use a page of buttons that count. | Share of all drags, for each app |
+| M4-10 | Side effects of a partial gesture | Cut a drag after the press, after the first movement and in the middle: a list, a slider, an icon on the home screen | What stays changed on the phone |
+| M4-11 | Down, then cancel | End a press with `CancelGesture` and with `release_all`, 50 times each | Whether the phone sees a tap, a long press or nothing, and the difference between the two |
+| M4-12 | Start of a drag on interface elements | Press a button, a link and a text field, and cancel within 50, 100 and 200 ms | Share that was activated |
+| M4-13 | First gesture on a static screen | No change for 60 s, then one tap or drag | Share that arrived, and the latency |
+| M4-14 | Differences between receivers | M4-1, M4-7 and M4-13 for each receiver | One table for each receiver |
+| M4-15 | Lateness of the timer on Windows | `Turn::late_us` of the actor, idle, under full CPU load, and on battery, 10 minutes each | P50, P95, P99, maximum, and the share above 50 ms |
+
+**The simulation is no rate of wrong taps.** At a simulated round trip of 49 ms, 26 of 50 drags were pressed and then cancelled. It says how often the situation occurs in the model, and nothing about what an iPhone does with it.
+
+**M4-15 decides about 850 ms.** The [time budget](phase-1b3-s3-design.md#14-time-budget) holds up to a lateness of 50 ms.
+
 **What the numbers decide.** If the P95 of M4-1 is below 40 ms, KI-23 is rare and nothing has to change. If it is higher, the maintainer decides about an ADR with the data of M4-3 to M4-5. No limit changes before that.
 
 ## W: WebDriverAgent

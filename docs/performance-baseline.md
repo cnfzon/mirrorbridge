@@ -1,6 +1,6 @@
 # Performance baseline
 
-CPU time of the orchestrator core, measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
+CPU time of the orchestrator. The first two sections are the core at step S2, and the [last one](#actor) is the actor of step S3. The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
 
 | | |
 |---|---|
@@ -102,3 +102,76 @@ Heap allocations of one transition:
 A pressed button, finger or key needs one more, and so does each waiting text or list of contacts, because a transition copies the state. `admit()` and `next_deadline()` need none.
 
 The four rows with results grew by 16 bytes for each result that has space, calculated from the measured ones before the review. The allocations were counted with a throwaway allocator outside the repository. No test checks them. The limits of the queue, the results, the effects and the state are checked by the property tests.
+
+## Actor
+
+Step S3, measured on 2026-12-27 at `57cde12` on the same kind of machine: `cargo bench -p mirrorbridge-orchestrator --bench actor`. One run. The mock answers at once and the ports do nothing, so this is the cost of the actor alone. **It is no latency on Windows and none of an iPhone.**
+
+| Operation | Median ns | P95 ns | P99 ns | Max ns | Samples |
+|---|---|---|---|---|---|
+| Reading the clock | 35 | 40 | 45 | 36,520 | 100,000 |
+| Poll without any work | 402 | 471 | 676 | 71,710 | 100,000 |
+| Batch with one event | 1,091 | 1,562 | 5,035 | 158,032 | 100,000 |
+| Batch with 6 events | 2,013 | 3,551 | 7,913 | 2,118,239 | 100,000 |
+| Batch with many closing reasons | 8,461 | 11,045 | 25,509 | 131,506 | 10,000 |
+| Send a command and start it | 3,234 | 3,929 | 8,574 | 51,393 | 10,000 |
+| The command ends, and the reducer hears it | 1,763 | 2,296 | 5,911 | 47,548 | 10,000 |
+| Send a lock: drop the future, start the release | 4,190 | 7,114 | 11,431 | 129,694 | 10,000 |
+| The grace time ends | 5,473 | 10,264 | 22,907 | 69,936 | 10,000 |
+| Send a lost input: request and start the release | 2,101 | 2,772 | 4,212 | 292,456 | 10,000 |
+| Send UserStop during a command: start the release | 4,203 | 10,036 | 15,428 | 61,357 | 10,000 |
+| A tap that needs a new probe | 3,462 | 4,542 | 9,639 | 113,685 | 10,000 |
+| Full inbox: refuse a tap | 71 | 75 | 78 | 19,438 | 100,000 |
+| Full inbox: refuse an end that is lost already | 106 | 111 | 117 | 23,778 | 100,000 |
+| Reject an event of an old stream | 55 | 59 | 63 | 39,064 | 100,000 |
+| Full inbox and full queue: one poll | 26,192 | 39,293 | 69,374 | 235,325 | 2,000 |
+| Read a snapshot of the event channel | 62 | 70 | 82 | 41,659 | 100,000 |
+
+- "Full inbox and full queue" is the longest poll: 8 turns, and 64 commands wait in the queue. Then the actor returns and wakes itself.
+- One batch with six events costs about as much as two single ones, because it is one transition.
+- 600 s of virtual time with a busy user, 133,681 polls and 56,885 commands, took 392 ms: 2,936 ns for each poll.
+- The maxima include interruptions by the operating system and other machines on the same host.
+
+### Memory of the actor
+
+| Item | Value |
+|---|---|
+| `State`, `Event`, `Effect`, `CommandEnvelope` | 1,920, 112, 112 and 128 bytes |
+| Future of the actor, with the ports of the benchmark | 5,728 bytes |
+| Largest batch | 92 events and 96 effects by contract. The search found 21 effects at most. |
+| Peak with three texts of 64 KiB: one running, one in the queue, one in the inbox | 262,433 bytes above the running one |
+
+| Poll | Allocations | Bytes | Peak above the start |
+|---|---|---|---|
+| Nothing to do | 1 | 16 | 0 |
+| One event | 2 | 128 | 112 |
+| A command starts | 11 | 4,816 | 3,936 |
+| A command ends | 2 | 128 | 0 |
+| A lock drops the command | 14 | 2,464 | 1,296 |
+| `UserStop` during a command | 13 | 1,840 | 560 |
+| Lost input | 6 | 848 | 560 |
+| Full inbox and full queue | 56 | 87,168 | 10,672 |
+
+The allocations were counted with a throwaway allocator outside the repository. No test checks them. The limits in number are checked by property P13.
+
+### The reducer before and after step S3
+
+Both versions ran alternately, three times each, on the same machine: step S2 (`5ca0d14`) and step S3 (`6a1fd51`). Each value is the median of the three runs.
+
+| Operation | S2, median ns | S3, median ns | S2, P99 ns | S3, P99 ns |
+|---|---|---|---|---|
+| Transition: time only | 512 | 368 | 659 | 723 |
+| Transition: a new frame | 364 | 384 | 683 | 734 |
+| Transition: a command is dispatched | 538 | 456 | 836 | 935 |
+| Transition: a stale event | 155 | 163 | 260 | 211 |
+| Cleanup: a release returned | 357 | 585 | 686 | 774 |
+| Event snapshot with three events | 580 | 668 | 908 | 821 |
+| Probe: it was answered | 459 | 489 | 625 | 675 |
+| Queue: a command goes straight out | 767 | 846 | 957 | 1,042 |
+| Queue: the first of 64 is sent | 1,968 | 2,013 | 2,807 | 3,146 |
+| Queue: 64 commands expire | 24,141 | 23,478 | 42,768 | 44,699 |
+| Queue: a lost end closes input | 2,210 | 3,111 | 4,521 | 5,061 |
+| D4: the answer sends the tap | 465 | 709 | 816 | 931 |
+| A mouse with 1,000 Hz: 142259 events, for each event | 521 | 623 | 799 | 682 |
+
+The machine was noisy: single rows moved between 0.72 and 1.64 times the old value, in both directions. The median over all rows is 1.11. So one transition is probably about a tenth slower than in S2, which is below 0.1 µs. The new parts are the time limit of a command and the sorting of a batch.

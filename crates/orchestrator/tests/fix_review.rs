@@ -69,6 +69,35 @@ fn first(rig: &Rig, method: fn(Method) -> bool, mark: Mark) -> Option<u64> {
     rig.times(method, mark).first().copied()
 }
 
+/// The error of a command counts on every connection, and not only on the first one.
+#[test]
+fn a_later_connection_reports_its_errors_too() {
+    for (kind, cause) in [
+        (ErrorKind::DeviceLocked, ClosingCause::DeviceLocked),
+        (ErrorKind::AuthExpired, ClosingCause::AuthorizationRequired),
+        (ErrorKind::TransportLost, ClosingCause::ControlUnavailable),
+    ] {
+        let mut rig = ready(|_| {});
+        rig.user(UserEvent::SelectControl(other_target()));
+        confirm_and_wait(&mut rig);
+        rig.frame();
+        rig.settle();
+        assert!(rig.is_open());
+        rig.stage().is_manual = true;
+        rig.give(None, tap());
+        rig.run(10 * MS);
+        assert_eq!(rig.executions(), 1);
+        end_with(&mut rig, kind, Delivery::NotSent);
+        assert!(
+            rig.has(cause),
+            "{kind:?}: {:?}",
+            rig.state().closing_causes()
+        );
+        rig.check();
+        rig.check_replay();
+    }
+}
+
 // --- A command that never started ---------------------------------------------------
 
 /// The reducer dispatches a command, and before the actor calls the backend, the connection

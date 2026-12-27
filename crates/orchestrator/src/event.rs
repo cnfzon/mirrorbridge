@@ -14,7 +14,7 @@ use mirrorbridge_coord::{Dpi, PhysicalRect};
 
 use crate::evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 use crate::geometry::GeometryReading;
-use crate::liveness::{EvidenceSupport, Frame, PipelineHealth};
+use crate::liveness::{EvidenceSupport, Frame, PipelineHealth, PipelineReport};
 
 /// An opaque in-process name for a device. The application maps it to the real
 /// identifier, which never reaches this crate.
@@ -209,22 +209,33 @@ pub enum StreamEvent {
         /// For display only, never a proof.
         appearance: SenderAppearance,
     },
-    /// A probe was sent.
+    /// A probe was really sent. Only now it can become evidence.
     ProbeSent {
-        /// Increases within the epoch.
+        /// The ID from [`Effect::SendProbe`](crate::Effect::SendProbe). A receiver
+        /// that takes no requests counts its own probes upwards within the epoch.
         probe_id: u64,
+        /// When it left, in monotonic microseconds. A late report must not make the
+        /// answer look younger.
+        sent_us: u64,
     },
-    /// The iPhone answered a probe (E1).
+    /// The iPhone answered a probe (E1). A late report only makes the answer look
+    /// slower, so it needs no time of its own.
     ProbeAnswered {
         /// The answered probe.
         probe_id: u64,
     },
     /// A periodic message of the iPhone arrived (E2).
-    PeriodicMessage,
+    PeriodicMessage {
+        /// When it arrived, in monotonic microseconds.
+        received_us: u64,
+    },
     /// A complete new frame was presented (E3).
     FramePresented(Frame),
-    /// The decoder and renderer changed their state.
+    /// The decoder and renderer changed their state. For an adapter that knows only
+    /// the result. It replaces the last report.
     PipelineChanged(PipelineHealth),
+    /// What waits in the pipeline changed. It replaces the last report.
+    PipelineReported(PipelineReport),
     /// Frames are missing. The picture is invalid until the next random access
     /// point.
     FramesMissing,

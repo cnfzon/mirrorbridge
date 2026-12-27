@@ -30,14 +30,28 @@ pub const CENTER: NormalizedPoint = NormalizedPoint { x: 0.5, y: 0.5 };
 pub const E1: EvidenceSupport = EvidenceSupport {
     probe_answers: true,
     periodic_messages: false,
+    probes_on_request: false,
 };
 pub const E2: EvidenceSupport = EvidenceSupport {
     probe_answers: false,
     periodic_messages: true,
+    probes_on_request: false,
+};
+/// The reducer decides when a probe is sent.
+pub const E1_ON_REQUEST: EvidenceSupport = EvidenceSupport {
+    probe_answers: true,
+    periodic_messages: false,
+    probes_on_request: true,
+};
+pub const BOTH: EvidenceSupport = EvidenceSupport {
+    probe_answers: true,
+    periodic_messages: true,
+    probes_on_request: true,
 };
 pub const NO_EVIDENCE: EvidenceSupport = EvidenceSupport {
     probe_answers: false,
     periodic_messages: false,
+    probes_on_request: false,
 };
 
 pub const VERSIONS: Versions = Versions {
@@ -271,7 +285,9 @@ impl Sim {
             if self.support.probe_answers {
                 self.probe(10 * MS);
             } else if self.support.periodic_messages {
-                self.stream(StreamEvent::PeriodicMessage);
+                self.stream(StreamEvent::PeriodicMessage {
+                    received_us: self.now,
+                });
             }
         }
     }
@@ -280,7 +296,10 @@ impl Sim {
     pub fn probe(&mut self, latency: u64) {
         self.probe_id += 1;
         let probe_id = self.probe_id;
-        self.stream(StreamEvent::ProbeSent { probe_id });
+        self.stream(StreamEvent::ProbeSent {
+            probe_id,
+            sent_us: self.now,
+        });
         self.wait(latency);
         self.stream(StreamEvent::ProbeAnswered { probe_id });
     }
@@ -359,7 +378,9 @@ impl Sim {
                 if self.support.probe_answers {
                     self.probe(0);
                 } else {
-                    self.stream(StreamEvent::PeriodicMessage);
+                    self.stream(StreamEvent::PeriodicMessage {
+                        received_us: self.now,
+                    });
                 }
             } else {
                 self.frame();

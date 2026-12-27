@@ -15,7 +15,9 @@ use crate::event::{DeviceHandle, Subsystem};
 use crate::evidence::{OrientationRecords, Versions};
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Geometry, GeometrySnapshot, TransformValidity};
-use crate::liveness::{Liveness, StreamAssessment};
+#[cfg(feature = "test-fixtures")]
+use crate::liveness::EvidenceView;
+use crate::liveness::{Liveness, PipelineFault, StreamAssessment, StreamConditions};
 use crate::session::SessionInputs;
 
 /// Identifiers of the whole process. A new session does not reset them.
@@ -26,6 +28,7 @@ pub(crate) struct Identifiers {
     pub geometry_epoch: Counter,
     pub cleanup_id: Counter,
     pub request_id: Counter,
+    pub probe_id: Counter,
 }
 
 /// A command whose result is unknown. It may still run on the phone (ADR-0004,
@@ -102,14 +105,29 @@ pub(crate) enum StreamPhase {
     Failed,
 }
 
+/// The reconnect of the stream that the state asks for.
+///
+/// It says when a reconnect is needed. It does not start one: the scheduler of a later
+/// step of P1B-3 does, with [`Event::AttemptDue`](crate::Event::AttemptDue). The delay
+/// of ADR-0006 counts from `failed_us` and not from `requested_us`, so it is not added
+/// to the reconnect threshold of ADR-0002.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamReconnect {
+    /// The ID for the event.
+    pub attempt_id: u64,
+    /// When the failure was found: the transport became `Dead`, or the picture broke.
+    pub failed_us: u64,
+    /// When the reconnect became necessary. No reconnect starts before.
+    pub requested_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stream {
     pub epoch: u64,
     pub phase: StreamPhase,
     /// A picture was presented in this session.
     pub shown: bool,
-    /// The reconnect that the state asks for.
-    pub attempt: Option<u64>,
+    pub attempt: Option<StreamReconnect>,
     pub automatic_starts: Counter,
 }
 
@@ -386,9 +404,43 @@ impl State {
     pub fn needed_attempt(&self, subsystem: Subsystem) -> Option<u64> {
         let session = self.core.session.as_ref()?;
         match subsystem {
-            Subsystem::Stream => session.stream.attempt,
+            Subsystem::Stream => session.stream.attempt.map(|a| a.attempt_id),
             Subsystem::Control => session.control.attempt,
         }
+    }
+
+    /// The needed reconnect of the stream, with its times.
+    #[must_use]
+    pub fn stream_reconnect(&self) -> Option<StreamReconnect> {
+        self.core.session.as_ref()?.stream.attempt
+    }
+
+    /// What the eligibility of the stream follows from, at the time of the last event.
+    /// It shows why the stream keeps input closed. `None` without a connected iPhone.
+    #[must_use]
+    pub fn stream_conditions(&self) -> Option<StreamConditions> {
+        Some(self.liveness()?.conditions(self.core.now_us))
+    }
+
+    /// Why the picture cannot be trusted. `None` if nothing is known to be wrong.
+    #[must_use]
+    pub fn pipeline_fault(&self) -> Option<PipelineFault> {
+        self.liveness()?.fault(self.core.now_us)
+    }
+
+    /// Whether the evidence is recent enough for a command that starts something new
+    /// (ADR-0002, point 6, D4): a fresh frame, or an answered probe that was sent less
+    /// than 250 ms ago. It allows nothing by itself, and [`admit`](crate::admit) does
+    /// not ask it yet.
+    #[must_use]
+    pub fn has_recent_evidence(&self, now_us: u64) -> bool {
+        let now_us = now_us.max(self.core.now_us);
+        self.liveness()
+            .is_some_and(|liveness| liveness.has_recent_evidence(now_us))
+    }
+
+    fn liveness(&self) -> Option<&Liveness> {
+        self.core.session.as_ref()?.stream.liveness()
     }
 
     /// Automatic reconnects that really started in this session. A failure alone
@@ -428,6 +480,8 @@ pub enum TestCounter {
     CleanupId,
     /// Reads and reconnects.
     RequestId,
+    /// Probes.
+    ProbeId,
     /// Revision of the current session's snapshot.
     Revision,
 }
@@ -444,6 +498,7 @@ impl State {
             TestCounter::GeometryEpoch => &mut ids.geometry_epoch,
             TestCounter::CleanupId => &mut ids.cleanup_id,
             TestCounter::RequestId => &mut ids.request_id,
+            TestCounter::ProbeId => &mut ids.probe_id,
             TestCounter::Revision => match &mut self.core.session {
                 Some(session) => &mut session.revision,
                 None => return self,
@@ -452,6 +507,12 @@ impl State {
         let skipped = u64::MAX - remaining - counter.last();
         let _ = counter.advance_by(skipped);
         self
+    }
+
+    /// The evidence of the current stream, for the tests of its rules.
+    #[must_use]
+    pub fn evidence_view(&self) -> Option<EvidenceView> {
+        Some(self.liveness()?.view(self.core.now_us))
     }
 
     /// The input of the session derivation, for the invariant tests.

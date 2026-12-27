@@ -281,10 +281,14 @@ fn an_answer_reopens_input_only_if_its_probe_was_sent_after_the_closure() {
     let mut sim = Sim::active(CoordinateMode::Relative);
     // Two probes are on their way when the first one becomes slow.
     let first = sim.probe_id + 1;
-    sim.stream(StreamEvent::ProbeSent { probe_id: first });
+    sim.stream(StreamEvent::ProbeSent {
+        probe_id: first,
+        sent_us: sim.now,
+    });
     sim.wait(200 * MS);
     sim.stream(StreamEvent::ProbeSent {
         probe_id: first + 1,
+        sent_us: sim.now,
     });
     sim.wait(50 * MS);
     assert_eq!(sim.gate(), InputGate::StreamStale, "slow after 250 ms");

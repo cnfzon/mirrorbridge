@@ -293,9 +293,14 @@ fn stream_events(sim: &mut Sim) -> Vec<StreamEvent> {
             same_device: None,
             appearance: mirrorbridge_orchestrator::SenderAppearance::default(),
         },
-        StreamEvent::ProbeSent { probe_id: 1_000 },
+        StreamEvent::ProbeSent {
+            probe_id: 1_000,
+            sent_us: sim.now,
+        },
         StreamEvent::ProbeAnswered { probe_id: 1_000 },
-        StreamEvent::PeriodicMessage,
+        StreamEvent::PeriodicMessage {
+            received_us: sim.now,
+        },
         StreamEvent::FramePresented(frame),
         StreamEvent::PipelineChanged(PipelineHealth::Impaired),
         StreamEvent::FramesMissing,

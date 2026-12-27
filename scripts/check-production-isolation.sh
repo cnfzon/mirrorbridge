@@ -105,6 +105,7 @@ forbid records_for_test E0599 feature "$o::OrientationRecords::for_test($version
 forbid counter_near_its_end E0433 feature \
   "$o::State::new().with_remaining($o::TestCounter::CleanupId, 0);"
 forbid derivation_inputs E0599 feature "$o::State::new().session_inputs();"
+forbid evidence_view E0599 feature "$o::State::new().evidence_view();"
 forbid mock_backend E0433 feature \
   "let clock = mirrorbridge_control::mock::VirtualClock::new();
    mirrorbridge_control::mock::MockBackend::new(Default::default(), &clock);"

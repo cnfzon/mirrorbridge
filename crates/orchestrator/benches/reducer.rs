@@ -135,7 +135,12 @@ fn main() {
     );
     let mut foreign = sim.clone();
     foreign.session += 1;
-    let event = stream(&foreign, StreamEvent::PeriodicMessage);
+    let event = stream(
+        &foreign,
+        StreamEvent::PeriodicMessage {
+            received_us: sim.now,
+        },
+    );
     transition("Transition: a stale event", &sim, &event, |next, _| {
         next.same_core(&sim.state)
     });

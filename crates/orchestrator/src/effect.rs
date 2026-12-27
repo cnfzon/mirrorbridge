@@ -50,6 +50,34 @@ pub enum Effect {
         /// The new stream.
         stream_epoch: u64,
     },
+    /// Replace only the decoder. The stream and the control go on.
+    RebuildDecoder {
+        /// The session.
+        session_id: u128,
+        /// The stream.
+        stream_epoch: u64,
+    },
+    /// Replace only the renderer. The stream and the control go on.
+    RebuildRenderer {
+        /// The session.
+        session_id: u128,
+        /// The stream.
+        stream_epoch: u64,
+    },
+    /// Send one probe to the iPhone, and report
+    /// [`ProbeSent`](crate::StreamEvent::ProbeSent) with the time when it left. This
+    /// effect itself is no evidence.
+    ///
+    /// A probe for another epoch than the current one can be dropped. There is no
+    /// second request before the report.
+    SendProbe {
+        /// The session.
+        session_id: u128,
+        /// The stream.
+        stream_epoch: u64,
+        /// The report and the answer carry it. No other probe of the process has it.
+        probe_id: u64,
+    },
     /// Open a control connection.
     Connect {
         /// The session.
@@ -144,11 +172,14 @@ impl Effect {
             Self::Disconnect { .. } => 2,
             Self::StopReceiver { .. } => 3,
             Self::StartReceiver { .. } => 4,
-            Self::Connect { .. } => 5,
-            Self::ReadState { .. } => 6,
-            Self::ReadGeometry { .. } => 7,
-            Self::PresentGeometry(_) => 8,
-            Self::Report(_) => 9,
+            Self::RebuildDecoder { .. } => 5,
+            Self::RebuildRenderer { .. } => 6,
+            Self::SendProbe { .. } => 7,
+            Self::Connect { .. } => 8,
+            Self::ReadState { .. } => 9,
+            Self::ReadGeometry { .. } => 10,
+            Self::PresentGeometry(_) => 11,
+            Self::Report(_) => 12,
         }
     }
 }

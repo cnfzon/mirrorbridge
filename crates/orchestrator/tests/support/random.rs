@@ -297,14 +297,19 @@ impl World {
             Step::SendProbe => {
                 self.sim.probe_id += 1;
                 let probe_id = self.sim.probe_id;
-                self.sim.stream(StreamEvent::ProbeSent { probe_id });
+                self.sim.stream(StreamEvent::ProbeSent {
+                    probe_id,
+                    sent_us: self.sim.now,
+                });
             }
             Step::AnswerProbe(age) => {
                 let probe_id = self.sim.probe_id.saturating_sub(age);
                 self.sim.stream(StreamEvent::ProbeAnswered { probe_id });
             }
             Step::Periodic => {
-                self.sim.stream(StreamEvent::PeriodicMessage);
+                self.sim.stream(StreamEvent::PeriodicMessage {
+                    received_us: self.sim.now,
+                });
             }
             Step::Frame => self.sim.frame(),
             Step::FrameLate(age) => {

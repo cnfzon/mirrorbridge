@@ -379,11 +379,32 @@ fn rt_03_05_an_expired_up_and_a_capability_change_cause_one_cleanup_each() {
     let up = sim.submit(DRAG, button(false));
     sim.wait(TAP_TTL_US - 1);
     assert_eq!((sim.outcome(up), sim.releases()), (None, 0));
+    sim.auto.release = false;
     sim.wait(1);
     assert_eq!(sim.refusal(up), Some(EXPIRED));
     assert_eq!(sim.releases(), 1);
-    sim.run(2_000 * MS);
+    let mut releases = sim.log.iter().filter_map(|(_, effect)| match *effect {
+        Effect::Release {
+            control_epoch,
+            cleanup_id,
+            attempt,
+            ..
+        } => Some((control_epoch, cleanup_id, attempt)),
+        _ => None,
+    });
+    let cleanup = releases.next_back().expect("just counted");
+    // The release waits for the command, which is given up after the grace time.
+    let is_drop = |e: &Effect| matches!(e, Effect::DropCommand(_));
+    sim.wait(500 * MS - 1);
+    assert_eq!(sim.count(is_drop), 0);
+    sim.wait(1);
+    assert_eq!(sim.count(is_drop), 1);
+    sim.answer_command(); // The answer was already on its way.
     assert_eq!(sim.releases(), 1);
+    sim.finish_cleanup(cleanup.0, cleanup.1, cleanup.2, Ok(()));
+    sim.run(2_000 * MS);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+    assert_eq!((sim.releases(), sim.count(is_drop)), (1, 1));
 
     let mut sim = open_sim(CoordinateMode::Both);
     sim.submit(DRAG, button(true));

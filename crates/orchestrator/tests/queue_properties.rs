@@ -92,6 +92,8 @@ fn add(a: Tally, b: Tally) -> Tally {
         misses: a.misses.saturating_add(b.misses),
         cleanups: a.cleanups.saturating_add(b.cleanups),
         lost_modifiers: a.lost_modifiers.saturating_add(b.lost_modifiers),
+        timeouts: a.timeouts.saturating_add(b.timeouts),
+        grace_ends: a.grace_ends.saturating_add(b.grace_ends),
     }
 }
 
@@ -377,6 +379,7 @@ fn long_sequences_stay_correct_and_bounded() {
     }
     println!("{sum:?}, {} s of virtual time", time / (1_000 * MS));
     assert!(sum.sent > 20_000);
+    assert!(sum.timeouts > 10 && sum.grace_ends > 10);
 }
 
 /// More than one hour of virtual time, twice. The hash is the same on Linux and Windows.
@@ -404,7 +407,7 @@ fn an_hour_replays_to_the_same_trace() {
     let (time, tally, trace) = first;
     println!("{} s, {tally:?}, {trace:#x?}", time / (1_000 * MS));
     assert!(time >= 3_600_000 * MS);
-    assert_eq!(trace, Some(0xEA37_BD2E_262D_F517), "{trace:#x?}");
+    assert_eq!(trace, Some(0x718A_783C_835E_307A), "{trace:#x?}");
 }
 
 fn leaves_doubt(step: Step) -> bool {

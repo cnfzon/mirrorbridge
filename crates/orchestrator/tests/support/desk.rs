@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mirrorbridge_contracts::{
-    BackendEventKind, CommandEnvelope, Contact, ControlCommand, CoordinateMode, Delivery,
-    ErrorKind, NormalizedPoint, Phase, PointerButton, RelativeMotion,
+    BackendEventKind, CommandEnvelope, CommandIdentity, Contact, ControlCommand, CoordinateMode,
+    Delivery, ErrorKind, NormalizedPoint, Phase, PointerButton, RelativeMotion,
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
@@ -299,6 +299,9 @@ pub fn step(focus: Focus) -> impl Strategy<Value = Step> {
     ]
 }
 
+/// The grace time of ADR-0004, point 3, written down again on purpose.
+const GRACE_US: u64 = 500 * MS;
+
 // --- The books ----------------------------------------------------------------------
 
 /// Something that stays pressed: a button (`true` is the second one) or a finger of a
@@ -455,6 +458,20 @@ pub struct Tally {
     pub cleanups: u32,
     /// Commands that wait while the user holds a modifier whose press is lost.
     pub lost_modifiers: u32,
+    /// Running commands that were given up at their own limit, and after a grace time.
+    pub timeouts: u32,
+    pub grace_ends: u32,
+}
+
+/// Until when the running command may go on, by ADR-0004, points 1, 3 and 4.
+#[derive(Debug, Clone, Copy)]
+struct Limit {
+    identity: CommandIdentity,
+    own_us: u64,
+    /// Input closes somewhere between two transitions, so its end is only known as a range.
+    earliest_us: u64,
+    latest_us: u64,
+    is_dropped: bool,
 }
 
 /// The user, the window and the judge around one session.
@@ -492,6 +509,9 @@ pub struct Desk {
     epoch: Option<u64>,
     closures: u32,
     running: Option<u64>,
+    limit: Option<Limit>,
+    /// The time of the last judged transition.
+    judged_us: u64,
     /// Something in this transition makes a cleanup necessary.
     needs_cleanup: bool,
     last_sequence: u64,
@@ -557,6 +577,8 @@ impl Desk {
             modifiers: BTreeSet::new(),
             closures: 0,
             running: None,
+            limit: None,
+            judged_us: 0,
             needs_cleanup: false,
             last_sequence: 0,
             times: Vec::new(),
@@ -1005,6 +1027,8 @@ impl Desk {
                 *trace = (*trace ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
             }
         }
+        self.needs_cleanup = false;
+        self.judge_limit(moment)?;
         if moment.control_epoch != self.epoch {
             self.epoch = moment.control_epoch;
             self.held.clear();
@@ -1013,7 +1037,6 @@ impl Desk {
             self.last_sequence = 0;
             self.times.clear();
         }
-        self.needs_cleanup = false;
         if let Some(delivery) = moment.finished {
             self.judge_delivery(moment, delivery)?;
         }
@@ -1474,6 +1497,78 @@ impl Desk {
     }
 
     /// The backend says what became of the running command.
+    /// A command is given up at its limit: never before, never twice, and never when its
+    /// result is there.
+    fn judge_limit(&mut self, moment: &Moment) -> Result<(), TestCaseError> {
+        let now = moment.at_us;
+        let mut drops = moment.effects.iter().filter_map(|effect| match effect {
+            Effect::DropCommand(identity) => Some(*identity),
+            _ => None,
+        });
+        let dropped = drops.next();
+        prop_assert!(drops.next().is_none(), "given up twice");
+        let zero = moment.causes.contains(ClosingCause::DeviceLocked)
+            || moment.causes.contains(ClosingCause::AuthorizationRequired);
+        let ends = |e: &Effect| matches!(e, Effect::StopReceiver { .. });
+        let gone = moment.control_epoch != self.epoch || moment.effects.iter().any(ends);
+        let lost = moment.causes.contains(ClosingCause::ControlUnavailable);
+        if let Some(identity) = dropped {
+            let limit = self.limit.filter(|limit| !limit.is_dropped);
+            prop_assert_eq!(limit.map(|limit| limit.identity), Some(identity));
+            let limit = limit.expect("just compared");
+            prop_assert!(moment.finished.is_none(), "its result is there");
+            let earliest = if moment.is_open {
+                limit.earliest_us
+            } else {
+                limit.earliest_us.min(self.judged_us + GRACE_US)
+            };
+            prop_assert!(
+                zero || gone || lost || now >= earliest,
+                "given up too early"
+            );
+            self.tally.timeouts += u32::from(now >= limit.own_us);
+            self.tally.grace_ends += u32::from(now < limit.own_us && now >= earliest);
+            self.needs_cleanup = true;
+        } else if let Some(limit) = self.limit.filter(|limit| !limit.is_dropped) {
+            let may_go_on = !zero && !gone && now < limit.latest_us;
+            prop_assert!(
+                moment.finished.is_some() || may_go_on,
+                "it goes on too long"
+            );
+        }
+        if moment.finished.is_some() || gone {
+            self.limit = None;
+        }
+        if let Some(limit) = &mut self.limit {
+            limit.is_dropped |= dropped.is_some();
+            if !moment.is_open {
+                limit.earliest_us = limit.earliest_us.min(self.judged_us + GRACE_US);
+                limit.latest_us = limit.latest_us.min(now + GRACE_US);
+            }
+        }
+        if let Some(sent) = &moment.outgoing {
+            let gesture_ms = match &sent.command {
+                ControlCommand::Swipe { duration_ms, .. }
+                | ControlCommand::LongPress { duration_ms, .. } => u64::from(*duration_ms),
+                ControlCommand::MultiTouch { contacts } => {
+                    let offsets = contacts.iter().map(|contact| contact.offset_ms);
+                    u64::from(offsets.max().unwrap_or(0))
+                }
+                _ => 0,
+            };
+            let own_us = now + (gesture_ms + 1_500) * MS;
+            self.limit = Some(Limit {
+                identity: sent.identity(),
+                own_us,
+                earliest_us: own_us,
+                latest_us: own_us,
+                is_dropped: false,
+            });
+        }
+        self.judged_us = now;
+        Ok(())
+    }
+
     fn judge_delivery(&mut self, moment: &Moment, delivery: Delivery) -> Result<(), TestCaseError> {
         let Some(id) = self.running.take() else {
             return Ok(()); // It belonged to an older connection.

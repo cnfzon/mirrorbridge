@@ -70,10 +70,10 @@ mod state;
 pub use admission::{admit, may_dispatch, Refusal};
 pub use cleanup::ReleaseOwner;
 pub use coalesce::merge_relative;
-pub use effect::{Effect, PresentationRequest, Report, MAX_EFFECTS};
+pub use effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 pub use event::{
     ControlEvent, ControlTarget, DeviceHandle, Event, OtherTraffic, SenderAppearance, StateReading,
-    StreamEvent, Subsystem, UiEvent, UserEvent,
+    StreamEvent, Subsystem, UiEvent, UserEvent, MAX_BATCH_EVENTS,
 };
 pub use evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 pub use gate::{ClosingCause, ClosingCauses};
@@ -94,7 +94,9 @@ pub use queue::{
     CommandOutcome, CommandResult, InputIdentity, QueuedCommand, EVIDENCE_WAIT_US,
     MAX_PRESSED_KEYS, MAX_QUEUED, MAX_QUEUED_BYTES, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
 };
-pub use reducer::{next_deadline, reduce, Transition, RELEASE_LIMIT_US, STOP_LIMIT_US};
+pub use reducer::{
+    next_deadline, reduce, reduce_batch, Transition, GRACE_US, RELEASE_LIMIT_US, STOP_LIMIT_US,
+};
 pub use session::SessionInputs;
 #[cfg(feature = "test-fixtures")]
 pub use state::TestCounter;

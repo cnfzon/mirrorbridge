@@ -12,6 +12,9 @@ use crate::event::ControlTarget;
 /// Upper limit for the effects of one transition.
 pub const MAX_EFFECTS: usize = 16;
 
+/// Upper limit for the effects of one call of [`reduce_batch`](crate::reduce_batch).
+pub const MAX_BATCH_EFFECTS: usize = 64;
+
 /// An output of [`reduce`](crate::reduce). The executor performs it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Effect {

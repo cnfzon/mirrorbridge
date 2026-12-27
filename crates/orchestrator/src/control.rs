@@ -31,6 +31,11 @@ pub(crate) struct RunningCommand {
     pub gesture_move: Option<GestureMove>,
     /// It is a movement of the pointer outside of a gesture.
     pub free_move: bool,
+    /// When the actor gives up on it: its time limit, or the end of a shorter grace time.
+    /// It never moves back.
+    pub drop_at_us: u64,
+    /// The actor was told to give up on it. Its result is still to come.
+    pub is_dropped: bool,
 }
 
 /// How much of the event channel was already processed. The counters of one

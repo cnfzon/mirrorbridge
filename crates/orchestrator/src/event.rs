@@ -109,6 +109,13 @@ pub enum Event {
         /// reducer also limits the time until the deadline.
         envelope: Box<CommandEnvelope>,
     },
+    /// Something that the user did was lost before it reached the reducer: the end of
+    /// something pressed, a movement, or a modifier. Nobody knows any more what the user
+    /// holds, so everything is released and whatever waits is refused (ADR-0003, G3).
+    InputLost {
+        /// The session that the input was for.
+        session_id: u128,
+    },
     /// The user confirmed the target.
     TargetConfirmed(TargetConfirmation),
     /// From the window.
@@ -150,6 +157,43 @@ pub enum Event {
     RecordsChanged(Option<OrientationRecords>),
     /// The versions of the receiver, the backend, iOS or the device class changed.
     VersionsChanged(Option<Versions>),
+}
+
+/// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch).
+pub const MAX_BATCH_EVENTS: usize = 64;
+
+impl Event {
+    /// The place of its source in a batch. See [`reduce_batch`](crate::reduce_batch).
+    pub(crate) const fn rank(&self) -> u8 {
+        match self {
+            // A session has to exist before anything of it counts.
+            Self::Start { .. } => 0,
+            Self::Control {
+                event: ControlEvent::CommandFinished { .. },
+                ..
+            } => 1,
+            Self::User {
+                event: UserEvent::Stop,
+                ..
+            } => 2,
+            Self::Control {
+                event: ControlEvent::Observed(_),
+                ..
+            } => 3,
+            Self::InputLost { .. } => 4,
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 5,
+            Self::Ui { .. } => 6,
+            Self::User { .. } => 7,
+            Self::Stream { .. } => 8,
+            Self::AttemptDue { .. } => 9,
+            // What can open input comes after everything that closes it. Otherwise it
+            // would open and close again, with one more cleanup.
+            Self::Control { .. } => 10,
+            Self::TargetConfirmed(_) => 11,
+            Self::Tick => 12,
+            Self::Command { .. } => 13,
+        }
+    }
 }
 
 /// The two sides that connect and fail independently.

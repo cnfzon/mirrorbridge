@@ -406,6 +406,15 @@ impl State {
         self.output.outgoing.as_deref()
     }
 
+    /// Moves the command of the last transition out, to hand it to the backend. A second
+    /// call returns `None`, so nobody can hand it over twice.
+    ///
+    /// It is no input of [`reduce`](crate::reduce), so taking it changes no replay.
+    #[must_use = "the state counts the command as sent"]
+    pub fn take_outgoing(&mut self) -> Option<Box<CommandEnvelope>> {
+        self.output.outgoing.take()
+    }
+
     /// The commands that wait, in their order.
     pub fn queued(&self) -> impl Iterator<Item = &QueuedCommand> {
         let session = self.core.session.iter();

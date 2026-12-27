@@ -12,9 +12,10 @@ use crate::admission::admit_to;
 use crate::admission::Refusal;
 use crate::cleanup::{Call, Cleanup, ReleaseOwner, Returned};
 use crate::control::{Control, RunningCommand, Validation};
-use crate::effect::{Effect, PresentationRequest, Report, MAX_EFFECTS};
+use crate::effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 use crate::event::{
     ControlEvent, ControlTarget, Event, StateReading, StreamEvent, Subsystem, UiEvent, UserEvent,
+    MAX_BATCH_EVENTS,
 };
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Geometry, Request, Surroundings};
@@ -29,6 +30,9 @@ use crate::state::{
 pub const RELEASE_LIMIT_US: u64 = 1_000_000;
 /// The session ends at most this long after the first `UserStop` (spec T20).
 pub const STOP_LIMIT_US: u64 = 2_000_000;
+/// How long a running command may go on after input closed for a reason that does not
+/// make it dangerous (ADR-0004, point 3). `[ASSUMPTION]`
+pub const GRACE_US: u64 = 500_000;
 
 /// The result of one transition.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,38 +64,135 @@ impl Fit {
     }
 }
 
-/// Computes the next state.
+/// Computes the next state. The same as [`reduce_batch`] with one event.
 #[must_use]
 pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Effect> {
+    let transition = transition(state, &mut [Some(event)], now_us);
+    debug_assert!(
+        transition.effects.len() <= MAX_EFFECTS,
+        "{:?}",
+        transition.effects
+    );
+    transition
+}
+
+/// Computes the next state for everything that is ready at the same moment (ADR-0004,
+/// point 3). Without an event, only the time passes.
+///
+/// 1. If the running command ended, neither its time limit nor its grace time counts any
+///    more, however late the caller is. A command that finished never becomes `Unknown`.
+/// 2. Every deadline up to now is processed at its own time.
+/// 3. The events follow, all of them at `now_us` and in a fixed order: the end of the
+///    running command, `UserStop`, what the backend reported, everything else that can
+///    close input, and then what can open it. Commands come last. So the order in which
+///    the caller found the events of different sources cannot change the result. The
+///    events of one source keep the order in which it sent them.
+/// 4. At most one command is dispatched, after the last event.
+///
+/// The caller limits the number of events to [`MAX_BATCH_EVENTS`].
+#[must_use]
+pub fn reduce_batch(
+    state: &State,
+    events: impl IntoIterator<Item = Event>,
+    now_us: u64,
+) -> Transition<State, Effect> {
+    let mut events: Vec<Option<Event>> = events.into_iter().map(Some).collect();
+    debug_assert!(events.len() <= MAX_BATCH_EVENTS, "{}", events.len());
+    // Stable, so that the events of one source keep their order.
+    events.sort_by_key(|event| event.as_ref().map(Event::rank));
+    let transition = transition(state, &mut events, now_us);
+    debug_assert!(
+        transition.effects.len() <= MAX_BATCH_EFFECTS,
+        "{:?}",
+        transition.effects
+    );
+    transition
+}
+
+/// The only implementation of a transition. The events are in their final order.
+fn transition(
+    state: &State,
+    events: &mut [Option<Event>],
+    now_us: u64,
+) -> Transition<State, Effect> {
     let mut next = State {
         core: state.core.clone(),
         counters: state.counters,
         output: Output::default(),
     };
     let mut effects = Vec::new();
-    if fit(&next, &event) == Fit::Stale {
-        count_stale(&mut next, &event);
+    let is_stale = |event: &Option<Event>| {
+        let event = event.as_ref();
+        event.is_some_and(|event| fit(state, event) == Fit::Stale)
+    };
+    if !events.is_empty() && events.iter().all(is_stale) {
+        for event in events.iter().flatten() {
+            count_stale(&mut next, event);
+        }
         return Transition { next, effects };
     }
     let now_us = now_us.max(next.core.now_us);
-    while let Some(at_us) = next_deadline(&next).filter(|at_us| *at_us <= now_us) {
-        advance(&mut next, at_us, None, false, &mut effects);
+    let mut end = events.iter_mut().find(|event| ends_command(&next, event));
+    while let Some(at_us) = due_deadline(&next, end.is_some(), now_us) {
+        // The end of the session takes the command away, so its result comes before.
+        let session = next.core.session.as_ref();
+        let may_end = session.is_some_and(|session| session.teardown.is_some());
+        let result = if may_end { end.take() } else { None };
+        let result = result.and_then(Option::take);
+        let moment = Moment {
+            at_us,
+            is_last: false,
+            command_ended: end.is_some(),
+        };
+        advance(&mut next, moment, result, &mut effects);
     }
-    let event = match fit(&next, &event) {
-        Fit::Current => Some(event),
-        Fit::Stale => {
-            count_stale(&mut next, &event);
-            None
+    let last = events.iter().rposition(Option::is_some);
+    for (index, event) in events.iter_mut().enumerate() {
+        let Some(event) = event.take() else { continue };
+        let moment = Moment {
+            at_us: now_us,
+            is_last: Some(index) == last,
+            command_ended: false,
+        };
+        let event = match fit(&next, &event) {
+            Fit::Current => Some(event),
+            Fit::Stale => {
+                count_stale(&mut next, &event);
+                None
+            }
+            Fit::Ignored => {
+                next.counters.ignored = next.counters.ignored.saturating_add(1);
+                None
+            }
+        };
+        if event.is_some() || moment.is_last {
+            advance(&mut next, moment, event, &mut effects);
         }
-        Fit::Ignored => {
-            next.counters.ignored = next.counters.ignored.saturating_add(1);
-            None
-        }
-    };
-    advance(&mut next, now_us, event, true, &mut effects);
+    }
+    if last.is_none() {
+        let moment = Moment {
+            at_us: now_us,
+            is_last: true,
+            command_ended: false,
+        };
+        advance(&mut next, moment, None, &mut effects);
+    }
     effects.retain(|effect| is_of_use(&next.core, effect));
-    debug_assert!(effects.len() <= MAX_EFFECTS, "{effects:?}");
     Transition { next, effects }
+}
+
+/// The event says that the running command ended.
+fn ends_command(state: &State, event: &Option<Event>) -> bool {
+    event.as_ref().is_some_and(|event| {
+        let is_end = matches!(
+            event,
+            Event::Control {
+                event: ControlEvent::CommandFinished { .. },
+                ..
+            }
+        );
+        is_end && fit(state, event) == Fit::Current
+    })
 }
 
 /// Counts an event of another session, epoch or request.
@@ -152,6 +253,16 @@ fn is_of_use(core: &Core, effect: &Effect) -> bool {
 /// Always later than the last event. `None` if only an event can change it.
 #[must_use]
 pub fn next_deadline(state: &State) -> Option<u64> {
+    deadline(state, false)
+}
+
+/// The next deadline, if it is not later than now.
+fn due_deadline(state: &State, command_ended: bool, now_us: u64) -> Option<u64> {
+    deadline(state, command_ended).filter(|at_us| *at_us <= now_us)
+}
+
+/// Without the limit of the running command, if its end is already known.
+fn deadline(state: &State, command_ended: bool) -> Option<u64> {
     let session = state.core.session.as_ref()?;
     let teardown = session.teardown.iter().flat_map(|teardown| {
         let release = (!teardown.disconnect_requested).then_some(teardown.release_until_us);
@@ -163,7 +274,10 @@ pub fn next_deadline(state: &State) -> Option<u64> {
         .into_iter()
         .flat_map(Liveness::deadlines);
     let geometry = session.geometry.deadlines();
+    let command = session.control.running.as_ref();
+    let command = command.filter(|command| !command_ended && !command.is_dropped);
     teardown
+        .chain(command.map(|command| command.drop_at_us))
         .chain(stream)
         .chain(geometry)
         .chain(session.queue_deadlines())
@@ -186,7 +300,8 @@ fn fit(state: &State, event: &Event) -> Fit {
         | Event::Ui { session_id, .. }
         | Event::Stream { session_id, .. }
         | Event::Control { session_id, .. }
-        | Event::AttemptDue { session_id, .. } => *session_id,
+        | Event::AttemptDue { session_id, .. }
+        | Event::InputLost { session_id } => *session_id,
         Event::TargetConfirmed(confirmation) => confirmation.session_id,
         Event::Command { envelope, .. } => envelope.session_id,
     };
@@ -238,6 +353,7 @@ fn fit(state: &State, event: &Event) -> Fit {
         }
         // A command with an old epoch is refused with a reason.
         Event::Command { .. }
+        | Event::InputLost { .. }
         | Event::Tick
         | Event::Start { .. }
         | Event::RecordsChanged(_)
@@ -370,18 +486,22 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
     }
 }
 
-/// One moment: an event or a deadline, and all its consequences. Only the last moment
-/// of a transition can dispatch a command, because the caller lives in that one.
-fn advance(
-    state: &mut State,
+/// One moment of a transition.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
     at_us: u64,
-    event: Option<Event>,
+    /// Only the last moment can dispatch a command, because the caller lives in that one.
     is_last: bool,
-    effects: &mut Vec<Effect>,
-) {
+    /// The result of the running command waits in the same transition, so its limit does
+    /// not count any more.
+    command_ended: bool,
+}
+
+/// One moment: an event or a deadline, and all its consequences.
+fn advance(state: &mut State, moment: Moment, event: Option<Event>, effects: &mut Vec<Effect>) {
     // At the old time, because time alone can change what the user sees.
     let before = state.core.view();
-    state.core.now_us = at_us;
+    state.core.now_us = moment.at_us;
     let first = effects.len();
     let event = match event {
         Some(Event::Start {
@@ -414,7 +534,7 @@ fn advance(
         if let Some(event) = event {
             step.apply(event);
         }
-        let ended = step.settle(was_open, is_last);
+        let ended = step.settle(was_open, moment);
         let session = step.s;
         if ended {
             state.core.last = Some(EndedSession {
@@ -496,6 +616,8 @@ impl Step<'_> {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Tick | Event::Start { .. } => {}
+            // With closed input, nothing can be pressed that no cleanup releases.
+            Event::InputLost { .. } => self.needs_cleanup = true,
             Event::User { event, .. } => self.apply_user(event),
             Event::TargetConfirmed(_) => self.s.control.target_confirmed = true,
             Event::Ui { event, .. } => self.apply_ui(event),
@@ -583,9 +705,6 @@ impl Step<'_> {
         self.s.control.attempt = None;
         self.s.control.replacement = None;
         self.s.control.validation = Validation::NotNeeded;
-        if let Some(running) = self.s.control.running {
-            self.effects.push(Effect::DropCommand(running.identity));
-        }
         self.effects.push(Effect::StopReceiver {
             session_id: self.s.id,
             stream_epoch: self.s.stream.epoch,
@@ -812,6 +931,8 @@ impl Step<'_> {
             validator.record_dispatch(envelope);
         }
         control.keys.record(&envelope.command);
+        let limit_us = u64::from(envelope.command.timeout_ms()).saturating_mul(1_000);
+        let drop_at_us = self.core.now_us.saturating_add(limit_us);
         if let Some(target) = control.target {
             control.running = Some(RunningCommand {
                 identity: envelope.identity(),
@@ -821,6 +942,8 @@ impl Step<'_> {
                 holds: envelope.holds(),
                 gesture_move: envelope.gesture_move(),
                 free_move: envelope.moves() && envelope.gesture_id.is_none(),
+                drop_at_us,
+                is_dropped: false,
             });
         }
     }
@@ -883,7 +1006,7 @@ impl Step<'_> {
     /// arrive.
     fn abandon_command(&mut self) {
         if let Some(command) = self.s.control.running.take() {
-            if self.is_running() {
+            if !command.is_dropped {
                 self.effects.push(Effect::DropCommand(command.identity));
             }
             self.enter_doubt(command);
@@ -1183,7 +1306,7 @@ impl Step<'_> {
 
     /// Brings all parts in line with each other. Returns whether the session
     /// ended.
-    fn settle(&mut self, was_open: bool, is_last: bool) -> bool {
+    fn settle(&mut self, was_open: bool, moment: Moment) -> bool {
         self.advance_stream();
         if self.is_running() {
             self.advance_geometry();
@@ -1191,6 +1314,7 @@ impl Step<'_> {
         self.stop_if_exhausted();
         self.assign_causes();
         self.expire_commands();
+        self.limit_command(moment);
         if was_open && (!self.s.is_open() || self.needs_cleanup) {
             self.begin_cleanup();
         }
@@ -1202,12 +1326,41 @@ impl Step<'_> {
         if !was_open && self.s.is_open() {
             self.s.opened_us = self.core.now_us;
         }
+        self.limit_command(moment); // Input could have closed after the first time.
         if !self.s.is_open() {
             self.empty_queue();
-        } else if is_last {
+        } else if moment.is_last {
             self.dispatch();
         }
         self.advance_teardown()
+    }
+
+    /// Decides until when the running command may go on, and gives up on it at that time
+    /// (ADR-0004, points 1, 3 and 4). A later reason only ever makes the time shorter.
+    fn limit_command(&mut self, moment: Moment) {
+        let now_us = self.core.now_us;
+        let is_open = self.s.is_open();
+        let teardown = self.s.teardown.is_some();
+        let control = &mut self.s.control;
+        let is_useless = teardown
+            || !control.connected
+            || control.locked
+            || control.state == ControlState::Unauthorized;
+        let Some(running) = &mut control.running else {
+            return;
+        };
+        if is_useless {
+            running.drop_at_us = running.drop_at_us.min(now_us);
+        } else if !is_open {
+            running.drop_at_us = running.drop_at_us.min(now_us.saturating_add(GRACE_US));
+        }
+        if running.is_dropped || moment.command_ended || now_us < running.drop_at_us {
+            return;
+        }
+        running.is_dropped = true;
+        self.effects.push(Effect::DropCommand(running.identity));
+        // Its own time limit passed, so input closes now and not only with the result.
+        self.needs_cleanup |= is_open;
     }
 
     fn advance_stream(&mut self) {

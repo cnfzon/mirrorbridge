@@ -277,15 +277,15 @@ Run on 2026-12-27 in copies outside the repository, in the same way: first all e
 
 ### Mutation tests of P1B-3, step S3
 
-Run on 2026-12-27 in copies outside the repository: 84 mutants chosen by hand. The copy without a mutation passed with the same settings, before the first and after the last round. Each mutant ran against the unit tests and the example tests, then the races, batches and sequences, and then, if it survived, `actor_properties.rs` with 6,000 cases for each property.
+Run on 2026-12-27 in copies outside the repository: 85 mutants chosen by hand. The copy without a mutation passed with the same settings, before the first and after the last round. Each mutant ran against the unit tests and the example tests, then the races, batches and sequences, and then, if it survived, `actor_properties.rs` with 6,000 cases for each property.
 
 | Result | First run | At the end |
 |---|---|---|
-| Killed | 70 | 79 |
+| Killed | 70 | 80 |
 | Survived | 13 | 0 |
 | Equivalent | 0 | 5 |
 | Timeout, invalid, not executed | 0 | 0 |
-| **Mutants** | **83** | **84** |
+| **Mutants** | **83** | **85** |
 
 - They cover the order of a batch, the end of the running command, every grace time, dispatches in the middle of a batch, the session, epochs and sequence, `NotSent` and `Unknown`, ownership of the outgoing command, calls side by side, the inbox with its limits and merging, wakeups, the timer, the last look, every time limit, clearing up after half a connection, answers of the user, and the end of the last sender.
 - Eight survivors showed gaps in the tests, and no defect in the code: the sequence of a completion, a wakeup between looking and registering, four looks instead of one, the last check of the deadline, calls that wait at a stop, the first event of a new receiver, the channel of an old connection, and an old snapshot that comes twice. Each has a test now, and each of these mutants is killed.
@@ -295,7 +295,7 @@ Run on 2026-12-27 in copies outside the repository: 84 mutants chosen by hand. T
 |---|---|
 | The deadline of a command that has ended is still visited | The visit itself knows that the command ended, and does nothing. The mutant without that second check is killed. |
 | A confirmation counts while the target changes | The change of the target removes it again |
-| The change of the target does not remove a confirmation | None can be accepted meanwhile. The 84th mutant removes both guards and is killed. |
+| The change of the target does not remove a confirmation | None can be accepted meanwhile. Mutant 84 removes both guards and is killed. Mutant 85 covers finding I-1. |
 | The end of a call without an answer is no reason to look for the next one | `gives_up()` also says so when no call runs |
 | A read that was interrupted for a command is forgotten | Cannot happen before the heartbeat of S4, which must [test it](phase-1b3-s3-design.md#19-what-s4-has-to-do) |
 

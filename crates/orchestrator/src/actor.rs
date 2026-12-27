@@ -343,6 +343,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         if session != old_session {
             self.inbox.set_live(session);
         }
+        // A lost link cannot release anything, so nobody is asked to.
+        let (state, link) = (&self.state, &mut self.link);
+        link.take_if(|(session_id, epoch)| !state.has_link(*session_id, *epoch));
         // Moved out before anybody else sees the state.
         let mut command = self.state.take_outgoing();
         let turn = Turn {

@@ -420,6 +420,13 @@ impl State {
         self.core.session.as_ref().map(|session| session.id)
     }
 
+    /// The backend's link with these numbers was not lost.
+    pub(crate) fn has_link(&self, session_id: u128, control_epoch: u64) -> bool {
+        let session = self.core.session.as_ref();
+        let session = session.filter(|session| session.id == session_id);
+        session.is_some_and(|s| s.control.open && s.control.epoch == control_epoch)
+    }
+
     /// Whether a dispatched command may still be handed to the backend. Between the
     /// dispatch and this moment, time can have passed and input can have closed.
     pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> bool {

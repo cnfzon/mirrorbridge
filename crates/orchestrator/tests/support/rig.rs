@@ -105,6 +105,8 @@ pub struct Stage {
     pub hook: Option<Hook>,
     /// Commands end only after `finish` was set. Otherwise the mock decides.
     pub is_manual: bool,
+    /// The next acknowledgement names another command.
+    pub wrong_ack: bool,
     finish: bool,
     finish_waker: Option<Waker>,
     pub outbox: Option<InboxSender>,
@@ -305,7 +307,10 @@ impl ControlBackend for Watched {
             let stage = enter(&self.shared);
             (stage.stuck.execute, stage.is_manual)
         };
-        let result = self.inner.execute(command).await;
+        let mut result = self.inner.execute(command).await;
+        if let (true, Ok(ack)) = (enter(&self.shared).wrong_ack, &mut result) {
+            ack.sequence += 1;
+        }
         if is_stuck {
             std::future::pending::<()>().await;
         }

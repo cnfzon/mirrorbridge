@@ -661,3 +661,434 @@ fn same_value(a: &Event, b: &Event) -> bool {
 fn add(counter: &mut u64) {
     *counter = counter.saturating_add(1);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::Wake;
+
+    use mirrorbridge_contracts::{ControlCommand, ErrorKind};
+    use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
+
+    use super::*;
+    use crate::liveness::{EvidenceSupport, PipelineReport};
+    use crate::{Crop, SenderAppearance, TargetConfirmation, Versions};
+
+    const SESSION: u128 = 7;
+    const EPOCH: u64 = 3;
+
+    #[derive(Default)]
+    struct Count(AtomicU64);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn live() -> (InboxSender, Inbox) {
+        let (sender, inbox) = inbox();
+        inbox.set_live(Some(SESSION));
+        inbox.expect_stream(SESSION, EPOCH);
+        (sender, inbox)
+    }
+
+    fn take(inbox: &Inbox) -> Vec<Event> {
+        let mut batch = Vec::new();
+        inbox.take(&mut batch);
+        batch
+    }
+
+    fn command(input_id: u64, command: ControlCommand) -> Event {
+        Event::Command {
+            stream_epoch: EPOCH,
+            input_id,
+            envelope: Box::new(CommandEnvelope {
+                session_id: SESSION,
+                control_epoch: 1,
+                geometry_epoch: 1,
+                capability_revision: 1,
+                sequence: 0,
+                gesture_id: None,
+                created_us: 0,
+                deadline_us: 1,
+                command,
+            }),
+        }
+    }
+
+    fn text(length: usize) -> ControlCommand {
+        ControlCommand::Text {
+            text: "x".repeat(length),
+        }
+    }
+
+    fn stream(event: StreamEvent) -> Event {
+        Event::Stream {
+            session_id: SESSION,
+            stream_epoch: EPOCH,
+            event,
+        }
+    }
+
+    fn dpi(value: u32) -> Event {
+        Event::Ui {
+            session_id: SESSION,
+            event: UiEvent::DpiChanged(Dpi::new(value).expect("a valid scaling")),
+        }
+    }
+
+    fn health(health: PipelineHealth) -> Event {
+        stream(StreamEvent::PipelineChanged(health))
+    }
+
+    fn frame(frame_id: u64, geometry_revision: u64, random_access: bool) -> Frame {
+        let size = PixelSize {
+            width_px: 10,
+            height_px: 20,
+        };
+        Frame {
+            frame_id,
+            received_us: frame_id,
+            geometry_revision,
+            size,
+            crop: Crop {
+                left_px: 0,
+                top_px: 0,
+                size,
+            },
+            random_access,
+        }
+    }
+
+    /// Every event that has a place, with a value that differs in every round.
+    fn everything(session_id: u128, round: u64) -> Vec<Event> {
+        let user = |event| Event::User { session_id, event };
+        let ui = |event| Event::Ui { session_id, event };
+        let due = |subsystem| Event::AttemptDue {
+            session_id,
+            subsystem,
+            attempt_id: round,
+        };
+        let content = PhysicalRect::new(0.0, 0.0, 10.0 + round as f64, 10.0).expect("valid");
+        let health = [PipelineHealth::Healthy, PipelineHealth::Impaired][round as usize % 2];
+        let mut all = vec![
+            user(UserEvent::Stop),
+            user(UserEvent::RetryControl),
+            user(UserEvent::Reauthorized),
+            Event::InputLost { session_id },
+            Event::TargetConfirmed(TargetConfirmation {
+                session_id,
+                stream_epoch: EPOCH,
+                control_epoch: round,
+            }),
+            ui(UiEvent::AreaChanged(Some(content))),
+            ui(UiEvent::DpiChanged(
+                Dpi::new(96 + round as u32).expect("valid"),
+            )),
+            ui(UiEvent::GeometryPresented {
+                stream_epoch: EPOCH,
+                control_epoch: 1,
+                geometry_epoch: round,
+                geometry_revision: 1,
+                frame_id: round,
+            }),
+            due(Subsystem::Stream),
+            due(Subsystem::Control),
+            Event::RecordsChanged(None),
+            Event::VersionsChanged((round.is_multiple_of(2)).then_some(Versions {
+                receiver: 1,
+                backend: 1,
+                ios_major: 1,
+                model_class: 1,
+            })),
+        ];
+        all.extend(
+            [
+                StreamEvent::SenderConnected {
+                    support: EvidenceSupport::default(),
+                    same_device: None,
+                    appearance: SenderAppearance::default(),
+                },
+                StreamEvent::GeometryRevised { revision: round },
+                StreamEvent::PipelineChanged(health),
+                StreamEvent::PipelineReported(PipelineReport {
+                    queue_over_limit: round.is_multiple_of(2),
+                    ..PipelineReport::default()
+                }),
+                StreamEvent::FramesMissing,
+                StreamEvent::PeriodicMessage { received_us: round },
+                StreamEvent::FramePresented(frame(round, round, false)),
+                StreamEvent::ProbeSent {
+                    probe_id: round,
+                    sent_us: round,
+                },
+                StreamEvent::ProbeAnswered { probe_id: round },
+                StreamEvent::TransportClosed,
+                StreamEvent::Fatal,
+                StreamEvent::Stopped,
+            ]
+            .map(stream),
+        );
+        all
+    }
+
+    /// The largest number of waiting events, reached and not only calculated.
+    #[test]
+    fn the_events_have_a_fixed_number_of_places() {
+        let (sender, inbox) = inbox();
+        let start = |session_id| Event::Start {
+            session_id,
+            control: None,
+        };
+        sender.send(start(2)).expect("room");
+        assert_eq!(take(&inbox).len(), 1); // Session 2 is the one that starts.
+        inbox.set_live(Some(1));
+        sender.send(start(SESSION)).expect("room");
+        inbox.expect_stream(SESSION, EPOCH);
+        for round in 0..200 {
+            for session in [1, 2, SESSION] {
+                for event in everything(session, round) {
+                    sender.send(event).expect("room");
+                }
+            }
+        }
+        let (events, commands, payload) = inbox.len();
+        assert_eq!((commands, payload), (0, 0));
+        // `SelectControl` is missing here, and it has one place for each session.
+        assert_eq!(events + SESSIONS, MAX_WAITING);
+        assert_eq!(sender.counters().stale, 0);
+        assert_eq!(take(&inbox).len(), events, "one batch takes all of it");
+        assert_eq!(inbox.len(), (0, 0, 0));
+    }
+
+    #[test]
+    fn commands_are_limited_in_number_and_size() {
+        let (sender, inbox) = live();
+        for id in 1..=64 {
+            sender.send(command(id, text(1))).expect("room");
+        }
+        let refused = sender.send(command(65, text(1)));
+        assert_eq!(refused, Err(Refusal::QueueFull));
+        assert_eq!(inbox.len(), (0, 64, 64));
+        for id in 1..=64 {
+            let batch = take(&inbox);
+            assert!(
+                matches!(batch[..], [Event::Command { input_id, .. }] if input_id == id),
+                "one command at a time, in order"
+            );
+        }
+        for id in 101..=102 {
+            sender.send(command(id, text(32 * 1024))).expect("room");
+        }
+        let refused = sender.send(command(103, text(1)));
+        assert_eq!(refused, Err(Refusal::QueueFull), "64 KiB of text wait");
+        take(&inbox);
+        take(&inbox);
+        let refused = sender.send(command(104, text(64 * 1024 + 1)));
+        assert_eq!(refused, Err(Refusal::TooLarge));
+        assert_eq!(sender.counters().refused, 3);
+        assert_eq!(sender.counters().released, 0, "a text presses nothing");
+    }
+
+    /// Whatever pushes, an end stays.
+    #[test]
+    fn no_event_pushes_out_an_end() {
+        let (sender, inbox) = live();
+        for event in [StreamEvent::Fatal, StreamEvent::Stopped] {
+            sender.send(stream(event)).expect("room");
+        }
+        let stop = Event::User {
+            session_id: SESSION,
+            event: UserEvent::Stop,
+        };
+        sender.send(stop.clone()).expect("room");
+        for round in 0..100 {
+            for event in everything(SESSION, round) {
+                sender.send(event).expect("room");
+            }
+        }
+        let batch = take(&inbox);
+        for end in [
+            stop,
+            stream(StreamEvent::Fatal),
+            stream(StreamEvent::Stopped),
+        ] {
+            assert_eq!(batch.iter().filter(|event| **event == end).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_value_that_came_back_still_shows_its_change() {
+        let (sender, inbox) = live();
+        for value in [120, 96, 144, 96, 96, 96] {
+            sender.send(dpi(value)).expect("room");
+        }
+        assert_eq!(take(&inbox), [dpi(144), dpi(96)]);
+        let states = [
+            PipelineHealth::Healthy,
+            PipelineHealth::Impaired,
+            PipelineHealth::Healthy,
+            PipelineHealth::Healthy,
+        ];
+        for state in states {
+            sender.send(health(state)).expect("room");
+        }
+        let expected = [
+            health(PipelineHealth::Impaired),
+            health(PipelineHealth::Healthy),
+        ];
+        assert_eq!(take(&inbox), expected);
+    }
+
+    #[test]
+    fn a_dropped_frame_with_another_geometry_leaves_a_gap() {
+        let (sender, inbox) = live();
+        let send = |frame| {
+            sender
+                .send(stream(StreamEvent::FramePresented(frame)))
+                .expect("room");
+        };
+        (1..=20).for_each(|id| send(frame(id, 1, false)));
+        let batch = take(&inbox);
+        assert_eq!(batch.len(), 4);
+        assert!(!batch.contains(&stream(StreamEvent::FramesMissing)));
+        assert_eq!(
+            batch.last(),
+            Some(&stream(StreamEvent::FramePresented(frame(20, 1, false))))
+        );
+        // Now every frame shows another geometry, so each lost one matters.
+        (1..=20).for_each(|id| send(frame(id, id, false)));
+        let batch = take(&inbox);
+        assert_eq!(batch[0], stream(StreamEvent::FramesMissing));
+        assert_eq!(batch.len(), 5);
+    }
+
+    #[test]
+    fn events_of_an_old_stream_or_session_do_not_wait() {
+        let (sender, inbox) = live();
+        sender.send(health(PipelineHealth::Healthy)).expect("room");
+        inbox.expect_stream(SESSION, EPOCH + 1);
+        assert_eq!(take(&inbox), [], "the old receiver does not count any more");
+        sender.send(stream(StreamEvent::Fatal)).expect("ignored");
+        let stop = Event::User {
+            session_id: SESSION + 1,
+            event: UserEvent::Stop,
+        };
+        sender.send(stop).expect("ignored");
+        assert_eq!(take(&inbox), []);
+        assert_eq!(sender.counters().stale, 3);
+    }
+
+    #[test]
+    fn only_the_actor_creates_some_events() {
+        let (sender, inbox) = live();
+        let refused = Err(Refusal::Rejected(ErrorKind::UnsupportedOperation));
+        assert_eq!(sender.send(Event::Tick), refused);
+        let other = StreamEvent::Other(crate::OtherTraffic::Audio);
+        sender.send(stream(other)).expect("ignored");
+        assert_eq!(take(&inbox), []);
+        drop(inbox);
+        let gone = Err(Refusal::Rejected(ErrorKind::TransportLost));
+        assert_eq!(sender.send(dpi(96)), gone);
+        assert_eq!(sender.send(command(1, text(1))), gone);
+    }
+
+    /// Four threads send while one receives. Whoever sees nothing sleeps, and a lost wakeup
+    /// would let it sleep for ever. One schedule of an operating system is no proof, so the
+    /// argument is the critical section in [`Inbox::poll`].
+    #[test]
+    fn no_wakeup_is_lost_between_threads() {
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        const EACH: u64 = 20_000;
+        let (sender, inbox) = live();
+        let refused = AtomicU64::new(0);
+        let received = std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (sender, refused) = (sender.clone(), &refused);
+                scope.spawn(move || {
+                    for id in 0..EACH {
+                        let result = match thread {
+                            0 => sender.send(dpi(96 + u32::from(id % 2 == 0))),
+                            _ => sender.send(command(id, text(1))),
+                        };
+                        if result == Err(Refusal::QueueFull) {
+                            refused.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+            let cx = Context::from_waker(&waker);
+            let mut received = 0;
+            loop {
+                let readiness = inbox.poll(&cx);
+                if readiness.events || readiness.commands {
+                    let batch = take(&inbox);
+                    assert!(batch.len() <= 3, "two values and one command");
+                    let commands = batch.iter();
+                    let commands = commands.filter(|e| matches!(e, Event::Command { .. }));
+                    received += commands.count() as u64;
+                } else if readiness.closed {
+                    return received;
+                } else {
+                    std::thread::park();
+                }
+            }
+        });
+        assert_eq!(received + refused.load(Ordering::SeqCst), 3 * EACH);
+    }
+
+    /// A waker may do anything, for example send again. It never runs under the mutex.
+    #[test]
+    fn a_waker_can_use_the_inbox() {
+        struct Again(InboxSender);
+        impl Wake for Again {
+            fn wake(self: Arc<Self>) {
+                self.0.send(dpi(200)).expect("room");
+            }
+        }
+        let (sender, inbox) = live();
+        let waker = Waker::from(Arc::new(Again(sender.clone())));
+        let readiness = inbox.poll(&Context::from_waker(&waker));
+        assert!(!readiness.events && !readiness.commands && !readiness.closed);
+        drop(waker);
+        sender.send(dpi(100)).expect("room");
+        assert_eq!(take(&inbox), [dpi(100), dpi(200)]);
+    }
+
+    #[test]
+    fn the_end_of_the_last_sender_wakes_the_actor() {
+        let (sender, inbox) = live();
+        let count = Arc::new(Count::default());
+        let waker = Waker::from(Arc::clone(&count));
+        let cx = Context::from_waker(&waker);
+        let second = sender.clone();
+        assert!(!inbox.poll(&cx).closed);
+        drop(sender);
+        assert_eq!(count.0.load(Ordering::SeqCst), 0, "one is left");
+        assert!(!inbox.poll(&cx).closed);
+        drop(second);
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(inbox.poll(&cx).closed);
+    }
+
+    #[test]
+    fn the_description_has_no_contents() {
+        let (sender, inbox) = live();
+        let secret = ControlCommand::Text {
+            text: "synthetic secret".into(),
+        };
+        sender.send(command(1, secret)).expect("room");
+        let text = format!("{sender:?} {inbox:?}");
+        assert!(text.contains("commands: 1"), "{text}");
+        assert!(!text.contains("synthetic"), "{text}");
+    }
+}

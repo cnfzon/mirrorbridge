@@ -719,7 +719,7 @@ fn an_expired_movement_is_never_part_of_a_newer_one() {
     let merged = sim.submit(None, by(2, 0));
     assert_eq!(
         sim.outcome(merged),
-        Some(CommandOutcome::MergedInto { input_id: old })
+        Some(CommandOutcome::MergedInto(sim.input(old)))
     );
     sim.wait(20 * MS - 1);
     assert_eq!(sim.outcome(old), None);
@@ -1062,7 +1062,7 @@ fn a_smaller_ability_during_a_wait_sends_nothing() {
 
 /// Commands with the numbers of another session or epoch.
 #[test]
-fn a_foreign_command_gets_a_reason_and_changes_nothing() {
+fn a_foreign_command_changes_nothing() {
     let mut sim = busy();
     let own = CommandEnvelope {
         sequence: 0,
@@ -1070,13 +1070,6 @@ fn a_foreign_command_gets_a_reason_and_changes_nothing() {
     };
     let stale = |kind| Some(Refusal::Rejected(kind));
     let cases = [
-        (
-            CommandEnvelope {
-                session_id: 1,
-                ..own.clone()
-            },
-            stale(ErrorKind::StaleSession),
-        ),
         (
             CommandEnvelope {
                 control_epoch: own.control_epoch + 1,
@@ -1112,6 +1105,17 @@ fn a_foreign_command_gets_a_reason_and_changes_nothing() {
     assert_eq!(sim.refusal(99), stale(ErrorKind::StaleSession));
     assert_eq!((sim.queue_len(), sim.releases()), (0, 0));
 
+    // Nobody knows whether a command of an unknown session had a result (CR-12).
+    let unknown = CommandEnvelope {
+        session_id: 1,
+        sequence: 0,
+        ..sim.envelope(None, tap())
+    };
+    let (before, count) = (sim.state.clone(), sim.results.len());
+    sim.submit_envelope(unknown);
+    assert!(sim.state.same_core(&before) && sim.results.len() == count);
+    assert_eq!(sim.state.counters().stale, before.counters().stale + 1);
+
     // Without any session.
     let nothing = mirrorbridge_orchestrator::State::new();
     let event = Event::Command {
@@ -1121,7 +1125,8 @@ fn a_foreign_command_gets_a_reason_and_changes_nothing() {
     };
     let result = reduce(&nothing, event, 5);
     assert!(result.effects.is_empty() && result.next.same_core(&nothing));
-    assert_eq!(result.next.results().len(), 1);
+    assert!(result.next.results().is_empty());
+    assert_eq!(result.next.counters().stale, 1);
 }
 
 /// An up with an old geometry cannot pass the guard any more (ADR-0003, point 4).

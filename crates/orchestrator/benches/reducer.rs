@@ -23,8 +23,8 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event,
-    PartState, PipelineReport, QueuedCommand, State, StreamEvent, UiEvent, MAX_EFFECTS, MAX_QUEUED,
-    PROBE_INTERVAL_US, SLOW_PROBE_US, TAP_TTL_US,
+    PartState, PipelineReport, QueuedCommand, State, StreamEvent, UiEvent, UserEvent, MAX_EFFECTS,
+    MAX_QUEUED, MAX_QUEUED_BYTES, PROBE_INTERVAL_US, SLOW_PROBE_US, TAP_TTL_US,
 };
 use support::{acknowledgement, button, dpi, motion, scroll, tap, Sim, BOTH, CENTER, MS};
 
@@ -344,6 +344,36 @@ fn commands() {
         waiting(s) == 2
     });
 
+    // Built anew for each sample, because a clone has no spare memory.
+    for (name, size, capacity) in [
+        ("64 bytes", 64, 64),
+        ("64 bytes in 1 MiB", 64, 1 << 20),
+        ("64 KiB", MAX_QUEUED_BYTES, MAX_QUEUED_BYTES),
+    ] {
+        single(
+            &format!("Queue: a text of {name} waits"),
+            || {
+                let mut text = String::with_capacity(capacity);
+                text.extend(std::iter::repeat_n('x', size));
+                command(&busy, None, ControlCommand::Text { text })
+            },
+            |event| {
+                let result = reduce(&busy.state, event, busy.now);
+                assert_eq!(result.next.queued().count(), 1);
+                result
+            },
+        );
+    }
+    let mut ended = idle.clone();
+    let event = command(&ended, None, tap());
+    ended.user(UserEvent::Stop);
+    transition(
+        "Queue: a late command of the last session",
+        &ended,
+        &event,
+        |s, _| s.results().len() == 1,
+    );
+
     let mut late = filled(1);
     late.now += TAP_TTL_US;
     transition("Queue: 1 command expires", &late, &Event::Tick, |s, _| {
@@ -535,6 +565,13 @@ fn probes() {
         &due,
         &Event::Tick,
         |_, effects| probe(effects),
+    );
+    let closed = stream(&due, StreamEvent::TransportClosed);
+    transition(
+        "Probe: one is due and the stream ends",
+        &due,
+        &closed,
+        |next, _| next.evidence_view().is_none(),
     );
     due.send(Event::Tick);
     let probe_id = requested(&due);

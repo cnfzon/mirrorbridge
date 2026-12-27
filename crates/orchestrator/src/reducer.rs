@@ -19,7 +19,7 @@ use crate::event::{
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Geometry, Request, Surroundings};
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
-use crate::queue::{CommandOutcome, CommandQueue, CommandResult, Rules};
+use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
 use crate::state::{
     Core, Doubt, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase,
     StreamReconnect, Teardown,
@@ -89,35 +89,62 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
         }
     };
     advance(&mut next, now_us, event, true, &mut effects);
-    drop_pointless_probe(&next, &mut effects);
+    effects.retain(|effect| is_of_use(&next.core, effect));
     debug_assert!(effects.len() <= MAX_EFFECTS, "{effects:?}");
     Transition { next, effects }
 }
 
-/// Counts an event of another session, epoch or request. A command gets its result.
+/// Counts an event of another session, epoch or request.
+///
+/// A new command of the last session gets its result, and its number is remembered. A
+/// repeated one has its result already, and "not sent" could be wrong for it. Nothing is
+/// known about a command of any other session, so it gets none.
 fn count_stale(state: &mut State, event: &Event) {
     state.counters.stale = state.counters.stale.saturating_add(1);
-    if let Event::Command { input_id, .. } = event {
+    let Event::Command {
+        input_id, envelope, ..
+    } = event
+    else {
+        return;
+    };
+    let last = state.core.last.as_mut();
+    let last = last.filter(|last| last.id == envelope.session_id);
+    if let Some(last) = last.filter(|last| *input_id > last.last_input_id) {
+        last.last_input_id = *input_id;
         let refusal = Refusal::Rejected(ErrorKind::StaleSession);
         state.output.results.push(CommandResult {
-            input_id: *input_id,
+            input: InputIdentity {
+                session_id: last.id,
+                input_id: *input_id,
+            },
             outcome: CommandOutcome::NotSent(refusal),
         });
     }
 }
 
-/// A probe can be due before an event of the same transition that stops the receiver or
-/// starts another one. Nobody may send it then. A command has no such case, because it
-/// is dispatched only after the event.
-fn drop_pointless_probe(state: &State, effects: &mut Vec<Effect>) {
-    let session = state.core.session.as_ref();
-    let current = session.filter(|session| session.teardown.is_none());
-    effects.retain(|effect| match effect {
-        Effect::SendProbe { stream_epoch, .. } => {
-            current.is_some_and(|session| session.stream.epoch == *stream_epoch)
-        }
-        _ => true,
-    });
+/// Whether an effect still has a purpose at the end of its transition. A deadline can ask
+/// the receiver for something, and a later moment of the same transition ends the stream.
+/// Its epoch stays the same then, so an executor could not tell.
+///
+/// This removes only work for a stream that is gone, and never something that stops,
+/// releases or closes. A dispatch needs no check, because it comes after the event. The
+/// requests of the geometry stay: they change nothing, and an old answer is stale.
+fn is_of_use(core: &Core, effect: &Effect) -> bool {
+    let (Effect::SendProbe { stream_epoch, .. }
+    | Effect::RebuildDecoder { stream_epoch, .. }
+    | Effect::RebuildRenderer { stream_epoch, .. }) = effect
+    else {
+        return true;
+    };
+    let running = core.session.as_ref().filter(|s| s.teardown.is_none());
+    let stream = running.map(|session| &session.stream);
+    let stream = stream.filter(|stream| stream.epoch == *stream_epoch);
+    stream
+        .and_then(Stream::liveness)
+        .is_some_and(|liveness| match effect {
+            Effect::SendProbe { probe_id, .. } => liveness.awaits_sending(*probe_id),
+            _ => true,
+        })
 }
 
 /// When the state changes next without an event, in monotonic microseconds.
@@ -393,6 +420,7 @@ fn advance(
             state.core.last = Some(EndedSession {
                 id: session.id,
                 revision: session.revision.last(),
+                last_input_id: session.queue.last_input_id,
             });
         } else {
             state.core.session = Some(session);

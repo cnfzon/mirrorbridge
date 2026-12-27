@@ -15,8 +15,8 @@ use crate::effect::Effect;
 use crate::liveness::Liveness;
 use crate::pace::dispatch_rate;
 use crate::queue::{
-    CommandOutcome, CommandResult, Entry, GestureMove, Held, Keys, Next, QueuedCommand, Rules,
-    Wait, EVIDENCE_WAIT_US, MAX_QUEUED_BYTES,
+    CommandOutcome, CommandResult, Entry, GestureMove, Held, InputIdentity, Keys, Next,
+    QueuedCommand, Rules, Wait, EVIDENCE_WAIT_US, MAX_QUEUED_BYTES,
 };
 
 /// What to do about the queue now.
@@ -48,10 +48,17 @@ impl Pressed {
 const EXPIRED: Refusal = Refusal::Rejected(ErrorKind::Timeout);
 
 impl Step<'_> {
+    /// Only commands of this session come here, because another one is stale.
+    const fn identify(&self, input_id: u64) -> InputIdentity {
+        InputIdentity {
+            session_id: self.s.id,
+            input_id,
+        }
+    }
+
     fn conclude(&mut self, input_id: u64, outcome: CommandOutcome) {
-        self.output
-            .results
-            .push(CommandResult { input_id, outcome });
+        let input = self.identify(input_id);
+        self.output.results.push(CommandResult { input, outcome });
     }
 
     // --- Submission ---------------------------------------------------------
@@ -281,7 +288,7 @@ impl Step<'_> {
                         older.command = command;
                         older.deadline_us = older.deadline_us.min(envelope.deadline_us);
                     }
-                    let outcome = CommandOutcome::MergedInto { input_id: into };
+                    let outcome = CommandOutcome::MergedInto(self.identify(into));
                     self.conclude(input_id, outcome);
                     return true;
                 }
@@ -297,7 +304,8 @@ impl Step<'_> {
                             queued_us: self.core.now_us,
                         },
                     });
-                    self.conclude(old_id, CommandOutcome::MergedInto { input_id });
+                    let outcome = CommandOutcome::MergedInto(self.identify(input_id));
+                    self.conclude(old_id, outcome);
                     return true;
                 }
                 None => {}
@@ -485,9 +493,16 @@ impl Step<'_> {
     /// The gate is closed, so nothing may wait any more (ADR-0004, point 4).
     pub fn empty_queue(&mut self) {
         let outcome = CommandOutcome::NotSent(Refusal::GateClosed(self.s.gate()));
+        let session_id = self.s.id;
         let results = &mut self.output.results;
         let dropped = self.s.queue.clear();
-        results.extend(dropped.map(|input_id| CommandResult { input_id, outcome }));
+        results.extend(dropped.map(|input_id| {
+            let input = InputIdentity {
+                session_id,
+                input_id,
+            };
+            CommandResult { input, outcome }
+        }));
     }
 
     /// A command that changes what is pressed was not sent, although the state counts

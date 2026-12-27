@@ -7,10 +7,10 @@
 use std::collections::VecDeque;
 
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, CommandEnvelope, ControlCommand, ControlState, CoordinateMode,
-    Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint, Orientation,
-    PointerButton, RelativeMotion, Reliability, Rotation, SessionLifecycle, SessionSnapshot,
-    SessionState, StreamEligibility, StreamState,
+    BackendKind, Capabilities, CommandEnvelope, Contact, ControlCommand, ControlState,
+    CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint,
+    Orientation, PointerButton, RelativeMotion, Reliability, Rotation, SessionLifecycle,
+    SessionSnapshot, SessionState, StreamEligibility, StreamState,
 };
 use mirrorbridge_control::mock::MockScript;
 use mirrorbridge_control::{EventSnapshot, SlotReading};
@@ -18,10 +18,10 @@ use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, ClosingCause, ClosingCauses, CommandOutcome, CommandResult,
     ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport, Frame,
-    GeometryReading, OrientationReading, OrientationRecords, OrientationSource, PipelineHealth,
-    PresentationRequest, Refusal, Report, SameDeviceProof, SenderAppearance, State, StateReading,
-    StreamEvent, Subsystem, TargetConfirmation, TransformValidity, Transition, UiEvent, UserEvent,
-    Versions, MAX_EFFECTS, MAX_QUEUED,
+    GeometryReading, InputIdentity, OrientationReading, OrientationRecords, OrientationSource,
+    PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof, SenderAppearance, State,
+    StateReading, StreamEvent, Subsystem, TargetConfirmation, TransformValidity, Transition,
+    UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED, MAX_QUEUED_BYTES,
 };
 
 pub const SESSION: u128 = 0xA11CE;
@@ -116,6 +116,110 @@ pub fn size(width_px: u32, height_px: u32) -> PixelSize {
         width_px,
         height_px,
     }
+}
+
+/// CR-14. A request to the receiver is of use if its report would count in the next
+/// transition. The reducer itself answers that, so its filter is not repeated here.
+fn is_of_use(after: &State, effect: &Effect) -> bool {
+    let running = after
+        .snapshot()
+        .is_some_and(|view| view.lifecycle == SessionLifecycle::Running);
+    let counts = |event| {
+        let next = reduce(after, event, after.now_us()).next.counters();
+        let old = after.counters();
+        (next.stale, next.ignored) == (old.stale, old.ignored)
+    };
+    match *effect {
+        Effect::SendProbe {
+            session_id,
+            stream_epoch,
+            probe_id,
+        } => {
+            running
+                && counts(Event::Stream {
+                    session_id,
+                    stream_epoch,
+                    event: StreamEvent::ProbeSent {
+                        probe_id,
+                        sent_us: after.now_us(),
+                    },
+                })
+        }
+        Effect::RebuildDecoder {
+            session_id,
+            stream_epoch,
+        }
+        | Effect::RebuildRenderer {
+            session_id,
+            stream_epoch,
+        } => {
+            running
+                && counts(Event::Stream {
+                    session_id,
+                    stream_epoch,
+                    event: StreamEvent::PipelineChanged(PipelineHealth::Healthy),
+                })
+        }
+        _ => true,
+    }
+}
+
+/// CR-12. A result names a command of the session that was there, or of the last one.
+fn check_results(before: &State, after: &State) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    let known = [before, after].map(|state| state.snapshot().map(|view| view.session_id));
+    let results = after.results();
+    for (index, result) in results.iter().enumerate() {
+        let session_id = result.input.session_id;
+        let late =
+            result.outcome == CommandOutcome::NotSent(Refusal::Rejected(ErrorKind::StaleSession));
+        ensure(
+            known.contains(&Some(session_id)) || late,
+            "a result belongs to a session",
+        )?;
+        ensure(
+            results[..index].iter().all(|r| r.input != result.input),
+            "one result for each command",
+        )?;
+        match result.outcome {
+            CommandOutcome::Dispatched(identity) => {
+                ensure(identity.session_id == session_id, "a dispatch stays inside")?;
+            }
+            CommandOutcome::MergedInto(into) => ensure(
+                into.session_id == session_id && into != result.input,
+                "a merge stays inside",
+            )?,
+            CommandOutcome::NotSent(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The size of the variable data of a command, and the memory that it owns for it.
+pub fn variable_data(command: &ControlCommand) -> (usize, usize) {
+    match command {
+        ControlCommand::Text { text } | ControlCommand::ClipboardWrite { text } => {
+            (text.len(), text.capacity())
+        }
+        ControlCommand::MultiTouch { contacts } => {
+            let size = size_of::<Contact>();
+            (contacts.len() * size, contacts.capacity() * size)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// CR-13. The state owns no more memory for the variable data than its size.
+fn check_memory(state: &State) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    let queued = state.queued().map(|waiting| &waiting.envelope);
+    let mut total = 0;
+    for envelope in queued.chain(state.outgoing()) {
+        let (size, owned) = variable_data(&envelope.command);
+        ensure(owned == size, "no spare memory")?;
+        total += owned;
+    }
+    ensure(total <= MAX_QUEUED_BYTES, "the variable data is bounded")
 }
 
 pub const PORTRAIT_FRAME: PixelSize = PixelSize {
@@ -756,9 +860,18 @@ impl Sim {
         }
     }
 
-    /// The only result of a submitted command, or `None` while it waits.
+    /// A command of the current session.
+    pub const fn input(&self, input_id: u64) -> InputIdentity {
+        InputIdentity {
+            session_id: self.session,
+            input_id,
+        }
+    }
+
+    /// The only result of a command of the current session, or `None` while it waits.
     pub fn outcome(&self, input_id: u64) -> Option<CommandOutcome> {
-        let mut own = self.results.iter().filter(|(_, r)| r.input_id == input_id);
+        let input = self.input(input_id);
+        let mut own = self.results.iter().filter(|(_, r)| r.input == input);
         let outcome = own.next().map(|(_, result)| result.outcome);
         assert!(own.next().is_none(), "one result for each command");
         outcome
@@ -1173,10 +1286,11 @@ pub fn check_transition(
         "nothing is dispatched next to a cleanup or a stop",
     )?;
     ensure(
-        count(|e| matches!(e, Effect::SendProbe { .. })) == 0
-            || count(|e| matches!(e, Effect::StopReceiver { .. })) == 0,
-        "a receiver that stops sends no probe",
+        effects.iter().all(|effect| is_of_use(after, effect)),
+        "the receiver still needs every request",
     )?;
+    check_results(before, after)?;
+    check_memory(after)?;
     ensure(
         after.doubt().map(|d| d.command()) == before.doubt().map(|d| d.command())
             || before.doubt().is_none(),

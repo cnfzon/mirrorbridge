@@ -333,7 +333,7 @@ fn rt_02_21_many_taps_share_one_probe() {
         .results
         .iter()
         .filter(|(_, r)| matches!(r.outcome, CommandOutcome::Dispatched(_)))
-        .map(|(_, r)| r.input_id)
+        .map(|(_, r)| r.input.input_id)
         .collect();
     assert_eq!(dispatched, ids, "all of them, in their order");
 
@@ -790,7 +790,7 @@ fn an_event_that_forbids_a_dispatch_comes_first() {
             assert_eq!(result.next.queued().count(), 0);
             let refused = result.next.results();
             assert_eq!(refused.len(), 1);
-            assert_eq!(refused[0].input_id, waiting);
+            assert_eq!(refused[0].input.input_id, waiting);
             assert!(matches!(
                 refused[0].outcome,
                 CommandOutcome::NotSent(Refusal::GateClosed(_))
@@ -821,7 +821,7 @@ fn a_stop_comes_before_a_probe_for_a_command() {
     };
     let stopped = reduce(&sim.state, stop, slot);
     assert!(!stopped.effects.iter().any(is_probe));
-    assert_eq!(stopped.next.results()[0].input_id, id);
+    assert_eq!(stopped.next.results()[0].input.input_id, id);
 
     // And a stop while the tap waits for the answer.
     let mut model = quiet(E1_ON_REQUEST, 260 * MS);
@@ -869,7 +869,7 @@ fn a_full_queue_empties_in_one_transition() {
     let release = |e: &Effect| matches!(e, Effect::Release { .. });
     assert!(effects.iter().any(release));
     assert!(effects.len() <= 2, "{effects:?}");
-    let results = sim.results.iter().map(|(_, r)| r.input_id);
+    let results = sim.results.iter().map(|(_, r)| r.input.input_id);
     assert_eq!(results.collect::<Vec<_>>(), ids);
 
     // All of them expire at once, or with a stop far too late.
@@ -885,7 +885,7 @@ fn a_full_queue_empties_in_one_transition() {
         (stop, sim.now + 5_000 * MS),
     ] {
         let result = reduce(&sim.state, event, at_us);
-        let results = result.next.results().iter().map(|r| r.input_id);
+        let results = result.next.results().iter().map(|r| r.input.input_id);
         assert_eq!(results.collect::<Vec<_>>(), ids);
     }
 }

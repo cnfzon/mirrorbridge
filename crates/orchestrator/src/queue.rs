@@ -45,16 +45,25 @@ pub struct QueuedCommand {
     pub queued_us: u64,
 }
 
-/// What happened to one submitted command. Each one gets exactly one of these.
+/// Names one submitted command for the life of the process.
+///
+/// It says nothing about a dispatch: that has a [`CommandIdentity`] with a sequence, and
+/// the numbers of both are independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InputIdentity {
+    /// The session that the command was created for.
+    pub session_id: u128,
+    /// The number that the window gave it in this session.
+    pub input_id: u64,
+}
+
+/// What happened to one submitted command. Each one gets at most one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandOutcome {
     /// It goes to the backend under this identity. Its delivery is reported there.
     Dispatched(CommandIdentity),
     /// Another submitted command does its work, and gets an outcome of its own.
-    MergedInto {
-        /// The number of that command.
-        input_id: u64,
-    },
+    MergedInto(InputIdentity),
     /// Proven: nothing was handed to the backend.
     NotSent(Refusal),
 }
@@ -62,8 +71,8 @@ pub enum CommandOutcome {
 /// The outcome of one submitted command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandResult {
-    /// The number that it was submitted with.
-    pub input_id: u64,
+    /// The command.
+    pub input: InputIdentity,
     /// What happened.
     pub outcome: CommandOutcome,
 }
@@ -348,12 +357,13 @@ impl CommandQueue {
     }
 
     /// The caller asked [`has_room`](Self::has_room) first.
-    pub fn push(&mut self, entry: Entry) {
+    pub fn push(&mut self, mut entry: Entry) {
+        discard_spare_memory(&mut entry.command.envelope.command);
         self.bytes += entry.envelope().payload();
         self.entries.push_back(entry);
     }
 
-    /// A cancellation goes before everything else.
+    /// A cancellation goes before everything else. It has no variable data.
     pub fn push_front(&mut self, entry: Entry) {
         self.bytes += entry.envelope().payload();
         self.entries.push_front(entry);
@@ -446,6 +456,21 @@ impl CommandQueue {
     pub fn deadlines(&self) -> impl Iterator<Item = u64> + '_ {
         let expiries = self.entries.iter().map(|e| e.envelope().deadline_us);
         expiries.chain(self.waiting.map(|waiting| waiting.until_us))
+    }
+}
+
+/// The window may hand over a short text in a large allocation. The queue counts what it
+/// keeps, so it keeps only the contents. A boxed slice cannot own more than its length,
+/// while `shrink_to_fit` promises nothing.
+fn discard_spare_memory(command: &mut ControlCommand) {
+    match command {
+        ControlCommand::Text { text } | ControlCommand::ClipboardWrite { text } => {
+            *text = std::mem::take(text).into_boxed_str().into_string();
+        }
+        ControlCommand::MultiTouch { contacts } => {
+            *contacts = std::mem::take(contacts).into_boxed_slice().into_vec();
+        }
+        _ => {}
     }
 }
 

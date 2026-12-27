@@ -1318,15 +1318,23 @@ fn a_late_stop_has_no_probe_after_it() {
 // --- Time -------------------------------------------------------------------------
 
 /// The loop wakes up after a long time. It gets one request and not one for each
-/// interval, and the result is the same as with a punctual loop.
+/// interval, and the result is the same as with a punctual loop. After 2,000 ms the
+/// stream needs a reconnect, so it gets none (CR-14).
 #[test]
 fn a_long_jump_requests_one_probe() {
     for support in [E1_ON_REQUEST, BOTH] {
         let sim = by_hand(support);
-        for jump in [600 * MS, 60_000 * MS, 86_400_000 * MS, u64::MAX - sim.now] {
+        for (jump, requests) in [
+            (600 * MS, 1),
+            (1_900 * MS, 1),
+            (60_000 * MS, 0),
+            (86_400_000 * MS, 0),
+            (u64::MAX - sim.now, 0),
+        ] {
             let late = reduce(&sim.state, Event::Tick, sim.now + jump);
             let probes = |e: &&Effect| matches!(e, Effect::SendProbe { .. });
-            assert_eq!(late.effects.iter().filter(probes).count(), 1, "{jump}");
+            assert_eq!(late.effects.iter().filter(probes).count(), requests);
+            assert_eq!(late.next.evidence_view().is_some(), requests == 1, "{jump}");
             assert!(late.effects.len() <= MAX_EFFECTS);
             let mut punctual = sim.clone();
             let mut wakes = 0;

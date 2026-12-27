@@ -9,7 +9,8 @@
 //! # One transition
 //!
 //! 1. **Identity.** An event of another session, epoch or request changes nothing
-//!    except a counter, not even the time.
+//!    except a counter, not even the time. The only addition is a late command of the
+//!    session that ended last: its number is remembered, so that it gets one result.
 //! 2. **Time.** The time never goes back. Every deadline up to now is processed
 //!    first, in order and at its own time. A deadline at the same moment as the
 //!    event comes before the event. Then the identity is checked again.
@@ -18,7 +19,8 @@
 //!    whose time is over, one cleanup request if the gate closed or something pressed
 //!    cannot end normally, control, at most one dispatch, teardown.
 //! 5. **Effects.** Sorted by the order of the variants of [`Effect`], within each
-//!    deadline and within the event.
+//!    deadline and within the event. A request to the receiver is left out if a later
+//!    moment of the transition ended its stream.
 //!
 //! There are no timer effects. The executor sends [`Event::Tick`] at
 //! [`next_deadline`].
@@ -28,15 +30,17 @@
 //! The window submits commands with [`Event::Command`]. They wait in a queue, are merged
 //! with their neighbors where that keeps the meaning, and go to the backend one at a
 //! time with [`Effect::Dispatch`]. The command itself is in [`State::outgoing`]. Every
-//! submitted command gets exactly one [`CommandResult`] in [`State::results`]. A closed
-//! gate empties the queue, so nothing survives a reconnect, a rotation or a stop.
+//! command of the current and of the last session gets exactly one [`CommandResult`] in
+//! [`State::results`], under its [`InputIdentity`]. A closed gate empties the queue, so
+//! nothing survives a reconnect, a rotation or a stop.
 //!
 //! # Limits
 //!
 //! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
 //!   reused and never wrap. When one ends, control fails and input stays closed.
 //! - At most [`MAX_QUEUED`] commands with [`MAX_QUEUED_BYTES`] bytes of variable data
-//!   wait, and at most [`MAX_PRESSED_KEYS`] keys are pressed. The backend's abilities
+//!   wait. The queue owns no more memory for that data than its size, whatever the
+//!   window allocated. At most [`MAX_PRESSED_KEYS`] keys are pressed. The backend's abilities
 //!   limit the buttons and fingers of the open gestures. Everything else in the state
 //!   has a fixed size.
 //! - A transition returns at most [`MAX_EFFECTS`] effects.
@@ -87,8 +91,8 @@ pub use liveness::{
 };
 pub use pace::MAX_DISPATCH_RATE_HZ;
 pub use queue::{
-    CommandOutcome, CommandResult, QueuedCommand, EVIDENCE_WAIT_US, MAX_PRESSED_KEYS, MAX_QUEUED,
-    MAX_QUEUED_BYTES, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
+    CommandOutcome, CommandResult, InputIdentity, QueuedCommand, EVIDENCE_WAIT_US,
+    MAX_PRESSED_KEYS, MAX_QUEUED, MAX_QUEUED_BYTES, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
 };
 pub use reducer::{next_deadline, reduce, Transition, RELEASE_LIMIT_US, STOP_LIMIT_US};
 pub use session::SessionInputs;

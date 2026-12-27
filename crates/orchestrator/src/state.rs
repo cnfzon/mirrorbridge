@@ -275,6 +275,8 @@ impl Session {
 pub(crate) struct EndedSession {
     pub id: u128,
     pub revision: u64,
+    /// The highest number of a command that has its result. A late command can raise it.
+    pub last_input_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -385,10 +387,14 @@ impl State {
         self.core.session.as_ref().map(|s| s.causes)
     }
 
-    /// What the last transition decided about submitted commands. Every command gets
-    /// exactly one result. There are at most 65 of them: one for each command that
-    /// waited, and one for a new one. Read them after every transition, because the
-    /// next one drops them.
+    /// What the last transition decided about submitted commands. Every command of the
+    /// current and of the last session gets exactly one result. There are at most 65 of
+    /// them: one for each command that waited, and one for a new one. Read them after
+    /// every transition, because the next one drops them.
+    ///
+    /// A command of any other session gets none, because the state remembers no older
+    /// numbers. When a session has ended, no command of it waits, and every one that was
+    /// sent has its result. So one without a result was never sent.
     #[must_use]
     pub fn results(&self) -> &[CommandResult] {
         &self.output.results

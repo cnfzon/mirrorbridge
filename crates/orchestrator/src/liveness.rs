@@ -545,6 +545,11 @@ impl Liveness {
         self.schedule = Schedule::Requested { id, at_us: now_us };
     }
 
+    /// This probe was requested, and nobody has reported its sending.
+    pub fn awaits_sending(&self, id: u64) -> bool {
+        matches!(self.schedule, Schedule::Requested { id: open, .. } if open == id)
+    }
+
     /// The session ends. No more requests.
     pub fn stop_probes(&mut self) {
         self.schedule = Schedule::Off;

@@ -920,7 +920,8 @@ impl Desk {
             Odd::Geometry => envelope.geometry_epoch -= 1,
             Odd::Revision => envelope.capability_revision += 1,
             Odd::Control => envelope.control_epoch -= 1,
-            Odd::Session => envelope.session_id -= 1,
+            // Never the last session: `review_properties.rs` covers that one.
+            Odd::Session => envelope.session_id = !envelope.session_id,
             Odd::Stream => stream_epoch -= 1,
             Odd::Numbered => envelope.sequence = self.last_sequence + 1,
         }
@@ -929,7 +930,11 @@ impl Desk {
         let session = self.model.sim.session;
         let last = self.inputs.last();
         let same_session = last.is_some_and(|input| input.envelope.session_id == session);
-        let input_id = if odd == Odd::Repeated && same_session {
+        let input_id = if odd == Odd::Session {
+            // Nobody knows this session, so the command gets no result (CR-12).
+            self.repeats = true;
+            next_id
+        } else if odd == Odd::Repeated && same_session {
             self.repeats = true;
             next_id - 1
         } else {
@@ -1015,12 +1020,13 @@ impl Desk {
         let released = |e: &Effect| matches!(e, Effect::Release { .. });
         let releases = moment.effects.iter().any(released);
         let waited = self.waiting.clone();
-        // A repetition gets no result, so its number would be unknown or closed.
+        // A repetition or an unknown session gets no result.
         let submitted = moment.submitted.filter(|_| !self.repeats);
         self.repeats &= moment.submitted.is_none();
         self.waiting.extend(submitted);
         for result in &moment.results {
-            self.judge_result(moment, result.input_id, result.outcome)?;
+            prop_assert_eq!(result.input.session_id, self.model.sim.session);
+            self.judge_result(moment, result.input.input_id, result.outcome)?;
         }
         if let Some(id) = submitted {
             self.note_modifier(id);
@@ -1081,7 +1087,10 @@ impl Desk {
         prop_assert!(self.inputs[index].outcome.replace(outcome).is_none());
         match outcome {
             CommandOutcome::NotSent(refusal) => self.judge_refusal(moment, id, refusal),
-            CommandOutcome::MergedInto { input_id } => self.judge_merge(id, input_id),
+            CommandOutcome::MergedInto(into) => {
+                prop_assert_eq!(into.session_id, self.model.sim.session);
+                self.judge_merge(id, into.input_id)
+            }
             CommandOutcome::Dispatched(identity) => {
                 let sent = moment.outgoing.as_ref();
                 prop_assert_eq!(sent.map(CommandEnvelope::identity), Some(identity));
@@ -1424,8 +1433,8 @@ impl Desk {
         };
         let mut moves = self.moves_before(id, part).take(needed).map(|input| {
             let mut last = input;
-            while let Some(CommandOutcome::MergedInto { input_id }) = last.outcome {
-                last = self.input(input_id);
+            while let Some(CommandOutcome::MergedInto(into)) = last.outcome {
+                last = self.input(into.input_id);
             }
             let arrived = matches!(last.outcome, Some(CommandOutcome::Dispatched(_)));
             (arrived && !last.failed, last.outcome)

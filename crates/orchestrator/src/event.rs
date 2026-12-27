@@ -102,6 +102,8 @@ pub enum Event {
         stream_epoch: u64,
         /// The window numbers its commands from 1 in increasing order within a session.
         /// A number that is not higher than the last one is ignored without a result.
+        /// Together with the session in the envelope, it is the
+        /// [`InputIdentity`](crate::InputIdentity) of the command.
         input_id: u64,
         /// The command. Its sequence must be 0, because the reducer chooses it. The
         /// reducer also limits the time until the deadline.

@@ -206,18 +206,13 @@ impl Control {
     /// phone was left, a health check that cannot tell is not enough for any target. Neither
     /// is an unlock from before the change, which may have been another phone.
     pub fn change_target(&mut self, next: ControlTarget, now_us: u64) {
-        self.left_locked |= self.is_locked();
+        self.left_locked |= self.locked;
         self.locked = self.left_locked;
         self.awaits_unlock = self.left_locked;
         self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
         self.target = Some(next);
         self.replacement = None;
         self.target_confirmed = false;
-    }
-
-    /// Nothing has proven yet that a lock ended.
-    pub const fn is_locked(&self) -> bool {
-        self.locked || self.awaits_unlock || self.unlock_from_us.is_some()
     }
 
     /// This is the answer to the last health check, and nothing happened since that makes it

@@ -775,6 +775,42 @@ fn an_unlock_makes_only_older_answers_useless() {
     }
 }
 
+/// The same answer again says nothing new. The phone was unlocked in between.
+#[test]
+fn an_answer_counts_only_once() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let mut channel = Channel::of(&sim);
+    sim.auto.read_state = false;
+    check_again(&mut sim, &mut channel);
+    let answer = answer(&sim, Ok(Some(true)));
+    sim.send(answer.clone());
+    assert!(sim.has(ClosingCause::DeviceLocked));
+    sim.auto = Auto::ALL;
+    let now = sim.now + 1;
+    channel.report(&mut sim, &[(UNLOCKED, now)]);
+    wait_and_confirm(&mut sim);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+    sim.send(answer);
+    assert!(sim.is_open());
+}
+
+/// While the phone is locked, no check can open input. So a check that the next lock made
+/// useless is repeated after the next unlock, and not at once.
+#[test]
+fn a_locked_phone_is_not_checked_before_it_is_unlocked() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let mut channel = Channel::of(&sim);
+    sim.auto.read_state = false;
+    for expected in [(LOCKED, 0), (UNLOCKED, 1), (LOCKED, 0), (UNLOCKED, 1)] {
+        sim.clear();
+        let now = sim.now;
+        channel.report(&mut sim, &[(expected.0, now)]);
+        sim.run(100 * MS);
+        assert_eq!(checks(&sim), expected.1, "{expected:?}");
+        assert_eq!(sim.view().control.state, ControlState::Ready);
+    }
+}
+
 /// The locked phone that was left need not have a name, and an unlock counts also if the new
 /// connection never reported a lock.
 #[test]

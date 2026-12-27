@@ -11,7 +11,7 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) are in [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6) and wait for the maintainer's review.
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6).
 
 ## Implemented contracts of P1B-1
 

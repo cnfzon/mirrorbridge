@@ -14,7 +14,7 @@ mod random;
 mod support;
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::Instant;
 
@@ -23,14 +23,15 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_orchestrator::{
     next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event,
-    GeometryReading, StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent, MAX_EFFECTS,
-    STOP_LIMIT_US,
+    GeometryReading, PipelineHealth, StreamEvent, Subsystem, TargetConfirmation, UiEvent,
+    UserEvent, MAX_EFFECTS, STOP_LIMIT_US,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
 use proptest::test_runner::{FileFailurePersistence, RngAlgorithm, RngSeed, TestRunner};
 use random::{mode, step, Step, World};
-use support::{acknowledgement, dpi, key, other_target, Sim};
+use support::{acknowledgement, dpi, key, other_target, Sim, MS};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B02;
@@ -650,6 +651,162 @@ fn p10_a_repeated_event_has_no_second_effect() {
         Ok(())
     });
     first.at_least(CASES);
+}
+
+/// One thing that a receiver can deliver.
+#[derive(Debug, Clone, Copy)]
+enum Delivered {
+    /// A probe starts.
+    Sent,
+    /// The answer to the probe that was sent this many probes ago.
+    Answered(u64),
+    /// A frame, with a revision that is this much older than the current one.
+    Frame(u64),
+    /// The phone turns, and the stream announces it.
+    Turn,
+    Pipeline(PipelineHealth),
+    Wait(u64),
+}
+
+fn delivered() -> impl Strategy<Value = Delivered> {
+    prop_oneof![
+        6 => Just(Delivered::Sent),
+        6 => (0..4_u64).prop_map(Delivered::Answered),
+        5 => prop_oneof![3 => Just(0), 2 => 1..3_u64].prop_map(Delivered::Frame),
+        1 => Just(Delivered::Turn),
+        3 => select(vec![PipelineHealth::Healthy, PipelineHealth::Healthy, PipelineHealth::Impaired])
+            .prop_map(Delivered::Pipeline),
+        7 => select(vec![1, 60, 125, 249, 250, 500, 1_000]).prop_map(|ms| Delivered::Wait(ms * MS)),
+    ]
+}
+
+/// One delivery, or a group that random deliveries alone rarely form.
+fn deliveries() -> impl Strategy<Value = Vec<Delivered>> {
+    use Delivered::{Answered, Frame, Pipeline, Sent, Wait};
+    prop_oneof![
+        3 => delivered().prop_map(|one| vec![one]),
+        2 => Just(vec![Sent, Answered(0), Wait(125 * MS)]),
+        1 => Just(vec![
+            Pipeline(PipelineHealth::Impaired),
+            Pipeline(PipelineHealth::Healthy),
+            Frame(0),
+        ]),
+    ]
+}
+
+/// The rules of ADR-0002, points 2, 4 and 7 for a receiver with E1, written down a
+/// second time and from the outside.
+struct Observer {
+    /// Order and time of each probe that has no answer yet.
+    waiting: BTreeMap<u64, (u32, u64)>,
+    order: u32,
+    /// When the stream closed input the last time.
+    closed: u32,
+    /// Fast answers since then, to probes that were sent since then.
+    fast: u32,
+    evidence_us: u64,
+}
+
+/// CR-10 and CR-11. Input is open only while the picture on the screen has the
+/// confirmed geometry, and it opens only after two fast answers to probes from after
+/// the last closure. The reconnect follows the newest evidence.
+#[test]
+fn p11_old_pictures_and_old_answers_never_open_input() {
+    let old_picture = Met::new("an old picture closed open input");
+    let crossed = Met::new("an answer crossed a closure while input was closed");
+    let reopened = Met::new("the stream allowed input again");
+    let lost = Met::new("the stream needed a reconnect");
+    let steps = (mode(), vec(deliveries(), 1..=2 * MAX_STEPS));
+    check("P11 old evidence", steps, |(mode, steps)| {
+        let mut sim = Sim::active(mode);
+        sim.probe(0);
+        let mut seen = Observer {
+            waiting: BTreeMap::new(),
+            order: 0,
+            closed: 0,
+            fast: 0,
+            evidence_us: sim.now,
+        };
+        for step in steps.into_iter().flatten() {
+            let was_open = sim.is_open();
+            let end = match step {
+                Delivered::Wait(duration) => sim.now + duration,
+                _ => sim.now,
+            };
+            loop {
+                let was_stale = sim.has(ClosingCause::StreamStale);
+                seen.order += 1;
+                let at = next_deadline(&sim.state).filter(|at| *at < end);
+                sim.now = at.unwrap_or(end);
+                match step {
+                    Delivered::Wait(_) => {
+                        sim.send(Event::Tick);
+                    }
+                    Delivered::Sent => {
+                        sim.probe_id += 1;
+                        seen.waiting.insert(sim.probe_id, (seen.order, sim.now));
+                        let probe_id = sim.probe_id;
+                        sim.stream(StreamEvent::ProbeSent { probe_id });
+                    }
+                    Delivered::Answered(age) => {
+                        let probe_id = sim.probe_id.saturating_sub(age);
+                        // Only the four newest probes are remembered.
+                        if let Some((order, sent_us)) = seen.waiting.remove(&probe_id) {
+                            seen.waiting = seen.waiting.split_off(&probe_id);
+                            seen.evidence_us = seen.evidence_us.max(sent_us);
+                            let slow = sim.now - sent_us >= 250 * MS;
+                            if slow {
+                                seen.fast = 0;
+                            } else if order > seen.closed {
+                                seen.fast += 1;
+                            } else {
+                                crossed.count(was_stale);
+                            }
+                        }
+                        sim.stream(StreamEvent::ProbeAnswered { probe_id });
+                    }
+                    Delivered::Frame(age) => {
+                        let mut frame = sim.next_frame();
+                        frame.geometry_revision = frame.geometry_revision.saturating_sub(age);
+                        seen.evidence_us = seen.evidence_us.max(frame.received_us);
+                        sim.present_frame(frame);
+                        old_picture.count(age > 0 && was_open && !sim.is_open());
+                    }
+                    Delivered::Turn => sim.set_picture(sim.frame_size),
+                    Delivered::Pipeline(health) => sim.pipeline(health),
+                }
+                let stale = sim.has(ClosingCause::StreamStale);
+                if stale && !was_stale {
+                    (seen.closed, seen.fast) = (seen.order, 0);
+                }
+                if was_stale && !stale {
+                    prop_assert!(seen.fast >= 2, "opened after {} fast answers", seen.fast);
+                    reopened.count(true);
+                }
+                if sim.is_open() {
+                    let snapshot = sim.state.geometry().expect("an open gate");
+                    let shown = sim.last_frame.expect("a picture");
+                    prop_assert_eq!(shown.geometry_revision, snapshot.geometry_revision());
+                    prop_assert_eq!(shown.geometry_revision, sim.revision);
+                }
+                if at.is_none() {
+                    break;
+                }
+            }
+            let expired = sim.now >= seen.evidence_us + 2_000 * MS;
+            let needed = sim.state.needed_attempt(Subsystem::Stream).is_some();
+            prop_assert_eq!(needed, expired, "evidence at {}", seen.evidence_us);
+            if expired {
+                lost.count(true);
+                break; // The scheduler of P1B-3 takes over.
+            }
+        }
+        Ok(())
+    });
+    old_picture.at_least(CASES / 10);
+    crossed.at_least(CASES / 100);
+    reopened.at_least(CASES / 50);
+    lost.at_least(CASES / 100);
 }
 
 /// RT-06-09, P1B2-P10-01 and P1B2-P10-03.

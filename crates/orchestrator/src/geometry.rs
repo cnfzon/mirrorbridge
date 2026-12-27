@@ -473,10 +473,13 @@ impl Geometry {
         newer
     }
 
-    /// Returns whether the frame has another geometry than the one before.
+    /// Returns whether the picture on the screen no longer has the geometry that is
+    /// in effect.
     pub fn frame_changes_geometry(&mut self, frame: &Frame) -> bool {
         if frame.geometry_revision < self.revision {
-            return false; // An old picture. It cannot complete the barrier.
+            // An old picture came back. The snapshot does not describe it. While a
+            // barrier runs, there is nothing to end, and the frame cannot complete it.
+            return self.snapshot.is_some();
         }
         let shape = Some((frame.size, frame.crop));
         let reshaped = std::mem::replace(&mut self.shape, shape) != shape;

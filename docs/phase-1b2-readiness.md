@@ -2,7 +2,7 @@
 
 The plan of Phase 1B-2: what to build, in which order, and what had to be decided before. Status of 2026-12-26. The [design record](phase-1b2-design.md) holds the maintainer's decisions and the policies, and the [test mapping](phase-1b2-test-mapping.md) the additional tests.
 
-**Result: all [entry conditions](#entry-conditions) are met, and the maintainer authorized the start on 2026-12-26 (Master Task 006).** The implementation is on the branch `feat/orchestrator-core` and waits for review. This page stays the plan. The [crate README](../crates/orchestrator/README.md) describes the result, and the [test matrix](testing-matrix.md) the state of the tests.
+**Result: all [entry conditions](#entry-conditions) are met, and the maintainer authorized the start on 2026-12-26 (Master Task 006).** The implementation is merged. This page stays the plan. The [crate README](../crates/orchestrator/README.md) describes the result, and the [test matrix](testing-matrix.md) the state of the tests.
 
 ## The 51 contracts
 

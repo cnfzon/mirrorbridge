@@ -5,3 +5,11 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 5aad189627e75b15ecf518207acf10d5bccff2a95463b149e60a3e1c0b5243cc # shrinks to [News(Stop), Stuck(16), Stall(1000000), Stuck(32), Late(400000)]
+cc bd5f7fef2a5b26e0e6456e38d508908b4778492db057e1c30da25589064caaf0 # shrinks to [Hidden(0, Stop), Command(Tap), Command(Tap), Wait(5000), Command(Tap)]
+cc ca44b2ad1ce24ab11bf301dd4ab158f8707077c2afdc37284a83da3f3233b17a # shrinks to [News(Stop), Wait(5000), Command(Tap)]
+cc 2928008f1c931f0996a592d42889dc16e924acb4e6d6a355af80da58499d5a16 # shrinks to [Burst(1, KeyDown(4)), News(Stop), Recover]
+cc 5d0a91dd252640a8af4ad878271179b6944fd23fe8b9e7a3d354e0d3e2bbcab2 # shrinks to [News(Stop), Wait(5000), Command(Tap)]
+cc 0f52b589fc0bedbddcc361e7522a9b093ce20b9737e70d81352781f1892f3ad3 # shrinks to [News(Stop), Wait(5000), Command(Tap)]
+cc 1c592c7339fee9a4c9f26f8842bc61187f4c265ce04b7dd55d46246cff18f985 # shrinks to [Hidden(0, Stop), Wait(30000), Command(Tap)]
+cc 3080605088136768e8662a428c4f6d6d138afa7bc234c0b3aac182ca1a9789ac # shrinks to [Command(Press), Hidden(0, Stop), Stuck(0), Recover]
+cc a2b3202fe35c3c923aab6ae240ae12d73e8ec01737b83b84062eca058cab8334 # shrinks to [News(Stop), Wait(5000), Command(Tap)]

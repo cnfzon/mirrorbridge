@@ -1,13 +1,14 @@
 # mirrorbridge-orchestrator
 
-The deterministic core of a session, of phases P1B-2 and P1B-3 (steps S1 and S2). It decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md) and [P1B-3 S2](../../docs/phase-1b3-s2-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
+The deterministic core of a session and the actor that runs it, of phases P1B-2 and P1B-3 (steps S1 to S3). The core decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md), [S2](../../docs/phase-1b3-s2-design.md) and [S3](../../docs/phase-1b3-s3-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
 
-It is a library without an executor. Nothing here has been tested with an iPhone, a receiver or a real control backend.
+It is a library without a runtime, a window or a real backend. Everything was tested in virtual time with the mock, and nothing with an iPhone, a receiver or a real control backend.
 
 ## Interface
 
 ```rust
 fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Effect>;
+fn reduce_batch(state: &State, events: impl IntoIterator<Item = Event>, now_us: u64) -> Transition<State, Effect>;
 fn next_deadline(state: &State) -> Option<u64>;
 fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal>;
 ```
@@ -28,6 +29,9 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | `admission` | The check directly before a command is sent |
 | `queue`, `coalesce`, `pace` | The waiting commands, which of them become one, and the rate |
 | `reducer/dispatch` | Submission, the consequences of a command that is not sent, and the decision to send one |
+| `actor` | One owner of the state and the backend: collects, reduces, performs |
+| `inbox` | The bounded way in, for the window, the receiver and the scheduler |
+| `executor` | The places of the calls that wait for the backend, and their order |
 | `evidence` | Confirmed target, same device, W4 records. Only tests can create them. |
 
 ## One transition
@@ -57,7 +61,7 @@ The test support checks all of them after every transition of every test and eve
 5. Mirror-only has no `ReleasePending`, `DeviceLocked`, `AuthorizationRequired` or `ValidationActive`.
 6. Epochs and time never go back. `next_deadline()` is always in the future.
 7. The revision of a `SessionSnapshot` increases by one with each visible change and with nothing else.
-8. A transition returns at most 16 effects and at most two releases.
+8. A transition with one event returns at most 16 effects and at most two releases. A batch returns at most 96 effects.
 
 ## Who opens the gate
 
@@ -133,6 +137,31 @@ Any further change starts at the top with a new epoch. An acknowledgement is no 
 
 The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../docs/adr/0006-session-derivation.md#decision).
 
+## The actor
+
+`Actor::run()` is a plain future. The shell polls it and gives it three things: a `Clock`, a `Timer` and `Ports`. The reasons and all details are in the [record of step S3](../../docs/phase-1b3-s3-design.md).
+
+| Topic | Rule |
+|---|---|
+| Ownership | The actor owns the `State`, the backend, the running call and the command on its way out. Nobody else can call the backend. |
+| Batch | Everything that is ready goes into one `reduce_batch()`. The end of the running command comes first, then everything that closes input, then what can open it. At most one command is sent, after all of it. |
+| Inbox | A fixed number of places for each kind of event, 79 in all, and 64 commands with 64 KiB of contents. It has one mutex, so it is not lock-free. |
+| Lost events | An event that is replaced never hides a change that closes input. A refused end of a press becomes `InputLost`, which closes input and releases everything. A refused command has its result at once. |
+| Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. |
+| Cancellation | Dropping a call ends only the waiting. `NotSent` needs a proof: `execute` was never called, or the backend says so. Everything else is `Unknown`, and is never sent again. |
+| Cleanup | One request for each obligation. It waits until the command ended or was dropped. |
+| Grace time | 0 for a stop, a lost link, a lost authorization and a lock. At most 500 ms for all other causes. A later cause can only shorten it. |
+| `UserStop` | Ends after 2,000 ms at the latest, also if the backend never answers. **Not if the backend blocks the thread.** |
+| Effects of an old epoch | Not performed, unless they release or stop something |
+| Time | Input closes within 850 ms if no timer is late by more than 50 ms. Whether Windows can do that is `UNVERIFIED`. |
+
+**What the shell has to do:**
+
+- Poll `run()` again whenever its waker is called, and wake it at the time of the `Timer`.
+- Never call the inbox while it holds a lock of its own.
+- Read every result, and show a command that was not sent.
+- Watch the thread of the actor, because a backend that blocks it stops everything.
+
 ## Memory
 
 | Item | Limit |
@@ -141,6 +170,8 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
 | Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |
+| One batch | 92 events and 96 effects |
+| Inbox | 79 events, and 64 commands with 64 KiB of text and contacts |
 | `Event`, `Effect` | 112 bytes each. Large events are boxed. |
 | Probes | 1 requested, and the 4 newest unanswered ones |
 | Running commands, doubts, cleanup requests, reconnects for each side | 1 each |
@@ -150,7 +181,7 @@ The CPU times are in the [performance baseline](../../docs/performance-baseline.
 
 ## Not in this phase
 
-- Actor, merging of backend events, health checks, delays and budgets of reconnects, grace times, and every way out of a doubt: later steps of P1B-3.
+- Periodic health checks (S4), delays and budgets of reconnects (S5), and every way out of a doubt (S6). What S4 has to know is [here](../../docs/phase-1b3-s3-design.md#19-what-s4-has-to-do).
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
 - A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 
@@ -182,6 +213,8 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/mock_backend.rs` | The reducer drives the mock backend |
 | `tests/scenarios.rs` | Combined failures, end of counters, recorded trace |
 | `tests/properties.rs` | Random sequences, 100,000 cases for each property |
-| `benches/reducer.rs` | CPU time |
+| `tests/batch.rs`, `tests/grace.rs`, `tests/bounds.rs` | Batches, limits and grace times without the actor, and the largest batches |
+| `tests/actor.rs`, `tests/actor_*.rs` | The actor. The [list](../../docs/testing.md#tests-of-p1b-3-step-s3) says what each file does. The rig is `support/rig.rs`, the judge `support/world.rs`. |
+| `benches/reducer.rs`, `benches/actor.rs` | CPU time |
 
 The [test matrix](../../docs/testing-matrix.md) maps the regression contracts to these tests, and the [test mapping](../../docs/phase-1b2-test-mapping.md) the additional ones.

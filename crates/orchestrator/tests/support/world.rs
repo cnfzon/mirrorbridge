@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, CommandIdentity, ControlCommand, CoordinateMode, Delivery,
+    ErrorKind,
 };
 use mirrorbridge_control::mock::{Fault, Outcome};
 use mirrorbridge_orchestrator::{
@@ -445,7 +446,14 @@ impl World {
                 }));
             }
             Err(refusal) => {
-                assert_eq!(refusal, Refusal::QueueFull);
+                let state = self.rig.state();
+                let live = state.session_inputs().and(state.snapshot());
+                if live.is_some_and(|live| live.session_id == self.rig.session) {
+                    assert_eq!(refusal, Refusal::QueueFull);
+                } else {
+                    // The new session waits for its start or for the end of the old one.
+                    assert_eq!(refusal, Refusal::Rejected(ErrorKind::StaleSession));
+                }
                 if is_down {
                     self.held = before; // The phone never hears of it.
                 }

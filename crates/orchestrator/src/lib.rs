@@ -14,30 +14,42 @@
 //!    first, in order and at its own time. A deadline at the same moment as the
 //!    event comes before the event. Then the identity is checked again.
 //! 3. **Event.** The part of the state that the event belongs to changes.
-//! 4. **Consequences.** In a fixed order: stream, geometry, closing causes, one
-//!    cleanup request if the gate closed, control, teardown.
+//! 4. **Consequences.** In a fixed order: stream, geometry, closing causes, commands
+//!    whose time is over, one cleanup request if the gate closed or something pressed
+//!    cannot end normally, control, at most one dispatch, teardown.
 //! 5. **Effects.** Sorted by the order of the variants of [`Effect`], within each
 //!    deadline and within the event.
 //!
 //! There are no timer effects. The executor sends [`Event::Tick`] at
 //! [`next_deadline`].
 //!
+//! # Commands
+//!
+//! The window submits commands with [`Event::Command`]. They wait in a queue, are merged
+//! with their neighbors where that keeps the meaning, and go to the backend one at a
+//! time with [`Effect::Dispatch`]. The command itself is in [`State::outgoing`]. Every
+//! submitted command gets exactly one [`CommandResult`] in [`State::results`]. A closed
+//! gate empties the queue, so nothing survives a reconnect, a rotation or a stop.
+//!
 //! # Limits
 //!
 //! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
 //!   reused and never wrap. When one ends, control fails and input stays closed.
-//! - The state has a fixed size, except for the pressed buttons and fingers of the
-//!   current gesture, which the backend's abilities limit.
+//! - At most [`MAX_QUEUED`] commands with [`MAX_QUEUED_BYTES`] bytes of variable data
+//!   wait, and at most [`MAX_PRESSED_KEYS`] keys are pressed. The backend's abilities
+//!   limit the buttons and fingers of the open gestures. Everything else in the state
+//!   has a fixed size.
 //! - A transition returns at most [`MAX_EFFECTS`] effects.
 //!
 //! # Not implemented yet
 //!
-//! The command queue, health checks, delays between reconnects, grace times, and
+//! The executor, health checks, delays between reconnects, grace times, and
 //! every way out of a [`Doubt`] belong to later steps of P1B-3. Until then, the state
 //! only says which reconnect is needed, and a doubt keeps input closed.
 
 mod admission;
 mod cleanup;
+mod coalesce;
 mod control;
 mod effect;
 mod event;
@@ -45,12 +57,15 @@ mod evidence;
 mod gate;
 mod geometry;
 mod liveness;
+mod pace;
+mod queue;
 mod reducer;
 mod session;
 mod state;
 
-pub use admission::{admit, may_dispatch, QueuedCommand, Refusal};
+pub use admission::{admit, may_dispatch, Refusal};
 pub use cleanup::ReleaseOwner;
+pub use coalesce::merge_relative;
 pub use effect::{Effect, PresentationRequest, Report, MAX_EFFECTS};
 pub use event::{
     ControlEvent, ControlTarget, DeviceHandle, Event, OtherTraffic, SenderAppearance, StateReading,
@@ -69,6 +84,11 @@ pub use liveness::{
     RecoveryTarget, StreamAssessment, StreamConditions, TransportEvidence, FRESH_FRAME_US,
     HEALTHY_PIPELINE_US, LIVENESS_TIMEOUT_US, PIPELINE_WAIT_US, PROBE_INTERVAL_US, SLOW_PROBE_US,
     STREAM_RECONNECT_US,
+};
+pub use pace::MAX_DISPATCH_RATE_HZ;
+pub use queue::{
+    CommandOutcome, CommandResult, QueuedCommand, EVIDENCE_WAIT_US, MAX_PRESSED_KEYS, MAX_QUEUED,
+    MAX_QUEUED_BYTES, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
 };
 pub use reducer::{next_deadline, reduce, Transition, RELEASE_LIMIT_US, STOP_LIMIT_US};
 pub use session::SessionInputs;

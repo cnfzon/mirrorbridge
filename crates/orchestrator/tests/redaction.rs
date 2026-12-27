@@ -6,8 +6,8 @@ mod support;
 use std::fmt::Debug;
 
 use mirrorbridge_contracts::{
-    BackendEventKind, Contact, ControlCommand, CoordinateMode, Delivery, ErrorKind,
-    NormalizedPoint, Phase, PointerButton, RelativeMotion,
+    BackendEventKind, CommandEnvelope, Contact, ControlCommand, CoordinateMode, Delivery,
+    ErrorKind, NormalizedPoint, Phase, PointerButton, RelativeMotion,
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
@@ -181,6 +181,40 @@ fn rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator() {
             },
             sim.now,
         ));
+    }
+    // Everything except a cancel without a gesture, and ReleaseAll.
+    assert_eq!(dispatched, commands().len() - 2);
+}
+
+/// The same for the way through the queue: the submission, the waiting command, its
+/// results and what the backend gets.
+#[test]
+fn rt_04_14_no_waiting_command_is_visible() {
+    let mut dispatched = 0;
+    for (gesture_id, command) in commands() {
+        let mut sim = session();
+        sim.dispatch(None, ControlCommand::Tap { at: POINT }); // Makes the next one wait.
+        let sequence = sim.sequence;
+        let envelope = CommandEnvelope {
+            sequence: 0,
+            ..sim.envelope(gesture_id, command)
+        };
+        let event = Event::Command {
+            stream_epoch: sim.stream_epoch(),
+            input_id: 1,
+            envelope: Box::new(envelope),
+        };
+        assert_no_canary(&event);
+        assert_no_canary(&reduce(&sim.state, event.clone(), sim.now));
+        sim.send(event);
+        assert_no_canary(&sim);
+        let waits = sim.queue_len() == 1;
+        sim.finish(sequence, Delivery::BackendAcknowledged);
+        sim.wait(10_000);
+        assert_eq!(sim.state.queued().count(), 0);
+        assert_eq!(sim.was_dispatched(1), waits);
+        assert_no_canary(&sim);
+        dispatched += usize::from(waits);
     }
     // Everything except a cancel without a gesture, and ReleaseAll.
     assert_eq!(dispatched, commands().len() - 2);

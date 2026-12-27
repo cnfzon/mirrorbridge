@@ -1,11 +1,15 @@
 //! The reducer. See the description of one transition in the crate documentation.
 
+mod dispatch;
+
 use mirrorbridge_contracts::{
     CommandEnvelope, ControlState, Counter, Delivery, ErrorKind, RecoveryReason, SessionLifecycle,
 };
 use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
 
-use crate::admission::admit;
+#[cfg(feature = "test-fixtures")]
+use crate::admission::admit_to;
+use crate::admission::Refusal;
 use crate::cleanup::{Call, Cleanup, ReleaseOwner, Returned};
 use crate::control::{Control, RunningCommand, Validation};
 use crate::effect::{Effect, PresentationRequest, Report, MAX_EFFECTS};
@@ -15,9 +19,10 @@ use crate::event::{
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Geometry, Request, Surroundings};
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
+use crate::queue::{CommandOutcome, CommandQueue, CommandResult, Rules};
 use crate::state::{
-    Core, Doubt, EndedSession, EventCounters, Session, State, Stream, StreamPhase, StreamReconnect,
-    Teardown,
+    Core, Doubt, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase,
+    StreamReconnect, Teardown,
 };
 
 /// How long the teardown waits for a release. `[ASSUMPTION]`
@@ -58,20 +63,24 @@ impl Fit {
 /// Computes the next state.
 #[must_use]
 pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Effect> {
-    let mut next = state.clone();
+    let mut next = State {
+        core: state.core.clone(),
+        counters: state.counters,
+        output: Output::default(),
+    };
     let mut effects = Vec::new();
     if fit(&next, &event) == Fit::Stale {
-        next.counters.stale = next.counters.stale.saturating_add(1);
+        count_stale(&mut next, &event);
         return Transition { next, effects };
     }
     let now_us = now_us.max(next.core.now_us);
     while let Some(at_us) = next_deadline(&next).filter(|at_us| *at_us <= now_us) {
-        advance(&mut next, at_us, None, &mut effects);
+        advance(&mut next, at_us, None, false, &mut effects);
     }
     let event = match fit(&next, &event) {
         Fit::Current => Some(event),
         Fit::Stale => {
-            next.counters.stale = next.counters.stale.saturating_add(1);
+            count_stale(&mut next, &event);
             None
         }
         Fit::Ignored => {
@@ -79,14 +88,27 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
             None
         }
     };
-    advance(&mut next, now_us, event, &mut effects);
+    advance(&mut next, now_us, event, true, &mut effects);
     drop_pointless_probe(&next, &mut effects);
     debug_assert!(effects.len() <= MAX_EFFECTS, "{effects:?}");
     Transition { next, effects }
 }
 
+/// Counts an event of another session, epoch or request. A command gets its result.
+fn count_stale(state: &mut State, event: &Event) {
+    state.counters.stale = state.counters.stale.saturating_add(1);
+    if let Event::Command { input_id, .. } = event {
+        let refusal = Refusal::Rejected(ErrorKind::StaleSession);
+        state.output.results.push(CommandResult {
+            input_id: *input_id,
+            outcome: CommandOutcome::NotSent(refusal),
+        });
+    }
+}
+
 /// A probe can be due before an event of the same transition that stops the receiver or
-/// starts another one. Nobody may send it then.
+/// starts another one. Nobody may send it then. A command has no such case, because it
+/// is dispatched only after the event.
 fn drop_pointless_probe(state: &State, effects: &mut Vec<Effect>) {
     let session = state.core.session.as_ref();
     let current = session.filter(|session| session.teardown.is_none());
@@ -117,6 +139,7 @@ pub fn next_deadline(state: &State) -> Option<u64> {
     teardown
         .chain(stream)
         .chain(geometry)
+        .chain(session.queue_deadlines())
         .filter(|at_us| *at_us > state.core.now_us)
         .min()
 }
@@ -138,6 +161,7 @@ fn fit(state: &State, event: &Event) -> Fit {
         | Event::Control { session_id, .. }
         | Event::AttemptDue { session_id, .. } => *session_id,
         Event::TargetConfirmed(confirmation) => confirmation.session_id,
+        Event::Command { envelope, .. } => envelope.session_id,
     };
     let Some(session) = core.session.as_ref().filter(|session| session.id == id) else {
         return Fit::Stale;
@@ -185,7 +209,9 @@ fn fit(state: &State, event: &Event) -> Fit {
             let both_present = session.control.connected && session.stream.liveness().is_some();
             Fit::when(both_present, Fit::Ignored)
         }
-        Event::Tick
+        // A command with an old epoch is refused with a reason.
+        Event::Command { .. }
+        | Event::Tick
         | Event::Start { .. }
         | Event::RecordsChanged(_)
         | Event::VersionsChanged(_) => Fit::Current,
@@ -281,7 +307,9 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
             control.connecting && session.teardown.is_none(),
             Fit::Ignored,
         ),
-        ControlEvent::Observed(_) | ControlEvent::CommandDispatched(_) => Fit::Current,
+        ControlEvent::Observed(_) => Fit::Current,
+        #[cfg(feature = "test-fixtures")]
+        ControlEvent::CommandDispatched(_) => Fit::Current,
         ControlEvent::StateRead { request_id, .. } => {
             let expected = Validation::Reading {
                 request_id: *request_id,
@@ -315,20 +343,19 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
     }
 }
 
-/// One moment: an event or a deadline, and all its consequences.
-fn advance(state: &mut State, at_us: u64, event: Option<Event>, effects: &mut Vec<Effect>) {
+/// One moment: an event or a deadline, and all its consequences. Only the last moment
+/// of a transition can dispatch a command, because the caller lives in that one.
+fn advance(
+    state: &mut State,
+    at_us: u64,
+    event: Option<Event>,
+    is_last: bool,
+    effects: &mut Vec<Effect>,
+) {
     // At the old time, because time alone can change what the user sees.
     let before = state.core.view();
     state.core.now_us = at_us;
     let first = effects.len();
-    // The check needs the state from before the event.
-    let admitted = match &event {
-        Some(Event::Control {
-            event: ControlEvent::CommandDispatched(envelope),
-            ..
-        }) => admit(state, envelope, state.core.now_us).is_ok(),
-        _ => true,
-    };
     let event = match event {
         Some(Event::Start {
             session_id,
@@ -353,12 +380,14 @@ fn advance(state: &mut State, at_us: u64, event: Option<Event>, effects: &mut Ve
             core: &mut state.core,
             counters: &mut state.counters,
             effects: &mut *effects,
+            output: &mut state.output,
+            needs_cleanup: false,
             s: session,
         };
         if let Some(event) = event {
-            step.apply(event, admitted);
+            step.apply(event);
         }
-        let ended = step.settle(was_open);
+        let ended = step.settle(was_open, is_last);
         let session = step.s;
         if ended {
             state.core.last = Some(EndedSession {
@@ -408,6 +437,7 @@ fn start(
         cleanup: Cleanup::new(),
         causes: ClosingCauses::new(),
         opened_us: core.now_us,
+        queue: CommandQueue::default(),
     });
     effects.push(Effect::StartReceiver {
         session_id,
@@ -428,18 +458,26 @@ struct Step<'a> {
     core: &'a mut Core,
     counters: &'a mut EventCounters,
     effects: &'a mut Vec<Effect>,
+    output: &'a mut Output,
+    /// Something ended early while the gate was open (ADR-0003).
+    needs_cleanup: bool,
     s: Session,
 }
 
 impl Step<'_> {
-    fn apply(&mut self, event: Event, admitted: bool) {
+    fn apply(&mut self, event: Event) {
         match event {
             Event::Tick | Event::Start { .. } => {}
             Event::User { event, .. } => self.apply_user(event),
             Event::TargetConfirmed(_) => self.s.control.target_confirmed = true,
             Event::Ui { event, .. } => self.apply_ui(event),
+            Event::Command {
+                stream_epoch,
+                input_id,
+                envelope,
+            } => self.submit(input_id, stream_epoch, *envelope),
             Event::Stream { event, .. } => self.apply_stream(event),
-            Event::Control { event, .. } => self.apply_control(event, admitted),
+            Event::Control { event, .. } => self.apply_control(event),
             Event::AttemptDue { subsystem, .. } => match subsystem {
                 Subsystem::Stream => self.restart_stream(),
                 Subsystem::Control => {
@@ -671,7 +709,7 @@ impl Step<'_> {
 
     // --- Control ------------------------------------------------------------
 
-    fn apply_control(&mut self, event: ControlEvent, admitted: bool) {
+    fn apply_control(&mut self, event: ControlEvent) {
         match event {
             ControlEvent::Connected {
                 capabilities,
@@ -717,8 +755,9 @@ impl Step<'_> {
                 }
             }
             ControlEvent::CleanupFinished { result, .. } => self.cleanup_finished(result),
+            #[cfg(feature = "test-fixtures")]
             ControlEvent::CommandDispatched(envelope) => {
-                if admitted {
+                if admit_to(&self.s, &envelope, self.core.now_us).is_ok() {
                     self.dispatched(&envelope);
                 } else {
                     self.ignore();
@@ -727,8 +766,10 @@ impl Step<'_> {
             }
             ControlEvent::CommandFinished { delivery, .. } => {
                 if let Some(command) = self.s.control.running.take() {
-                    if delivery == Delivery::Unknown {
-                        self.enter_doubt(command);
+                    match delivery {
+                        Delivery::Unknown => self.enter_doubt(command),
+                        Delivery::NotSent => self.not_sent(command),
+                        Delivery::Submitted | Delivery::BackendAcknowledged => {}
                     }
                 }
             }
@@ -742,12 +783,15 @@ impl Step<'_> {
         if let Some(validator) = &mut control.validator {
             validator.record_dispatch(envelope);
         }
+        control.keys.record(&envelope.command);
         if let Some(target) = control.target {
             control.running = Some(RunningCommand {
                 identity: envelope.identity(),
                 duration_ms: envelope.command.duration_ms().unwrap_or(0),
                 backend: target.backend,
                 device: target.device,
+                holds: envelope.holds(),
+                gesture_move: envelope.gesture_move(),
             });
         }
     }
@@ -1058,6 +1102,7 @@ impl Step<'_> {
         if let Some(validator) = &mut control.validator {
             validator.released();
         }
+        control.keys.clear();
         let Some(target) = control.target else { return };
         let owner = ReleaseOwner {
             backend: target.backend,
@@ -1109,14 +1154,15 @@ impl Step<'_> {
 
     /// Brings all parts in line with each other. Returns whether the session
     /// ended.
-    fn settle(&mut self, was_open: bool) -> bool {
+    fn settle(&mut self, was_open: bool, is_last: bool) -> bool {
         self.advance_stream();
         if self.is_running() {
             self.advance_geometry();
         }
         self.stop_if_exhausted();
         self.assign_causes();
-        if was_open && !self.s.is_open() {
+        self.expire_commands();
+        if was_open && (!self.s.is_open() || self.needs_cleanup) {
             self.begin_cleanup();
         }
         if self.is_running() {
@@ -1126,6 +1172,11 @@ impl Step<'_> {
         self.assign_causes();
         if !was_open && self.s.is_open() {
             self.s.opened_us = self.core.now_us;
+        }
+        if !self.s.is_open() {
+            self.empty_queue();
+        } else if is_last {
+            self.dispatch();
         }
         self.advance_teardown()
     }

@@ -160,6 +160,20 @@ impl Rig {
                 self.sim
                     .send_control(control_epoch, ControlEvent::Disconnected);
             }
+            Effect::Dispatch(identity) => {
+                let mut sent = self.sim.sent.iter().map(|(_, envelope)| envelope);
+                let envelope = sent.find(|e| e.identity() == identity).cloned();
+                let envelope = envelope.expect("the command of the effect");
+                let result = self.clock.block_on(self.backend.execute(envelope));
+                let delivery = match result {
+                    Ok(answer) => answer.delivery,
+                    Err(error) => error.delivery,
+                };
+                let sequence = identity.sequence;
+                let event = ControlEvent::CommandFinished { sequence, delivery };
+                self.catch_up();
+                self.sim.send_control(identity.control_epoch, event);
+            }
             _ => {}
         }
     }
@@ -447,4 +461,59 @@ fn rt_02_22_a_new_tap_after_the_recovery_reaches_the_phone_once() {
     rig.sim.run(1_000 * MS);
     rig.settle();
     assert_eq!(rig.count(TraceStep::RemoteExecuted), taps + 1, "once");
+}
+
+/// Commands go through the queue to the backend. The mock compares each one with its own
+/// rules, so a wrong order would come back as an error.
+#[test]
+fn a_drag_through_the_queue_leaves_nothing_pressed() {
+    let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+    rig.sim.wait(1);
+    rig.sim.clear();
+    rig.performed = 0;
+    let before = rig.count(TraceStep::RemoteExecuted);
+    rig.sim.submit(Some(1), button(true));
+    for _ in 0..200 {
+        rig.sim.submit(Some(1), motion());
+        rig.sim.wait(MS);
+        rig.settle();
+    }
+    rig.sim.submit(Some(1), button(false));
+    for _ in 0..5 {
+        rig.sim.wait(9 * MS);
+        rig.settle();
+    }
+    assert_eq!(rig.phone.pressed(), 0);
+    assert!(rig.sim.is_open());
+    assert_eq!(rig.sim.releases(), 0);
+    let sent = rig.sim.sent.len();
+    assert_eq!(rig.count(TraceStep::RemoteExecuted) - before, sent);
+    let total: i32 = rig
+        .sim
+        .sent
+        .iter()
+        .filter_map(|(_, envelope)| match envelope.command {
+            ControlCommand::MoveRelative { motion } => Some(motion.dx_counts),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(total, 3 * 200, "no movement is lost");
+}
+
+/// RT-03-04 with a phone: the queue is full, so the up does not fit.
+#[test]
+fn rt_03_04_nothing_stays_pressed_on_the_phone() {
+    let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+    rig.sim.wait(1);
+    rig.sim.submit(Some(1), button(true));
+    rig.settle();
+    assert_eq!(rig.phone.pressed(), 1);
+    for _ in 0..mirrorbridge_orchestrator::MAX_QUEUED {
+        rig.sim.submit(None, tap());
+    }
+    let releases = rig.sim.releases();
+    rig.sim.submit(Some(1), button(false));
+    rig.settle();
+    assert_eq!(rig.sim.releases(), releases + 1);
+    assert_eq!(rig.phone.pressed(), 0);
 }

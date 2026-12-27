@@ -107,6 +107,10 @@ pub enum Effect {
     },
     /// Draw a frame with a new layout and report it.
     PresentGeometry(PresentationRequest),
+    /// Hand [`State::outgoing`](crate::State::outgoing) to the backend, once. The state
+    /// already counts it as sent, so the result has to be reported with
+    /// [`CommandFinished`](crate::ControlEvent::CommandFinished) in any case.
+    Dispatch(CommandIdentity),
     /// Tell the diagnostics.
     Report(Report),
 }
@@ -179,7 +183,8 @@ impl Effect {
             Self::ReadState { .. } => 9,
             Self::ReadGeometry { .. } => 10,
             Self::PresentGeometry(_) => 11,
-            Self::Report(_) => 12,
+            Self::Dispatch(_) => 12,
+            Self::Report(_) => 13,
         }
     }
 }

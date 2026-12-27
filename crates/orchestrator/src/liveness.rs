@@ -24,8 +24,8 @@
 //! it was sent less than 250 ms ago and has no answer. A slow probe cannot prove
 //! anything recent any more, so no command waits for it.
 //!
-//! Waiting commands and the check directly before a dispatch belong to a later step
-//! of P1B-3.
+//! A command that needs recent evidence asks for a probe before its time, unless one
+//! already waits. That takes the place of the next periodic one.
 //!
 //! All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 
@@ -52,9 +52,12 @@ pub const HEALTHY_PIPELINE_US: u64 = 250_000;
 /// the time after which ADR-0006 resets the attempts of a connection.
 const STABLE_US: u64 = 30_000_000;
 
-/// Unanswered probes that are remembered. Requested probes are sent at least 500 ms
-/// apart, so a forgotten one is at least 2,000 ms old. As evidence, its answer could
-/// not even prevent the reconnect.
+/// Unanswered probes that are remembered. A forgotten one is at least 2,000 ms old, so
+/// that its answer could not even prevent the reconnect: periodic probes are sent at
+/// least 500 ms apart. A probe for a command can come earlier, but only while input is
+/// open and no probe is on its way. Then every older probe is answered, because an
+/// unanswered one closes input after 250 ms. So at most the oldest of five probes in a
+/// row is one for a command, and four times 500 ms lie between it and the newest one.
 const PROBES: usize = 4;
 
 /// Whether the iPhone's mirroring session still reaches us.
@@ -522,6 +525,19 @@ impl Liveness {
     /// It is time to request a probe.
     pub fn probe_is_due(&self, now_us: u64) -> bool {
         matches!(self.schedule, Schedule::Due(at_us) if at_us <= now_us)
+    }
+
+    /// The reducer decides when a probe is sent.
+    pub const fn takes_requests(&self) -> bool {
+        self.support.schedules_probes()
+    }
+
+    /// A probe is on its way whose answer would still be recent evidence: it is
+    /// requested, or it was sent less than 250 ms ago and has no answer.
+    pub fn awaits_answer(&self, now_us: u64) -> bool {
+        let recent = |probe: &Probe| now_us < probe.sent_us.saturating_add(SLOW_PROBE_US);
+        matches!(self.schedule, Schedule::Requested { .. })
+            || self.probes.iter().flatten().any(recent)
     }
 
     /// The effect for this probe was created. Nothing was sent yet.

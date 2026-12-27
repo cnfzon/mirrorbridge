@@ -7,6 +7,8 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::{CommandValidator, EventSnapshot, SlotReading};
 
 use crate::event::{ControlTarget, DeviceHandle};
+use crate::pace::Pace;
+use crate::queue::{GestureMove, Keys};
 
 /// Whether the state of the connection has to be read before control is `Ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,10 @@ pub(crate) struct RunningCommand {
     pub duration_ms: u32,
     pub backend: BackendKind,
     pub device: Option<DeviceHandle>,
+    /// It changes what is pressed.
+    pub holds: bool,
+    /// It is a movement within a gesture.
+    pub gesture_move: Option<GestureMove>,
 }
 
 /// How much of the event channel was already processed. The counters of one
@@ -82,6 +88,9 @@ pub(crate) struct Control {
     /// Oldest capability revision that a read may report.
     pub min_revision: u64,
     pub validator: Option<CommandValidator>,
+    /// Keys that are pressed. The validator knows only buttons and fingers.
+    pub keys: Keys,
+    pub pace: Pace,
     pub validation: Validation,
     seen: Seen,
 
@@ -117,6 +126,8 @@ impl Control {
             capabilities: None,
             min_revision: 0,
             validator: None,
+            keys: Keys::new(),
+            pace: Pace::new(),
             validation: Validation::NotNeeded,
             seen: Seen {
                 sequence: 0,
@@ -146,6 +157,7 @@ impl Control {
         self.min_revision = 0;
         self.seen = Seen::default();
         self.last_sequence = 0;
+        self.pace = Pace::new();
         self.connecting = true;
         self.open = true;
     }
@@ -156,6 +168,7 @@ impl Control {
         self.connected = false;
         self.capabilities = None;
         self.validator = None;
+        self.keys.clear();
         self.validation = Validation::NotNeeded;
     }
 

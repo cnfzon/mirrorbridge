@@ -57,6 +57,39 @@ pub enum Mark {
     Dropped,
 }
 
+/// Everything that happened, in one order. A judge needs nothing else.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Note {
+    Call(Method, Mark),
+    /// A command reached the backend. Its own time limit in microseconds.
+    Began(CommandIdentity, u64),
+    /// What the backend said about a command.
+    Answer(CommandIdentity, Delivery),
+    /// Input opened or closed.
+    Gate(bool),
+    Ended(u128),
+    /// What the reducer heard about the end of a command.
+    Heard(CommandIdentity, Delivery),
+    /// A cleanup request and its attempt ended.
+    Cleaned(u64, u32, bool),
+    /// The one result of an input. `None`: it was not sent, or another
+    /// command does its work.
+    Result(InputIdentity, Option<CommandIdentity>),
+    /// A test made something happen.
+    Test(Deed),
+}
+
+/// What a test did, for its judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deed {
+    /// The inbox took a command.
+    Submitted(InputIdentity),
+    /// Something that closes input. `at_once`: a running command has no grace time.
+    Closing { at_once: bool, in_the_gap: bool },
+    /// The user stopped a live session.
+    Stop(u128),
+}
+
 /// What a backend does that ignores its own time limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stuck {
@@ -71,6 +104,7 @@ pub struct Stuck {
 /// Everything that the test, the ports and the backend share.
 #[derive(Default)]
 pub struct Stage {
+    pub journal: Vec<(u64, Note)>,
     pub calls: Vec<(u64, Method, Mark)>,
     active: Option<Method>,
     pub overlaps: u32,
@@ -89,6 +123,8 @@ pub struct Stage {
     /// When a session ended. The snapshot of an ended session says `Stopped`.
     pub ends: Vec<(u64, u128)>,
     pub keeps_batches: bool,
+    /// Notes nothing about the turns, so that a benchmark times only the actor.
+    pub is_quiet: bool,
 
     pub stuck: Stuck,
     /// The receiver confirms its end.
@@ -214,6 +250,7 @@ impl Visit {
             let mut stage = enter(&watched.shared);
             let now = watched.clock.now_us();
             stage.calls.push((now, method, Mark::Called));
+            stage.journal.push((now, Note::Call(method, Mark::Called)));
             stage.overlaps += u32::from(stage.active.replace(method).is_some());
         }
         reach(&watched.shared, Point::Called(method));
@@ -239,7 +276,9 @@ impl Drop for Visit {
             Mark::Dropped
         };
         let mut stage = enter(&self.shared);
-        stage.calls.push((self.clock.now_us(), self.method, mark));
+        let now = self.clock.now_us();
+        stage.calls.push((now, self.method, mark));
+        stage.journal.push((now, Note::Call(self.method, mark)));
         stage.active = None;
     }
 }
@@ -247,6 +286,11 @@ impl Drop for Visit {
 impl Watched {
     fn is_stuck(&self, which: fn(&Stuck) -> bool) -> bool {
         which(&enter(&self.shared).stuck)
+    }
+
+    fn note(&self, note: Note) {
+        let now = self.clock.now_us();
+        enter(&self.shared).journal.push((now, note));
     }
 }
 
@@ -301,8 +345,10 @@ impl ControlBackend for Watched {
     }
 
     async fn execute(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
-        let method = Method::Execute(command.identity());
-        let visit = Visit::begin(self, method);
+        let identity = command.identity();
+        let visit = Visit::begin(self, Method::Execute(identity));
+        let own_us = u64::from(command.command.timeout_ms()) * MS;
+        self.note(Note::Began(identity, own_us));
         let (is_stuck, is_manual) = {
             let stage = enter(&self.shared);
             (stage.stuck.execute, stage.is_manual)
@@ -317,6 +363,11 @@ impl ControlBackend for Watched {
         if is_manual {
             finished(&self.shared).await;
         }
+        let delivery = match &result {
+            Ok(ack) => ack.delivery,
+            Err(error) => error.delivery,
+        };
+        self.note(Note::Answer(identity, delivery));
         visit.end(result)
     }
 
@@ -481,6 +532,12 @@ impl Ports for Desk {
     fn reducing(&mut self, events: &[Event], now_us: u64) {
         {
             let mut stage = enter(&self.shared);
+            if stage.is_quiet {
+                return;
+            }
+            for note in events.iter().filter_map(heard) {
+                stage.journal.push((now_us, note));
+            }
             if stage.keeps_batches {
                 stage.batches.push((now_us, events.to_vec()));
             }
@@ -489,6 +546,9 @@ impl Ports for Desk {
     }
 
     fn transitioned(&mut self, state: &State, turn: &Turn) {
+        if enter(&self.shared).is_quiet {
+            return;
+        }
         if let Err(broken) = check_invariants(state) {
             panic!("{broken}: {state:#?}");
         }
@@ -496,9 +556,19 @@ impl Ports for Desk {
         stage.turns.push(*turn);
         let results = state.results().iter().map(|result| (turn.now_us, *result));
         stage.results.extend(results);
+        for result in state.results() {
+            let sent = match result.outcome {
+                CommandOutcome::Dispatched(identity) => Some(identity),
+                CommandOutcome::NotSent(_) | CommandOutcome::MergedInto(_) => None,
+            };
+            stage
+                .journal
+                .push((turn.now_us, Note::Result(result.input, sent)));
+        }
         let open = is_open(state);
         if std::mem::replace(&mut stage.was_open, open) != open {
             stage.gates.push((turn.now_us, open));
+            stage.journal.push((turn.now_us, Note::Gate(open)));
         }
         let ended = |state: &State| {
             let view = state.snapshot()?;
@@ -506,10 +576,38 @@ impl Ports for Desk {
         };
         if let Some(session) = ended(state).filter(|_| ended(&stage.state) != ended(state)) {
             stage.ends.push((turn.now_us, session));
+            stage.journal.push((turn.now_us, Note::Ended(session)));
         }
         stage.state = state.clone();
         drop(stage);
         reach(&self.shared, Point::Transitioned);
+    }
+}
+
+fn heard(event: &Event) -> Option<Note> {
+    let Event::Control {
+        session_id,
+        control_epoch,
+        event,
+    } = event
+    else {
+        return None;
+    };
+    match event {
+        ControlEvent::CommandFinished { sequence, delivery } => {
+            let identity = CommandIdentity {
+                session_id: *session_id,
+                control_epoch: *control_epoch,
+                sequence: *sequence,
+            };
+            Some(Note::Heard(identity, *delivery))
+        }
+        ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            result,
+        } => Some(Note::Cleaned(*cleanup_id, *attempt, result.is_ok())),
+        _ => None,
     }
 }
 
@@ -535,6 +633,8 @@ pub struct Rig {
     pub outbox: InboxSender,
     pub late_us: Arc<Mutex<u64>>,
     actor: Pin<Box<dyn Future<Output = State> + Send>>,
+    /// Size of the future of the actor in bytes. The calls of the mock have their own.
+    pub future_size: usize,
     wakes: Arc<Wakes>,
     pub polls: u64,
     /// Looks for lost wakeups whenever the actor sleeps.
@@ -592,13 +692,14 @@ impl Rig {
             clock: clock.clone(),
             shared: Arc::clone(&shared),
         };
-        let actor = Actor::new(state, inbox, watch, timer, ports);
+        let actor = Actor::new(state, inbox, watch, timer, ports).run();
         Self {
             clock,
             shared,
             outbox,
             late_us,
-            actor: Box::pin(actor.run()),
+            future_size: size_of_val(&actor),
+            actor: Box::pin(actor),
             wakes: Arc::default(),
             polls: 0,
             is_strict: false,
@@ -729,7 +830,8 @@ impl Rig {
             rounds += 1;
             assert!(rounds < 10_000, "the actor runs hot");
         }
-        if self.is_strict {
+        let late_us = *self.late_us.lock().expect("no panic");
+        if self.is_strict && late_us == 0 {
             // Whoever finds something to do without a wakeup has lost one.
             let hook = self.stage().hook.take();
             let turns = self.stage().turns.len();
@@ -982,6 +1084,11 @@ impl Rig {
         stage.turns.clear();
     }
 
+    pub fn note(&self, deed: Deed) {
+        let now = self.now();
+        self.stage().journal.push((now, Note::Test(deed)));
+    }
+
     /// What must hold at the end of every run.
     pub fn check(&self) {
         let stage = self.stage();
@@ -1025,6 +1132,10 @@ impl Rig {
 }
 
 impl Stage {
+    pub fn is_calling(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn deliveries(&self) -> HashMap<CommandIdentity, Vec<Delivery>> {
         let mut all: HashMap<CommandIdentity, Vec<Delivery>> = HashMap::new();
         for event in self.batches.iter().flat_map(|(_, events)| events) {

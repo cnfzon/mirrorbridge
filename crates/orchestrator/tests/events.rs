@@ -250,10 +250,12 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::ConnectFailed(ErrorKind::Timeout),
         ControlEvent::StateRead {
             request_id: 1,
+            began_us: sim.now,
             result: Ok(Box::new(sim.state_reading())),
         },
         ControlEvent::StateRead {
             request_id: 1,
+            began_us: sim.now,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::GeometryRead {
@@ -429,6 +431,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
     for event in [
         ControlEvent::StateRead {
             request_id: sim.state_request(),
+            began_us: sim.now,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::GeometryRead {
@@ -473,6 +476,7 @@ fn rt_06_12_a_second_ready_in_one_epoch_has_no_effect() {
     let request_id = sim.state_request();
     let ready = ControlEvent::StateRead {
         request_id,
+        began_us: sim.now,
         result: Ok(Box::new(sim.state_reading())),
     };
     sim.control(ready.clone());
@@ -669,7 +673,12 @@ fn changed_abilities_need_a_reading_that_is_new_enough() {
     old.capabilities.capability_revision = 4;
     let request_id = old.state_request();
     let result = Ok(Box::new(old.state_reading()));
-    old.control(ControlEvent::StateRead { request_id, result });
+    let began_us = old.now;
+    old.control(ControlEvent::StateRead {
+        request_id,
+        began_us,
+        result,
+    });
     assert_eq!(old.view().control.state, ControlState::Recovering);
     assert_eq!(
         old.view().control.recovery,
@@ -681,7 +690,12 @@ fn changed_abilities_need_a_reading_that_is_new_enough() {
     let before = sim.state.geometry_epoch();
     let request_id = sim.state_request();
     let result = Ok(Box::new(sim.state_reading()));
-    sim.control(ControlEvent::StateRead { request_id, result });
+    let began_us = sim.now;
+    sim.control(ControlEvent::StateRead {
+        request_id,
+        began_us,
+        result,
+    });
     assert_eq!(sim.state.capability_revision(), Some(5));
     assert!(sim.state.geometry_epoch() > before, "another mode");
     sim.run(200 * MS);
@@ -734,7 +748,12 @@ fn an_unlock_while_the_state_is_read_is_not_forgotten() {
             event,
         };
         let result = Ok(Box::new(reading));
-        let read = control(ControlEvent::StateRead { request_id, result });
+        let began_us = sim.state_request_us();
+        let read = control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result,
+        });
         let unlock = control(ControlEvent::Observed(Box::new(receiver.read())));
         let batches = match order {
             "read first" => vec![vec![read], vec![unlock]],
@@ -757,7 +776,12 @@ fn an_unlock_while_the_state_is_read_is_not_forgotten() {
             .last()
             .unwrap_or_else(|| panic!("no check: {order}"));
         let result = Ok(Box::new(sim.state_reading()));
-        sim.control(ControlEvent::StateRead { request_id, result });
+        let began_us = sim.state_request_us();
+        sim.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result,
+        });
         sim.confirm();
         sim.frame();
         sim.wait(100 * MS);

@@ -199,22 +199,12 @@ impl Event {
                 event: ControlEvent::Connected { .. },
                 ..
             } => 3,
-            // The phone is locked. That is remembered, also if the end of the link is in the
-            // snapshot, or if the user leaves the phone in the same batch.
-            Self::Control {
-                event:
-                    ControlEvent::ConnectFailed(ErrorKind::DeviceLocked)
-                    | ControlEvent::CleanupFinished {
-                        result: Err(ErrorKind::DeviceLocked),
-                        ..
-                    },
-                ..
-            } => 3,
             Self::Control {
                 event: ControlEvent::Observed(_),
                 ..
             } => 4,
-            // The same, but an unlock in the snapshot can be newer than the check.
+            // News about the phone too, but an unlock in the snapshot can be newer. If the user
+            // leaves the phone in the same batch, the lock comes first and is remembered.
             Self::Control { event, .. } if event.shows_lock() => 5,
             Self::InputLost { .. } => 5,
             Self::RecordsChanged(_) | Self::VersionsChanged(_) => 6,
@@ -399,6 +389,8 @@ pub enum ControlEvent {
     StateRead {
         /// Copied from the request.
         request_id: u64,
+        /// When the backend was called. The answer says nothing about the time before.
+        began_us: u64,
         /// The state, or why it could not be read.
         result: Result<Box<StateReading>, ErrorKind>,
     },
@@ -438,7 +430,7 @@ pub enum ControlEvent {
 }
 
 impl ControlEvent {
-    /// The answer of a health check says that the phone is locked. It never opens input.
+    /// The answer to a request says that the phone is locked. It never opens input.
     pub(crate) const fn shows_lock(&self) -> bool {
         match self {
             Self::StateRead {
@@ -447,7 +439,11 @@ impl ControlEvent {
             } => matches!(reading.health.device_locked, Some(true)),
             Self::StateRead {
                 result: Err(kind), ..
-            } => matches!(kind, ErrorKind::DeviceLocked),
+            }
+            | Self::CleanupFinished {
+                result: Err(kind), ..
+            }
+            | Self::ConnectFailed(kind) => matches!(kind, ErrorKind::DeviceLocked),
             _ => false,
         }
     }

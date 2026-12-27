@@ -21,7 +21,7 @@ use mirrorbridge_orchestrator::{
 use proptest::prelude::*;
 use random::{any_step, mode, step, Step, World};
 use runner::check;
-use support::{tap, Auto, Sim, E1_ON_REQUEST, ERROR_KINDS, MS};
+use support::{other_target, tap, target, Auto, Sim, E1_ON_REQUEST, ERROR_KINDS, MS};
 
 const SEED: u64 = 0x4D42_0B34;
 
@@ -105,6 +105,7 @@ fn effects(state: &State, batch: &[Event], now_us: u64) -> Vec<Effect> {
 #[test]
 fn no_batch_has_more_effects_than_the_limit() {
     let most = Cell::new(0);
+    let most_more = Cell::new(0);
     let case = (
         mode(),
         prop::collection::vec(step(), 0..25),
@@ -142,15 +143,55 @@ fn no_batch_has_more_effects_than_the_limit() {
                     (batch, best) = (other, count);
                 }
             }
-            if most.get() < best {
-                most.set(best);
-            }
+            let alone = pool.iter().map(|event| {
+                let event = std::slice::from_ref(event);
+                effects(&sim.state, event, now).len()
+            });
+            let more = best.saturating_sub(alone.max().unwrap_or(0));
+            most.set(most.get().max(best));
+            most_more.set(most_more.get().max(more));
             prop_assert!(best <= MAX_BATCH_EFFECTS);
             Ok(())
         },
     );
-    println!("most effects: {}", most.get());
-    assert!(most.get() > MAX_EFFECTS, "the search finds large batches");
+    println!("most effects: {}, {} more", most.get(), most_more.get());
+    // Repeated choices of a target made up to 21 effects, until only the last one connected.
+    assert!(most_more.get() >= 3, "a batch does more than its events");
+}
+
+/// Every choice but the last one is history when the batch ends. Each of them would be a link
+/// that opens only to be closed.
+#[test]
+fn only_the_last_choice_of_a_batch_connects() {
+    for others in [0, 1, 6] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        sim.auto = Auto::NONE;
+        // The first time the old backend has to release first, and the second time it does not.
+        for is_connected in [true, false] {
+            let (last, first) = if is_connected {
+                (other_target(), target())
+            } else {
+                (target(), other_target())
+            };
+            let choices = (0..2 * others + 1).map(|i| if i % 2 == 0 { last } else { first });
+            let events = choices.map(|target| Event::User {
+                session_id: sim.session,
+                event: UserEvent::SelectControl(target),
+            });
+            let events = events.collect();
+            sim.clear();
+            sim.send_batch(events);
+            if is_connected {
+                let (epoch, cleanup_id, attempt) = sim.release();
+                sim.finish_cleanup(epoch, cleanup_id, attempt, Ok(()));
+            }
+            let connects = sim.log.iter().filter_map(|(_, effect)| match effect {
+                Effect::Connect { target, .. } => Some(*target),
+                _ => None,
+            });
+            assert_eq!(connects.collect::<Vec<_>>(), [last], "{others}");
+        }
+    }
 }
 
 /// One kind of effect, and how many of them one batch of the actor can cause. The design
@@ -161,7 +202,7 @@ type Limit = (&'static str, usize, fn(&Effect) -> bool);
 const LIMITS: [Limit; 18] = [
     ("DropCommand", 1, |e| matches!(e, Effect::DropCommand(_))),
     ("Release", 3, |e| matches!(e, Effect::Release { .. })),
-    ("Disconnect", 4, |e| matches!(e, Effect::Disconnect { .. })),
+    ("Disconnect", 3, |e| matches!(e, Effect::Disconnect { .. })),
     ("StopReceiver", 2, |e| {
         matches!(e, Effect::StopReceiver { .. })
     }),
@@ -175,7 +216,7 @@ const LIMITS: [Limit; 18] = [
         matches!(e, Effect::RebuildRenderer { .. })
     }),
     ("SendProbe", 3, |e| matches!(e, Effect::SendProbe { .. })),
-    ("Connect", 3, |e| matches!(e, Effect::Connect { .. })),
+    ("Connect", 2, |e| matches!(e, Effect::Connect { .. })),
     ("ReadState", 4, |e| matches!(e, Effect::ReadState { .. })),
     ("ReadGeometry or PresentGeometry", 4, |e| {
         matches!(e, Effect::ReadGeometry { .. } | Effect::PresentGeometry(_))
@@ -424,7 +465,7 @@ fn no_kind_of_effect_exceeds_its_derived_bound() {
     }
     let sum: usize = LIMITS.iter().map(|(_, limit, _)| limit).sum();
     println!("  sum {sum}, found {}", most_of_all.get());
-    assert_eq!(sum, 39);
+    assert_eq!(sum, 37);
     assert!(sum <= MAX_BATCH_EFFECTS);
 }
 

@@ -246,7 +246,8 @@ struct Current {
     purpose: Purpose,
     /// The backend was called, or can have been.
     is_started: bool,
-    /// Its own limit.
+    /// When it began and when it has to end. Neither is known of a command.
+    began_us: u64,
     until_us: u64,
     /// The state gave up on the command.
     is_dropped: bool,
@@ -341,9 +342,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let Poll::Ready(answer) = call.as_mut().poll(cx) else {
             return false;
         };
-        let purpose = current.purpose;
+        let (purpose, began_us) = (current.purpose, current.began_us);
         self.current = None;
-        self.answered(purpose, answer);
+        self.answered(purpose, began_us, answer);
         true
     }
 
@@ -649,11 +650,19 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             Purpose::Disconnect { .. } => self.link = None,
             _ => {}
         }
-        let limit_us = purpose.limit_us();
-        let until_us = limit_us.map_or(u64::MAX, |limit| self.clock.now_us().saturating_add(limit));
+        let (began_us, until_us) = match purpose.limit_us() {
+            Some(limit_us) => {
+                let now_us = self.clock.now_us();
+                (now_us, now_us.saturating_add(limit_us))
+            }
+            // The state limits a command. Nothing comes between the last look and its call, not
+            // even another look at the clock.
+            None => (0, u64::MAX),
+        };
         self.current = Some(Current {
             purpose,
             is_started: false,
+            began_us,
             until_us,
             is_dropped: false,
             is_broken: false,
@@ -735,7 +744,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     }
 
     /// The call returned by itself.
-    fn answered(&mut self, purpose: Purpose, answer: Answer) {
+    fn answered(&mut self, purpose: Purpose, began_us: u64, answer: Answer) {
         match (purpose, answer) {
             (
                 Purpose::Release {
@@ -766,7 +775,11 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.executed(identity, result);
             }
             (Purpose::ReadState { link, request_id }, Answer::State(result)) => {
-                let event = ControlEvent::StateRead { request_id, result };
+                let event = ControlEvent::StateRead {
+                    request_id,
+                    began_us,
+                    result,
+                };
                 self.answers.push(control(link, event));
             }
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
@@ -890,8 +903,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn read_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
         let (link, event) = match purpose {
             Purpose::ReadState { link, request_id } => {
-                let result = Err(kind);
-                (link, ControlEvent::StateRead { request_id, result })
+                let event = ControlEvent::StateRead {
+                    request_id,
+                    began_us: self.clock.now_us(),
+                    result: Err(kind),
+                };
+                (link, event)
             }
             Purpose::ReadGeometry { link, request_id } => {
                 let reading = GeometryReading::default();

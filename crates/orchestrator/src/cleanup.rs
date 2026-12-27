@@ -57,6 +57,9 @@ pub(crate) enum Returned {
 pub(crate) struct Cleanup {
     step: Step,
     owner: Option<ReleaseOwner>,
+    /// This call had not returned when the connection ended. Its result does not count, but it
+    /// can still show that the phone is locked.
+    lost: Option<Call>,
 }
 
 impl Cleanup {
@@ -64,6 +67,7 @@ impl Cleanup {
         Self {
             step: Step::Clean,
             owner: None,
+            lost: None,
         }
     }
 
@@ -86,6 +90,7 @@ impl Cleanup {
     /// next control epoch has to clean up.
     pub fn begin(&mut self, owner: ReleaseOwner, cleanup_id: Option<u64>) -> Option<Call> {
         self.owner.get_or_insert(owner);
+        self.lost = None;
         let Some(id) = cleanup_id else {
             self.step = Step::WaitsForEpoch;
             return None;
@@ -104,9 +109,25 @@ impl Cleanup {
     /// The connection is gone. The result of a running call does not count any
     /// more.
     pub fn connection_lost(&mut self) {
+        if let Step::Pending { id, calling, .. } = self.step {
+            self.lost = Some(Call {
+                cleanup_id: id,
+                attempt: calling,
+            });
+        }
         if self.is_pending() {
             self.step = Step::WaitsForEpoch;
         }
+    }
+
+    /// Whether this call had not returned when the connection ended.
+    pub fn has_lost(&self, call: Call) -> bool {
+        self.lost == Some(call)
+    }
+
+    /// The lost call has said everything that it can.
+    pub fn forget_lost(&mut self) {
+        self.lost = None;
     }
 
     /// An old command ended while the request was pending. It could have pressed

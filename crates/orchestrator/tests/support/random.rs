@@ -450,7 +450,12 @@ impl World {
                     _ => None,
                 }) {
                     let result = result.map(|()| Box::new(self.sim.state_reading()));
-                    let event = ControlEvent::StateRead { request_id, result };
+                    let began_us = self.sim.state_request_us();
+                    let event = ControlEvent::StateRead {
+                        request_id,
+                        began_us,
+                        result,
+                    };
                     self.sim.control(event);
                 }
             }

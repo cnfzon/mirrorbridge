@@ -16,12 +16,13 @@ use mirrorbridge_control::mock::MockScript;
 use mirrorbridge_control::{EventSnapshot, SlotReading};
 use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
-    admit, next_deadline, reduce, ClosingCause, ClosingCauses, CommandOutcome, CommandResult,
-    ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport, Frame,
-    GeometryReading, InputIdentity, OrientationReading, OrientationRecords, OrientationSource,
-    PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof, SenderAppearance, State,
-    StateReading, StreamEvent, Subsystem, TargetConfirmation, TransformValidity, Transition,
-    UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED, MAX_QUEUED_BYTES,
+    admit, next_deadline, reduce, reduce_batch, ClosingCause, ClosingCauses, CommandOutcome,
+    CommandResult, ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport,
+    Frame, GeometryReading, InputIdentity, OrientationReading, OrientationRecords,
+    OrientationSource, PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof,
+    SenderAppearance, State, StateReading, StreamEvent, Subsystem, TargetConfirmation,
+    TransformValidity, Transition, UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED,
+    MAX_QUEUED_BYTES,
 };
 
 pub const SESSION: u128 = 0xA11CE;
@@ -695,6 +696,20 @@ impl Sim {
         effects
     }
 
+    /// Everything arrives in one turn of the actor. The effects get their automatic answers.
+    pub fn send_batch(&mut self, events: Vec<Event>) {
+        let transition = reduce_batch(&self.state, events, self.now);
+        assert_invariants(&transition.next);
+        assert_transition(&self.state, &transition.next, &transition.effects);
+        self.state = transition.next;
+        let effects = transition.effects;
+        self.log
+            .extend(effects.iter().map(|effect| (self.now, *effect)));
+        for effect in &effects {
+            self.answer(effect);
+        }
+    }
+
     fn answer(&mut self, effect: &Effect) {
         match *effect {
             Effect::Connect { .. } if self.auto.connect => self.connected(),
@@ -714,7 +729,11 @@ impl Sim {
                 let result = Ok(Box::new(self.state_reading()));
                 self.send_control(
                     control_epoch,
-                    ControlEvent::StateRead { request_id, result },
+                    ControlEvent::StateRead {
+                        request_id,
+                        began_us: self.now,
+                        result,
+                    },
                 );
             }
             Effect::ReadGeometry {
@@ -1062,11 +1081,20 @@ impl Sim {
 
     /// The last read of the state.
     pub fn state_request(&self) -> u64 {
+        self.last_state_request().1
+    }
+
+    /// When the last read of the state was requested. No backend can begin it earlier.
+    pub fn state_request_us(&self) -> u64 {
+        self.last_state_request().0
+    }
+
+    fn last_state_request(&self) -> (u64, u64) {
         self.log
             .iter()
             .rev()
-            .find_map(|(_, effect)| match effect {
-                Effect::ReadState { request_id, .. } => Some(*request_id),
+            .find_map(|(at_us, effect)| match effect {
+                Effect::ReadState { request_id, .. } => Some((*at_us, *request_id)),
                 _ => None,
             })
             .expect("a read was requested")

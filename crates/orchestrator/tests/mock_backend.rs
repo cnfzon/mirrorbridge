@@ -148,9 +148,14 @@ impl Rig {
                 request_id,
                 ..
             } => {
+                let began_us = self.clock.now_us();
                 let result = self.read_state().map(Box::new);
                 self.catch_up();
-                let event = ControlEvent::StateRead { request_id, result };
+                let event = ControlEvent::StateRead {
+                    request_id,
+                    began_us,
+                    result,
+                };
                 self.sim.send_control(control_epoch, event);
             }
             Effect::Disconnect { control_epoch, .. } => {

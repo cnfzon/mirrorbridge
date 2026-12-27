@@ -220,6 +220,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
     for event in [
         ControlEvent::StateRead {
             request_id: u64::MAX,
+            began_us: u64::MAX,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::GeometryRead {

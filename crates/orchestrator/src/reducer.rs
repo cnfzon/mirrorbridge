@@ -84,10 +84,11 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
 /// 2. Every deadline up to now is processed at its own time.
 /// 3. The events follow, all of them at `now_us` and in a fixed order: the end of the
 ///    running command, `UserStop`, a new connection, what the backend reported, everything
-///    else that can close input, and then what can open it. Commands come last. So the order in which
-///    the caller found the events of different sources cannot change the result. The
-///    events of one source keep the order in which it sent them.
-/// 4. At most one command is dispatched, after the last event.
+///    else that can close input, and then what can open it. Commands come last. So the order
+///    in which the caller found the events of different sources cannot change the result.
+///    The events of one source keep the order in which it sent them.
+/// 4. After the last event, another backend may take the place of the old one, and at most
+///    one command is dispatched. So everything in the batch is still about the old backend.
 ///
 /// A confirmed target and "authorized again" are answers of the user to what the window
 /// showed. So they count only if they also fit the state before the batch.
@@ -479,12 +480,17 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
         ControlEvent::Observed(_) => Fit::Current,
         #[cfg(feature = "test-fixtures")]
         ControlEvent::CommandDispatched(_) => Fit::Current,
-        ControlEvent::StateRead { request_id, .. } => {
+        ControlEvent::StateRead {
+            request_id,
+            began_us,
+            ..
+        } => {
             // An answer that nobody waits for any more can still show a lock, and only a
-            // proof ends one (ADR-0003). A newer check may not be able to tell.
-            let is_late_lock = event.shows_lock() && *request_id > control.old_checks;
+            // proof ends one (ADR-0003). A newer check may not be able to tell. But nobody
+            // unlocks a phone twice, so a lock from before the unlock must not count.
+            let is_new = control.unlocked_us.is_none_or(|at_us| *began_us > at_us);
             let is_awaited = control.awaits_state(*request_id);
-            Fit::when(is_awaited || is_late_lock, Fit::Stale)
+            Fit::when(is_awaited || (event.shows_lock() && is_new), Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
             Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
@@ -498,7 +504,8 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
                 cleanup_id: *cleanup_id,
                 attempt: *attempt,
             };
-            Fit::when(session.cleanup.awaits(call), Fit::Stale)
+            let is_late_lock = event.shows_lock() && session.cleanup.has_lost(call);
+            Fit::when(session.cleanup.awaits(call) || is_late_lock, Fit::Stale)
         }
         ControlEvent::CommandFinished { sequence, .. } => {
             let running = control.running.map(|running| running.identity.sequence);
@@ -518,6 +525,7 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
 struct Moment {
     at_us: u64,
     /// Only the last moment can dispatch a command, because the caller lives in that one.
+    /// Only this one replaces a connection, because the events before belong to the old one.
     is_last: bool,
     /// The result of the running command waits in the same transition, so its limit does
     /// not count any more.
@@ -925,16 +933,19 @@ impl Step<'_> {
                 self.control_failed(kind, Failed::Connect);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
-            ControlEvent::StateRead { request_id, result } => {
+            ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result,
+            } => {
                 let control = &mut self.s.control;
-                control.old_checks = control.old_checks.max(request_id);
                 if !control.awaits_state(request_id) {
                     // Nothing else of this answer counts.
                     return self.device_locked(self.core.now_us);
                 }
                 control.validation = Validation::NotNeeded;
                 match result {
-                    Ok(reading) => self.state_read(*reading),
+                    Ok(reading) => self.state_read(*reading, began_us),
                     Err(kind) => self.control_failed(kind, Failed::Read),
                 }
             }
@@ -950,7 +961,17 @@ impl Step<'_> {
                     self.restart_geometry();
                 }
             }
-            ControlEvent::CleanupFinished { result, .. } => self.cleanup_finished(result),
+            ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                result,
+            } => {
+                let call = Call {
+                    cleanup_id,
+                    attempt,
+                };
+                self.cleanup_finished(call, result);
+            }
             #[cfg(feature = "test-fixtures")]
             ControlEvent::CommandDispatched(envelope) => {
                 if admit_to(&self.s, &envelope, self.core.now_us).is_ok() {
@@ -1326,18 +1347,13 @@ impl Step<'_> {
     fn device_unlocked(&mut self, observed_us: u64) {
         let running = self.is_running();
         let control = &mut self.s.control;
+        control.unlocked_at(observed_us.min(self.core.now_us));
         control.awaits_unlock = false;
         control
             .unlock_from_us
             .take_if(|from_us| observed_us >= *from_us);
-        // A check that began before the unlock may still answer with the lock.
-        let is_read = matches!(
-            control.validation,
-            Validation::Reading { since_us, .. } if observed_us >= since_us
-        );
-        if is_read {
-            control.old_checks = self.core.identifiers.request_id.last();
-        }
+        // A check that already runs may still answer with the lock from before.
+        let is_read = matches!(control.validation, Validation::Reading { .. });
         if !running {
             return;
         }
@@ -1363,7 +1379,7 @@ impl Step<'_> {
         }
     }
 
-    fn state_read(&mut self, reading: StateReading) {
+    fn state_read(&mut self, reading: StateReading, began_us: u64) {
         let health = reading.health;
         // Whatever else is wrong with the connection, the phone is locked.
         if health.device_locked == Some(true) {
@@ -1400,6 +1416,7 @@ impl Step<'_> {
                 self.s.control.locked = false;
                 self.s.control.awaits_unlock = false;
                 self.s.control.unlock_from_us = None;
+                self.s.control.unlocked_at(began_us);
             }
             // It cannot tell. Only a reported unlock counts then.
             None => {
@@ -1454,10 +1471,13 @@ impl Step<'_> {
         });
     }
 
-    fn cleanup_finished(&mut self, result: Result<(), ErrorKind>) {
-        // Also if only the next attempt counts.
+    fn cleanup_finished(&mut self, call: Call, result: Result<(), ErrorKind>) {
+        // Also if only the next attempt counts, or if the link has ended.
         if result == Err(ErrorKind::DeviceLocked) {
             self.device_locked(self.core.now_us);
+        }
+        if !self.s.cleanup.awaits(call) {
+            return self.s.cleanup.forget_lost();
         }
         match self.s.cleanup.returned(result.is_ok()) {
             Returned::Released => {}
@@ -1496,7 +1516,7 @@ impl Step<'_> {
             self.begin_cleanup();
         }
         if self.is_running() {
-            self.advance_control();
+            self.advance_control(moment);
         }
         self.stop_if_exhausted();
         self.assign_causes();
@@ -1672,7 +1692,7 @@ impl Step<'_> {
     }
 
     /// Connects, replaces the backend or checks the connection, if it is time.
-    fn advance_control(&mut self) {
+    fn advance_control(&mut self, moment: Moment) {
         if self.core.exhausted {
             return;
         }
@@ -1681,7 +1701,9 @@ impl Step<'_> {
         let is_busy = self.s.cleanup.is_calling() || self.s.control.running.is_some();
         let control = &mut self.s.control;
         if let Some(next) = control.replacement {
-            if !is_busy {
+            // Whatever else is in the batch is about the old connection, and it can still show
+            // something that the next one has to know: a locked phone, or one that turned.
+            if !is_busy && moment.is_last {
                 control.change_target(next, self.core.now_us);
                 self.connect();
             }
@@ -1707,10 +1729,7 @@ impl Step<'_> {
             && !self.s.cleanup.is_pending()
         {
             if let Some(request_id) = self.next_request_id() {
-                self.s.control.validation = Validation::Reading {
-                    request_id,
-                    since_us: self.core.now_us,
-                };
+                self.s.control.validation = Validation::Reading { request_id };
                 self.effects.push(Effect::ReadState {
                     session_id: self.s.id,
                     control_epoch: self.s.control.epoch,

@@ -97,6 +97,7 @@ fn rt_03_02_no_ordinary_event_removes_a_pending_release() {
         }),
         control(ControlEvent::StateRead {
             request_id: 1,
+            began_us: 1,
             result: Err(ErrorKind::Timeout),
         }),
         control(ControlEvent::Disconnected),
@@ -233,7 +234,12 @@ fn rt_04_11_a_lock_and_an_unlock_between_two_reads_count_as_a_lock() {
 
     let request_id = sim.state_request();
     let result = Ok(Box::new(sim.state_reading()));
-    sim.control(ControlEvent::StateRead { request_id, result });
+    let began_us = sim.state_request_us();
+    sim.control(ControlEvent::StateRead {
+        request_id,
+        began_us,
+        result,
+    });
     assert!(sim.is_open(), "{:?}", sim.causes());
     assert_eq!((sim.releases(), reads(&sim)), (1, 1));
 }
@@ -475,6 +481,7 @@ fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
                     1 => {
                         sim.control(ControlEvent::StateRead {
                             request_id,
+                            began_us: sim.now,
                             result: Err(ErrorKind::Timeout),
                         });
                     }

@@ -1,14 +1,19 @@
 //! The check directly before a command is handed to the backend.
 //!
-//! It can only refuse a command. It never opens the gate and changes nothing. It is
-//! the whole check of ADR-0002, point 6 except the recent evidence (D4), for which a
-//! command can wait. The reducer asks for that before a dispatch.
+//! It can only refuse a command. It never opens the gate and changes nothing.
+//!
+//! It runs twice with the same rules (ADR-0002, point 6). The reducer asks before it
+//! dispatches a command, and the actor asks again when it is about to call the backend,
+//! because time has passed by then. Only the recent evidence (D4) is a question of its own
+//! in the reducer, since a command can wait for it there. It cannot in the actor.
 
 use mirrorbridge_contracts::{
     CommandEnvelope, ControlCommand, CoordinateMode, ErrorKind, InputGate, StreamEligibility,
 };
 
 use crate::geometry::TransformValidity;
+use crate::liveness::Liveness;
+use crate::queue::Rules;
 use crate::state::{Session, State};
 
 /// Why a command must not be sent. Nothing was sent, so it is `NotSent`.
@@ -38,6 +43,9 @@ pub enum Refusal {
     GestureEnded,
     /// The iPhone did not answer a probe in time (ADR-0002, point 6, D4).
     NoRecentEvidence,
+    /// Before the backend could be called, something new arrived again and again. So nobody
+    /// could say that the state is up to date.
+    Unsettled,
 }
 
 /// The frozen dispatch guard (spec section 3.8), without a change.
@@ -93,10 +101,66 @@ pub(crate) fn admit_to(
     if envelope.command == ControlCommand::ReleaseAll {
         return Err(Refusal::Rejected(ErrorKind::UnsupportedOperation));
     }
-    let lost = Refusal::Rejected(ErrorKind::TransportLost);
     let control = &session.control;
-    let capabilities = control.capabilities.as_ref().ok_or(lost)?;
-    let validator = control.validator.as_ref().ok_or(lost)?;
+    check_moment(session, envelope, control.last_sequence, now_us)?;
+    if control.running.is_some() {
+        return Err(Refusal::Busy);
+    }
+    let (Some(validator), Some(capabilities)) = (&control.validator, &control.capabilities) else {
+        return Err(LOST);
+    };
+    validator
+        .check(envelope, capabilities)
+        .map_err(Refusal::Rejected)?;
+    check_position(session, envelope)
+}
+
+/// The same decision again, directly before the actor hands the command to the backend.
+///
+/// The state already counts the command as sent, so its number and its place in a gesture are
+/// settled. Everything that the time or an event can change is not: input can have closed, and
+/// the evidence can have expired.
+pub(crate) fn admit_again(
+    session: &Session,
+    envelope: &CommandEnvelope,
+    now_us: u64,
+) -> Result<(), Refusal> {
+    let before = envelope.sequence.saturating_sub(1);
+    check_moment(session, envelope, before, now_us)?;
+    let running = session.control.running.as_ref();
+    if running.is_none_or(|command| command.identity != envelope.identity() || command.is_dropped) {
+        return Err(Refusal::Rejected(ErrorKind::Cancelled));
+    }
+    check_position(session, envelope)?;
+    if lacks_evidence(session, envelope, now_us) {
+        return Err(Refusal::NoRecentEvidence);
+    }
+    Ok(())
+}
+
+/// D4: a command that starts something new needs evidence of less than 250 ms, if the
+/// receiver can be asked for it. Otherwise D3 has asked for everything that can be known.
+///
+/// Nothing else decides about that. The reducer lets such a command wait, and the actor does
+/// not hand it over any more.
+pub(crate) fn lacks_evidence(session: &Session, envelope: &CommandEnvelope, now_us: u64) -> bool {
+    let is_recent =
+        |liveness: &Liveness| !liveness.takes_requests() || liveness.has_recent_evidence(now_us);
+    envelope.starts_effect() && !session.stream.liveness().is_some_and(is_recent)
+}
+
+const LOST: Refusal = Refusal::Rejected(ErrorKind::TransportLost);
+
+/// Everything that depends on the moment: the frozen guard, the gate (D2) and the decision
+/// table with the current time (D1 and D3).
+fn check_moment(
+    session: &Session,
+    envelope: &CommandEnvelope,
+    last_sequence: u64,
+    now_us: u64,
+) -> Result<(), Refusal> {
+    let control = &session.control;
+    let capabilities = control.capabilities.as_ref().ok_or(LOST)?;
     if !may_dispatch(
         envelope,
         session.id,
@@ -104,7 +168,7 @@ pub(crate) fn admit_to(
         session.geometry.epoch(),
         capabilities.capability_revision,
         now_us,
-        control.last_sequence,
+        last_sequence,
     ) {
         let kind = if (envelope.session_id, envelope.control_epoch) != (session.id, control.epoch) {
             ErrorKind::StaleSession
@@ -112,7 +176,7 @@ pub(crate) fn admit_to(
             ErrorKind::StaleGeometry
         } else if envelope.capability_revision != capabilities.capability_revision {
             ErrorKind::CapabilityChanged
-        } else if envelope.sequence <= control.last_sequence {
+        } else if envelope.sequence <= last_sequence {
             ErrorKind::InvalidSequence
         } else {
             ErrorKind::Timeout
@@ -128,17 +192,15 @@ pub(crate) fn admit_to(
     if session.stream.assess(now_us).eligibility == StreamEligibility::Closed {
         return Err(Refusal::StreamUnsafe);
     }
-    if control.running.is_some() {
-        return Err(Refusal::Busy);
-    }
-    validator
-        .check(envelope, capabilities)
-        .map_err(Refusal::Rejected)?;
-    let valid = session
-        .geometry
-        .snapshot()
-        .is_some_and(|snapshot| snapshot.validity() == TransformValidity::Valid);
-    if needs_transform(&envelope.command, capabilities.coordinate_mode) && !valid {
+    Ok(())
+}
+
+/// A position on the screen needs a valid transform.
+fn check_position(session: &Session, envelope: &CommandEnvelope) -> Result<(), Refusal> {
+    let mode = session.control.mode().ok_or(LOST)?;
+    let snapshot = session.geometry.snapshot();
+    let is_valid = snapshot.is_some_and(|s| s.validity() == TransformValidity::Valid);
+    if needs_transform(&envelope.command, mode) && !is_valid {
         return Err(Refusal::Rejected(ErrorKind::StaleGeometry));
     }
     Ok(())

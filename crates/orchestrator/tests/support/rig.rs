@@ -116,6 +116,8 @@ pub struct Stage {
     pub performed: Vec<(u64, Effect)>,
     pub results: Vec<(u64, CommandResult)>,
     pub clipboard: Vec<String>,
+    /// Dispatched commands that the actor did not hand over, with the reason.
+    pub withheld: Vec<(u64, CommandIdentity, Refusal)>,
     pub state: State,
     /// When input opened and closed.
     pub gates: Vec<(u64, bool)>,
@@ -531,6 +533,11 @@ impl Ports for Desk {
 
     fn clipboard(&mut self, _: CommandIdentity, text: String) {
         enter(&self.shared).clipboard.push(text);
+    }
+
+    fn withheld(&mut self, command: CommandIdentity, refusal: Refusal) {
+        let now = self.clock.now_us();
+        enter(&self.shared).withheld.push((now, command, refusal));
     }
 
     fn reducing(&mut self, events: &[Event], now_us: u64) {
@@ -1010,6 +1017,16 @@ impl Rig {
         outcome
     }
 
+    /// Why the actor did not hand over a command that was dispatched.
+    pub fn withheld(&self, input_id: u64) -> Option<Refusal> {
+        let identity = self.identity(input_id)?;
+        let stage = self.stage();
+        let mut own = stage.withheld.iter().filter(|(_, id, _)| *id == identity);
+        let refusal = own.next().map(|(.., refusal)| *refusal);
+        assert!(own.next().is_none(), "one reason for each command");
+        refusal
+    }
+
     pub fn refusal(&self, input_id: u64) -> Option<Refusal> {
         match self.outcome(input_id) {
             Some(CommandOutcome::NotSent(refusal)) => Some(refusal),
@@ -1111,8 +1128,14 @@ impl Rig {
                 assert_eq!(*count, 1, "sent twice");
             }
         }
-        for deliveries in stage.deliveries().values() {
+        let deliveries = stage.deliveries();
+        for deliveries in deliveries.values() {
             assert_eq!(deliveries.len(), 1, "one end for each command");
+        }
+        for (_, identity, refusal) in &stage.withheld {
+            assert!(!executed.contains_key(identity), "withheld: {refusal:?}");
+            let delivery = deliveries.get(identity);
+            assert!(delivery.is_none_or(|d| d[..] == [Delivery::NotSent]));
         }
         for turn in &stage.turns {
             assert!(turn.events <= mirrorbridge_orchestrator::MAX_BATCH_EVENTS);

@@ -44,6 +44,7 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend, EventSnapshot};
 
+use crate::admission::Refusal;
 use crate::effect::{Effect, Report};
 use crate::event::{ControlEvent, ControlTarget, Event, UserEvent};
 use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
@@ -94,6 +95,12 @@ pub trait Ports {
     /// The phone's clipboard, as the answer to a command. Sensitive.
     fn clipboard(&mut self, command: CommandIdentity, text: String) {
         drop((command, text));
+    }
+
+    /// A command that was dispatched already is not handed to the backend, because something
+    /// changed in between. It is `NotSent`, and nothing sends it again.
+    fn withheld(&mut self, command: CommandIdentity, refusal: Refusal) {
+        let _ = (command, refusal);
     }
 
     /// The input of the next transition. The same inputs at the same times give the same
@@ -398,11 +405,16 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let Some(command) = self.places.command() else {
             return;
         };
-        if !self.state.may_start(command, now_us) {
-            let identity = command.identity();
-            self.places.take_command(identity);
-            self.finished(identity, Delivery::NotSent);
+        if let Err(refusal) = self.state.may_start(command, now_us) {
+            self.withhold(command.identity(), refusal);
         }
+    }
+
+    /// Nobody called the backend for this command, and nobody will.
+    fn withhold(&mut self, identity: CommandIdentity, refusal: Refusal) {
+        self.places.take_command(identity);
+        self.ports.withheld(identity, refusal);
+        self.finished(identity, Delivery::NotSent);
     }
 
     fn read_channel(&mut self, batch: &mut Vec<Event>) {
@@ -558,15 +570,21 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             self.looks += 1;
             return false;
         }
+        // Nothing reads the clock between this look and the call, so this is also the last
+        // proof that the evidence is recent. What the scheduler does in between is beyond
+        // any check of this process.
         let now_us = self.clock.now_us();
-        let command = self.places.command();
-        let fits = command.is_some_and(|command| self.state.may_start(command, now_us));
-        if has_news || !fits || self.link != Some((identity.session_id, identity.control_epoch)) {
-            self.places.take_command(identity);
-            self.finished(identity, Delivery::NotSent);
-            return false;
+        let lost = Refusal::Rejected(ErrorKind::TransportLost);
+        let checked = match self.places.command() {
+            _ if has_news => Err(Refusal::Unsettled),
+            _ if self.link != Some((identity.session_id, identity.control_epoch)) => Err(lost),
+            Some(command) => self.state.may_start(command, now_us),
+            None => Err(lost),
+        };
+        if let Err(refusal) = checked {
+            self.withhold(identity, refusal);
         }
-        true
+        checked.is_ok()
     }
 
     /// Whether anything but another command waits. The real wakers are registered again

@@ -5,10 +5,11 @@ use std::fmt;
 
 use mirrorbridge_contracts::{
     BackendKind, CommandEnvelope, CommandIdentity, ControlState, ControlStatus, Counter,
-    DisplayAvailability, InputGate, PresentationStatus, SessionLifecycle, SessionSnapshot,
-    StreamEligibility, StreamState,
+    DisplayAvailability, ErrorKind, InputGate, PresentationStatus, SessionLifecycle,
+    SessionSnapshot, StreamEligibility, StreamState,
 };
 
+use crate::admission::{admit_again, Refusal};
 use crate::cleanup::{Cleanup, ReleaseOwner};
 use crate::control::{Control, RunningCommand};
 use crate::event::{DeviceHandle, Subsystem};
@@ -429,20 +430,10 @@ impl State {
 
     /// Whether a dispatched command may still be handed to the backend. Between the
     /// dispatch and this moment, time can have passed and input can have closed.
-    pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> bool {
-        let Some(session) = &self.core.session else {
-            return false;
-        };
-        let control = &session.control;
-        let numbers = (envelope.geometry_epoch, Some(envelope.capability_revision));
-        let revision = control.capabilities.as_ref();
-        let revision = revision.map(|capabilities| capabilities.capability_revision);
-        let running = control.running.as_ref();
-        session.is_open()
-            && running.is_some_and(|r| r.identity == envelope.identity() && !r.is_dropped)
-            && numbers == (session.geometry.epoch(), revision)
-            && now_us < envelope.deadline_us
-            && session.stream.assess(now_us).eligibility != StreamEligibility::Closed
+    pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal> {
+        let closed = Refusal::Rejected(ErrorKind::StaleSession);
+        let session = self.core.session.as_ref().ok_or(closed)?;
+        admit_again(session, envelope, now_us.max(self.core.now_us))
     }
 
     /// The commands that wait, in their order.

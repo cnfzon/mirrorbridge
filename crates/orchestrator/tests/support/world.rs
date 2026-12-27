@@ -479,6 +479,18 @@ impl World {
             session_id: old_session,
             event: UserEvent::Stop,
         });
+        // Old evidence of the current stream: a layout, an answer and a picture.
+        self.rig.ui(UiEvent::GeometryPresented {
+            stream_epoch: 1,
+            control_epoch: 1,
+            geometry_epoch: 1,
+            geometry_revision: 1,
+            frame_id: 1,
+        });
+        self.rig.stream(StreamEvent::ProbeAnswered { probe_id: 0 });
+        let mut frame = self.rig.next_frame();
+        frame.frame_id = 0;
+        self.rig.stream(StreamEvent::FramePresented(frame));
         self.rig.send(Event::AttemptDue {
             session_id: self.rig.session,
             subsystem: Subsystem::Control,

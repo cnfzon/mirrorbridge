@@ -8,14 +8,15 @@
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendEventKind, CoordinateMode, Delivery, ErrorKind, SessionLifecycle, SessionState,
+    BackendEventKind, ControlCommand, CoordinateMode, Delivery, ErrorKind, SessionLifecycle,
+    SessionState,
 };
 use mirrorbridge_control::{backend_events, EventSnapshot};
 use mirrorbridge_orchestrator::{
     next_deadline, reduce, reduce_batch, ClosingCause, CommandOutcome, ControlEvent, Effect, Event,
     Refusal, State, StreamEvent, Transition, UiEvent, UserEvent, MAX_BATCH_EFFECTS,
 };
-use support::{button, dpi, key, Sim, ERROR_KINDS, MS};
+use support::{button, dpi, key, tap, Sim, ERROR_KINDS, MS};
 
 const DRAG: Option<u64> = Some(7);
 
@@ -64,9 +65,13 @@ struct Scene {
 
 /// `timeout` is the only element that is no event: it means a later time.
 fn scene(timeout: bool) -> Scene {
+    scene_with(DRAG, button(true), timeout)
+}
+
+fn scene_with(gesture_id: Option<u64>, command: ControlCommand, timeout: bool) -> Scene {
     let mut sim = Sim::active(CoordinateMode::Both);
     sim.wait(1);
-    let running = sim.submit(DRAG, button(true));
+    let running = sim.submit(gesture_id, command);
     assert!(sim.was_dispatched(running));
     let sequence = sim.sequence;
     // The limit of a press is 1,500 ms (ADR-0004, point 1).
@@ -321,16 +326,64 @@ fn verdict(result: &Transition<State, Effect>) -> (Vec<ClosingCause>, bool) {
     )
 }
 
+/// What the error of a command closes on its own, by the table of the S3 record and not by
+/// the reducer. A press that was not sent needs a release too, because the rest of its
+/// gesture has no beginning (ADR-0003).
+fn closed_by(kind: ErrorKind, delivery: Delivery, is_press: bool) -> Vec<ClosingCause> {
+    let of_kind: &[ClosingCause] = match kind {
+        ErrorKind::Transient
+        | ErrorKind::Timeout
+        | ErrorKind::Cancelled
+        | ErrorKind::InvalidArgument
+        | ErrorKind::InvalidSequence => &[],
+        ErrorKind::DeviceLocked => &[ClosingCause::DeviceLocked],
+        ErrorKind::AuthExpired => &[
+            ClosingCause::AuthorizationRequired,
+            ClosingCause::ControlUnavailable,
+        ],
+        ErrorKind::StaleGeometry => &[ClosingCause::GeometryPending],
+        ErrorKind::HardwareUnsupported
+        | ErrorKind::ProtocolMismatch
+        | ErrorKind::PermissionDenied
+        | ErrorKind::TransportLost
+        | ErrorKind::StaleSession
+        | ErrorKind::CapabilityChanged
+        | ErrorKind::UnsupportedOperation
+        | ErrorKind::Internal => &[ClosingCause::ControlUnavailable],
+    };
+    let mut causes = of_kind.to_vec();
+    // Whatever closes input, and whatever the phone may have done in part, asks for a release.
+    let is_harmless = of_kind.is_empty() && kind != ErrorKind::InvalidSequence;
+    if is_press || !is_harmless || delivery != Delivery::NotSent {
+        causes.push(ClosingCause::ReleasePending);
+    }
+    if delivery == Delivery::Unknown && !causes.contains(&ClosingCause::ControlUnavailable) {
+        causes.push(ClosingCause::ControlUnavailable);
+    }
+    causes
+}
+
 /// Everything that is ready together with a command that failed (CR-16), in every order.
 /// The error of the command and the other events both count. Neither one hides the other, and
-/// neither one changes what the backend said about the delivery. Returns the number of
-/// orders.
-fn enumerate_with(all: &[Ready], kind: ErrorKind, delivery: Delivery) -> u64 {
-    let mut failed = scene(false);
+/// neither one changes what the backend said about the delivery. The command is the press of
+/// a drag or a tap. Returns the number of orders.
+fn enumerate_with(all: &[Ready], kind: ErrorKind, delivery: Delivery, is_press: bool) -> u64 {
+    let scene = || {
+        if is_press {
+            scene(false)
+        } else {
+            scene_with(None, tap(), false)
+        }
+    };
+    let mut failed = scene();
     (failed.delivery, failed.error) = (delivery, Some(kind));
-    let mut plain = scene(false);
+    let mut plain = scene();
     plain.delivery = delivery;
     let (alone, alone_sends) = verdict(&failed.play(&[Completion]));
+    let own = closed_by(kind, delivery, is_press);
+    let is_same = alone.len() == own.len() && own.iter().all(|cause| alone.contains(cause));
+    assert!(is_same, "{kind:?} {delivery:?}: {alone:?} and not {own:?}");
+    assert_eq!(alone_sends, own.is_empty(), "{kind:?} {delivery:?}");
     let mut orders = 0;
     for mask in 0..1_u32 << all.len() {
         let chosen = (0..all.len()).filter(|i| mask >> i & 1 == 1);
@@ -343,11 +396,12 @@ fn enumerate_with(all: &[Ready], kind: ErrorKind, delivery: Delivery) -> u64 {
         for cause in &others {
             assert!(causes.contains(cause), "{context} lost {cause:?}");
         }
-        // A session that ends asks for nothing new, and a link that is gone has no state.
+        // A link that is gone has no geometry to wait for. Everything else stays.
         let is_over = set
             .iter()
             .any(|ready| matches!(ready, UserStop | Disconnect));
-        for cause in alone.iter().filter(|_| !is_over) {
+        let stays = |cause: &&ClosingCause| !is_over || **cause != ClosingCause::GeometryPending;
+        for cause in own.iter().filter(stays) {
             assert!(causes.contains(cause), "{context} lost {cause:?}");
         }
         assert!(!sends || (alone_sends && others_send), "{context} sends");
@@ -381,7 +435,10 @@ fn rt_04_22_holds_with_every_error_of_the_command() {
             Delivery::BackendAcknowledged,
             Delivery::Unknown,
         ] {
-            assert_eq!(enumerate_with(&OTHERS, kind, delivery), 261);
+            for is_press in [true, false] {
+                let orders = enumerate_with(&OTHERS, kind, delivery, is_press);
+                assert_eq!(orders, 261);
+            }
         }
     }
 }
@@ -405,7 +462,7 @@ fn rt_04_22_holds_with_an_error_and_all_other_reasons() {
             ErrorKind::TransportLost,
             ErrorKind::InvalidSequence,
         ] {
-            let work = move || enumerate_with(&OTHERS, kind, Delivery::BackendAcknowledged);
+            let work = move || enumerate_with(&OTHERS, kind, Delivery::BackendAcknowledged, true);
             scope.spawn(move || assert_eq!(work(), 95_901));
         }
     });

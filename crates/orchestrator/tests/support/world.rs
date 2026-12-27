@@ -325,7 +325,7 @@ impl World {
                     news,
                     &self.is_large,
                     self.rig.now(),
-                    false,
+                    When::Between,
                 );
             }
             Step::Hidden(places, news) => {
@@ -335,9 +335,11 @@ impl World {
                     Some(0) => {
                         left = None;
                         let now = mirrorbridge_contracts::Clock::now_us(&clock);
-                        let is_gap =
-                            matches!(point, Point::Clock | Point::Called(Method::Execute(_)));
-                        happen(shared, news, &is_large, now, is_gap);
+                        let when = match point {
+                            Point::Clock | Point::Called(Method::Execute(_)) => When::InTheGap,
+                            _ => When::Within,
+                        };
+                        happen(shared, news, &is_large, now, when);
                     }
                     Some(places) => left = Some(places - 1),
                     None => {}
@@ -622,7 +624,18 @@ impl World {
     }
 }
 
-fn happen(shared: &Shared, news: News, is_large: &AtomicBool, now: u64, is_gap: bool) {
+/// Where the actor is while something happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// It does not run, so its next poll has to find this.
+    Between,
+    /// It runs, and it can have looked already.
+    Within,
+    /// It runs, and it can have looked for the last time before it calls the backend.
+    InTheGap,
+}
+
+fn happen(shared: &Shared, news: News, is_large: &AtomicBool, now: u64, when: When) {
     let (outbox, phone, session, epoch) = {
         let stage = shared.lock().expect("no panic");
         let phone = stage.phones.last().expect("a backend").clone();
@@ -645,7 +658,7 @@ fn happen(shared: &Shared, news: News, is_large: &AtomicBool, now: u64, is_gap: 
     };
     let closing = |at_once| Deed::Closing {
         at_once,
-        in_the_gap: is_gap,
+        in_the_gap: when == When::InTheGap,
     };
     let send = |event| outbox.send(event).expect("there is room");
     let stream = |event| {
@@ -660,7 +673,12 @@ fn happen(shared: &Shared, news: News, is_large: &AtomicBool, now: u64, is_gap: 
     }
     // Noted first, because the waker can only wake, and the actor runs later.
     match news {
-        News::Finish => finish(shared),
+        News::Finish => {
+            if when == When::Between && shared.lock().expect("no panic").awaits_finish() {
+                note(Deed::Ready);
+            }
+            finish(shared);
+        }
         News::Lock => {
             note(closing(true));
             phone.inject(Fault::DeviceLocked);
@@ -671,10 +689,12 @@ fn happen(shared: &Shared, news: News, is_large: &AtomicBool, now: u64, is_gap: 
             phone.inject(Fault::DeviceUnlocked);
         }
         News::Disconnect => {
+            note(Deed::Gone);
             note(closing(true));
             phone.inject(Fault::Disconnect);
         }
         News::Silent => {
+            note(Deed::Gone);
             note(closing(true));
             phone.inject(Fault::SilentDisconnect);
         }
@@ -783,6 +803,9 @@ impl World {
         let mut is_new_request = true;
         let mut is_clean = false;
         let mut lost_end = None;
+        // The backend was done with this command before the actor looked again.
+        let mut done = None;
+        let mut has_operation_ended = false;
         for (at, note) in &stage.journal {
             let at = *at;
             let was_gap = std::mem::take(&mut is_gap);
@@ -809,6 +832,10 @@ impl World {
                     rule!(active == Some(*method), "{method:?} ends during {active:?}");
                     active = None;
                     if let (Method::Execute(identity), Mark::Dropped) = (method, mark) {
+                        rule!(
+                            done != Some(*identity),
+                            "P4: {identity:?} had finished, and was given up at {at}"
+                        );
                         dropped.insert(*identity);
                         tally.dropped += 1;
                         if let Some(running) = running.take() {
@@ -859,8 +886,8 @@ impl World {
                     }
                 }
                 Note::LostEnd => lost_end = Some(at),
-                Note::Answer(identity, delivery) => {
-                    answers.insert(*identity, *delivery);
+                Note::Answer(identity, delivery, kind) => {
+                    answers.insert(*identity, (*delivery, *kind));
                     tally.answered += 1;
                 }
                 Note::Gate(opens) => {
@@ -890,20 +917,20 @@ impl World {
                         tally.slow_stops += u64::from(time > 500 * MS);
                     }
                 }
-                Note::Heard(identity, delivery) => {
+                Note::Heard(identity, delivery, kind) => {
                     rule!(heard.insert(*identity), "P12: {identity:?} ends twice");
                     let expected = if !executed.contains(identity) {
-                        Delivery::NotSent
+                        (Delivery::NotSent, None)
                     } else if dropped.contains(identity) {
-                        Delivery::Unknown
+                        (Delivery::Unknown, None)
                     } else {
                         *answers
                             .get(identity)
                             .ok_or("P12: an end without an answer")?
                     };
                     rule!(
-                        *delivery == expected,
-                        "P4/P5: {delivery:?} instead of {expected:?} for {identity:?}"
+                        (*delivery, *kind) == expected,
+                        "P4/P5: {delivery:?} {kind:?} instead of {expected:?} for {identity:?}"
                     );
                     has_unknown |= *delivery == Delivery::Unknown;
                     tally.unknown += u64::from(*delivery == Delivery::Unknown);
@@ -914,6 +941,8 @@ impl World {
                     match last_cleanup {
                         Some((last, tries)) if last == *id => {
                             rule!(*attempt == tries + 1, "P8: attempt {attempt} after {tries}");
+                            let is_needed = std::mem::take(&mut has_operation_ended);
+                            rule!(is_needed, "P8: request {id} is repeated without a reason");
                             tally.repeats += 1;
                         }
                         Some((last, _)) => {
@@ -955,6 +984,13 @@ impl World {
                         }
                     }
                 }
+                Note::Failed(_) | Note::Locked(_) => is_gap = was_gap,
+                Note::OperationEnded => has_operation_ended = true,
+                Note::Test(Deed::Ready) => {
+                    is_gap = was_gap;
+                    done = running.as_ref().map(|running| running.identity);
+                }
+                Note::Test(Deed::Gone) => is_gap = was_gap,
                 Note::Test(Deed::Stop(session)) => {
                     is_gap = was_gap;
                     let is_new = !open_stops.contains_key(session);

@@ -294,7 +294,7 @@ struct Tally {
     late_starts: u64,
     refused_as_old: u64,
     failures: u64,
-    /// Another command waited when a command failed in a way that forbids it.
+    /// A command failed in a way that forbids the next one.
     forbidden: u64,
     /// Such a backend was used again after the right proof.
     allowed_again: u64,
@@ -339,6 +339,7 @@ macro_rules! rule {
 fn evidence(stage: &Stage) -> Vec<Option<u64>> {
     let mut sent = HashMap::new();
     let mut newest = None;
+    let mut last_frame = 0;
     let mut connection = None;
     let mut all = Vec::with_capacity(stage.batches.len());
     for (now, events) in &stage.batches {
@@ -355,6 +356,7 @@ fn evidence(stage: &Stage) -> Vec<Option<u64>> {
             let is_new = matches!(event, StreamEvent::SenderConnected { .. });
             if connection.replace(*stream_epoch) != Some(*stream_epoch) || is_new {
                 newest = None;
+                last_frame = 0;
             }
             let proof = match event {
                 StreamEvent::ProbeSent { probe_id, sent_us } => {
@@ -364,7 +366,11 @@ fn evidence(stage: &Stage) -> Vec<Option<u64>> {
                 StreamEvent::ProbeAnswered { probe_id } => {
                     sent.get(&(*stream_epoch, *probe_id)).copied()
                 }
-                StreamEvent::FramePresented(frame) if frame.received_us <= *now => {
+                // The same picture again proves nothing.
+                StreamEvent::FramePresented(frame)
+                    if frame.received_us <= *now && frame.frame_id > last_frame =>
+                {
+                    last_frame = frame.frame_id;
                     Some(frame.received_us)
                 }
                 _ => None,
@@ -387,11 +393,11 @@ fn proof_after(kind: ErrorKind) -> Option<&'static [Method]> {
         | ErrorKind::PermissionDenied
         | ErrorKind::HardwareUnsupported
         | ErrorKind::ProtocolMismatch => Some(&[Method::Connect]),
+        ErrorKind::DeviceLocked => Some(&[Method::Health]),
         // The same connection, after somebody asked about its state.
-        ErrorKind::DeviceLocked
-        | ErrorKind::CapabilityChanged
-        | ErrorKind::UnsupportedOperation
-        | ErrorKind::Internal => Some(&[Method::Health, Method::Connect]),
+        ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation | ErrorKind::Internal => {
+            Some(&[Method::Health, Method::Connect])
+        }
         ErrorKind::StaleGeometry => Some(&[Method::Metrics, Method::Connect]),
         ErrorKind::InvalidSequence => Some(&[Method::Release, Method::Connect]),
         ErrorKind::InvalidArgument
@@ -401,15 +407,32 @@ fn proof_after(kind: ErrorKind) -> Option<&'static [Method]> {
     }
 }
 
-/// Whether one of these calls began and returned within the notes.
-fn is_proven(notes: &[(u64, Note)], methods: &[Method]) -> bool {
+/// Whether one of these calls began within the notes and succeeded. For a lock, the phone
+/// must also have been seen unlocked, on whatever connection.
+fn is_proven(notes: &[(u64, Note)], methods: &[Method], is_lock: bool) -> bool {
     let mut begun = HashSet::new();
+    let mut has_failed = false;
+    let mut is_unlocked = false;
     notes.iter().any(|(_, note)| match note {
-        Note::Call(method, Mark::Called) if methods.contains(method) => {
+        Note::Call(method, Mark::Called) => {
             begun.insert(*method);
+            (has_failed, is_unlocked) = (false, false);
             false
         }
-        Note::Call(method, Mark::Returned) => begun.contains(method),
+        Note::Failed(_) => {
+            has_failed = true;
+            false
+        }
+        Note::Locked(locked) => {
+            is_unlocked = *locked == Some(false);
+            false
+        }
+        Note::Call(method, Mark::Returned) => {
+            methods.contains(method)
+                && begun.contains(method)
+                && !has_failed
+                && (!is_lock || is_unlocked)
+        }
         _ => false,
     })
 }
@@ -432,6 +455,21 @@ fn judge(world: &World) -> Result<Tally, String> {
         tally.late_starts += u64::from(age >= 200 * MS);
     }
 
+    let answers: HashMap<_, _> = answers(&stage).collect();
+    // The kind of an error reaches the reducer as the backend said it.
+    for failure in &stage.failures {
+        let said = answers.get(&failure.identity);
+        rule!(
+            said == Some(&(failure.delivery, Some(failure.kind))),
+            "H3: {failure:?}, but the backend said {said:?}"
+        );
+    }
+    for (identity, (_, kind)) in &answers {
+        let is_heard = stage.failures.iter().any(|f| f.identity == *identity);
+        let is_lost = kind.is_some() && !is_heard;
+        rule!(!is_lost, "H3: nobody heard of {kind:?} of {identity:?}");
+    }
+
     // H2: a backend that is known to be unfit gets nothing before the right proof.
     for failure in &stage.failures {
         tally.failures += 1;
@@ -439,20 +477,19 @@ fn judge(world: &World) -> Result<Tally, String> {
     }
 
     // H3: the reducer hears what the backend said, whatever the kind of the error is.
-    let answers: HashMap<_, _> = answers(&stage).collect();
     let was_dropped = |identity| {
         let note = Note::Call(Method::Execute(identity), Mark::Dropped);
         stage.journal.iter().any(|(_, other)| *other == note)
     };
     let mut unknown = None;
     for (_, note) in &stage.journal {
-        let Note::Heard(identity, delivery) = note else {
+        let Note::Heard(identity, delivery, _) = note else {
             continue;
         };
         // A call that was given up has no answer, and one that never began was not sent.
         let truth = match answers.get(identity) {
             _ if was_dropped(*identity) => Delivery::Unknown,
-            Some(answer) => *answer,
+            Some((answer, _)) => *answer,
             None => Delivery::NotSent,
         };
         rule!(*delivery == truth, "H3: {delivery:?} instead of {truth:?}");
@@ -510,9 +547,11 @@ fn judge(world: &World) -> Result<Tally, String> {
     Ok(tally)
 }
 
-fn answers(stage: &Stage) -> impl Iterator<Item = (CommandIdentity, Delivery)> + '_ {
+type Answer = (Delivery, Option<ErrorKind>);
+
+fn answers(stage: &Stage) -> impl Iterator<Item = (CommandIdentity, Answer)> + '_ {
     stage.journal.iter().filter_map(|(_, note)| match note {
-        Note::Answer(identity, delivery) => Some((*identity, *delivery)),
+        Note::Answer(identity, delivery, kind) => Some((*identity, (*delivery, *kind))),
         _ => None,
     })
 }
@@ -537,7 +576,7 @@ fn judge_failure(stage: &Stage, failure: &Failure, tally: &mut Tally) -> Result<
     let between = &stage.journal[failure.index..next.index];
     if let Some(proof) = proof {
         rule!(
-            is_proven(between, proof),
+            is_proven(between, proof, failure.kind == ErrorKind::DeviceLocked),
             "H2: {next:?} after {failure:?} without {proof:?}"
         );
         tally.allowed_again += 1;
@@ -548,7 +587,7 @@ fn judge_failure(stage: &Stage, failure: &Failure, tally: &mut Tally) -> Result<
         Delivery::Submitted | Delivery::BackendAcknowledged
     );
     rule!(
-        !was_handed_over || is_proven(between, &[Method::Release]),
+        !was_handed_over || is_proven(between, &[Method::Release], false),
         "H2: {next:?} after {failure:?} without a release"
     );
     Ok(())
@@ -697,9 +736,11 @@ fn h4_a_doubt_survives_everything() {
     let after = Cell::new(0_u64);
     let errors = Cell::new(0_u64);
     let sessions = Cell::new(0_u64);
+    let started = Cell::new(0_u64);
     let case = (
         random::mode(),
         0..8_u8,
+        select(ERROR_KINDS.to_vec()),
         vec(any_step(), 1..12),
         vec(any_step(), 1..20),
     );
@@ -709,16 +750,20 @@ fn h4_a_doubt_survives_everything() {
         "H4, reducer",
         setting("HARDENING_CASES", CASES),
         case,
-        |(mode, kind, before, later)| {
+        |(mode, kind, error, before, later)| {
             let mut room = random::World::new(mode, true);
             room.apply(random::Step::Dispatch(kind));
             room.play(&before);
             room.apply(random::Step::Dispatch(kind));
             let session = room.sim.session;
-            room.apply(random::Step::Finish(Delivery::Unknown));
+            let stale = room.sim.state.counters().stale;
+            room.apply(random::Step::Fail(Delivery::Unknown, error));
             let Some(first) = room.sim.state.doubt().map(|doubt| doubt.command()) else {
+                // Only an answer that belongs to no command leaves no doubt.
+                prop_assert!(room.sim.state.counters().stale > stale, "{error:?}");
                 return Ok(());
             };
+            started.set(started.get() + 1);
             for step in later {
                 room.apply(step);
                 let doubt = room.sim.state.doubt().map(|doubt| doubt.command());
@@ -739,11 +784,13 @@ fn h4_a_doubt_survives_everything() {
         },
     );
     println!(
-        "  {} steps, {} errors, {} new sessions",
+        "  {} doubts, {} steps, {} errors, {} new sessions",
+        started.get(),
         after.get(),
         errors.get(),
         sessions.get()
     );
+    often(started.get(), 20_000);
     often(after.get(), 200_000);
     often(errors.get(), 20_000);
     often(sessions.get(), 1_000);
@@ -773,6 +820,7 @@ fn h6_a_critical_loss_ends_the_command_and_releases_at_once() {
         let mut running = None;
         let mut is_open = true;
         let mut may_hold = false;
+        let mut is_gone = false;
         let mut urgent = 0;
         for (index, (at, note)) in stage.journal.iter().enumerate() {
             let after = &stage.journal[index..];
@@ -787,6 +835,8 @@ fn h6_a_critical_loss_ends_the_command_and_releases_at_once() {
                 }
                 Note::Began(_, _, holds) => may_hold = *holds,
                 Note::Gate(opens) => is_open = *opens,
+                Note::Test(Deed::Gone) => is_gone = true,
+                Note::Call(Method::Connect, Mark::Called) => is_gone = false,
                 _ => {}
             }
             if !is_critical {
@@ -805,7 +855,9 @@ fn h6_a_critical_loss_ends_the_command_and_releases_at_once() {
                 );
             }
             if is_open {
-                // A connection that is gone cannot release anything.
+                // Whatever ends the link in the same moment counts too.
+                let mut now = after.iter().take_while(|(when, _)| when == at);
+                let ends_now = now.any(|(_, note)| *note == Note::Test(Deed::Gone));
                 let next = after.iter().find_map(|(at, note)| match note {
                     Note::Call(
                         method @ (Method::Release | Method::Connect | Method::Disconnect),
@@ -813,9 +865,10 @@ fn h6_a_critical_loss_ends_the_command_and_releases_at_once() {
                     ) => Some((*at, *method)),
                     _ => None,
                 });
-                let is_late = |(when, method)| method == Method::Release && when != *at;
+                // A connection that is gone cannot release anything. Otherwise the release is
+                // the next thing that happens, and nothing comes between.
                 rule!(
-                    !next.is_some_and(is_late),
+                    is_gone || ends_now || next == Some((*at, Method::Release)),
                     "H6: {note:?} at {at}, then {next:?}"
                 );
             }

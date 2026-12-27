@@ -397,11 +397,16 @@ fn rt_03_05_an_expired_up_and_a_capability_change_cause_one_cleanup_each() {
     // command gets no grace time (ADR-0015).
     let is_drop = |e: &Effect| matches!(e, Effect::DropCommand(_));
     assert_eq!(sim.count(is_drop), 1);
-    sim.answer_command(); // The answer was already on its way.
+    sim.finish(sim.sequence, Delivery::Unknown); // What the actor says about it.
     assert_eq!(sim.releases(), 1);
     sim.finish_cleanup(cleanup.0, cleanup.1, cleanup.2, Ok(()));
     sim.run(2_000 * MS);
-    assert!(sim.is_open(), "{:?}", sim.causes());
+    // The button is released, and the doubt stays.
+    assert_eq!(
+        sim.causes().iter().collect::<Vec<_>>(),
+        [ClosingCause::ControlUnavailable]
+    );
+    assert!(sim.state.doubt().is_some());
     assert_eq!((sim.releases(), sim.count(is_drop)), (1, 1));
 
     let mut sim = open_sim(CoordinateMode::Both);

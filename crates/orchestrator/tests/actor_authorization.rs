@@ -10,8 +10,8 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    CommandIdentity, Contact, ControlCommand, CoordinateMode, Delivery, ErrorKind, Phase,
-    StreamEligibility,
+    Clock, CommandEnvelope, CommandIdentity, Contact, ControlCommand, CoordinateMode, Delivery,
+    ErrorKind, Phase, StreamEligibility,
 };
 use mirrorbridge_control::mock::{Fault, TraceStep};
 use mirrorbridge_orchestrator::{
@@ -517,12 +517,101 @@ fn cr_15_an_old_answer_authorizes_nothing() {
     rig.stream(StreamEvent::PipelineChanged(PipelineHealth::Healthy));
     rig.run(5 * MS);
     rig.stream(StreamEvent::ProbeAnswered { probe_id: old });
-    rig.run(200 * MS);
+    rig.frame();
+    // Everything else that opens the stream again is there, except for the second of two
+    // answers to probes that were sent after the closure.
+    rig.stage().probe_latency = Some(10 * MS);
+    let answered = |rig: &Rig| {
+        let ids = sent_probes(rig);
+        ids.iter().filter(|id| **id > old).count()
+    };
+    while answered(&rig) < 1 {
+        rig.run(MS);
+    }
+    rig.run(400 * MS);
+    assert_eq!(answered(&rig), 1);
+    assert!(rig.has(ClosingCause::StreamStale));
     let id = rig.submit(None, tap()).expect("room");
     rig.settle();
     assert!(matches!(rig.refusal(id), Some(Refusal::GateClosed(_))));
     assert_eq!(rig.executions(), 0);
+    while answered(&rig) < 2 {
+        rig.run(MS);
+    }
+    rig.run(20 * MS);
+    assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
     rig.check();
+}
+
+/// Another program may run whenever the actor returns to its driver. So nothing of the
+/// authorization may be older than the last return: the pause comes first, then the look, and
+/// the call follows in the same poll.
+#[test]
+fn cr_15_no_pause_lies_between_the_last_look_and_the_call() {
+    let mut late = Vec::new();
+    let mut started = 0;
+    // The turn in which the tap arrives decides how many turns are left in its poll.
+    for turn_of_tap in 0..16_usize {
+        let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+        rig.stage().probe_latency = None;
+        rig.frame();
+        rig.run(20 * MS);
+        rig.clear();
+        let proof = rig.now() - 20 * MS;
+        let clock = rig.clock.clone();
+        let mut turns = 0;
+        let news = Event::Ui {
+            session_id: SESSION,
+            event: UiEvent::DpiChanged(dpi(96)), // It has this number already.
+        };
+        rig.stage().hook = Some(Box::new(move |point, shared: &Shared| {
+            if point != Point::Transitioned {
+                return;
+            }
+            let (outbox, geometry_epoch) = {
+                let stage = shared.lock().expect("no panic");
+                (stage.outbox.clone(), stage.state.geometry_epoch())
+            };
+            let outbox = outbox.expect("a sender");
+            if turns < turn_of_tap {
+                outbox.send(news.clone()).expect("room");
+            } else if turns == turn_of_tap {
+                let envelope = CommandEnvelope {
+                    session_id: SESSION,
+                    control_epoch: 1,
+                    geometry_epoch: geometry_epoch.expect("a session"),
+                    capability_revision: 1,
+                    sequence: 0,
+                    gesture_id: None,
+                    created_us: clock.now_us(),
+                    deadline_us: u64::MAX,
+                    command: tap(),
+                };
+                let tap = Event::Command {
+                    stream_epoch: 1,
+                    input_id: 1,
+                    envelope: Box::new(envelope),
+                };
+                outbox.send(tap).expect("room");
+            }
+            turns += 1;
+        }));
+        rig.ui(UiEvent::DpiChanged(dpi(96)));
+        while rig.take_wakes() > 0 {
+            rig.poll_once();
+            rig.clock.advance_by(300 * MS);
+        }
+        rig.run(10 * MS);
+        let is_execute = |method| matches!(method, rig::Method::Execute(_));
+        for at in rig.times(is_execute, rig::Mark::Called) {
+            started += 1;
+            if at - proof >= 250 * MS {
+                late.push((turn_of_tap, at - proof));
+            }
+        }
+    }
+    assert!(late.is_empty(), "with evidence of this age: {late:?}");
+    assert!(started > 5, "{started}");
 }
 
 /// The numbers and the gate are checked in the same place as the evidence. Whatever changes

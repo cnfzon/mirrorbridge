@@ -26,3 +26,6 @@ cc 6cc550e98ce9712cb62da74894d132ada195a4511fa99ee729f3b51c18d40fc2 # shrinks to
 cc 8c67f3e2f0d03cc1433ed72d6bf522648409153dc635bb9bba469553929e2348 # shrinks to [Hidden(0, Lock), Command(Long(700)), Hidden(8, Lost), Wait(20000)]
 cc d4071c7277e22dc87aa5e2da83d393bc82909b56c2f08a08905ae3a532d4dd88 # shrinks to [Stuck(40), Command(KeyDown(5)), Command(KeyUp(5))]
 cc 31cb71d361f6c3882edeee32de226ff89c7f0325470a47d5842a2c61ee60f3c7 # shrinks to [Command(Press), Command(Release), Stuck(40)]
+cc d71cd9a4cb2218ca2791e722ac1dd66295b846b5da2ecfebf198b795ce98b624 # shrinks to [Command(Press), Command(Release), Manual(true), Command(KeyDown(4)), Hidden(26, Finish), Command(Tap), Wait(250000)]
+cc a06369d666a0e383f1455439678da53e6b239e7a11878cf0334481d37c3f863a # shrinks to [Late(20000), Command(Scroll), Manual(true), Hidden(15, Geometry), Wait(1000000), Command(Tap), Command(Tap), Hidden(15, Finish), Wait(90000)]
+cc cfcaccbf02334795ad3551446f7db3992438dd4ac1cb0f3ee104e05abd11141d # shrinks to [Command(Tap), Manual(true), Wait(30000), News(Stop), Hidden(1, Finish), Wait(1)]

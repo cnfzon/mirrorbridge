@@ -64,16 +64,22 @@ pub enum Note {
     /// A command reached the backend. Its own time limit in microseconds, and whether the
     /// phone may hold something while it runs, by the word of the mock.
     Began(CommandIdentity, u64, bool),
-    /// What the backend said about a command.
-    Answer(CommandIdentity, Delivery),
+    /// What the backend said about a command, and the kind of its error.
+    Answer(CommandIdentity, Delivery, Option<ErrorKind>),
+    /// The call that returns now has no result, only an error.
+    Failed(Method),
+    /// What a health check said about the lock.
+    Locked(Option<bool>),
     /// Input opened or closed.
     Gate(bool),
     Ended(u128),
     /// What the reducer heard about the end of a command.
-    Heard(CommandIdentity, Delivery),
+    Heard(CommandIdentity, Delivery, Option<ErrorKind>),
+    /// The reducer heard that a command in doubt ended after all.
+    OperationEnded,
     /// The reducer heard that input was lost.
     InputLost,
-    /// The end or the movement of something was not sent, and not because input closed.
+    /// The end of something was not sent, and not because input closed.
     LostEnd,
     /// A cleanup request and its attempt ended.
     Cleaned(u64, u32, bool),
@@ -93,6 +99,10 @@ pub enum Deed {
     Closing { at_once: bool, in_the_gap: bool },
     /// The user stopped a live session.
     Stop(u128),
+    /// The backend is done with the running command, and the actor is not polled right now.
+    Ready,
+    /// The link to the phone is gone.
+    Gone,
 }
 
 /// What a backend does that ignores its own time limits.
@@ -124,7 +134,7 @@ pub struct Failure {
     /// How many events the batch had.
     pub events: usize,
     pub at: u64,
-    pub sequence: u64,
+    pub identity: CommandIdentity,
     pub delivery: Delivery,
     pub kind: ErrorKind,
 }
@@ -180,7 +190,7 @@ pub struct Stage {
     pub orientation: Option<Orientation>,
     pub scripts: VecDeque<MockScript>,
     pub phones: Vec<MockHandle>,
-    /// Submitted ends and movements.
+    /// Submitted ends.
     ends_of: HashSet<InputIdentity>,
     /// The next backends cannot be created.
     pub no_backend: Option<ErrorKind>,
@@ -314,9 +324,14 @@ impl Visit {
         }
     }
 
-    fn end<T>(mut self, value: T) -> T {
+    fn end<T>(mut self, result: Result<T, ControlError>) -> Result<T, ControlError> {
         self.returned = true;
-        value
+        if result.is_err() {
+            let now = self.clock.now_us();
+            let note = Note::Failed(self.method);
+            enter(&self.shared).journal.push((now, note));
+        }
+        result
     }
 }
 
@@ -402,8 +417,11 @@ impl ControlBackend for Watched {
         visit!(self, Method::Health, |s| s.health, async {
             let hides_lock = enter(&self.shared).hides_lock;
             self.wait(|stage| stage.health_us).await;
-            self.inner.health_check().await.map(|report| HealthReport {
-                device_locked: report.device_locked.filter(|_| !hides_lock),
+            let report = self.inner.health_check().await?;
+            let device_locked = report.device_locked.filter(|_| !hides_lock);
+            self.note(Note::Locked(device_locked));
+            Ok(HealthReport {
+                device_locked,
                 ..report
             })
         })
@@ -493,8 +511,10 @@ fn matters_when_lost(command: &ControlCommand) -> bool {
         ControlCommand::PointerButton { pressed, .. } | ControlCommand::Key { pressed, .. } => {
             !pressed
         }
-        ControlCommand::Touch { contact, .. } => contact.phase != Phase::Down,
-        ControlCommand::MoveRelative { .. } | ControlCommand::CancelGesture { .. } => true,
+        ControlCommand::Touch { contact, .. } => {
+            matches!(contact.phase, Phase::Up | Phase::Cancel)
+        }
+        ControlCommand::CancelGesture { .. } => true,
         _ => false,
     }
 }
@@ -512,6 +532,7 @@ impl Watched {
                 is_new_effect: is_new_effect(&command.command),
             };
             stage.starts.push(start);
+            stage.finish_waker = None;
         }
         let visit = Visit::begin(self, Method::Execute(identity));
         let own_us = u64::from(command.command.timeout_ms()) * MS;
@@ -546,11 +567,11 @@ impl Watched {
         if let Some(error) = enter(&self.shared).fails_with.take() {
             result = Err(error);
         }
-        let delivery = match &result {
-            Ok(ack) => ack.delivery,
-            Err(error) => error.delivery,
+        let (delivery, kind) = match &result {
+            Ok(ack) => (ack.delivery, None),
+            Err(error) => (error.delivery, Some(error.kind)),
         };
-        self.note(Note::Answer(identity, delivery));
+        self.note(Note::Answer(identity, delivery, kind));
         visit.end(result)
     }
 }
@@ -776,14 +797,19 @@ fn heard(event: &Event) -> Option<Note> {
     };
     match event {
         ControlEvent::CommandFinished {
-            sequence, delivery, ..
+            sequence,
+            delivery,
+            error,
         } => {
             let identity = CommandIdentity {
                 session_id: *session_id,
                 control_epoch: *control_epoch,
                 sequence: *sequence,
             };
-            Some(Note::Heard(identity, *delivery))
+            Some(Note::Heard(identity, *delivery, *error))
+        }
+        ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
+            Some(Note::OperationEnded)
         }
         ControlEvent::CleanupFinished {
             cleanup_id,
@@ -796,13 +822,14 @@ fn heard(event: &Event) -> Option<Note> {
 
 fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failure> {
     let Event::Control {
+        session_id,
+        control_epoch,
         event:
             ControlEvent::CommandFinished {
                 sequence,
                 delivery,
                 error,
             },
-        ..
     } = event
     else {
         return None;
@@ -811,7 +838,11 @@ fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failu
         index: stage.journal.len(),
         events,
         at,
-        sequence: *sequence,
+        identity: CommandIdentity {
+            session_id: *session_id,
+            control_epoch: *control_epoch,
+            sequence: *sequence,
+        },
         delivery: *delivery,
         kind: (*error)?,
     })
@@ -1343,7 +1374,7 @@ impl Rig {
         for (_, identity, refusal) in &stage.withheld {
             assert!(!executed.contains_key(identity), "withheld: {refusal:?}");
             let delivery = deliveries.get(identity);
-            assert!(delivery.is_none_or(|d| d[..] == [Delivery::NotSent]));
+            assert!(delivery.is_some_and(|d| d[..] == [Delivery::NotSent]));
         }
         for turn in &stage.turns {
             assert!(turn.events <= mirrorbridge_orchestrator::MAX_BATCH_EVENTS);
@@ -1370,6 +1401,11 @@ impl Rig {
 impl Stage {
     pub fn is_calling(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// The running command waits only for [`finish`].
+    pub fn awaits_finish(&self) -> bool {
+        matches!(self.active, Some(Method::Execute(_))) && self.finish_waker.is_some()
     }
 
     pub fn deliveries(&self) -> HashMap<CommandIdentity, Vec<Delivery>> {

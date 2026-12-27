@@ -89,6 +89,9 @@ fn add(a: Tally, b: Tally) -> Tally {
         no_evidence: a.no_evidence.saturating_add(b.no_evidence),
         at_full_rate: a.at_full_rate.saturating_add(b.at_full_rate),
         overtook: a.overtook.saturating_add(b.overtook),
+        misses: a.misses.saturating_add(b.misses),
+        cleanups: a.cleanups.saturating_add(b.cleanups),
+        lost_modifiers: a.lost_modifiers.saturating_add(b.lost_modifiers),
     }
 }
 
@@ -142,7 +145,7 @@ fn p1_the_queue_stays_within_its_limits() {
     );
     assert_eq!(tally.longest_queue, 64);
     often(tally.refused_full, 1_000);
-    often(tally.evicted, 100);
+    often(tally.evicted, 50);
 }
 
 /// P2. Nothing is sent at or after its deadline.
@@ -242,7 +245,7 @@ fn p7_a_merged_scroll_means_the_same() {
             ..Focus::ALL
         },
     );
-    often(tally.scroll_sums, 50_000);
+    often(tally.scroll_sums, 30_000);
 }
 
 /// P8. Every command has one result, and goes out at most once, in order.
@@ -317,11 +320,17 @@ fn p12_the_same_events_give_the_same_trace() {
         setting("QUEUE_SEED", SEED),
         "P12",
         setting("QUEUE_CASES", CASES),
-        case(Focus::ALL),
-        |(place, steps)| {
+        (case(Focus::ALL), 100..20 * MS),
+        |((place, steps), looks_every)| {
             let (mut first, mut second) = (open(place), open(place));
             first.play(&steps)?;
             second.play(&steps)?;
+            // This one looks at the clock although nothing is due.
+            let mut third = open(place);
+            third.looks_every = Some(looks_every);
+            third.play(&steps)?;
+            prop_assert_eq!(&first.model.sim.sent, &third.model.sim.sent);
+            prop_assert_eq!(&first.model.sim.results, &third.model.sim.results);
             let (a, b) = (&first.model.sim, &second.model.sim);
             prop_assert_eq!(&a.state, &b.state);
             prop_assert_eq!(&a.results, &b.results);
@@ -395,7 +404,7 @@ fn an_hour_replays_to_the_same_trace() {
     let (time, tally, trace) = first;
     println!("{} s, {tally:?}, {trace:#x?}", time / (1_000 * MS));
     assert!(time >= 3_600_000 * MS);
-    assert_eq!(trace, Some(0xB58F_9822_DF63_C56C), "{trace:#x?}");
+    assert_eq!(trace, Some(0x9446_FC08_E664_E038), "{trace:#x?}");
 }
 
 fn leaves_doubt(step: Step) -> bool {

@@ -6,14 +6,19 @@
 mod stream_model;
 mod support;
 
-use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Delivery, ErrorKind, InputGate};
+use mirrorbridge_contracts::{
+    BackendEventKind, Contact, ControlCommand, CoordinateMode, Delivery, ErrorKind, InputGate,
+    Phase,
+};
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     reduce, ClosingCause, CommandOutcome, Effect, Event, EvidenceSupport, Refusal, StreamEvent,
     UiEvent, UserEvent, FRESH_FRAME_US, MAX_QUEUED, MOVE_TTL_US, TAP_TTL_US,
 };
 use stream_model::{Fate, Model, SEND};
-use support::{button, dpi, key, motion, tap, Sim, BOTH, E1_ON_REQUEST, E2, MS, NO_EVIDENCE};
+use support::{
+    button, dpi, key, motion, tap, Sim, BOTH, CENTER, E1_ON_REQUEST, E2, MS, NO_EVIDENCE,
+};
 
 const EXPIRED: Refusal = Refusal::Rejected(ErrorKind::Timeout);
 const DRAG: Option<u64> = Some(7);
@@ -30,10 +35,16 @@ fn open_sim(mode: CoordinateMode) -> Sim {
     sim
 }
 
-/// Input is open on a static screen, and the last probe was sent `age` ago.
+/// Input is open on a static screen, and the last probe was sent `age` ago. A receiver
+/// without probes gets its periodic messages.
 fn quiet(support: EvidenceSupport, age: u64) -> Model {
     let mut model = Model::open(Sim::new(CoordinateMode::Both), support);
     model.clear();
+    if !support.probe_answers {
+        model.run(age);
+        assert!(model.sim.is_open() && model.probes.is_empty());
+        return model;
+    }
     while model.probes.last().is_none_or(|p| p.sent_us.is_none()) {
         model.run(MS);
     }
@@ -136,7 +147,7 @@ fn rt_02_14_without_evidence_a_frame_allows_a_dispatch_for_less_than_250_ms() {
 #[test]
 fn rt_02_16_after_a_stall_the_dead_transport_comes_before_the_tap() {
     for support in [E1_ON_REQUEST, BOTH, E2] {
-        let mut model = quiet(support_or(support), 10 * MS);
+        let mut model = quiet(support, 10 * MS);
         model.sim.submit(None, key(true)); // Keeps the backend busy.
         model.sim.answers_at = None;
         let waiting = model.sim.submit(None, tap());
@@ -153,7 +164,7 @@ fn rt_02_16_after_a_stall_the_dead_transport_comes_before_the_tap() {
         assert!(model.sim.has(ClosingCause::StreamStale));
 
         // The same if the loop reads the tap as its very first event.
-        let mut model = quiet(support_or(support), 10 * MS);
+        let mut model = quiet(support, 10 * MS);
         model.cut();
         model.now += 1_500 * MS;
         model.sim.now = model.now;
@@ -164,15 +175,6 @@ fn rt_02_16_after_a_stall_the_dead_transport_comes_before_the_tap() {
             "{refusal:?}"
         );
         assert!(model.sim.sent.is_empty());
-    }
-}
-
-/// `quiet` needs probes to find its moment.
-fn support_or(support: EvidenceSupport) -> EvidenceSupport {
-    if support.probe_answers {
-        support
-    } else {
-        BOTH
     }
 }
 
@@ -568,11 +570,33 @@ fn a_drag_without_its_last_movement_is_cancelled() {
     assert!(matches!(sim.refusal(up), Some(Refusal::GateClosed(_))));
     assert_eq!(sim.releases(), 1);
 
-    // A newer movement completes the drag.
+    // A newer distance does not replace the lost one.
     let (mut sim, _) = start();
     sim.wait(MOVE_TTL_US);
     let newer = sim.submit(DRAG, motion());
+    assert_eq!(sim.outcome(newer), None);
     let up = sim.submit(DRAG, button(false));
+    assert_eq!(sim.refusal(up), Some(Refusal::GestureEnded));
+    assert_eq!(sim.releases(), 1);
+
+    // A newer position of a finger does.
+    let finger = |phase| ControlCommand::Touch {
+        gesture_id: 7,
+        contact: Contact {
+            id: 0,
+            point: CENTER,
+            phase,
+            offset_ms: 0,
+        },
+    };
+    let mut sim = open_sim(CoordinateMode::Both);
+    sim.submit(DRAG, finger(Phase::Down));
+    let lost = sim.submit(DRAG, finger(Phase::Move));
+    sim.wait(MOVE_TTL_US);
+    assert_eq!(sim.refusal(lost), Some(EXPIRED));
+    let newer = sim.submit(DRAG, finger(Phase::Move));
+    let up = sim.submit(DRAG, finger(Phase::Up));
+    sim.answer_command();
     next_slot(&mut sim);
     next_slot(&mut sim);
     assert!(sim.was_dispatched(newer) && sim.was_dispatched(up));

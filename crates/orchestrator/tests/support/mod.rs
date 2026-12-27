@@ -177,8 +177,12 @@ pub struct Moment {
     pub control_epoch: Option<u64>,
     /// The number of the command, if the event submitted one.
     pub submitted: Option<u64>,
-    /// The event said how the running command ended.
-    pub finished: bool,
+    /// The event said that the running command ended, and how.
+    pub finished: Option<Delivery>,
+    /// The event was only a command, its end, a probe or the time. Nothing else happened
+    /// to the phone, the user or the window.
+    pub routine: bool,
+    pub causes: ClosingCauses,
     pub effects: Vec<Effect>,
     pub results: Vec<CommandResult>,
     pub outgoing: Option<CommandEnvelope>,
@@ -500,13 +504,22 @@ impl Sim {
             Event::Command { input_id, .. } => Some(*input_id),
             _ => None,
         };
-        let finished = matches!(
-            &event,
+        let finished = match &event {
             Event::Control {
-                event: ControlEvent::CommandFinished { .. },
+                event: ControlEvent::CommandFinished { delivery, .. },
+                ..
+            } => Some(*delivery),
+            _ => None,
+        };
+        let probes = matches!(
+            &event,
+            Event::Stream {
+                event: StreamEvent::ProbeSent { .. } | StreamEvent::ProbeAnswered { .. },
                 ..
             }
         );
+        let routine =
+            submitted.is_some() || finished.is_some() || probes || matches!(event, Event::Tick);
         let before = self.state.clone();
         let Transition { next, effects } = reduce(&self.state, event, self.now);
         self.state = next;
@@ -522,6 +535,8 @@ impl Sim {
                 control_epoch: self.state.control_epoch(),
                 submitted,
                 finished,
+                routine,
+                causes: self.state.closing_causes().unwrap_or_default(),
                 effects: effects.clone(),
                 results: self.state.results().to_vec(),
                 outgoing: self.state.outgoing().cloned(),

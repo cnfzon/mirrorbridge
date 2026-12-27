@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mirrorbridge_contracts::{
     BackendEventKind, CommandEnvelope, Contact, ControlCommand, CoordinateMode, Delivery,
-    ErrorKind, NormalizedPoint, Phase, RelativeMotion,
+    ErrorKind, NormalizedPoint, Phase, PointerButton, RelativeMotion,
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
@@ -21,16 +21,16 @@ use proptest::sample::select;
 
 use crate::stream_model::Model;
 use crate::support::{
-    button, dpi, other_target, tap, target, Moment, Sim, BOTH, CENTER, E1_ON_REQUEST, E2, MS,
-    NO_EVIDENCE,
+    dpi, other_target, tap, target, Moment, Sim, BOTH, CENTER, E1_ON_REQUEST, E2, MS, NO_EVIDENCE,
 };
 
 pub const RATES: [u16; 9] = [1, 7, 30, 60, 90, 119, 120, 121, 1_000];
 pub const RECEIVERS: [EvidenceSupport; 4] = [E1_ON_REQUEST, BOTH, E2, NO_EVIDENCE];
-/// Left Shift, left Control and two letters.
-const USAGES: [u16; 4] = [0xE1, 0xE0, 4, 5];
+/// Left Shift, left Control, right Shift and two letters.
+const USAGES: [u16; 5] = [0xE1, 0xE0, 0xE5, 4, 5];
 const POINTER_GESTURES: u64 = 1_000;
-const TOUCH_GESTURES: u64 = 2_000_000;
+const TOUCH_GESTURES: u64 = 2_000_000_000;
+const WHOLE_GESTURES: u64 = 4_000_000_000;
 
 // --- Input --------------------------------------------------------------------------
 
@@ -39,7 +39,8 @@ pub enum What {
     Tap,
     Free(i32, i32),
     Drag(i32, i32),
-    Press(bool),
+    /// The second button, and whether it goes down.
+    Press(bool, bool),
     /// Which key, and whether it goes down.
     Key(u8, bool),
     /// Horizontal, vertical, and which position.
@@ -47,6 +48,12 @@ pub enum What {
     /// Finger, phase, position.
     Touch(u8, Phase, u8),
     Text(u16),
+    ClipboardWrite(u16),
+    ClipboardRead,
+    Swipe,
+    LongPress,
+    /// A finished gesture of this many fingers.
+    MultiTouch(u8),
     CancelDrag,
     CancelTouch,
     ReleaseAll,
@@ -100,8 +107,8 @@ pub enum Step {
         gap: u64,
         end: Odd,
     },
-    /// A command while a key is held.
-    Chord(u8, What),
+    /// A command while a key is held. The last one is for the end of the key.
+    Chord(u8, What, Odd),
     Wait(u64),
     /// How long an answer to a probe takes. `None`: it is lost.
     Latency(Option<u64>),
@@ -163,25 +170,41 @@ impl Focus {
     };
 }
 
+fn second() -> impl Strategy<Value = bool> {
+    select(vec![false, false, false, true])
+}
+
 pub fn what(focus: Focus) -> impl Strategy<Value = What> {
     let drag = prop_oneof![
-        3 => Just(What::Press(true)),
+        3 => second().prop_map(|second| What::Press(second, true)),
         5 => (counts(), counts()).prop_map(|(x, y)| What::Drag(x, y)),
-        3 => Just(What::Press(false)),
+        3 => second().prop_map(|second| What::Press(second, false)),
         1 => Just(What::CancelDrag),
     ];
     let touch = prop_oneof![
         12 => (0..2_u8, phase(), 0..100_u8).prop_map(|(f, p, x)| What::Touch(f, p, x)),
         1 => Just(What::CancelTouch),
     ];
+    // Every kind of command that is whole by itself.
+    let whole = prop_oneof![
+        6 => Just(What::Tap),
+        1 => Just(What::Swipe),
+        1 => Just(What::LongPress),
+        1 => (1..5_u8).prop_map(What::MultiTouch),
+    ];
+    let text = prop_oneof![
+        4 => (0..40_000_u16).prop_map(What::Text),
+        2 => (0..40_000_u16).prop_map(What::ClipboardWrite),
+        1 => Just(What::ClipboardRead),
+    ];
     prop_oneof![
-        focus.taps => Just(What::Tap),
+        focus.taps => whole,
         focus.free => (counts(), counts()).prop_map(|(x, y)| What::Free(x, y)),
         focus.drags => drag,
-        focus.keys => (0..4_u8, any::<bool>()).prop_map(|(k, d)| What::Key(k, d)),
+        focus.keys => (0..5_u8, any::<bool>()).prop_map(|(k, d)| What::Key(k, d)),
         focus.wheels => (-3..4_i32, -3..4_i32, 0..3_u8).prop_map(|(h, v, at)| What::Wheel(h, v, at)),
         focus.touches => touch,
-        focus.texts => (0..40_000_u16).prop_map(What::Text),
+        focus.texts => text,
         1 => Just(What::ReleaseAll),
     ]
 }
@@ -227,10 +250,13 @@ fn fault() -> impl Strategy<Value = Fault> {
     ]
 }
 
+fn end() -> impl Strategy<Value = Odd> {
+    prop_oneof![6 => Just(Odd::Fine), 1 => odd()]
+}
+
 fn stroke(fingers: std::ops::Range<u8>) -> impl Strategy<Value = Step> {
     let gap = prop_oneof![4 => 0..10 * MS, 1 => 0..60 * MS];
-    let end = prop_oneof![6 => Just(Odd::Fine), 1 => odd()];
-    (fingers, 0..4_u8, gap, end).prop_map(|(fingers, moves, gap, end)| Step::Stroke {
+    (fingers, 0..4_u8, gap, end()).prop_map(|(fingers, moves, gap, end)| Step::Stroke {
         fingers,
         moves,
         gap,
@@ -260,7 +286,8 @@ pub fn step(focus: Focus) -> impl Strategy<Value = Step> {
         8 * focus.odd => (what(focus), odd()).prop_map(|(what, odd)| Step::Submit(what, odd)),
         8 * focus.drags => stroke(0..1),
         8 * focus.touches => stroke(1..3),
-        8 * focus.keys => (0..4_u8, what(focus)).prop_map(|(key, what)| Step::Chord(key, what)),
+        8 * focus.keys => (0..5_u8, what(focus), end())
+            .prop_map(|(key, what, end)| Step::Chord(key, what, end)),
         focus.bursts => (what(focus), 2..80_u8, select(vec![0, 1, 200, MS]))
             .prop_map(|(what, count, gap)| Step::Burst(what, count, gap)),
         112 => duration().prop_map(Step::Wait),
@@ -274,10 +301,11 @@ pub fn step(focus: Focus) -> impl Strategy<Value = Step> {
 
 // --- The books ----------------------------------------------------------------------
 
-/// Something that stays pressed: a button, a finger of a gesture, or a key.
+/// Something that stays pressed: a button (`true` is the second one) or a finger of a
+/// gesture, or a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Part {
-    Button(u64),
+    Button(u64, bool),
     Finger(u64, u8),
     Key(u16),
 }
@@ -285,8 +313,16 @@ enum Part {
 impl Part {
     fn is_of(self, gesture: Option<u64>) -> bool {
         match self {
-            Self::Button(id) | Self::Finger(id, _) => Some(id) == gesture,
+            Self::Button(id, _) | Self::Finger(id, _) => Some(id) == gesture,
             Self::Key(_) => false,
+        }
+    }
+
+    /// What moves: every button of a pointer together, and each finger alone.
+    const fn track(self) -> Self {
+        match self {
+            Self::Button(id, _) => Self::Button(id, false),
+            other => other,
         }
     }
 }
@@ -295,6 +331,7 @@ impl Part {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Acts {
     Starts(Part),
+    /// The track of the part.
     Moves(Part),
     Ends(Part),
     Cancels(u64),
@@ -303,14 +340,15 @@ enum Acts {
 
 fn acts(envelope: &CommandEnvelope) -> Acts {
     match (&envelope.command, envelope.gesture_id) {
-        (ControlCommand::PointerButton { pressed, .. }, Some(id)) => {
+        (ControlCommand::PointerButton { button, pressed }, Some(id)) => {
+            let part = Part::Button(id, *button != PointerButton::Primary);
             if *pressed {
-                Acts::Starts(Part::Button(id))
+                Acts::Starts(part)
             } else {
-                Acts::Ends(Part::Button(id))
+                Acts::Ends(part)
             }
         }
-        (ControlCommand::MoveRelative { .. }, Some(id)) => Acts::Moves(Part::Button(id)),
+        (ControlCommand::MoveRelative { .. }, Some(id)) => Acts::Moves(Part::Button(id, false)),
         (
             ControlCommand::Touch {
                 gesture_id,
@@ -345,6 +383,15 @@ fn is_movement(command: &ControlCommand) -> bool {
     }
 }
 
+/// It hits whatever is under the pointer, where earlier movements brought it.
+fn is_aimed(command: &ControlCommand, mode: CoordinateMode) -> bool {
+    match command {
+        ControlCommand::PointerButton { pressed, .. } => *pressed,
+        ControlCommand::Scroll { at, .. } => at.is_none() || mode == CoordinateMode::Relative,
+        _ => false,
+    }
+}
+
 /// Text, clipboard and pictures aside, the times of the specification, section 3.7.
 fn time_to_live(command: &ControlCommand) -> u64 {
     match command {
@@ -374,9 +421,13 @@ struct Input {
     limit_us: u64,
     /// How often input had been closed before.
     closures: u32,
-    /// The modifiers that the user held.
+    /// The modifiers that the user held with their fingers, whatever became of the keys.
     modifiers: BTreeSet<u16>,
     outcome: Option<CommandOutcome>,
+    /// The backend proved that it did not send it.
+    failed: bool,
+    /// A movement that aimed it is lost.
+    misses: bool,
 }
 
 /// How often something interesting happened.
@@ -398,6 +449,12 @@ pub struct Tally {
     pub no_evidence: u32,
     pub at_full_rate: u32,
     pub overtook: u32,
+    /// Commands that lost a movement that aimed them.
+    pub misses: u32,
+    /// Closures for the cleanup alone.
+    pub cleanups: u32,
+    /// Commands that wait while the user holds a modifier whose press is lost.
+    pub lost_modifiers: u32,
 }
 
 /// The user, the window and the judge around one session.
@@ -413,8 +470,13 @@ pub struct Desk {
     /// Which gesture the next movement or end belongs to.
     pointer: u64,
     touch: u64,
+    whole: u64,
     fingers: BTreeSet<u8>,
-    repeated: Option<u64>,
+    buttons: BTreeSet<bool>,
+    /// The next submission has the number of an earlier one.
+    repeats: bool,
+    /// The event loop also looks at the clock after each of these times.
+    pub looks_every: Option<u64>,
 
     /// Number of the first command in `inputs`. A long run forgets the rest.
     first_id: u64,
@@ -423,9 +485,15 @@ pub struct Desk {
     /// Which command does the work of a merged one.
     merged: BTreeMap<u64, Vec<u64>>,
     held: BTreeSet<Part>,
+    /// The command that began what is pressed, for each track.
+    began: BTreeMap<Part, u64>,
+    /// The modifiers under the fingers of the user.
+    modifiers: BTreeSet<u16>,
     epoch: Option<u64>,
     closures: u32,
-    running: bool,
+    running: Option<u64>,
+    /// Something in this transition makes a cleanup necessary.
+    needs_cleanup: bool,
     last_sequence: u64,
     /// Dispatches of the current connection at the current rate.
     times: Vec<u64>,
@@ -475,15 +543,21 @@ impl Desk {
             trace: None,
             pointer: POINTER_GESTURES,
             touch: TOUCH_GESTURES,
+            whole: WHOLE_GESTURES,
             fingers: BTreeSet::new(),
-            repeated: None,
+            buttons: BTreeSet::new(),
+            repeats: false,
+            looks_every: None,
             first_id: 1,
             inputs: Vec::new(),
             waiting: Vec::new(),
             merged: BTreeMap::new(),
             held: BTreeSet::new(),
+            began: BTreeMap::new(),
+            modifiers: BTreeSet::new(),
             closures: 0,
-            running: false,
+            running: None,
+            needs_cleanup: false,
             last_sequence: 0,
             times: Vec::new(),
             rate: rate.min(120),
@@ -510,7 +584,7 @@ impl Desk {
         self.model.sim.results.clear();
         self.model.sim.sent.clear();
         self.forget_effects();
-        if self.waiting.is_empty() && self.held.is_empty() {
+        if self.waiting.is_empty() && self.held.is_empty() && self.running.is_none() {
             self.first_id += u64::try_from(self.inputs.len()).expect("few");
             self.inputs.clear();
             self.merged.clear();
@@ -543,10 +617,10 @@ impl Desk {
                 gap,
                 end,
             } => self.stroke(fingers, moves, gap, end)?,
-            Step::Chord(key, what) => {
-                for what in [What::Key(key, true), what, What::Key(key, false)] {
-                    self.submit(what, Odd::Fine)?;
-                }
+            Step::Chord(key, what, end) => {
+                self.submit(What::Key(key, true), Odd::Fine)?;
+                self.submit(what, Odd::Fine)?;
+                self.submit(What::Key(key, false), end)?;
             }
             Step::Wait(duration) => return self.pass(duration),
             Step::Latency(latency) => {
@@ -570,13 +644,13 @@ impl Desk {
     fn stroke(&mut self, fingers: u8, moves: u8, gap: u64, end: Odd) -> Result<(), TestCaseError> {
         let all = |phase, x| (0..fingers).map(move |finger| What::Touch(finger, phase, x));
         let mut whats: Vec<What> = all(Phase::Down, 0).collect();
-        whats.extend((fingers == 0).then_some(What::Press(true)));
+        whats.extend((fingers == 0).then_some(What::Press(false, true)));
         for index in 0..moves {
             whats.extend(all(Phase::Move, index + 1));
             whats.extend((fingers == 0).then_some(What::Drag(5, -3)));
         }
         whats.extend(all(Phase::Up, moves));
-        whats.extend((fingers == 0).then_some(What::Press(false)));
+        whats.extend((fingers == 0).then_some(What::Press(false, false)));
         let last = whats.len() - 1;
         for (index, what) in whats.into_iter().enumerate() {
             let odd = if index == last { end } else { Odd::Fine };
@@ -590,13 +664,23 @@ impl Desk {
     pub fn pass(&mut self, duration: u64) -> Result<(), TestCaseError> {
         let end = self.model.now + duration;
         while let Some((at, ..)) = self.model.sim.answers_at.filter(|a| a.0 <= end) {
-            self.model.run_until(at.max(self.model.now));
+            self.run_until(at.max(self.model.now));
             self.sim().answer_command();
             self.model.settle();
             self.judge()?;
         }
-        self.model.run_until(end);
+        self.run_until(end);
         self.judge()
+    }
+
+    fn run_until(&mut self, end: u64) {
+        while let Some(at) = self.looks_every.map(|every| self.model.now + every) {
+            if at >= end {
+                break;
+            }
+            self.model.run_until(at);
+        }
+        self.model.run_until(end);
     }
 
     fn fail(&mut self, fault: Fault) -> Result<(), TestCaseError> {
@@ -704,9 +788,20 @@ impl Desk {
             What::Tap => (None, tap()),
             What::Free(x, y) => (None, motion(x, y)),
             What::Drag(x, y) => (Some(self.pointer), motion(x, y)),
-            What::Press(pressed) => {
-                self.pointer += u64::from(pressed);
-                (Some(self.pointer), button(pressed))
+            What::Press(second, pressed) => {
+                self.pointer += u64::from(pressed && self.buttons.is_empty());
+                if pressed {
+                    self.buttons.insert(second);
+                } else {
+                    self.buttons.remove(&second);
+                }
+                let button = if second {
+                    PointerButton::Secondary
+                } else {
+                    PointerButton::Primary
+                };
+                let command = ControlCommand::PointerButton { button, pressed };
+                (Some(self.pointer), command)
             }
             What::Key(which, pressed) => {
                 let usage_id = USAGES[usize::from(which)];
@@ -747,7 +842,43 @@ impl Desk {
                 let text = "x".repeat(usize::from(length));
                 (None, ControlCommand::Text { text })
             }
+            What::ClipboardWrite(length) => {
+                let text = "x".repeat(usize::from(length));
+                (None, ControlCommand::ClipboardWrite { text })
+            }
+            What::ClipboardRead => (None, ControlCommand::ClipboardRead),
+            What::Swipe => {
+                let swipe = ControlCommand::Swipe {
+                    from: CENTER,
+                    to: point(1),
+                    duration_ms: 10,
+                };
+                (Some(self.whole_gesture()), swipe)
+            }
+            What::LongPress => {
+                let press = ControlCommand::LongPress {
+                    at: CENTER,
+                    duration_ms: 10,
+                };
+                (Some(self.whole_gesture()), press)
+            }
+            What::MultiTouch(fingers) => {
+                let all = |phase| {
+                    (0..fingers).map(move |id| Contact {
+                        id,
+                        point: point(id),
+                        phase,
+                        offset_ms: 0,
+                    })
+                };
+                let contacts = all(Phase::Down).chain(all(Phase::Up)).collect();
+                (
+                    Some(self.whole_gesture()),
+                    ControlCommand::MultiTouch { contacts },
+                )
+            }
             What::CancelDrag => {
+                self.buttons.clear();
                 let gesture_id = self.pointer;
                 (
                     Some(gesture_id),
@@ -764,6 +895,11 @@ impl Desk {
             }
             What::ReleaseAll => (None, ControlCommand::ReleaseAll),
         }
+    }
+
+    const fn whole_gesture(&mut self) -> u64 {
+        self.whole += 1;
+        self.whole
     }
 
     pub fn submit(&mut self, what: What, odd: Odd) -> Result<(), TestCaseError> {
@@ -788,14 +924,13 @@ impl Desk {
             Odd::Stream => stream_epoch -= 1,
             Odd::Numbered => envelope.sequence = self.last_sequence + 1,
         }
-        let modifiers = self.modifiers();
         let first_id = self.first_id;
         let next_id = first_id + u64::try_from(self.inputs.len()).expect("few");
         let session = self.model.sim.session;
         let last = self.inputs.last();
         let same_session = last.is_some_and(|input| input.envelope.session_id == session);
         let input_id = if odd == Odd::Repeated && same_session {
-            self.repeated = Some(next_id - 1);
+            self.repeats = true;
             next_id - 1
         } else {
             let limit = envelope.created_us + time_to_live(&envelope.command);
@@ -803,8 +938,10 @@ impl Desk {
                 limit_us: limit.min(envelope.deadline_us),
                 envelope: envelope.clone(),
                 closures: self.closures,
-                modifiers,
+                modifiers: self.modifiers.clone(),
                 outcome: None,
+                failed: false,
+                misses: false,
             });
             next_id
         };
@@ -816,19 +953,6 @@ impl Desk {
         });
         self.model.settle();
         self.judge()
-    }
-
-    /// What the user holds, if everything that waits is sent.
-    fn modifiers(&self) -> BTreeSet<u16> {
-        let mut held: BTreeSet<Part> = self.held.clone();
-        for id in &self.waiting {
-            match acts(&self.input(*id).envelope) {
-                Acts::Starts(part) => held.insert(part),
-                Acts::Ends(part) => held.remove(&part),
-                _ => false,
-            };
-        }
-        modifiers(&held)
     }
 
     /// The last commands and what became of them, for a failure.
@@ -854,13 +978,18 @@ impl Desk {
         &self.inputs[index]
     }
 
+    fn input_mut(&mut self, id: u64) -> &mut Input {
+        let index = usize::try_from(id - self.first_id).expect("a known command");
+        &mut self.inputs[index]
+    }
+
     fn judge(&mut self) -> Result<(), TestCaseError> {
         let tape = self.model.sim.tape.as_mut().map(std::mem::take);
         for moment in tape.unwrap_or_default() {
             self.judge_moment(&moment)?;
         }
         let waiting = self.model.sim.state.queued();
-        prop_assert!(waiting.count() <= self.waiting.len());
+        prop_assert_eq!(waiting.count(), self.waiting.len());
         Ok(())
     }
 
@@ -874,38 +1003,54 @@ impl Desk {
         if moment.control_epoch != self.epoch {
             self.epoch = moment.control_epoch;
             self.held.clear();
-            self.running = false;
+            self.modifiers.clear();
+            self.running = None;
             self.last_sequence = 0;
             self.times.clear();
         }
-        if moment.finished {
-            self.running = false;
+        self.needs_cleanup = false;
+        if let Some(delivery) = moment.finished {
+            self.judge_delivery(moment, delivery)?;
         }
         let released = |e: &Effect| matches!(e, Effect::Release { .. });
         let releases = moment.effects.iter().any(released);
         let waited = self.waiting.clone();
-        if let Some(id) = moment.submitted.filter(|id| Some(*id) != self.repeated) {
-            self.waiting.push(id);
-        }
+        // A repetition gets no result, so its number would be unknown or closed.
+        let submitted = moment.submitted.filter(|_| !self.repeats);
+        self.repeats &= moment.submitted.is_none();
+        self.waiting.extend(submitted);
         for result in &moment.results {
             self.judge_result(moment, result.input_id, result.outcome)?;
+        }
+        if let Some(id) = submitted {
+            self.note_modifier(id);
         }
         if releases {
             self.held.clear();
         }
         if moment.was_open && !moment.is_open {
             self.closures += 1;
+            // P10: no gesture is cancelled without a reason.
+            let mut causes = moment.causes.iter();
+            let alone = causes.all(|cause| cause == ClosingCause::ReleasePending);
+            if alone && moment.routine {
+                self.tally.cleanups += 1;
+                prop_assert!(self.needs_cleanup, "a cleanup without a reason");
+            }
             self.tally.closed_with_waiting += u32::from(waited.len() > 1);
             prop_assert!(self.waiting.is_empty(), "a closure ends every command");
         }
         if !moment.is_open {
+            // The window begins again with nothing pressed.
+            self.modifiers.clear();
             prop_assert!(self.waiting.is_empty());
         } else if !moment.was_open {
             prop_assert!(self.held.is_empty(), "input opens with a pressed part");
         }
         // P1: the number and the size of what waits.
         let bytes = |id: &u64| match &self.input(*id).envelope.command {
-            ControlCommand::Text { text } => text.len(),
+            ControlCommand::Text { text } | ControlCommand::ClipboardWrite { text } => text.len(),
+            ControlCommand::MultiTouch { contacts } => contacts.len() * size_of::<Contact>(),
             _ => 0,
         };
         let size: usize = self.waiting.iter().map(bytes).sum();
@@ -928,12 +1073,6 @@ impl Desk {
         id: u64,
         outcome: CommandOutcome,
     ) -> Result<(), TestCaseError> {
-        if self.repeated == Some(id) && moment.submitted == Some(id) {
-            self.repeated = None;
-            let refused = CommandOutcome::NotSent(Refusal::Rejected(ErrorKind::InvalidSequence));
-            prop_assert_eq!(outcome, refused, "a repetition");
-            return Ok(());
-        }
         // P8: one result for each command.
         let place = self.waiting.iter().position(|waiting| *waiting == id);
         prop_assert!(place.is_some(), "{} has no open result", id);
@@ -965,27 +1104,55 @@ impl Desk {
             Refusal::NoRecentEvidence => t.no_evidence += 1,
             _ => {}
         }
-        let input = self.input(id);
+        let input = self.input(id).clone();
+        let input = &input;
         if refusal == Refusal::Evicted {
             prop_assert!(is_movement(&input.envelope.command), "only movements go");
         }
+        if !is_foreign(refusal) {
+            self.lose_movement(id);
+        }
         // P10: whatever is held on the phone and loses its end is released.
-        let loses = match acts(&input.envelope) {
-            Acts::Ends(part) => self.held.contains(&part),
-            Acts::Cancels(gesture) => self.held.iter().any(|p| p.is_of(Some(gesture))),
-            _ => false,
+        let (gesture, loses) = match acts(&input.envelope) {
+            Acts::Ends(part) => (input.envelope.gesture_id, self.held.contains(&part)),
+            Acts::Cancels(id) => {
+                let held = self.held.iter().any(|part| part.is_of(Some(id)));
+                (Some(id), held)
+            }
+            _ => (None, false),
         };
+        // The reducer knows a gesture only as a whole, so this is reason enough.
+        let of_held = gesture.is_some() && self.held.iter().any(|part| part.is_of(gesture));
+        self.needs_cleanup |= of_held && !is_foreign(refusal);
         // An earlier end or a cancellation that still waits does its work.
-        let ended = |other: &u64| match (acts(&self.input(*other).envelope), acts(&input.envelope))
-        {
-            (Acts::Ends(part), Acts::Ends(same)) => part == same,
-            (Acts::Cancels(gesture), Acts::Ends(part)) => part.is_of(Some(gesture)),
-            (Acts::Cancels(gesture), Acts::Cancels(same)) => gesture == same,
+        let ends = |part: Part| {
+            self.waiting
+                .iter()
+                .any(|other| match acts(&self.input(*other).envelope) {
+                    Acts::Ends(same) => part == same && *other < id,
+                    Acts::Cancels(gesture) => part.is_of(Some(gesture)),
+                    _ => false,
+                })
+        };
+        let ended = match acts(&input.envelope) {
+            Acts::Ends(part) => ends(part),
+            Acts::Cancels(id) => {
+                let mut held = self.held.iter().filter(|part| part.is_of(Some(id)));
+                held.all(|part| ends(*part))
+            }
             _ => false,
         };
-        let loses = loses && !self.waiting.iter().any(ended);
+        let loses = loses && !ended;
         if loses && !is_foreign(refusal) {
             self.tally.ends_lost += 1;
+            self.needs_cleanup = true;
+            if refusal == Refusal::GestureEnded {
+                let lost = match acts(&input.envelope) {
+                    Acts::Ends(part) => self.lost_move(id, part).is_some(),
+                    _ => false,
+                };
+                prop_assert!(lost, "a healthy gesture is cancelled");
+            }
             prop_assert!(
                 !moment.is_open,
                 "input goes on with a part that stays pressed"
@@ -1128,9 +1295,12 @@ impl Desk {
             command => prop_assert_eq!(command, &input.envelope.command),
         }
 
+        // P5: nothing hits what the user did not aim at.
+        prop_assert!(!input.misses, "the movement that aimed it is lost");
+
         // P8: one at a time, with numbers that only go up.
-        prop_assert!(!self.running, "two commands at the same time");
-        self.running = true;
+        prop_assert!(self.running.is_none(), "two commands at the same time");
+        self.running = Some(id);
         prop_assert!(sent.sequence > self.last_sequence);
         self.last_sequence = sent.sequence;
 
@@ -1162,31 +1332,49 @@ impl Desk {
             !is_movement(&sent.command) && !matches!(acts(sent), Acts::Ends(_) | Acts::Cancels(_));
         if starts {
             prop_assert!(id > self.last_start, "the user's order");
+            let is_modifier = matches!(acts(sent), Acts::Starts(Part::Key(0xE0..=0xE7)));
             let held = modifiers(&self.held);
-            prop_assert_eq!(&held, &input.modifiers, "the modifiers of the user");
+            let same = held == input.modifiers;
+            prop_assert!(same || is_modifier, "the modifiers of the user");
         }
         match acts(sent) {
             Acts::Starts(part) => {
                 // Its end was not already lost.
                 let later = usize::try_from(id - self.first_id + 1).expect("few");
                 for input in &self.inputs[later..] {
-                    let Some(CommandOutcome::NotSent(refusal)) = input.outcome else {
-                        continue;
-                    };
                     let ends = match acts(&input.envelope) {
+                        // Another press. What follows belongs to that.
+                        Acts::Starts(other) if other == part => match input.outcome {
+                            Some(CommandOutcome::NotSent(refusal)) if is_foreign(refusal) => false,
+                            _ => break,
+                        },
                         Acts::Ends(other) => other == part,
                         Acts::Cancels(gesture) => part.is_of(Some(gesture)),
                         _ => false,
                     };
-                    let gone = matches!(part, Part::Key(_)); // A key can go down again.
-                    prop_assert!(!ends || gone || is_foreign(refusal), "it can never end");
+                    match input.outcome {
+                        _ if !ends => {}
+                        Some(CommandOutcome::NotSent(refusal)) => {
+                            prop_assert!(is_foreign(refusal), "it can never end: {refusal:?}");
+                        }
+                        _ => break, // This one will end it.
+                    }
+                }
+                let track = part.track();
+                if !self.held.iter().any(|other| other.track() == track) {
+                    self.began.insert(track, id);
                 }
                 prop_assert!(self.held.insert(part), "{part:?} is pressed already");
             }
-            Acts::Moves(part) => prop_assert!(self.held.contains(&part)),
+            Acts::Moves(track) => {
+                prop_assert!(self.held.iter().any(|part| part.track() == track));
+            }
             Acts::Ends(part) => {
                 prop_assert!(self.held.remove(&part), "{part:?} is not pressed");
-                self.judge_last_move(id, part, sent)?;
+                let lost = self.lost_move(id, part);
+                prop_assert!(lost.is_none(), "a movement is lost: {lost:?}");
+                let moved = self.moves_before(id, part).next().is_some();
+                self.tally.ups_after_moves += u32::from(moved);
             }
             Acts::Cancels(gesture) => {
                 let held = self.held.len();
@@ -1207,39 +1395,118 @@ impl Desk {
         Ok(())
     }
 
-    /// The last movement of a finger or button was sent before its end.
-    fn judge_last_move(
-        &mut self,
-        id: u64,
-        part: Part,
-        sent: &CommandEnvelope,
-    ) -> Result<(), TestCaseError> {
-        if let ControlCommand::Touch { contact, .. } = &sent.command {
+    /// The movements that the user made with this part before command `id`, from the
+    /// newest one, since what is pressed went down.
+    fn moves_before(&self, id: u64, part: Part) -> impl Iterator<Item = &Input> {
+        let track = part.track();
+        let began = self.began.get(&track).copied().unwrap_or(id);
+        (began..id)
+            .rev()
+            .map(|id| self.input(id))
+            .filter(move |input| {
+                let foreign =
+                    matches!(input.outcome, Some(CommandOutcome::NotSent(r)) if is_foreign(r));
+                acts(&input.envelope) == Acts::Moves(track) && !foreign
+            })
+    }
+
+    /// A movement that the end `id` needs and that did not go before it. A finger needs
+    /// its last position, and a pointer all of its distances.
+    fn lost_move(&self, id: u64, part: Part) -> Option<Option<CommandOutcome>> {
+        if let ControlCommand::Touch { contact, .. } = &self.input(id).envelope.command {
             if contact.phase == Phase::Cancel {
-                return Ok(()); // It needs no position.
+                return None; // It needs no position.
             }
         }
-        let known = usize::try_from(id - self.first_id).expect("few");
-        // Only since it went down. A gesture can use its number again.
-        let since = self.inputs[..known].iter().rev().take_while(|input| {
-            let sent = matches!(input.outcome, Some(CommandOutcome::Dispatched(_)));
-            !(sent && acts(&input.envelope) == Acts::Starts(part))
-        });
-        let last = since.into_iter().find(|input| {
-            let foreign =
-                matches!(input.outcome, Some(CommandOutcome::NotSent(r)) if is_foreign(r));
-            acts(&input.envelope) == Acts::Moves(part) && !foreign
-        });
-        if let Some(last) = last {
-            let mut outcome = last.outcome;
-            while let Some(CommandOutcome::MergedInto { input_id }) = outcome {
-                outcome = self.input(input_id).outcome;
+        let needed = match part {
+            Part::Button(..) => usize::MAX,
+            _ => 1,
+        };
+        let mut moves = self.moves_before(id, part).take(needed).map(|input| {
+            let mut last = input;
+            while let Some(CommandOutcome::MergedInto { input_id }) = last.outcome {
+                last = self.input(input_id);
             }
-            let arrived = matches!(outcome, Some(CommandOutcome::Dispatched(_)));
-            prop_assert!(arrived, "the last movement is lost: {outcome:?}");
-            self.tally.ups_after_moves += 1;
+            let arrived = matches!(last.outcome, Some(CommandOutcome::Dispatched(_)));
+            (arrived && !last.failed, last.outcome)
+        });
+        moves.find(|(arrived, _)| !arrived).map(|(_, why)| why)
+    }
+
+    /// Movement `id` never arrives, so whatever waits behind it misses its target.
+    fn lose_movement(&mut self, id: u64) {
+        self.note_lost_end(id);
+        let ControlCommand::MoveRelative { .. } = self.input(id).envelope.command else {
+            return;
+        };
+        for waiting in self.waiting.clone() {
+            let mode = self.mode;
+            let input = self.input_mut(waiting);
+            if waiting > id && is_aimed(&input.envelope.command, mode) {
+                input.misses = true;
+                self.tally.misses += 1;
+            }
         }
+    }
+
+    /// If the end of the drag waits already, only a cleanup can end the drag.
+    fn note_lost_end(&mut self, id: u64) {
+        let Acts::Moves(track) = acts(&self.input(id).envelope) else {
+            return;
+        };
+        let gesture = self.input(id).envelope.gesture_id;
+        let held = self.held.iter().any(|part| part.is_of(gesture));
+        let mut waiting = self
+            .waiting
+            .iter()
+            .map(|id| acts(&self.input(*id).envelope));
+        self.needs_cleanup |=
+            held && waiting.any(|acts| matches!(acts, Acts::Ends(p) if p.track() == track));
+    }
+
+    /// The backend says what became of the running command.
+    fn judge_delivery(&mut self, moment: &Moment, delivery: Delivery) -> Result<(), TestCaseError> {
+        let Some(id) = self.running.take() else {
+            return Ok(()); // It belonged to an older connection.
+        };
+        if delivery == Delivery::Unknown {
+            prop_assert!(!moment.is_open, "input goes on in doubt");
+        }
+        if delivery != Delivery::NotSent {
+            return Ok(());
+        }
+        self.input_mut(id).failed = true;
+        match acts(&self.input(id).envelope) {
+            Acts::Nothing | Acts::Moves(_) => {}
+            _ => {
+                self.needs_cleanup = true;
+                prop_assert!(!moment.is_open, "the books about what is pressed are wrong");
+            }
+        }
+        self.lose_movement(id);
         Ok(())
+    }
+
+    /// The fingers of the user, whatever became of the keys. A command of another
+    /// session says nothing about them.
+    fn note_modifier(&mut self, id: u64) {
+        let input = self.input(id);
+        let refusal = match input.outcome {
+            Some(CommandOutcome::NotSent(refusal)) => Some(refusal),
+            _ => None,
+        };
+        let not_there = refusal == Some(Refusal::Rejected(ErrorKind::InvalidSequence));
+        let foreign = refusal.is_some_and(is_foreign);
+        match acts(&input.envelope) {
+            Acts::Starts(Part::Key(usage @ 0xE0..=0xE7)) if !foreign => {
+                self.tally.lost_modifiers += u32::from(refusal.is_some());
+                self.modifiers.insert(usage);
+            }
+            Acts::Ends(Part::Key(usage)) if !foreign || not_there => {
+                self.modifiers.remove(&usage);
+            }
+            _ => {}
+        }
     }
 
     /// D4 of ADR-0002: a new effect needs evidence that is less than 250 ms old.

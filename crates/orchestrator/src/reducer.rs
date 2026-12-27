@@ -792,6 +792,7 @@ impl Step<'_> {
                 device: target.device,
                 holds: envelope.holds(),
                 gesture_move: envelope.gesture_move(),
+                free_move: envelope.moves() && envelope.gesture_id.is_none(),
             });
         }
     }

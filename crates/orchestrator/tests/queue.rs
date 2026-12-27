@@ -165,18 +165,18 @@ fn the_65th_command_does_not_fit() {
 
 #[test]
 fn a_full_queue_drops_only_movements_that_nobody_needs() {
-    // A free movement between other commands, and a drag whose movement is followed by
+    // A free movement between other commands, and a finger whose position is followed by
     // a newer one.
     let mut sim = busy();
     let free = sim.submit(None, by(1, 0));
-    let down = sim.submit(DRAG, button(true));
-    let older = sim.submit(DRAG, by(1, 0));
+    let down = sim.submit(DRAG, touch(0, Phase::Down, 0.1));
+    let older = sim.submit(DRAG, touch(0, Phase::Move, 0.2));
     sim.submit(None, tap());
-    let newest = sim.submit(DRAG, by(1, 0));
+    let newest = sim.submit(DRAG, touch(0, Phase::Move, 0.3));
     while sim.queue_len() < MAX_QUEUED {
         sim.submit(None, tap());
     }
-    let up = sim.submit(DRAG, button(false));
+    let up = sim.submit(DRAG, touch(0, Phase::Up, 0.3));
     assert_eq!(sim.refusal(free), Some(Refusal::Evicted));
     assert_eq!(sim.outcome(up), None);
     let next = sim.submit(None, tap());
@@ -908,10 +908,7 @@ fn ut_i05_a_number_is_used_once() {
     };
     let before = sim.state.clone();
     let result = reduce(&sim.state, again, sim.now);
-    assert_eq!(
-        result.next.results()[0].outcome,
-        CommandOutcome::NotSent(NOT_THERE)
-    );
+    assert!(result.next.results().is_empty(), "no second result");
     assert!(result.next.same_core(&before), "the first one is untouched");
     drain(&mut sim);
     assert_eq!(sim.sent_names(), ["Tap"]);

@@ -59,18 +59,29 @@ impl Step<'_> {
     /// Takes a command into the queue, or refuses it.
     pub fn submit(&mut self, input_id: u64, stream_epoch: u64, mut envelope: CommandEnvelope) {
         if input_id <= self.s.queue.last_input_id {
-            // A repetition. It says nothing about the first one.
-            self.ignore();
-            let refusal = Refusal::Rejected(ErrorKind::InvalidSequence);
-            return self.conclude(input_id, CommandOutcome::NotSent(refusal));
+            // A repetition. The number has its result, or gets it later. A second one
+            // could say that a command was not sent that was.
+            return self.ignore();
         }
         self.s.queue.last_input_id = input_id;
         let now_us = self.core.now_us;
-        let modifiers = match self.examine(stream_epoch, &mut envelope) {
+        let examined = self.examine(stream_epoch, &mut envelope);
+        // The user pressed a lost modifier again, or let it go.
+        let settles = match &examined {
+            Ok(_) => true,
+            Err((refusal, had_a_place)) => {
+                let nothing_there = *refusal == Refusal::Rejected(ErrorKind::InvalidSequence);
+                envelope.ends().is_some() && (*had_a_place || nothing_there)
+            }
+        };
+        if settles {
+            self.s.queue.lost_modifiers &= !envelope.modifier().unwrap_or_default();
+        }
+        let modifiers = match examined {
             Ok(modifiers) => modifiers,
             Err((refusal, had_a_place)) => {
                 self.conclude(input_id, CommandOutcome::NotSent(refusal));
-                if had_a_place {
+                if had_a_place && self.belongs(&envelope) {
                     self.lose(&envelope, usize::MAX);
                 }
                 return;
@@ -91,7 +102,8 @@ impl Step<'_> {
         if !self.coalesce(input_id, &envelope) {
             let payload = envelope.payload();
             if self.s.queue.lacks_a_place(payload) {
-                let index = self.s.queue.evictable();
+                let mode = self.s.control.mode();
+                let index = mode.and_then(|mode| self.s.queue.evictable(&envelope, mode));
                 if let Some(entry) = index.and_then(|index| self.s.queue.remove(index)) {
                     let outcome = CommandOutcome::NotSent(Refusal::Evicted);
                     self.conclude(entry.input_id, outcome);
@@ -192,6 +204,10 @@ impl Step<'_> {
         match checked {
             // It ends or continues something that is not there.
             Err(ErrorKind::InvalidSequence) => return foreign(ErrorKind::InvalidSequence),
+            // The backend can never do it, so nothing that follows was meant with it.
+            Err(ErrorKind::UnsupportedOperation) if envelope.starts_effect() => {
+                return foreign(ErrorKind::UnsupportedOperation);
+            }
             Err(kind) => return own(Refusal::Rejected(kind)),
             Ok(()) => {}
         }
@@ -203,7 +219,20 @@ impl Step<'_> {
         {
             return own(Refusal::TooManyKeys);
         }
+        let meaning_changed = self.s.queue.lost_modifiers != 0 && envelope.starts_effect();
+        if meaning_changed && envelope.modifier().is_none() {
+            return own(Refusal::GestureEnded);
+        }
         Ok(pressed.keys.modifiers())
+    }
+
+    /// Whether a refused command would have continued or ended something that is
+    /// pressed, or will be. Otherwise its loss means nothing.
+    fn belongs(&self, envelope: &CommandEnvelope) -> bool {
+        let capabilities = self.s.control.capabilities.as_ref();
+        self.projected().zip(capabilities).is_some_and(|(p, c)| {
+            p.validator.check_gestures(envelope, c).is_ok() && p.keys.accepts(&envelope.command)
+        })
     }
 
     /// What will be pressed when everything that waits was sent.
@@ -307,43 +336,100 @@ impl Step<'_> {
             self.abandon(held, from);
         } else if let Some(movement) = envelope.gesture_move() {
             self.lose_move(movement, from);
+        } else if envelope.moves() {
+            self.lose_aim(from);
+        } else if let Some(modifier) = envelope.modifier() {
+            let same = |entry: &Entry| entry.envelope().modifier() == Some(modifier);
+            let again = self.s.queue.iter().skip(from).any(same);
+            if !again {
+                // The user still holds it.
+                self.s.queue.lost_modifiers |= modifier;
+            }
         }
     }
 
     /// The last movement of a gesture must arrive before its end, or the gesture is
-    /// cancelled (spec section 3.7).
+    /// cancelled (spec section 3.7). A later position of a finger replaces a lost one.
+    /// The distances of a pointer add up, so a drag that lost one never ends normally.
     fn lose_move(&mut self, movement: GestureMove, from: usize) {
+        let gesture = Held::Gesture(movement.0);
+        let is_pointer = movement.1.is_none();
+        if is_pointer {
+            self.lose_aim(from);
+            if !self.is_held(gesture) {
+                return self.abandon(gesture, from); // The phone sees nothing of the drag.
+            }
+        }
         match self.s.queue.next_for(from, movement) {
             Some(Next::Move | Next::Cancel) => {}
-            Some(Next::End) => self.abandon(Held::Gesture(movement.0), from),
+            Some(Next::End) => self.abandon(gesture, from),
             None => self.s.queue.mark_lost(movement),
         }
     }
 
-    /// Something cannot end normally. If the phone may hold it, only a cleanup helps.
-    /// Otherwise its start waits before `from`.
-    fn abandon(&mut self, held: Held, from: usize) {
-        if self.is_held(held) {
-            self.needs_cleanup = true;
+    /// The pointer is not where the user saw it, so whatever waits and was aimed with
+    /// the lost movement would hit something else.
+    fn lose_aim(&mut self, from: usize) {
+        let Some(mode) = self.s.control.mode() else {
             return;
+        };
+        let mut index = from;
+        while let Some(entry) = self.s.queue.get(index) {
+            if entry.envelope().is_aimed(mode) {
+                self.end_entry(index);
+            } else {
+                index += 1;
+            }
         }
+        self.drop_orphans();
+    }
+
+    /// Something cannot end normally. If its start waits before `from`, that is not sent
+    /// either. If the phone may hold it, only a cleanup helps.
+    fn abandon(&mut self, held: Held, from: usize) {
         match held {
+            _ if self.is_held(held) && self.waiting_press(held, from).is_none() => {
+                self.needs_cleanup = true;
+            }
             Held::Gesture(id) => self.remove_gesture(id),
-            Held::Key(usage_id) => {
-                let down = ControlCommand::Key {
-                    usage_id,
-                    pressed: true,
-                };
-                let before = from.min(self.s.queue.len());
-                let index = (0..before).rev().find(|index| {
-                    let entry = self.s.queue.get(*index);
-                    entry.is_some_and(|entry| entry.envelope().command == down)
-                });
-                if let Some(entry) = index.and_then(|index| self.s.queue.remove(index)) {
-                    let outcome = CommandOutcome::NotSent(Refusal::GestureEnded);
-                    self.conclude(entry.input_id, outcome);
+            Held::Key(_) => {
+                if let Some(index) = self.waiting_press(held, from) {
+                    self.end_entry(index);
                 }
                 self.drop_orphans();
+            }
+        }
+    }
+
+    /// The last press of a key that waits before `from`. An earlier key-up belongs to an
+    /// earlier press, even one that the phone still holds. A gesture is not divided.
+    fn waiting_press(&self, held: Held, from: usize) -> Option<usize> {
+        let Held::Key(usage_id) = held else {
+            return None;
+        };
+        let down = ControlCommand::Key {
+            usage_id,
+            pressed: true,
+        };
+        let before = from.min(self.s.queue.len());
+        (0..before).rev().find(|index| {
+            let entry = self.s.queue.get(*index);
+            entry.is_some_and(|entry| entry.envelope().command == down)
+        })
+    }
+
+    /// Removes an entry whose gesture, key or aim is gone. It exists.
+    ///
+    /// Without a distance, the pointer is somewhere else for everything behind it.
+    fn end_entry(&mut self, index: usize) {
+        if let Some(entry) = self.s.queue.remove(index) {
+            let outcome = CommandOutcome::NotSent(Refusal::GestureEnded);
+            self.conclude(entry.input_id, outcome);
+            if matches!(
+                entry.envelope().command,
+                ControlCommand::MoveRelative { .. }
+            ) {
+                self.lose_aim(index);
             }
         }
     }
@@ -353,11 +439,8 @@ impl Step<'_> {
         let of_gesture = |entry: &Entry| entry.envelope().gesture_id == Some(gesture_id);
         loop {
             let index = self.s.queue.iter().position(of_gesture);
-            let Some(entry) = index.and_then(|index| self.s.queue.remove(index)) else {
-                break;
-            };
-            let outcome = CommandOutcome::NotSent(Refusal::GestureEnded);
-            self.conclude(entry.input_id, outcome);
+            let Some(index) = index else { break };
+            self.end_entry(index);
         }
         self.drop_orphans();
     }
@@ -375,13 +458,14 @@ impl Step<'_> {
             let gestures = pressed.validator.check_gestures(envelope, &capabilities);
             let fits = gestures.is_ok()
                 && pressed.keys.accepts(&envelope.command)
-                && (!envelope.starts_effect() || entry.modifiers == pressed.keys.modifiers());
+                && (!envelope.starts_effect()
+                    || envelope.modifier().is_some()
+                    || entry.modifiers == pressed.keys.modifiers());
             if fits {
                 pressed.record(envelope);
                 index += 1;
-            } else if let Some(entry) = self.s.queue.remove(index) {
-                let outcome = CommandOutcome::NotSent(Refusal::GestureEnded);
-                self.conclude(entry.input_id, outcome);
+            } else {
+                self.end_entry(index);
             }
         }
         let validator = &pressed.validator;
@@ -410,6 +494,8 @@ impl Step<'_> {
             self.needs_cleanup = true;
         } else if let Some(movement) = command.gesture_move {
             self.lose_move(movement, 0);
+        } else if command.free_move {
+            self.lose_aim(0);
         }
     }
 
@@ -487,18 +573,27 @@ impl Step<'_> {
 
     /// The command that must not wait behind the first one: the end of something that
     /// is pressed on the phone, or a movement that has to come before that end.
+    ///
+    /// The end of a finger or button whose own press still waits stays behind that.
     fn overtaking(&self) -> Option<usize> {
         let queue = &self.s.queue;
+        let pressed = self.pressed()?;
+        let capabilities = self.s.control.capabilities.as_ref()?;
+        let fits = |envelope: &CommandEnvelope| {
+            let gestures = pressed.validator.check_gestures(envelope, capabilities);
+            gestures.is_ok() && pressed.keys.accepts(&envelope.command)
+        };
         let (end, held) = queue.iter().enumerate().find_map(|(index, entry)| {
             let held = entry.envelope().ends()?;
-            self.is_held(held).then_some((index, held))
+            (self.is_held(held) && fits(entry.envelope())).then_some((index, held))
         })?;
         let Held::Gesture(gesture_id) = held else {
             return Some(end);
         };
         queue.iter().take(end + 1).position(|entry| {
             let envelope = entry.envelope();
-            envelope.gesture_id == Some(gesture_id) && !envelope.starts_effect()
+            let same = envelope.gesture_id == Some(gesture_id) && !envelope.starts_effect();
+            same && fits(envelope)
         })
     }
 
@@ -543,11 +638,26 @@ impl Step<'_> {
         let identity = envelope.identity();
         self.conclude(entry.input_id, CommandOutcome::Dispatched(identity));
         self.effects.push(Effect::Dispatch(identity));
+        let gesture = envelope.gesture_id;
         self.output.outgoing = Some(Box::new(envelope));
         if index > 0 {
-            // A modifier that went up changes what the others mean.
-            self.drop_orphans();
+            self.passed(gesture, index);
         }
+    }
+
+    /// The command went before `count` others. If it ended a gesture, the presses of the
+    /// same gesture among them can no longer happen together with it. A modifier that
+    /// went up changes what the others mean.
+    fn passed(&mut self, gesture: Option<u64>, count: usize) {
+        if gesture.is_some_and(|id| !self.is_held(Held::Gesture(id))) {
+            for index in (0..count).rev() {
+                let entry = self.s.queue.get(index);
+                if entry.is_some_and(|entry| entry.envelope().gesture_id == gesture) {
+                    self.end_entry(index);
+                }
+            }
+        }
+        self.drop_orphans();
     }
 
     /// The first command waits. It uses the probe that is on its way, or asks for one.

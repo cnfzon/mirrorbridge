@@ -29,6 +29,8 @@ pub(crate) struct RunningCommand {
     pub holds: bool,
     /// It is a movement within a gesture.
     pub gesture_move: Option<GestureMove>,
+    /// It is a movement of the pointer outside of a gesture.
+    pub free_move: bool,
 }
 
 /// How much of the event channel was already processed. The counters of one

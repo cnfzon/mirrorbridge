@@ -32,8 +32,9 @@ pub enum Refusal {
     TooLarge,
     /// More keys would be pressed than the state can remember.
     TooManyKeys,
-    /// The rest of its gesture, the press of its key or a modifier that it was meant
-    /// with is not sent, or the gesture was cancelled.
+    /// Something that it was meant with is not sent: the rest of its gesture, the press
+    /// of its key, a modifier, or the movement that aimed it. Or the gesture was
+    /// cancelled.
     GestureEnded,
     /// The iPhone did not answer a probe in time (ADR-0002, point 6, D4).
     NoRecentEvidence,

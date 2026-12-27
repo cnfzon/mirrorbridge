@@ -4,12 +4,15 @@
 //! command means for the phone is decided in `dispatch`.
 //!
 //! Everything has a limit: the number of entries, their variable data, the pressed
-//! keys, and for each of the at most two open gestures one mark for each finger.
+//! keys, and for each of the at most two open gestures one mark for each finger that is
+//! down.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
-use mirrorbridge_contracts::{CommandEnvelope, CommandIdentity, Contact, ControlCommand, Phase};
+use mirrorbridge_contracts::{
+    CommandEnvelope, CommandIdentity, Contact, ControlCommand, CoordinateMode, Phase,
+};
 
 use crate::admission::Refusal;
 
@@ -85,6 +88,11 @@ pub(crate) trait Rules {
     fn gesture_move(&self) -> Option<GestureMove>;
     /// It changes what is pressed.
     fn holds(&self) -> bool;
+    /// It acts where earlier relative movements have brought the pointer: a press of a
+    /// button, or a scroll without a position that counts (ADR-0010).
+    fn is_aimed(&self, mode: CoordinateMode) -> bool;
+    /// The modifier that it presses or releases, as a bit.
+    fn modifier(&self) -> Option<u8>;
     /// It starts a new effect on the phone (ADR-0002, point 6, D4).
     fn starts_effect(&self) -> bool;
     /// How long it may wait after its creation.
@@ -140,6 +148,21 @@ impl Rules for CommandEnvelope {
             _ => false,
         };
         starts || self.ends().is_some()
+    }
+
+    fn is_aimed(&self, mode: CoordinateMode) -> bool {
+        match &self.command {
+            ControlCommand::PointerButton { pressed, .. } => *pressed,
+            ControlCommand::Scroll { at, .. } => at.is_none() || !mode.accepts_absolute(),
+            _ => false,
+        }
+    }
+
+    fn modifier(&self) -> Option<u8> {
+        match &self.command {
+            ControlCommand::Key { usage_id, .. } => Keys::modifier(*usage_id),
+            _ => None,
+        }
     }
 
     fn starts_effect(&self) -> bool {
@@ -212,8 +235,13 @@ impl Keys {
     pub fn modifiers(&self) -> u8 {
         let pressed = self.0.range(Self::MODIFIERS);
         pressed.fold(0, |bits, usage| {
-            bits | 1 << (usage - Self::MODIFIERS.start())
+            bits | Self::modifier(*usage).unwrap_or_default()
         })
+    }
+
+    fn modifier(usage_id: u16) -> Option<u8> {
+        let is_one = Self::MODIFIERS.contains(&usage_id);
+        is_one.then(|| 1 << (usage_id - Self::MODIFIERS.start()))
     }
 }
 
@@ -224,12 +252,22 @@ impl fmt::Debug for Keys {
 }
 
 /// One waiting command and what the queue knows about it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Entry {
     pub input_id: u64,
     /// The modifiers that were pressed for the user when the command was submitted.
     pub modifiers: u8,
     pub command: QueuedCommand,
+}
+
+/// Without the modifiers (ADR-0004, point 8).
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("input_id", &self.input_id)
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Entry {
@@ -248,7 +286,7 @@ pub(crate) struct Wait {
     pub satisfied: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub(crate) struct CommandQueue {
     entries: VecDeque<Entry>,
     /// Sum of the variable data of all entries.
@@ -257,8 +295,24 @@ pub(crate) struct CommandQueue {
     /// Open gestures whose newest movement was lost. They must not end normally (spec
     /// section 3.7). A newer movement removes the mark.
     lost_moves: BTreeSet<GestureMove>,
+    /// Modifiers that the user holds although their press was lost, as bits. Whatever was
+    /// meant together with them must not run without them.
+    pub lost_modifiers: u8,
     /// The highest number that was submitted. A lower one is a repetition.
     pub last_input_id: u64,
+}
+
+/// Without the size of the variable data, which could be the length of a password, and
+/// without the modifiers (ADR-0004, point 8).
+impl fmt::Debug for CommandQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandQueue")
+            .field("entries", &self.entries)
+            .field("waiting", &self.waiting)
+            .field("lost_moves", &self.lost_moves)
+            .field("last_input_id", &self.last_input_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CommandQueue {
@@ -318,6 +372,7 @@ impl CommandQueue {
         self.bytes = 0;
         self.waiting = None;
         self.lost_moves.clear();
+        self.lost_modifiers = 0;
         self.entries.drain(..).map(|entry| entry.input_id)
     }
 
@@ -328,37 +383,52 @@ impl CommandQueue {
             .position(|entry| now_us >= entry.envelope().deadline_us)
     }
 
-    /// A movement that can go without harm if the queue is full: one outside of a
-    /// gesture, or one that a later movement of the same finger follows.
-    pub fn evictable(&self) -> Option<usize> {
-        let free = |entry: &Entry| {
-            let envelope = entry.envelope();
-            envelope.moves() && envelope.gesture_id.is_none()
+    /// A movement that can make a place for `newcomer` without harm: one outside of a
+    /// gesture that nothing behind it was aimed with, or the position of a finger that
+    /// a later one replaces. The distances of a drag add up, so none of them can go.
+    pub fn evictable(&self, newcomer: &CommandEnvelope, mode: CoordinateMode) -> Option<usize> {
+        let mut entries = self.entries.iter();
+        let last_aimed = entries.rposition(|entry| entry.envelope().is_aimed(mode));
+        let last_aimed = if newcomer.is_aimed(mode) {
+            Some(self.entries.len())
+        } else {
+            last_aimed
         };
-        self.entries.iter().position(free).or_else(|| {
+        let free = self.entries.iter().enumerate().position(|(index, entry)| {
+            let envelope = entry.envelope();
+            let aims = last_aimed.is_some_and(|last| index < last);
+            envelope.moves() && envelope.gesture_id.is_none() && !aims
+        });
+        free.or_else(|| {
             (0..self.entries.len()).find(|index| {
                 let movement = self.entries[*index].envelope().gesture_move();
-                movement.is_some_and(|m| self.next_for(index + 1, m) == Some(Next::Move))
+                movement.is_some_and(|m| {
+                    m.1.is_some() && self.next_for(index + 1, m) == Some(Next::Move)
+                })
             })
         })
     }
 
-    /// What comes next for the finger or button of a movement, at `from` or behind it.
-    /// Whatever follows its end belongs to another press.
+    /// What decides about a lost movement, at `from` or behind it. A later movement does
+    /// so only for a finger. Whatever follows the end belongs to another press.
     pub fn next_for(&self, from: usize, movement: GestureMove) -> Option<Next> {
-        let mut later = self.entries.iter().skip(from);
-        later.find_map(|entry| Next::of(entry.envelope(), movement))
+        let later = self.entries.iter().skip(from);
+        let mut later = later.filter_map(|entry| Next::of(entry.envelope(), movement));
+        later.find(|next| *next != Next::Move || movement.1.is_some())
     }
 
     pub fn mark_lost(&mut self, movement: GestureMove) {
         self.lost_moves.insert(movement);
     }
 
-    /// A newer movement brings the finger or pointer to where it belongs, and a
-    /// cancelled contact belongs nowhere.
+    /// A newer position brings a finger to where it belongs, and a cancelled contact
+    /// belongs nowhere. The lost distance of a pointer stays lost.
     pub fn forgive(&mut self, envelope: &CommandEnvelope) {
-        self.lost_moves
-            .retain(|m| !matches!(Next::of(envelope, *m), Some(Next::Move | Next::Cancel)));
+        self.lost_moves.retain(|m| match Next::of(envelope, *m) {
+            Some(Next::Move) => m.1.is_none(),
+            Some(Next::Cancel) => false,
+            Some(Next::End) | None => true,
+        });
     }
 
     /// The command would end a gesture whose last movement was lost.
@@ -382,7 +452,7 @@ impl CommandQueue {
 /// What a command does with the finger or button of an earlier movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// It moves on, so the earlier position does not matter.
+    /// It moves on. The earlier position of a finger does not matter then.
     Move,
     /// It goes up, at the position of its last movement.
     End,
@@ -397,6 +467,9 @@ impl Next {
         }
         let (gesture_id, finger) = movement;
         match &envelope.command {
+            ControlCommand::CancelGesture { gesture_id: id } => {
+                (*id == gesture_id).then_some(Self::Cancel)
+            }
             ControlCommand::PointerButton { pressed: false, .. } => {
                 let same = finger.is_none() && envelope.gesture_id == Some(gesture_id);
                 same.then_some(Self::End)

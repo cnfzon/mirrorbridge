@@ -290,6 +290,8 @@ fn cr12_11_an_older_session_gets_no_results() {
     let (mut sim, old) = ended_after_a_tap();
     next_session(&mut sim);
     sim.user(UserEvent::Stop);
+    sim.answer_command(); // The actor always reports how the running one ended.
+    assert_eq!(sim.view().lifecycle, SessionLifecycle::Stopped);
     for id in [1, 2, 3] {
         let event = command(&sim, id, &old);
         assert_eq!(results(&mut sim, event), []);

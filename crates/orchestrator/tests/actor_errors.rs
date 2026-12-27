@@ -138,7 +138,7 @@ struct Verdict {
     state: ControlState,
     /// Input closes even if nothing was sent.
     closes: bool,
-    /// The connection is over, so no release can use it, and a new one is needed.
+    /// The connection is over. One release is tried, and then a new connection is needed.
     is_over: bool,
     /// Input opens again by itself, if the phone is fine and nothing is in doubt.
     reopens: bool,
@@ -232,13 +232,14 @@ fn cr_16_every_kind_with_every_delivery() {
                     state => state,
                 };
                 assert_eq!(control.state, state, "{context}");
-                let releases = usize::from(closes && !verdict.is_over);
+                let releases = usize::from(closes);
                 assert_eq!(rig.calls(Method::Release), releases, "{context}");
+                let defects = usize::from(verdict.is_defect);
+                assert_eq!(rig.reports(Report::InternalDefect), defects, "{context}");
+                rig.run(2 * MS); // The release returns.
                 let attempt = rig.state().needed_attempt(Subsystem::Control);
                 assert_eq!(attempt.is_some(), verdict.is_over, "{context}");
                 assert_eq!(rig.calls(Method::Connect), 0, "{context}: S5 decides when");
-                let defects = usize::from(verdict.is_defect);
-                assert_eq!(rig.reports(Report::InternalDefect), defects, "{context}");
                 if reports_events {
                     println!(
                         "{kind:?} | {delivery:?} | {} | {} | {:?} {:?} | {} | {} | {}",
@@ -339,11 +340,9 @@ fn cr_16_an_event_that_says_the_same_changes_nothing() {
             assert_eq!(rig.reports(Report::DeviceLocked), locked, "{context}");
             let is_over = kind == ErrorKind::TransportLost;
             // A second change of the geometry is news, but input is closed already.
-            assert_eq!(
-                rig.calls(Method::Release),
-                usize::from(!is_over),
-                "{context}"
-            );
+            // The event ends the connection before the release begins, or later.
+            let releases = usize::from(!is_over || delay > 0);
+            assert_eq!(rig.calls(Method::Release), releases, "{context}");
             let attempt = rig.state().needed_attempt(Subsystem::Control);
             assert_eq!(attempt.is_some(), is_over, "{context}");
             assert_eq!(rig.calls(Method::Connect), 0, "{context}");
@@ -367,12 +366,11 @@ fn cr_16_a_stop_together_with_an_error() {
             assert_eq!(rig.delivery(id), Some(delivery), "{context}");
             let in_doubt = delivery == Delivery::Unknown;
             assert_eq!(rig.state().doubt().is_some(), in_doubt, "{context}");
-            assert!(rig.calls(Method::Release) <= 1, "{context}");
+            // A key was held, and a release is tried whatever the command said.
+            assert_eq!(rig.calls(Method::Release), 1, "{context}");
             assert_eq!(rig.calls(Method::Disconnect), 1, "{context}");
-            // A key was held, and no release could go through a dead connection.
-            let is_over = verdict(kind).is_over;
-            let unconfirmed = rig.reports(Report::ReleaseUnconfirmed);
-            assert_eq!(unconfirmed, usize::from(is_over), "{context}");
+            assert_eq!(rig.reports(Report::ReleaseUnconfirmed), 0, "{context}");
+            assert_eq!(rig.phone().pressed(), 0, "{context}");
             rig.check();
             rig.check_replay();
         }
@@ -380,7 +378,7 @@ fn cr_16_a_stop_together_with_an_error() {
 }
 
 /// Input closed before, and a release waits for the end of the command. The error neither
-/// asks for a second release nor takes the first one away, unless the connection is over.
+/// asks for a second release nor takes the first one away.
 #[test]
 fn cr_16_an_error_while_a_release_waits() {
     for kind in KINDS {
@@ -393,8 +391,7 @@ fn cr_16_an_error_while_a_release_waits() {
             rig.run(400 * MS);
             let context = format!("{kind:?} {delivery:?}");
             assert_eq!(rig.delivery(id), Some(delivery), "{context}");
-            let releases = usize::from(!verdict(kind).is_over);
-            assert_eq!(rig.calls(Method::Release), releases, "{context}");
+            assert_eq!(rig.calls(Method::Release), 1, "{context}");
             rig.check();
             rig.check_replay();
         }
@@ -553,7 +550,7 @@ fn cr_16_an_older_unlock_does_not_open_a_locked_phone() {
 }
 
 /// A backend without events reports no unlock either. Input stays closed. The heartbeat of
-/// S4 has to look again, and until then the user chooses the backend again.
+/// S4 has to look again. Until then the user asks for it (`fix_review.rs`) or leaves.
 #[test]
 fn cr_16_a_lock_without_events_waits_for_somebody_who_looks() {
     let error = ControlError::new(ErrorKind::DeviceLocked, Delivery::BackendAcknowledged);

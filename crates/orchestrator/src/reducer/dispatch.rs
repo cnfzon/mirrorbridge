@@ -341,6 +341,8 @@ impl Step<'_> {
     /// (ADR-0003, point 4 and G3).
     fn lose(&mut self, envelope: &CommandEnvelope, from: usize) {
         if let Some(held) = envelope.ends() {
+            // The user cannot let go of it any more.
+            self.is_urgent |= self.is_held(held) && self.waiting_press(held, from).is_none();
             self.abandon(held, from);
         } else if let Some(movement) = envelope.gesture_move() {
             self.lose_move(movement, from);
@@ -398,8 +400,6 @@ impl Step<'_> {
         match held {
             _ if self.is_held(held) && self.waiting_press(held, from).is_none() => {
                 self.needs_cleanup = true;
-                // The user cannot let go of it any more.
-                self.is_urgent = true;
             }
             Held::Gesture(id) => self.remove_gesture(id),
             Held::Key(_) => {

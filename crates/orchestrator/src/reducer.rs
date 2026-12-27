@@ -95,6 +95,9 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
 /// If the next session starts in the batch, whatever ends the old one comes before the
 /// start.
 ///
+/// If every event belongs to something that is gone, nothing happens, and not even the time
+/// passes (T21). A caller that also means the time adds [`Event::Tick`].
+///
 /// The caller limits the number of events to [`MAX_BATCH_EVENTS`]. The inbox and the channel
 /// of the backend hold no more, so only a debug build checks it. A larger batch gives a
 /// correct result, but no longer within [`MAX_BATCH_EFFECTS`].
@@ -391,17 +394,21 @@ fn fit_user(session: &Session, event: &UserEvent, exhausted: bool) -> Fit {
                 control.replacement.or(control.target) != Some(*target)
             }
             UserEvent::RetryControl => {
-                // One attempt at a time, and never without authorization.
+                // One attempt at a time. The result of a running command comes first. A check
+                // that waits for a failed release would wait for ever, so it counts for nothing.
                 let busy = control.connecting
-                    || control.validation != Validation::NotNeeded
+                    || control.running.is_some()
+                    || matches!(control.validation, Validation::Reading { .. })
                     || control.replacement.is_some()
                     || (control.connected && session.cleanup.is_calling());
-                control.epoch > 0
-                    && !busy
-                    && !matches!(
-                        control.state,
-                        ControlState::Ready | ControlState::Unauthorized
-                    )
+                // Never without authorization, and not without need. Nobody has to report that
+                // the phone was unlocked, so the user can have it checked.
+                let is_useful = match control.state {
+                    ControlState::Unauthorized => false,
+                    ControlState::Ready => control.locked,
+                    _ => true,
+                };
+                control.epoch > 0 && !busy && is_useful
             }
             UserEvent::Reauthorized => control.state == ControlState::Unauthorized,
         };
@@ -978,16 +985,20 @@ impl Step<'_> {
                 self.s.control.lock_proven_us = Some(self.core.now_us);
             }
             ErrorKind::AuthExpired => self.authorization_lost(),
-            // This connection is over. A release cannot reach the phone through it.
-            ErrorKind::TransportLost | ErrorKind::StaleSession => {
-                self.control_failed(kind, Failed::Command);
+            ErrorKind::TransportLost => self.connection_failed(),
+            // The backend works with another connection than the state.
+            ErrorKind::StaleSession => {
+                self.report(Report::InternalDefect);
+                self.connection_failed();
             }
             // The link still works, so what is pressed can be released.
             ErrorKind::PermissionDenied if !is_leaving => self.needs_user(ControlState::Failed),
             ErrorKind::HardwareUnsupported | ErrorKind::ProtocolMismatch if !is_leaving => {
                 self.needs_user(ControlState::Unsupported);
             }
-            ErrorKind::StaleGeometry => self.phone_changed(),
+            // The barrier reads the phone again. A new picture is needed only if the phone
+            // really changed, because a picture that stands still would never bring one.
+            ErrorKind::StaleGeometry => self.restart_geometry(),
             // The abilities are not the ones that the command was made for.
             ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
             ErrorKind::Internal => {
@@ -1006,6 +1017,20 @@ impl Step<'_> {
             ErrorKind::PermissionDenied
             | ErrorKind::HardwareUnsupported
             | ErrorKind::ProtocolMismatch => {}
+        }
+    }
+
+    /// The backend calls its own connection dead. Until the next one, nobody else can let go
+    /// of what is pressed, and the link may still work. So one release is tried first (spec
+    /// section 3.5, case A). [`advance_control`](Self::advance_control) ends the connection
+    /// after that, whatever the release says.
+    fn connection_failed(&mut self) {
+        self.needs_cleanup = true;
+        self.s.control.is_dying = true;
+        let is_leaving = self.s.control.replacement.is_some();
+        if !is_leaving && !self.s.control.needs_user() {
+            let reason = self.recovery_reason();
+            self.s.control.set(ControlState::Recovering, Some(reason));
         }
     }
 
@@ -1622,15 +1647,28 @@ impl Step<'_> {
         if self.core.exhausted {
             return;
         }
+        // The result of a running command belongs to this connection, and the actor always
+        // reports one. A new connection would turn it into a doubt that may be wrong.
+        let is_busy = self.s.cleanup.is_calling() || self.s.control.running.is_some();
         let control = &mut self.s.control;
-        if control.replacement.is_some() {
-            if !self.s.cleanup.is_calling() {
+        if let Some(next) = control.replacement {
+            if !is_busy {
+                // A lock belongs to the phone. Only another phone has one of its own.
+                let device = |target: ControlTarget| target.device;
+                let phones = control.target.and_then(device).zip(device(next));
+                if phones.is_some_and(|(old, new)| old != new) {
+                    control.awaits_unlock = false;
+                    control.lock_proven_us = None;
+                }
                 control.target = control.replacement.take();
                 control.target_confirmed = false;
-                // The new backend decides whether the phone is still locked.
-                control.awaits_unlock = false;
-                control.lock_proven_us = None;
                 self.connect();
+            }
+            return;
+        }
+        if control.is_dying {
+            if !is_busy {
+                self.control_failed(ErrorKind::TransportLost, Failed::Command);
             }
             return;
         }
@@ -1715,7 +1753,9 @@ impl Step<'_> {
             }
         }
         self.s.teardown = Some(teardown);
-        let over = teardown.disconnected && teardown.stream_stopped;
+        // The actor always reports how a command ended that it gave up on.
+        let is_running = self.s.control.running.is_some();
+        let over = teardown.disconnected && teardown.stream_stopped && !is_running;
         if !over && now_us < teardown.deadline_us {
             return false;
         }

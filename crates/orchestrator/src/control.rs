@@ -115,6 +115,8 @@ pub(crate) struct Control {
     pub connecting: bool,
     /// The connection can be used.
     pub connected: bool,
+    /// A command said that the connection is gone. Only a last release may still use it.
+    pub is_dying: bool,
     pub capabilities: Option<Capabilities>,
     /// Oldest capability revision that a read may report.
     pub min_revision: u64,
@@ -157,6 +159,7 @@ impl Control {
             open: false,
             connecting: false,
             connected: false,
+            is_dying: false,
             capabilities: None,
             min_revision: 0,
             validator: None,
@@ -201,6 +204,7 @@ impl Control {
     pub fn end_connection(&mut self) {
         self.connecting = false;
         self.connected = false;
+        self.is_dying = false;
         self.capabilities = None;
         self.validator = None;
         self.keys.clear();

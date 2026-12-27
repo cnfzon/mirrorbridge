@@ -69,9 +69,9 @@ const MAX_TURNS: u32 = 8;
 /// can make any more.
 const MAX_ANSWERS: usize = 2;
 /// The most that one turn can collect: the inbox, one command, one read of the channel, the
-/// results, and the stop that follows the last sender. The rest up to the limit of a batch
-/// is a reserve.
-const MOST_EVENTS: usize = MAX_WAITING + 1 + 1 + MAX_ANSWERS + 1;
+/// results, the stop that follows the last sender, and the time. The rest up to the limit
+/// of a batch is a reserve.
+const MOST_EVENTS: usize = MAX_WAITING + 1 + 1 + MAX_ANSWERS + 1 + 1;
 const _: () = assert!(MOST_EVENTS <= MAX_BATCH_EVENTS);
 
 /// The one timer of the actor.
@@ -397,7 +397,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }));
         }
         let now_us = self.clock.now_us();
-        let due_us = next_deadline(&self.state).unwrap_or(now_us);
+        let due_us = next_deadline(&self.state);
+        if due_us.is_some_and(|at_us| at_us <= now_us) && !batch.is_empty() {
+            // Events of something that is gone do not even count as time. Without this, a
+            // sender that never pauses could hold back every deadline with them.
+            batch.push(Event::Tick);
+        }
         let events = batch.len();
         debug_assert!(events <= MOST_EVENTS);
         self.ports.reducing(&batch, now_us);
@@ -416,7 +421,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let mut command = self.state.take_outgoing();
         let turn = Turn {
             now_us,
-            late_us: now_us.saturating_sub(due_us),
+            late_us: due_us.map_or(0, |at_us| now_us.saturating_sub(at_us)),
             events,
             effects: effects.len(),
         };
@@ -920,14 +925,15 @@ mod tests {
     use mirrorbridge_contracts::{BackendKind, ControlCommand};
 
     use super::*;
-    use crate::event::StreamEvent;
+    use crate::event::{SenderAppearance, StreamEvent};
     use crate::inbox::{inbox, InboxSender};
+    use crate::liveness::EvidenceSupport;
 
     struct Still;
 
     impl Clock for Still {
         fn now_us(&self) -> u64 {
-            1
+            1_000_000
         }
     }
 
@@ -1135,7 +1141,7 @@ mod tests {
     }
 
     /// The largest batch, built and not only calculated: the full inbox, one command, one read
-    /// of the channel, two results, and the stop after the last sender.
+    /// of the channel, two results, the stop after the last sender, and a deadline that passed.
     #[test]
     fn the_largest_batch_is_smaller_than_the_limit() {
         let (sender, inbox) = crate::inbox::tests::crowded();
@@ -1143,7 +1149,20 @@ mod tests {
             session_id: 1,
             control: None,
         };
-        let state = reduce_batch(&State::new(), [start], 0).next;
+        let connected = Event::Stream {
+            session_id: 1,
+            stream_epoch: 1,
+            event: StreamEvent::SenderConnected {
+                support: EvidenceSupport {
+                    probe_answers: true,
+                    ..EvidenceSupport::default()
+                },
+                same_device: None,
+                appearance: SenderAppearance::default(),
+            },
+        };
+        let state = reduce_batch(&State::new(), [start, connected], 0).next;
+        assert!(next_deadline(&state).is_some());
         let mut core = Actor::new(state, inbox, Still, Still, Heard::default()).core;
         let mut envelope = command(0);
         envelope.session_id = 1;
@@ -1162,7 +1181,7 @@ mod tests {
         let batch = core.collect();
         core.turn(batch);
         assert_eq!(core.ports.1, [MOST_EVENTS]);
-        assert_eq!(MOST_EVENTS, 84);
+        assert_eq!(MOST_EVENTS, 85);
         assert!(core.state.live_session().is_some(), "the new one waits");
     }
 

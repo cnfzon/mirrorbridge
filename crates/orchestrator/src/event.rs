@@ -160,7 +160,7 @@ pub enum Event {
 }
 
 /// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch). The actor
-/// can collect 84 at most, so 8 are a reserve.
+/// can collect 85 at most, so 7 are a reserve.
 pub const MAX_BATCH_EVENTS: usize = 92;
 
 impl Event {
@@ -229,7 +229,7 @@ impl Event {
             self,
             Self::TargetConfirmed(_)
                 | Self::User {
-                    event: UserEvent::Reauthorized,
+                    event: UserEvent::Reauthorized | UserEvent::RetryControl,
                     ..
                 }
         )
@@ -252,7 +252,8 @@ pub enum UserEvent {
     Stop,
     /// Use another backend or device, or add control to a mirror-only session.
     SelectControl(ControlTarget),
-    /// Connect control again now. Refused without authorization.
+    /// Connect control again now, or have a phone checked that was locked. Refused without
+    /// authorization.
     RetryControl,
     /// The control is authorized again.
     Reauthorized,

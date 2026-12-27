@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, CommandIdentity, ControlCommand, CoordinateMode, Delivery,
@@ -274,7 +274,7 @@ pub struct World {
     /// Whether the next change of the scaling makes it smaller.
     is_large: Arc<AtomicBool>,
     /// When the process slept, and for how long.
-    stalls: Vec<(u64, u64)>,
+    stalls: Arc<Mutex<Vec<(u64, u64)>>>,
     /// The greatest lateness of the timer.
     late_us: u64,
     /// `Stale` does nothing with it, for comparisons that need the same steps.
@@ -300,7 +300,7 @@ impl World {
             gesture: 0,
             press: 0,
             is_large: Arc::default(),
-            stalls: Vec::new(),
+            stalls: Arc::default(),
             late_us: 0,
             ignores_stale: false,
         };
@@ -357,7 +357,8 @@ impl World {
             Step::Manual(is_manual) => self.rig.stage().is_manual = is_manual,
             Step::Wait(time) => self.rig.run(time),
             Step::Stall(time) => {
-                self.stalls.push((self.rig.now(), time));
+                let stall = (self.rig.now(), time);
+                self.stalls.lock().expect("no panic").push(stall);
                 self.rig.stall(time);
             }
             Step::Late(late) => {
@@ -377,9 +378,28 @@ impl World {
     /// How late something can be that should happen between the two moments: every sleep
     /// of the process that touches them, and up to three timers one after another.
     fn slack(&self, from_us: u64, to_us: u64) -> u64 {
-        let stalls = self.stalls.iter();
-        let own = stalls.filter(|(start, time)| *start <= to_us && start + time >= from_us);
+        let stalls = self.stalls.lock().expect("no panic");
+        let own = stalls
+            .iter()
+            .filter(|(start, time)| *start <= to_us && start + time >= from_us);
         own.map(|(_, time)| time).sum::<u64>() + 3 * self.late_us
+    }
+
+    /// The process sleeps at the n-th place that the actor reaches from now on. Never between
+    /// the last look at the clock and the call of the backend: nobody can notice that.
+    pub fn sleep_inside(&mut self, places: u8, time: u64) {
+        let (mut left, clock) = (Some(places), self.rig.clock.clone());
+        let stalls = Arc::clone(&self.stalls);
+        self.rig.stage().hook = Some(Box::new(move |point, _| match left {
+            Some(0) if !matches!(point, Point::Called(_)) => {
+                left = None;
+                let now = mirrorbridge_contracts::Clock::now_us(&clock);
+                stalls.lock().expect("no panic").push((now, time));
+                clock.advance_by(time);
+            }
+            Some(places) => left = Some(places.saturating_sub(1)),
+            None => {}
+        }));
     }
 
     fn set_late(&mut self, late: u64) {

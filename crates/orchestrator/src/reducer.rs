@@ -1194,6 +1194,8 @@ impl Step<'_> {
         let running = self.is_running();
         let control = &mut self.s.control;
         control.awaits_unlock = false;
+        // A check that already runs may still answer with the lock from before.
+        let is_read = matches!(control.validation, Validation::Reading { .. });
         if !running {
             return;
         }
@@ -1201,7 +1203,7 @@ impl Step<'_> {
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
             self.need_attempt();
-        } else if control.locked && control.connected && !control.needs_user() {
+        } else if (control.locked || is_read) && control.connected && !control.needs_user() {
             control.validation = Validation::Needed;
         }
     }

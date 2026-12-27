@@ -132,7 +132,7 @@ On the branch `feat/orchestrator-actor`, authorized by Master Task 007.3.
 | RT-04-06 | PARTIAL | "Recover" belongs to S6 |
 | Races, overflow, slots, stop, 16 properties, long sequences, replay | PASS | [Tests](testing.md#tests-of-p1b-3-step-s3) |
 | Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s3) |
-| Review by eight other AI contexts | Done | It is no human review. All confirmed defects but one are [fixed](phase-1b3-s3-design.md#18-what-the-review-found). The open one is KI-24. |
+| Review by nine other AI contexts | Done | It is no human review. All confirmed defects but one are [fixed](phase-1b3-s3-design.md#18-what-the-review-found). The open one is KI-24. |
 | Closing input within 850 ms | PASS in virtual time, up to 50 ms of lateness | [Time budget](phase-1b3-s3-design.md#14-time-budget). Windows is `UNVERIFIED`. |
 | S4 to S6 | Not authorized | |
 | Any behavior with a real receiver, backend or iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B, and test M4 |

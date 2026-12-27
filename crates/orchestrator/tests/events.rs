@@ -10,8 +10,8 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, GeometryReading, PipelineHealth, StreamEvent,
-    Subsystem, TargetConfirmation, UiEvent, UserEvent,
+    reduce_batch, ClosingCause, ControlEvent, Effect, Event, GeometryReading, PipelineHealth,
+    StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
 };
 use support::{empty_snapshot, key, other_target, target, Sim, MS, SESSION};
 
@@ -705,4 +705,60 @@ fn an_old_snapshot_that_comes_twice_closes_nothing() {
     sim.observe(snapshot);
     assert!(sim.is_open(), "{:?}", sim.state.closing_causes());
     assert_eq!(sim.releases(), 0);
+}
+
+/// I-1: a check can say "locked" from before the unlock. Whichever of the two comes first,
+/// the unlock asks for a new check, or input would stay closed for ever.
+#[test]
+fn an_unlock_while_the_state_is_read_is_not_forgotten() {
+    for order in [
+        "read first",
+        "unlock first",
+        "one batch",
+        "one batch, turned around",
+    ] {
+        let mut sim = Sim::new(CoordinateMode::Relative);
+        sim.start(Some(target()));
+        sim.auto.read_state = false;
+        sim.go_live();
+        let (sender, mut receiver) = channel(&sim);
+        let request_id = sim.state_request();
+        let mut reading = sim.state_reading();
+        reading.health.device_locked = Some(true);
+        sender.send(BackendEventKind::DeviceUnlocked, sim.now);
+        let control = |event| Event::Control {
+            session_id: sim.session,
+            control_epoch: sim.control_epoch(),
+            event,
+        };
+        let result = Ok(Box::new(reading));
+        let read = control(ControlEvent::StateRead { request_id, result });
+        let unlock = control(ControlEvent::Observed(Box::new(receiver.read())));
+        let batches = match order {
+            "read first" => vec![vec![read], vec![unlock]],
+            "unlock first" => vec![vec![unlock], vec![read]],
+            "one batch" => vec![vec![read, unlock]],
+            _ => vec![vec![unlock, read]],
+        };
+        let mut requests = Vec::new();
+        for batch in batches {
+            let transition = reduce_batch(&sim.state, batch, sim.now);
+            sim.state = transition.next;
+            requests.extend(transition.effects.into_iter().filter_map(|effect| {
+                let Effect::ReadState { request_id, .. } = effect else {
+                    return None;
+                };
+                Some(request_id)
+            }));
+        }
+        let request_id = *requests
+            .last()
+            .unwrap_or_else(|| panic!("no check: {order}"));
+        let result = Ok(Box::new(sim.state_reading()));
+        sim.control(ControlEvent::StateRead { request_id, result });
+        sim.confirm();
+        sim.frame();
+        sim.wait(100 * MS);
+        assert!(sim.is_open(), "{order}: {:?}", sim.state.closing_causes());
+    }
 }

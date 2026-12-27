@@ -631,3 +631,28 @@ fn a_command_before_its_session_runs_is_refused_at_once() {
     rig.run(MS);
     assert!(rig.shared.lock().expect("no panic").results.is_empty());
 }
+
+/// H-F1: the user cannot answer a loss that is in the same batch, because the window has not
+/// shown it. So the loss still needs an answer.
+#[test]
+fn an_authorization_does_not_answer_a_loss_that_nobody_has_seen() {
+    for together in [false, true] {
+        let mut rig = open();
+        if together {
+            rig.fault(Fault::AuthenticationExpired);
+            rig.fault(Fault::Reauthorized);
+        }
+        rig.user(UserEvent::Reauthorized);
+        rig.settle();
+        if !together {
+            rig.fault(Fault::AuthenticationExpired);
+            rig.fault(Fault::Reauthorized);
+            rig.settle();
+        }
+        rig.confirm();
+        rig.frame();
+        rig.run(200 * MS);
+        assert!(rig.has(ClosingCause::AuthorizationRequired), "{together}");
+        rig.check();
+    }
+}

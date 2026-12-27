@@ -20,7 +20,7 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 725 test functions. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 727 test functions. |
 | L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 55 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
@@ -134,7 +134,7 @@ Every test of this step polls the real actor by hand, with a virtual clock and t
 | Races: every event at every point, and two events at any two points | 2 | `actor_races.rs` |
 | Overflow of the inbox | 10 | `actor_overflow.rs` |
 | Late timers | 7 | `actor_timing.rs` |
-| Findings of the review | 20 | `actor_review.rs` |
+| Findings of the review | 21, and 2 in `events.rs` | `actor_review.rs` |
 | One batch against single events | 107,811 sequences, and 50,000 random ones | `actor_together.rs` |
 | Properties | 16, with 100,000 cases each | `actor_properties.rs` |
 | Long sequences | 16 with 20,000 steps each | `actor_properties.rs` |

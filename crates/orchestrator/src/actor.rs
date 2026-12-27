@@ -123,7 +123,8 @@ pub struct Turn {
     pub effects: usize,
 }
 
-/// Drives the state and one backend. See the [module](self).
+/// Drives the state and one backend. Its documentation is [`run`](Self::run) and the record
+/// of step S3.
 pub struct Actor<C, T, P> {
     core: Core<C, T, P>,
 }

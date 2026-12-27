@@ -84,7 +84,7 @@ Every kind of event has places of its own, so no kind can push out another. A se
 | Commands | 64, and 64 KiB of variable data | Refused at once with `QueueFull` |
 
 - Three sessions can have events at the same time: the running one, the one that starts, and the one that waits. All other events are refused and counted.
-- Commands are only for the running session. Any other one gets `StaleSession` at once, so it always has a result, also if its session never starts.
+- Commands are only for the running session. Any other one gets `StaleSession` at once, so it always has a result, also if its session never starts. The only accepted commands without a result are those whose session **and** the next one end before the actor takes them. They count as stale and are never sent.
 - **No emergency queue for releases.** If the end of a press, a movement or a modifier finds no room, `InputLost` takes its place. It closes input, empties the queue and asks for one release of everything (ADR-0003, G3). This is safe for any number of lost ends and needs one place.
 - ADR-0003 names only `Up`. A lost movement or modifier changes the meaning of the commands behind it, so it counts too. This is stricter.
 - The inbox has one mutex. It is held for a short copy, and no waker runs under it. So the inbox is **not** lock-free and not wait-free, and a sender can wait for the mutex.
@@ -221,7 +221,7 @@ There is one place for each kind of call, and no queue. The table is also in `ex
 
 - The time counts from the turn that takes the stop out of the inbox. The inbox has no clock.
 - If the last sender is gone, the actor stops the session by itself.
-- A release that already runs is used. A doubt stays. A new start waits for the end of the old session.
+- A release that already runs is used. A doubt stays. A start is accepted only in the turn that ends the old session or later. Before that it is ignored, as P1B-2 decided (P10-02), so the window has to send it after the end.
 - **A backend that blocks the thread stops the actor, and no future can interrupt that.** The limit of 2,000 ms does not hold then. The contract of the trait forbids blocking, and the shell needs a watchdog (P5).
 - After a pause of the whole process, all of these limits can be over at once. The session then ends in the first turn.
 
@@ -322,7 +322,7 @@ The mock and virtual time give this evidence. No device was involved.
 
 ## 18. What the review found
 
-Seven AI contexts, each without the notes of the author, read the code or tried to break it. **This is no human review.** An eighth one read the fixes, and found six more defects, two of them serious. Every confirmed defect was reproduced by a test that failed before the fix. The sequences are in `actor_review.rs`.
+Seven AI contexts, each without the notes of the author, read the code or tried to break it. **This is no human review.** An eighth one read the fixes, and found six more defects, two of them serious. A ninth one read the fixes of those. It found no regression and no way to open input, but one older defect that keeps input closed (I-1). Every confirmed defect was reproduced by a test that failed before the fix. The sequences are in `actor_review.rs`.
 
 | Finding | Severity | Before | Now |
 |---|---|---|---|
@@ -342,6 +342,9 @@ Seven AI contexts, each without the notes of the author, read the code or tried 
 | H-F4 | P2 | A `disconnect` for which no backend exists kept its place, so the actor would have spun. No way there is known. | The place is always cleared |
 | H-F5 | P2 | A command for a session whose start was replaced had no result | Commands only for the running session |
 | H-F6 | P3 | An old snapshot could count as a gap | Only a newer one can |
+| I-1 | P2 | The user unlocks the phone while the state is being read. The answer still said "locked", and nothing asked again, so input stayed closed until the phone was locked and unlocked once more. The reducer of P1B-2 had this too. | An unlock makes a running check start again |
+| I-2 | P3 | Commands of a session get no result if two sessions end before the actor took them | Documented, see [section 4](#4-bounded-inbox) |
+| I-3 | P3 | This page said that a start waits for the old session | Corrected |
 | A5 | P2 | The kind of an error of `execute` is discarded | Open, KI-24 |
 
 Three defects were found by the author's own tests before the review: a dispatched command that survived a cleanup, a release on a lost link, and only one look before `execute`.

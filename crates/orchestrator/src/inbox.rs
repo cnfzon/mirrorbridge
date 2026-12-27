@@ -144,6 +144,10 @@ impl InboxSender {
     /// - [`ErrorKind::UnsupportedOperation`] for an event that only the actor may create:
     ///   [`Event::Control`] and [`Event::Tick`].
     /// - [`ErrorKind::TransportLost`] if the actor is gone.
+    ///
+    /// An accepted command has its result later. The only exception: if its session and the
+    /// one after it have both ended before the actor took it, nobody remembers its numbers,
+    /// and it only counts as stale. It was never sent.
     pub fn send(&self, event: Event) -> Result<(), Refusal> {
         let (result, waker) = match event {
             Event::Command {

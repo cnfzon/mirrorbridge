@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
@@ -106,6 +106,8 @@ pub struct Stuck {
 pub struct Stage {
     pub journal: Vec<(u64, Note)>,
     pub calls: Vec<(u64, Method, Mark)>,
+    /// How often the actor polled the future of a call.
+    pub call_polls: usize,
     active: Option<Method>,
     pub overlaps: u32,
 
@@ -305,16 +307,29 @@ impl Watched {
     }
 }
 
+/// Counts how often the actor polls a call.
+async fn counted<F: Future>(shared: Shared, call: F) -> F::Output {
+    let mut call = pin!(call);
+    poll_fn(|cx| {
+        enter(&shared).call_polls += 1;
+        call.as_mut().poll(cx)
+    })
+    .await
+}
+
 /// Runs a call of the mock. A stuck one does nothing at all and never returns.
 macro_rules! visit {
     ($self:ident, $method:expr, $stuck:expr, $call:expr) => {{
-        let visit = Visit::begin($self, $method);
-        let is_stuck = $self.is_stuck($stuck);
-        if is_stuck {
-            std::future::pending::<()>().await;
-        }
-        let result = $call.await;
-        visit.end(result)
+        counted(Arc::clone(&$self.shared), async {
+            let visit = Visit::begin($self, $method);
+            let is_stuck = $self.is_stuck($stuck);
+            if is_stuck {
+                std::future::pending::<()>().await;
+            }
+            let result = $call.await;
+            visit.end(result)
+        })
+        .await
     }};
 }
 
@@ -357,6 +372,37 @@ impl ControlBackend for Watched {
     }
 
     async fn execute(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
+        counted(Arc::clone(&self.shared), self.carry_out(command)).await
+    }
+
+    async fn release_all(&mut self) -> Result<(), ControlError> {
+        visit!(
+            self,
+            Method::Release,
+            |s| s.release,
+            self.inner.release_all()
+        )
+    }
+
+    async fn disconnect(&mut self) -> Result<(), ControlError> {
+        visit!(self, Method::Disconnect, |s| s.disconnect, async {
+            let duration = enter(&self.shared).disconnect_us;
+            self.clock.sleep(duration).await;
+            self.inner.disconnect().await
+        })
+    }
+
+    fn take_events(&mut self) -> Option<BackendEventReceiver> {
+        self.inner.take_events()
+    }
+
+    fn operation_isolation(&self) -> OperationIsolation {
+        self.inner.operation_isolation()
+    }
+}
+
+impl Watched {
+    async fn carry_out(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
         let identity = command.identity();
         let visit = Visit::begin(self, Method::Execute(identity));
         let own_us = u64::from(command.command.timeout_ms()) * MS;
@@ -395,31 +441,6 @@ impl ControlBackend for Watched {
         };
         self.note(Note::Answer(identity, delivery));
         visit.end(result)
-    }
-
-    async fn release_all(&mut self) -> Result<(), ControlError> {
-        visit!(
-            self,
-            Method::Release,
-            |s| s.release,
-            self.inner.release_all()
-        )
-    }
-
-    async fn disconnect(&mut self) -> Result<(), ControlError> {
-        visit!(self, Method::Disconnect, |s| s.disconnect, async {
-            let duration = enter(&self.shared).disconnect_us;
-            self.clock.sleep(duration).await;
-            self.inner.disconnect().await
-        })
-    }
-
-    fn take_events(&mut self) -> Option<BackendEventReceiver> {
-        self.inner.take_events()
-    }
-
-    fn operation_isolation(&self) -> OperationIsolation {
-        self.inner.operation_isolation()
     }
 }
 

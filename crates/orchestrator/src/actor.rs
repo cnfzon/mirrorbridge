@@ -172,6 +172,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
         let mut core = self.core;
         let mut backend: Option<(ControlTarget, Box<dyn ControlBackend>)> = None;
         loop {
+            poll_fn(|cx| core.pause(cx)).await;
             let Some(purpose) = core.next_call() else {
                 if poll_fn(|cx| core.poll(cx, None)).await == Next::Over {
                     return core.state;
@@ -265,16 +266,26 @@ struct Core<C, T, P> {
 impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     // --- Turns --------------------------------------------------------------
 
+    /// Pending once after [`MAX_TURNS`] turns. The actor wakes itself, so it goes on as soon
+    /// as the others had their time.
+    ///
+    /// [`Actor::run`] asks this before it looks for the next call too. So a call never begins
+    /// without a turn left, and no pause lies between the last look at a command and the
+    /// call of the backend.
+    fn pause(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.turns < MAX_TURNS {
+            return Poll::Ready(());
+        }
+        self.turns = 0;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
     /// Takes turns until the running call ends or has to end, or without a call after one
-    /// turn. Pending only after every waker is registered.
+    /// turn. Pending only after every waker is registered, or for a [`pause`](Self::pause).
     fn poll(&mut self, cx: &mut Context<'_>, mut call: Option<&mut Running<'_>>) -> Poll<Next> {
         loop {
-            // A command that was decided starts before anything else can happen.
-            let is_starting = self.places.command().is_some()
-                || self.current.is_some_and(|current| !current.is_started);
-            if self.turns >= MAX_TURNS && !is_starting {
-                self.turns = 0;
-                cx.waker().wake_by_ref();
+            if self.pause(cx).is_pending() {
                 return Poll::Pending;
             }
             let mut has_ended = self.poll_call(cx, &mut call);

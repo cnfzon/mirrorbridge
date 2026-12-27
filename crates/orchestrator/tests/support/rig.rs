@@ -138,6 +138,9 @@ pub struct Stage {
     pub stuck: Stuck,
     /// How long a call of `disconnect` takes at least.
     pub disconnect_us: u64,
+    /// How long these calls take before the mock answers.
+    pub health_us: u64,
+    pub metrics_us: u64,
     /// The backend knows the lock only from its events.
     pub hides_lock: bool,
     /// The receiver confirms its end.
@@ -308,6 +311,13 @@ impl Watched {
         which(&enter(&self.shared).stuck)
     }
 
+    async fn wait(&self, duration: fn(&Stage) -> u64) {
+        let duration = duration(&enter(&self.shared));
+        if duration > 0 {
+            self.clock.sleep(duration).await;
+        }
+    }
+
     fn note(&self, note: Note) {
         let now = self.clock.now_us();
         enter(&self.shared).journal.push((now, note));
@@ -362,6 +372,7 @@ impl ControlBackend for Watched {
     async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
         visit!(self, Method::Health, |s| s.health, async {
             let hides_lock = enter(&self.shared).hides_lock;
+            self.wait(|stage| stage.health_us).await;
             self.inner.health_check().await.map(|report| HealthReport {
                 device_locked: report.device_locked.filter(|_| !hides_lock),
                 ..report
@@ -370,12 +381,10 @@ impl ControlBackend for Watched {
     }
 
     async fn device_metrics(&mut self) -> Result<Option<DeviceMetrics>, ControlError> {
-        visit!(
-            self,
-            Method::Metrics,
-            |s| s.metrics,
-            self.inner.device_metrics()
-        )
+        visit!(self, Method::Metrics, |s| s.metrics, async {
+            self.wait(|stage| stage.metrics_us).await;
+            self.inner.device_metrics().await
+        })
     }
 
     async fn execute(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {

@@ -252,6 +252,12 @@ impl CommandValidator {
         }
     }
 
+    /// Whether no button and no finger is down.
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        self.touch.is_none() && self.pointer.is_none()
+    }
+
     /// Whether a button or finger of the gesture is down.
     #[must_use]
     pub fn is_active(&self, gesture_id: u64) -> bool {

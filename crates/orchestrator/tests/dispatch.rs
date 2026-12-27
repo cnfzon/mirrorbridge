@@ -393,11 +393,9 @@ fn rt_03_05_an_expired_up_and_a_capability_change_cause_one_cleanup_each() {
         _ => None,
     });
     let cleanup = releases.next_back().expect("just counted");
-    // The release waits for the command, which is given up after the grace time.
+    // The release waits for the command, and nobody else can let go of the button. So the
+    // command gets no grace time (ADR-0015).
     let is_drop = |e: &Effect| matches!(e, Effect::DropCommand(_));
-    sim.wait(500 * MS - 1);
-    assert_eq!(sim.count(is_drop), 0);
-    sim.wait(1);
     assert_eq!(sim.count(is_drop), 1);
     sim.answer_command(); // The answer was already on its way.
     assert_eq!(sim.releases(), 1);

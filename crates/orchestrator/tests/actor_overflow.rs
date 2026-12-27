@@ -190,8 +190,8 @@ fn a_command_that_presses_nothing_is_only_refused() {
     assert_eq!(rig.outbox.counters().released, 0);
 }
 
-/// The release waits for the running command, so its button may still go down once. Then
-/// everything goes up.
+/// Nobody else can let go of the button any more, so the release does not wait for the press
+/// (ADR-0015). The phone may have seen it, so its result is unknown.
 #[test]
 fn an_overflow_while_the_press_is_running() {
     let mut rig = Rig::active(CoordinateMode::Both, |_| {});
@@ -202,13 +202,13 @@ fn an_overflow_while_the_press_is_running() {
     fill(&mut rig);
     assert_eq!(rig.submit(Some(7), button(false)), Err(Refusal::QueueFull));
     rig.run(100 * MS);
-    assert_eq!(rig.calls(Method::Release), 0, "never at the same time");
-    rig::finish(&rig.shared);
-    rig.run(20 * MS);
-    let end = rig.times(|m| matches!(m, Method::Execute(_)), Mark::Returned);
-    assert_eq!(end, [start + 100 * MS]);
+    let end = rig.times(|m| matches!(m, Method::Execute(_)), Mark::Dropped);
+    assert_eq!(end, [start], "no grace time");
     assert_eq!(rig.times(|m| m == Method::Release, Mark::Called), end);
-    assert_eq!(rig.delivery(press), Some(Delivery::BackendAcknowledged));
+    let marks: Vec<_> = rig.stage().calls.iter().map(|(.., mark)| *mark).collect();
+    let order = [Mark::Dropped, Mark::Called, Mark::Returned];
+    assert_eq!(marks, order, "never at the same time");
+    assert_eq!(rig.delivery(press), Some(Delivery::Unknown));
     assert_eq!(rig.phone().pressed(), 0);
     rig.check();
     rig.check_replay();

@@ -31,15 +31,35 @@ pub(crate) struct RunningCommand {
     pub device: Option<DeviceHandle>,
     /// It changes what is pressed.
     pub holds: bool,
+    /// Something may be pressed on the phone while it runs: by itself, or since before. No
+    /// other command starts in the meantime, so this cannot change.
+    pub may_hold: bool,
     /// It is a movement within a gesture.
     pub gesture_move: Option<GestureMove>,
     /// It is a movement of the pointer outside of a gesture.
     pub free_move: bool,
-    /// When the actor gives up on it: its time limit, or the end of a shorter grace time.
-    /// It never moves back.
-    pub drop_at_us: u64,
+    /// Its own time limit, counted from its dispatch. It never changes.
+    pub limit_us: u64,
+    /// The end of its grace time, since something closed input. It only becomes earlier.
+    pub grace_until_us: Option<u64>,
     /// The actor was told to give up on it. Its result is still to come.
     pub is_dropped: bool,
+}
+
+impl RunningCommand {
+    /// When the actor gives up on it.
+    pub fn drop_at_us(&self) -> u64 {
+        self.grace_until_us
+            .map_or(self.limit_us, |until_us| until_us.min(self.limit_us))
+    }
+
+    /// Something closed input. A later reason never extends an earlier grace time.
+    pub fn shorten(&mut self, until_us: u64) {
+        let earlier = self
+            .grace_until_us
+            .map_or(until_us, |old| old.min(until_us));
+        self.grace_until_us = Some(earlier);
+    }
 }
 
 /// How much of the event channel was already processed. The counters of one

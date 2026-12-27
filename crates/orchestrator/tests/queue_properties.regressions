@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b7e283d6d5d2f54ed5efec5879d50e9a4d095b510e16a9a64850a53d4b70b4e2 # shrinks to ((0, 0, 6), [Chord(0, Tap, Fine), Wait(200000)])
+cc c32138b81893c752a3e10c9afe73ea7ba36612e6aa9eb35e167024269a19d671 # shrinks to (((0, 0, 6), [Stroke { fingers: 0, moves: 0, gap: 0, end: Fine }, Recover]), 100)
+cc 21f2c4b78060609519ea57c90620d4a74243497d9b7f572569d4309a92d6abe3 # shrinks to ((0, 0, 6), [Stroke { fingers: 0, moves: 0, gap: 0, end: Fine }, Recover])
+cc 8669fbf85df2ff369d43bcdbbcfb1b4702e3df3632d28221c8a9fbba171a80ba # shrinks to ((0, 0, 6), [Stroke { fingers: 0, moves: 0, gap: 0, end: Fine }, Recover])
+cc bbffaa5443369972a60e916df7bb9d9910ff2417a8439ead2499c69fec3bd58f # shrinks to ((0, 0, 6), [Stroke { fingers: 0, moves: 0, gap: 0, end: Fine }, Recover])
+cc 6cfba6414467cdb7af1d5fb2360d876d3215258d41477fd5bbd90f2ef2f34db5 # shrinks to ((1, 0, 6), [Chord(0, Touch(0, Down, 0), Fine), Stroke { fingers: 2, moves: 2, gap: 2625, end: Fine }, Submit(Key(0, true), Fine), Stroke { fingers: 0, moves: 1, gap: 50000, end: Fine }])

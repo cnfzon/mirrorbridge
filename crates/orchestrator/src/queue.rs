@@ -213,6 +213,10 @@ impl Keys {
         self.0.contains(&usage_id)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }

@@ -124,9 +124,10 @@ fn rt_04_07_each_invalidation_has_its_grace_time() {
             GRACE_US,
             Box::new(|sim| drop(sim.stream(StreamEvent::TransportClosed))),
         ),
+        // The gesture touches the screen, and the lost input may have been its end.
         (
             "input lost",
-            GRACE_US,
+            0,
             Box::new(|sim| {
                 let session_id = sim.session;
                 sim.send(Event::InputLost { session_id });

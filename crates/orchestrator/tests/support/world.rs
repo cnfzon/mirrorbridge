@@ -26,7 +26,7 @@ use proptest::strategy::Union;
 use crate::rig::{finish, Deed, Mark, Method, Note, Point, Rig, Shared, Stuck};
 use crate::support::{button, capabilities, dpi, motion, scroll, tap, CENTER, MS};
 
-/// From ADR-0004, not from the code.
+/// From ADR-0004 and the ruling in ADR-0015, not from the code.
 const GRACE: u64 = 500 * MS;
 const STOP: u64 = 2_000 * MS;
 const DRAIN: u64 = 12_000 * MS;
@@ -232,6 +232,8 @@ pub struct Tally {
     pub closings_with_waiting: u64,
     pub crowded_batches: u64,
     pub in_the_gap: u64,
+    /// Lost input while something could be pressed ended a command at once.
+    pub urgent: u64,
 }
 
 impl Tally {
@@ -257,6 +259,7 @@ impl Tally {
             closings_with_waiting: self.closings_with_waiting + b.closings_with_waiting,
             crowded_batches: self.crowded_batches + b.crowded_batches,
             in_the_gap: self.in_the_gap + b.in_the_gap,
+            urgent: self.urgent + b.urgent,
         }
     }
 }
@@ -716,10 +719,23 @@ macro_rules! rule {
 struct Running {
     identity: CommandIdentity,
     since_us: u64,
-    /// The earliest moment at which it has to be given up.
+    /// The moment at which it has to be given up.
     limit_us: u64,
+    /// Before this one, nobody may give up on it. The same, except for a cause that the
+    /// journal does not show exactly.
+    earliest_us: u64,
+    /// The phone may hold something while it runs.
+    may_hold: bool,
     /// A reason came that did not shorten the time, or that did.
     reasons: u32,
+}
+
+impl Running {
+    fn end_by(&mut self, at_us: u64) {
+        self.limit_us = self.limit_us.min(at_us);
+        self.earliest_us = self.earliest_us.min(at_us);
+        self.reasons += 1;
+    }
 }
 
 impl World {
@@ -746,6 +762,7 @@ impl World {
         let mut last_cleanup: Option<(u64, u32)> = None;
         let mut is_new_request = true;
         let mut is_clean = false;
+        let mut lost_end = None;
         for (at, note) in &stage.journal {
             let at = *at;
             let was_gap = std::mem::take(&mut is_gap);
@@ -780,7 +797,8 @@ impl World {
                             // grace time began before the note of it.
                             let slack = self.slack(running.since_us, at);
                             rule!(
-                                at + slack >= limit && at <= limit.saturating_add(slack),
+                                at + slack >= running.earliest_us
+                                    && at <= limit.saturating_add(slack),
                                 "P6: given up at {at} instead of {limit} ({:?})",
                                 running.identity
                             );
@@ -798,7 +816,7 @@ impl World {
                         }
                     }
                 }
-                Note::Began(identity, own_us) => {
+                Note::Began(identity, own_us, may_hold) => {
                     let mut limit_us = at + own_us;
                     if is_blocked || !is_open {
                         // It started in the gap, so its reason is already here.
@@ -808,9 +826,19 @@ impl World {
                         identity: *identity,
                         since_us: at,
                         limit_us,
+                        earliest_us: limit_us,
+                        may_hold: *may_hold,
                         reasons: 0,
                     });
                 }
+                // Nobody can let go of what is pressed, so the release comes at once.
+                Note::InputLost => {
+                    if let Some(running) = running.as_mut().filter(|running| running.may_hold) {
+                        tally.urgent += 1;
+                        running.end_by(at);
+                    }
+                }
+                Note::LostEnd => lost_end = Some(at),
                 Note::Answer(identity, delivery) => {
                     answers.insert(*identity, *delivery);
                     tally.answered += 1;
@@ -824,8 +852,12 @@ impl World {
                         is_clean = false;
                     } else if let Some(running) = &mut running {
                         tally.grace_ends += u64::from(at + GRACE < running.limit_us);
-                        running.limit_us = running.limit_us.min(at + GRACE);
-                        running.reasons += 1;
+                        running.end_by(at + GRACE);
+                        if lost_end == Some(at) && running.may_hold {
+                            // Either this closed input, and then the command ends now, or
+                            // something else did in the same turn.
+                            running.earliest_us = running.earliest_us.min(at);
+                        }
                     }
                 }
                 Note::Ended(session) => {
@@ -899,8 +931,7 @@ impl World {
                     if let Some(running) = &mut running {
                         tally.closings_while_running += 1;
                         if *at_once {
-                            running.limit_us = running.limit_us.min(at);
-                            running.reasons += 1;
+                            running.end_by(at);
                         }
                     }
                 }

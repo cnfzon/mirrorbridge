@@ -30,8 +30,8 @@ use crate::state::{
 pub const RELEASE_LIMIT_US: u64 = 1_000_000;
 /// The session ends at most this long after the first `UserStop` (spec T20).
 pub const STOP_LIMIT_US: u64 = 2_000_000;
-/// How long a running command may go on after input closed for a reason that does not
-/// make it dangerous (ADR-0004, point 3). `[ASSUMPTION]`
+/// How long a running command may go on after input closed for a reason that is known to be
+/// harmless for it (ADR-0004, point 3). Every other reason ends it at once. `[ASSUMPTION]`
 pub const GRACE_US: u64 = 500_000;
 
 /// The result of one transition.
@@ -294,7 +294,7 @@ fn deadline(state: &State, command_ended: bool) -> Option<u64> {
     let command = session.control.running.as_ref();
     let command = command.filter(|command| !command_ended && !command.is_dropped);
     teardown
-        .chain(command.map(|command| command.drop_at_us))
+        .chain(command.map(RunningCommand::drop_at_us))
         .chain(stream)
         .chain(geometry)
         .chain(session.queue_deadlines())
@@ -548,6 +548,7 @@ fn advance(state: &mut State, moment: Moment, event: Option<Event>, effects: &mu
             effects: &mut *effects,
             output: &mut state.output,
             needs_cleanup: false,
+            is_urgent: false,
             s: session,
         };
         if let Some(event) = event {
@@ -629,6 +630,9 @@ struct Step<'a> {
     output: &'a mut Output,
     /// Something ended early while the gate was open (ADR-0003).
     needs_cleanup: bool,
+    /// The running command must not delay what this event asks for: a release that the user
+    /// can no longer do, or a check whether something worse happened (ADR-0015).
+    is_urgent: bool,
     s: Session,
 }
 
@@ -636,8 +640,7 @@ impl Step<'_> {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Tick | Event::Start { .. } => {}
-            // With closed input, nothing can be pressed that no cleanup releases.
-            Event::InputLost { .. } => self.needs_cleanup = true,
+            Event::InputLost { .. } => self.input_lost(),
             Event::User { event, .. } => self.apply_user(event),
             Event::TargetConfirmed(_) => self.s.control.target_confirmed = true,
             Event::Ui { event, .. } => self.apply_ui(event),
@@ -750,6 +753,15 @@ impl Step<'_> {
         self.s.geometry.forget_phone();
         self.s.geometry.require_new_frame(self.core.now_us);
         self.restart_geometry();
+    }
+
+    /// Something that the phone must hear is lost, and the event does not say what
+    /// (ADR-0003, G3). A cleanup releases whatever is pressed. If something can be pressed,
+    /// this may have been the only way to let go of it, so the cleanup does not wait.
+    fn input_lost(&mut self) {
+        self.needs_cleanup = true;
+        let running = self.s.control.running.as_ref();
+        self.is_urgent |= running.is_some_and(|command| command.may_hold);
     }
 
     fn apply_ui(&mut self, event: UiEvent) {
@@ -1005,17 +1017,22 @@ impl Step<'_> {
         }
         control.keys.record(&envelope.command);
         let limit_us = u64::from(envelope.command.timeout_ms()).saturating_mul(1_000);
-        let drop_at_us = self.core.now_us.saturating_add(limit_us);
+        let limit_us = self.core.now_us.saturating_add(limit_us);
+        let is_pressed =
+            control.validator.as_ref().is_none_or(|v| !v.is_idle()) || !control.keys.is_empty();
+        let duration_ms = envelope.command.duration_ms();
         if let Some(target) = control.target {
             control.running = Some(RunningCommand {
                 identity: envelope.identity(),
-                duration_ms: envelope.command.duration_ms().unwrap_or(0),
+                duration_ms: duration_ms.unwrap_or(0),
                 backend: target.backend,
                 device: target.device,
                 holds: envelope.holds(),
+                may_hold: is_pressed || envelope.holds() || duration_ms.is_some(),
                 gesture_move: envelope.gesture_move(),
                 free_move: envelope.moves() && envelope.gesture_id.is_none(),
-                drop_at_us,
+                limit_us,
+                grace_until_us: None,
                 is_dropped: false,
             });
         }
@@ -1203,6 +1220,9 @@ impl Step<'_> {
         counters.dropped_notices = counters
             .dropped_notices
             .saturating_add(news.dropped_notices);
+
+        // Nobody knows what is missing. It may have been a lock or a disconnect.
+        self.is_urgent |= news.lost_events > 0;
 
         if news.operation_ended {
             if let Some(doubt) = &mut self.core.doubt {
@@ -1443,27 +1463,35 @@ impl Step<'_> {
     fn limit_command(&mut self, moment: Moment) {
         let now_us = self.core.now_us;
         let is_open = self.s.is_open();
-        let teardown = self.s.teardown.is_some();
-        let control = &mut self.s.control;
-        let is_useless = teardown
-            || !control.connected
-            || control.locked
-            || control.state == ControlState::Unauthorized;
-        let Some(running) = &mut control.running else {
+        let grace_us = self.grace_us();
+        let Some(running) = &mut self.s.control.running else {
             return;
         };
-        if is_useless {
-            running.drop_at_us = running.drop_at_us.min(now_us);
-        } else if !is_open {
-            running.drop_at_us = running.drop_at_us.min(now_us.saturating_add(GRACE_US));
+        if let Some(grace_us) = grace_us {
+            running.shorten(now_us.saturating_add(grace_us));
         }
-        if running.is_dropped || moment.command_ended || now_us < running.drop_at_us {
+        if running.is_dropped || moment.command_ended || now_us < running.drop_at_us() {
             return;
         }
         running.is_dropped = true;
         self.effects.push(Effect::DropCommand(running.identity));
         // Its own time limit passed, so input closes now and not only with the result.
         self.needs_cleanup |= is_open;
+    }
+
+    /// How long the running command may go on. `None` while input is open and nothing is
+    /// urgent. The shortest time of everything that is present counts.
+    fn grace_us(&self) -> Option<u64> {
+        let control = &self.s.control;
+        let is_over = self.s.teardown.is_some()
+            || !control.connected
+            || control.needs_user()
+            || control.replacement.is_some();
+        if is_over || self.is_urgent {
+            return Some(0);
+        }
+        let causes = self.s.causes.iter();
+        causes.map(ClosingCause::grace_us).min()
     }
 
     fn advance_stream(&mut self) {

@@ -5,7 +5,7 @@
 //! every effect, and checks what must hold in every run.
 #![allow(dead_code)] // Each test binary uses only a part.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use mirrorbridge_contracts::{
     BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext,
     ControlCommand, ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport,
-    InputGate, OperationIsolation, Orientation, Reliability, SessionLifecycle,
+    InputGate, OperationIsolation, Orientation, Phase, Reliability, SessionLifecycle,
 };
 use mirrorbridge_control::mock::{
     Fault, MockBackend, MockHandle, MockScript, Sleep, TraceStep, VirtualClock,
@@ -61,8 +61,9 @@ pub enum Mark {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Note {
     Call(Method, Mark),
-    /// A command reached the backend. Its own time limit in microseconds.
-    Began(CommandIdentity, u64),
+    /// A command reached the backend. Its own time limit in microseconds, and whether the
+    /// phone may hold something while it runs, by the word of the mock.
+    Began(CommandIdentity, u64, bool),
     /// What the backend said about a command.
     Answer(CommandIdentity, Delivery),
     /// Input opened or closed.
@@ -70,6 +71,10 @@ pub enum Note {
     Ended(u128),
     /// What the reducer heard about the end of a command.
     Heard(CommandIdentity, Delivery),
+    /// The reducer heard that input was lost.
+    InputLost,
+    /// The end or the movement of something was not sent, and not because input closed.
+    LostEnd,
     /// A cleanup request and its attempt ended.
     Cleaned(u64, u32, bool),
     /// The one result of an input. `None`: it was not sent, or another
@@ -143,6 +148,8 @@ pub struct Stage {
     pub orientation: Option<Orientation>,
     pub scripts: VecDeque<MockScript>,
     pub phones: Vec<MockHandle>,
+    /// Submitted ends and movements.
+    ends_of: HashSet<InputIdentity>,
     /// The next backends cannot be created.
     pub no_backend: Option<ErrorKind>,
     /// Runs whenever the actor reaches a [`Point`], without any lock of the rig.
@@ -401,12 +408,46 @@ impl ControlBackend for Watched {
     }
 }
 
+/// Whether the phone holds something during the command, or its end is all about that.
+fn touches(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::Tap { .. }
+        | ControlCommand::Scroll { .. }
+        | ControlCommand::MoveRelative { .. }
+        | ControlCommand::Text { .. }
+        | ControlCommand::ClipboardRead
+        | ControlCommand::ClipboardWrite { .. } => false,
+        ControlCommand::Swipe { .. }
+        | ControlCommand::LongPress { .. }
+        | ControlCommand::MultiTouch { .. }
+        | ControlCommand::Touch { .. }
+        | ControlCommand::PointerButton { .. }
+        | ControlCommand::Key { .. }
+        | ControlCommand::CancelGesture { .. }
+        | ControlCommand::ReleaseAll => true,
+    }
+}
+
+/// Whether the phone keeps something that is wrong if it never hears of the command.
+fn matters_when_lost(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::PointerButton { pressed, .. } | ControlCommand::Key { pressed, .. } => {
+            !pressed
+        }
+        ControlCommand::Touch { contact, .. } => contact.phase != Phase::Down,
+        ControlCommand::MoveRelative { .. } | ControlCommand::CancelGesture { .. } => true,
+        _ => false,
+    }
+}
+
 impl Watched {
     async fn carry_out(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
         let identity = command.identity();
         let visit = Visit::begin(self, Method::Execute(identity));
         let own_us = u64::from(command.command.timeout_ms()) * MS;
-        self.note(Note::Began(identity, own_us));
+        let pressed = enter(&self.shared).phones.last().map(MockHandle::pressed);
+        let may_hold = pressed.is_some_and(|count| count > 0) || touches(&command.command);
+        self.note(Note::Began(identity, own_us, may_hold));
         let (is_stuck, is_manual, error) = {
             let mut stage = enter(&self.shared);
             (
@@ -612,9 +653,15 @@ impl Ports for Desk {
                 CommandOutcome::Dispatched(identity) => Some(identity),
                 CommandOutcome::NotSent(_) | CommandOutcome::MergedInto(_) => None,
             };
-            stage
-                .journal
-                .push((turn.now_us, Note::Result(result.input, sent)));
+            let note = Note::Result(result.input, sent);
+            stage.journal.push((turn.now_us, note));
+            let is_loss = match result.outcome {
+                CommandOutcome::NotSent(refusal) => !matches!(refusal, Refusal::GateClosed(_)),
+                _ => false,
+            };
+            if is_loss && stage.ends_of.contains(&result.input) {
+                stage.journal.push((turn.now_us, Note::LostEnd));
+            }
         }
         let open = is_open(state);
         if std::mem::replace(&mut stage.was_open, open) != open {
@@ -636,6 +683,9 @@ impl Ports for Desk {
 }
 
 fn heard(event: &Event) -> Option<Note> {
+    if let Event::InputLost { .. } = event {
+        return Some(Note::InputLost);
+    }
     let Event::Control {
         session_id,
         control_epoch,
@@ -989,6 +1039,13 @@ impl Rig {
         command: ControlCommand,
     ) -> Result<u64, Refusal> {
         self.input_id += 1;
+        if matters_when_lost(&command) {
+            let input = InputIdentity {
+                session_id: self.session,
+                input_id: self.input_id,
+            };
+            self.stage().ends_of.insert(input);
+        }
         let envelope = Box::new(self.envelope(gesture_id, command));
         let event = Event::Command {
             stream_epoch: self.state().stream_epoch().unwrap_or(1),

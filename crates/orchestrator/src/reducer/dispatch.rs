@@ -398,6 +398,8 @@ impl Step<'_> {
         match held {
             _ if self.is_held(held) && self.waiting_press(held, from).is_none() => {
                 self.needs_cleanup = true;
+                // The user cannot let go of it any more.
+                self.is_urgent = true;
             }
             Held::Gesture(id) => self.remove_gesture(id),
             Held::Key(_) => {

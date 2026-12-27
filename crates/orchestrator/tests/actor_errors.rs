@@ -659,3 +659,32 @@ fn an_old_authorization_does_not_follow_to_the_next_backend() {
         rig.check_replay();
     }
 }
+
+// --- What is still open --------------------------------------------------------------
+
+/// KI-25, a record of today and no rule. The health check and the metrics are one reading
+/// with one result, so a failure of the metrics alone counts as a lost connection. That is
+/// stricter than ADR-0005, points 7 and 8, and closes input. S4 has to tell them apart.
+#[test]
+fn ki_25_a_failed_read_of_the_metrics_ends_the_connection() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        // One reading of the state and two of the barrier work.
+        let good = Outcome::Succeed;
+        let failed = Outcome::Fail(ErrorKind::Transient);
+        let mut rig = Rig::active(mode, |script| {
+            script.metrics_reads = [good, good, good, failed].into();
+        });
+        rig.clear();
+        rig.fault(Fault::EventsLost(1));
+        rig.run(1_600 * MS);
+        let calls = [Method::Health, Method::Metrics].map(|method| rig.calls(method));
+        assert_eq!(calls, [1, 1], "{mode:?}");
+        let state = rig.state();
+        let control = state.snapshot().expect("a session").control;
+        assert_eq!(control.state, ControlState::Recovering, "{mode:?}");
+        assert_eq!(control.recovery, Some(RecoveryReason::Reconnecting));
+        assert!(state.needed_attempt(Subsystem::Control).is_some());
+        assert!(!rig.is_open());
+        rig.check();
+    }
+}

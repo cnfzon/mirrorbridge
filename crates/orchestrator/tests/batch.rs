@@ -8,14 +8,14 @@
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendEventKind, CoordinateMode, Delivery, SessionLifecycle, SessionState,
+    BackendEventKind, CoordinateMode, Delivery, ErrorKind, SessionLifecycle, SessionState,
 };
 use mirrorbridge_control::{backend_events, EventSnapshot};
 use mirrorbridge_orchestrator::{
     next_deadline, reduce, reduce_batch, ClosingCause, CommandOutcome, ControlEvent, Effect, Event,
     Refusal, State, StreamEvent, Transition, UiEvent, UserEvent, MAX_BATCH_EFFECTS,
 };
-use support::{button, dpi, key, Sim, MS};
+use support::{button, dpi, key, Sim, ERROR_KINDS, MS};
 
 const DRAG: Option<u64> = Some(7);
 
@@ -57,6 +57,9 @@ struct Scene {
     /// The number of the key.
     waiting: u64,
     sequence: u64,
+    /// What the backend says about the running command.
+    delivery: Delivery,
+    error: Option<ErrorKind>,
 }
 
 /// `timeout` is the only element that is no event: it means a later time.
@@ -82,6 +85,8 @@ fn scene(timeout: bool) -> Scene {
         sim,
         waiting,
         sequence,
+        delivery: Delivery::BackendAcknowledged,
+        error: None,
     }
 }
 
@@ -103,8 +108,8 @@ impl Scene {
         let event = |ready: &Ready| match ready {
             Completion => Some(control(ControlEvent::CommandFinished {
                 sequence: self.sequence,
-                delivery: Delivery::BackendAcknowledged,
-                error: None,
+                delivery: self.delivery,
+                error: self.error,
             })),
             Timeout => Some(Event::Tick),
             UserStop => Some(Event::User {
@@ -204,9 +209,7 @@ impl Scene {
         assert_eq!(results.len(), usize::from(closes || has(Completion)));
         for result in results {
             assert_eq!(result.input, self.sim.input(self.waiting));
-            let refused = CommandOutcome::NotSent(Refusal::Rejected(
-                mirrorbridge_contracts::ErrorKind::Timeout,
-            ));
+            let refused = CommandOutcome::NotSent(Refusal::Rejected(ErrorKind::Timeout));
             assert_ne!(result.outcome, refused, "it is in time");
             let dispatched = matches!(result.outcome, CommandOutcome::Dispatched(_));
             assert_eq!(dispatched, !closes);
@@ -306,6 +309,106 @@ fn rt_04_22_every_subset_in_every_order_gives_the_same_result() {
 #[test]
 fn rt_04_22_holds_with_all_nine_reasons() {
     assert_eq!(enumerate(&ALL), (512, 986_410));
+}
+
+/// The causes that close input afterwards, and whether the waiting command goes out.
+fn verdict(result: &Transition<State, Effect>) -> (Vec<ClosingCause>, bool) {
+    let causes = result.next.closing_causes().expect("a session");
+    let dispatches = |e: &Effect| matches!(e, Effect::Dispatch(_));
+    (
+        causes.iter().collect(),
+        result.effects.iter().any(dispatches),
+    )
+}
+
+/// Everything that is ready together with a command that failed (CR-16), in every order.
+/// The error of the command and the other events both count. Neither one hides the other, and
+/// neither one changes what the backend said about the delivery. Returns the number of
+/// orders.
+fn enumerate_with(all: &[Ready], kind: ErrorKind, delivery: Delivery) -> u64 {
+    let mut failed = scene(false);
+    (failed.delivery, failed.error) = (delivery, Some(kind));
+    let mut plain = scene(false);
+    plain.delivery = delivery;
+    let (alone, alone_sends) = verdict(&failed.play(&[Completion]));
+    let mut orders = 0;
+    for mask in 0..1_u32 << all.len() {
+        let chosen = (0..all.len()).filter(|i| mask >> i & 1 == 1);
+        let mut set: Vec<Ready> = chosen.map(|i| all[i]).collect();
+        set.push(Completion);
+        let expected = failed.play(&set);
+        let (causes, sends) = verdict(&expected);
+        let (others, others_send) = verdict(&plain.play(&set));
+        let context = format!("{kind:?} {delivery:?} {set:?}: {causes:?}");
+        for cause in &others {
+            assert!(causes.contains(cause), "{context} lost {cause:?}");
+        }
+        // A session that ends asks for nothing new, and a link that is gone has no state.
+        let is_over = set
+            .iter()
+            .any(|ready| matches!(ready, UserStop | Disconnect));
+        for cause in alone.iter().filter(|_| !is_over) {
+            assert!(causes.contains(cause), "{context} lost {cause:?}");
+        }
+        assert!(!sends || (alone_sends && others_send), "{context} sends");
+        if set.len() == 1 {
+            assert_eq!(sends, alone_sends);
+        }
+        let is_unknown = delivery == Delivery::Unknown;
+        assert_eq!(expected.next.doubt().is_some(), is_unknown, "{context}");
+        let drops = |e: &Effect| matches!(e, Effect::DropCommand(_));
+        assert!(!expected.effects.iter().any(drops), "{context}: it ended");
+        assert!(expected.effects.len() <= MAX_BATCH_EFFECTS);
+        permutations(&mut set, 0, &mut |order| {
+            let result = failed.play(order);
+            assert!(
+                result == expected,
+                "{kind:?} {delivery:?} {order:?} differs"
+            );
+            orders += 1;
+        });
+    }
+    orders
+}
+
+#[test]
+fn rt_04_22_holds_with_every_error_of_the_command() {
+    const OTHERS: [Ready; 4] = [Lock, Disconnect, UserStop, Geometry];
+    for kind in ERROR_KINDS {
+        for delivery in [
+            Delivery::NotSent,
+            Delivery::Submitted,
+            Delivery::BackendAcknowledged,
+            Delivery::Unknown,
+        ] {
+            assert_eq!(enumerate_with(&OTHERS, kind, delivery), 261);
+        }
+    }
+}
+
+/// The errors that close input for a reason of their own, with all seven other events.
+#[test]
+fn rt_04_22_holds_with_an_error_and_all_other_reasons() {
+    const OTHERS: [Ready; 7] = [
+        Lock,
+        Disconnect,
+        UserStop,
+        Geometry,
+        AuthorizationLost,
+        Capabilities,
+        StreamUnsafe,
+    ];
+    std::thread::scope(|scope| {
+        for kind in [
+            ErrorKind::DeviceLocked,
+            ErrorKind::AuthExpired,
+            ErrorKind::TransportLost,
+            ErrorKind::InvalidSequence,
+        ] {
+            let work = move || enumerate_with(&OTHERS, kind, Delivery::BackendAcknowledged);
+            scope.spawn(move || assert_eq!(work(), 95_901));
+        }
+    });
 }
 
 /// One event after another is not the same. This is why the batch exists.

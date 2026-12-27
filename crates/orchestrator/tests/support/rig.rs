@@ -106,10 +106,39 @@ pub struct Stuck {
     pub disconnect: bool,
 }
 
+/// A command reached the backend, or its error reached the reducer. The first two numbers
+/// say how long the journal was and how many batches there were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub index: usize,
+    pub batches: usize,
+    pub at: u64,
+    pub identity: CommandIdentity,
+    /// D4 applies to it.
+    pub is_new_effect: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub index: usize,
+    /// How many events the batch had.
+    pub events: usize,
+    pub at: u64,
+    pub sequence: u64,
+    pub delivery: Delivery,
+    pub kind: ErrorKind,
+}
+
 /// Everything that the test, the ports and the backend share.
 #[derive(Default)]
 pub struct Stage {
     pub journal: Vec<(u64, Note)>,
+    pub starts: Vec<Start>,
+    pub failures: Vec<Failure>,
+    /// The number of batches up to the one that dispatched the command.
+    pub dispatches: Vec<(usize, CommandIdentity)>,
+    /// The same for the look that ended in a refusal.
+    pub refusals: Vec<(usize, CommandIdentity, Refusal)>,
     pub calls: Vec<(u64, Method, Mark)>,
     /// How often the actor polled the future of a call.
     pub call_polls: usize,
@@ -437,6 +466,27 @@ fn touches(command: &ControlCommand) -> bool {
     }
 }
 
+/// The commands to which D4 applies (ADR-0002, point 6).
+fn is_new_effect(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::Tap { .. }
+        | ControlCommand::Text { .. }
+        | ControlCommand::Swipe { .. }
+        | ControlCommand::LongPress { .. }
+        | ControlCommand::MultiTouch { .. }
+        | ControlCommand::Scroll { .. }
+        | ControlCommand::ClipboardRead
+        | ControlCommand::ClipboardWrite { .. } => true,
+        ControlCommand::PointerButton { pressed, .. } | ControlCommand::Key { pressed, .. } => {
+            *pressed
+        }
+        ControlCommand::Touch { contact, .. } => contact.phase == Phase::Down,
+        ControlCommand::MoveRelative { .. }
+        | ControlCommand::CancelGesture { .. }
+        | ControlCommand::ReleaseAll => false,
+    }
+}
+
 /// Whether the phone keeps something that is wrong if it never hears of the command.
 fn matters_when_lost(command: &ControlCommand) -> bool {
     match command {
@@ -452,6 +502,17 @@ fn matters_when_lost(command: &ControlCommand) -> bool {
 impl Watched {
     async fn carry_out(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
         let identity = command.identity();
+        {
+            let mut stage = enter(&self.shared);
+            let start = Start {
+                index: stage.journal.len(),
+                batches: stage.batches.len(),
+                at: self.clock.now_us(),
+                identity,
+                is_new_effect: is_new_effect(&command.command),
+            };
+            stage.starts.push(start);
+        }
         let visit = Visit::begin(self, Method::Execute(identity));
         let own_us = u64::from(command.command.timeout_ms()) * MS;
         let pressed = enter(&self.shared).phones.last().map(MockHandle::pressed);
@@ -627,7 +688,10 @@ impl Ports for Desk {
 
     fn withheld(&mut self, command: CommandIdentity, refusal: Refusal) {
         let now = self.clock.now_us();
-        enter(&self.shared).withheld.push((now, command, refusal));
+        let mut stage = enter(&self.shared);
+        let batches = stage.batches.len();
+        stage.refusals.push((batches, command, refusal));
+        stage.withheld.push((now, command, refusal));
     }
 
     fn reducing(&mut self, events: &[Event], now_us: u64) {
@@ -636,8 +700,13 @@ impl Ports for Desk {
             if stage.is_quiet {
                 return;
             }
-            for note in events.iter().filter_map(heard) {
-                stage.journal.push((now_us, note));
+            for event in events {
+                if let Some(failure) = failure(&stage, events.len(), event, now_us) {
+                    stage.failures.push(failure);
+                }
+                stage
+                    .journal
+                    .extend(heard(event).map(|note| (now_us, note)));
             }
             if stage.keeps_batches {
                 stage.batches.push((now_us, events.to_vec()));
@@ -662,6 +731,8 @@ impl Ports for Desk {
                 CommandOutcome::Dispatched(identity) => Some(identity),
                 CommandOutcome::NotSent(_) | CommandOutcome::MergedInto(_) => None,
             };
+            let batches = stage.batches.len();
+            stage.dispatches.extend(sent.map(|sent| (batches, sent)));
             let note = Note::Result(result.input, sent);
             stage.journal.push((turn.now_us, note));
             let is_loss = match result.outcome {
@@ -723,6 +794,29 @@ fn heard(event: &Event) -> Option<Note> {
     }
 }
 
+fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failure> {
+    let Event::Control {
+        event:
+            ControlEvent::CommandFinished {
+                sequence,
+                delivery,
+                error,
+            },
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(Failure {
+        index: stage.journal.len(),
+        events,
+        at,
+        sequence: *sequence,
+        delivery: *delivery,
+        kind: (*error)?,
+    })
+}
+
 fn is_open(state: &State) -> bool {
     let view = state.snapshot();
     view.is_some_and(|view| view.control.gate == InputGate::Open)
@@ -749,6 +843,8 @@ pub struct Rig {
     pub future_size: usize,
     wakes: Arc<Wakes>,
     pub polls: u64,
+    /// The most turns in one poll.
+    pub most_turns: usize,
     /// Looks for lost wakeups whenever the actor sleeps.
     pub is_strict: bool,
     pub ended: Option<State>,
@@ -815,6 +911,7 @@ impl Rig {
             actor: Box::pin(actor),
             wakes: Arc::default(),
             polls: 0,
+            most_turns: 0,
             is_strict: false,
             ended: None,
             session: SESSION,
@@ -920,11 +1017,14 @@ impl Rig {
             return;
         }
         self.polls += 1;
+        let turns = self.stage().turns.len();
         let waker = Waker::from(Arc::clone(&self.wakes));
         let mut cx = Context::from_waker(&waker);
         if let Poll::Ready(state) = self.actor.as_mut().poll(&mut cx) {
             self.ended = Some(state);
         }
+        let turns = self.stage().turns.len() - turns;
+        self.most_turns = self.most_turns.max(turns);
     }
 
     /// How often the actor was woken since the last call.

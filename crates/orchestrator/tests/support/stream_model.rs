@@ -91,6 +91,8 @@ pub struct Model {
     pub encoder_stopped: bool,
     /// Time between two changes of the picture, or `None` for a static one.
     pub frame_interval: Option<u64>,
+    /// The picture stays static for good, so nobody has to look again.
+    pub always_static: bool,
 
     // The PC.
     pub decoder: PartState,
@@ -163,6 +165,7 @@ impl Model {
             messages: true,
             encoder_stopped: false,
             frame_interval: None,
+            always_static: false,
             decoder: PartState::Working,
             decoder_stuck: false,
             renderer: PartState::Working,
@@ -507,7 +510,7 @@ impl Model {
                         self.begin_frame(now);
                     }
                     self.later(now + interval, happening);
-                } else {
+                } else if !self.always_static {
                     // Look again whether the picture moves.
                     self.later(now + 10 * MS, happening);
                 }

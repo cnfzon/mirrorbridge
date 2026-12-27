@@ -168,6 +168,22 @@ impl Auto {
     };
 }
 
+/// Everything that one transition did, for a model that judges the order.
+#[derive(Debug, Clone)]
+pub struct Moment {
+    pub at_us: u64,
+    pub was_open: bool,
+    pub is_open: bool,
+    pub control_epoch: Option<u64>,
+    /// The number of the command, if the event submitted one.
+    pub submitted: Option<u64>,
+    /// The event said how the running command ended.
+    pub finished: bool,
+    pub effects: Vec<Effect>,
+    pub results: Vec<CommandResult>,
+    pub outgoing: Option<CommandEnvelope>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sim {
     pub state: State,
@@ -211,6 +227,8 @@ pub struct Sim {
     pub backend_us: Option<u64>,
     /// When the backend answers the running command: time, control epoch, sequence.
     pub answers_at: Option<(u64, u64, u64)>,
+    /// Every transition, if somebody takes them.
+    pub tape: Option<Vec<Moment>>,
 }
 
 impl Sim {
@@ -247,6 +265,7 @@ impl Sim {
             sent: Vec::new(),
             backend_us: None,
             answers_at: None,
+            tape: None,
         }
     }
 
@@ -477,9 +496,37 @@ impl Sim {
             }
             self.history.push_back(event.clone());
         }
+        let submitted = match &event {
+            Event::Command { input_id, .. } => Some(*input_id),
+            _ => None,
+        };
+        let finished = matches!(
+            &event,
+            Event::Control {
+                event: ControlEvent::CommandFinished { .. },
+                ..
+            }
+        );
         let before = self.state.clone();
         let Transition { next, effects } = reduce(&self.state, event, self.now);
         self.state = next;
+        if let Some(tape) = &mut self.tape {
+            let open = |state: &State| {
+                let view = state.snapshot();
+                view.is_some_and(|view| view.control.gate == InputGate::Open)
+            };
+            tape.push(Moment {
+                at_us: self.now,
+                was_open: open(&before),
+                is_open: open(&self.state),
+                control_epoch: self.state.control_epoch(),
+                submitted,
+                finished,
+                effects: effects.clone(),
+                results: self.state.results().to_vec(),
+                outgoing: self.state.outgoing().cloned(),
+            });
+        }
         self.most_effects = self.most_effects.max(effects.len());
         assert_invariants(&self.state);
         assert_transition(&before, &self.state, &effects);

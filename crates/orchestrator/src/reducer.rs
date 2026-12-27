@@ -618,6 +618,7 @@ enum Failed {
     Connect,
     Cleanup,
     Read,
+    Command,
 }
 
 struct Step<'a> {
@@ -930,16 +931,69 @@ impl Step<'_> {
                     self.report(Report::InternalDefect);
                 }
             }
-            ControlEvent::CommandFinished { delivery, .. } => {
+            ControlEvent::CommandFinished {
+                delivery, error, ..
+            } => {
                 if let Some(command) = self.s.control.running.take() {
                     match delivery {
                         Delivery::Unknown => self.enter_doubt(command),
                         Delivery::NotSent => self.not_sent(command),
-                        Delivery::Submitted | Delivery::BackendAcknowledged => {}
+                        // It was handed over and failed. Nobody knows which part of it the
+                        // phone did, so everything is released.
+                        Delivery::Submitted | Delivery::BackendAcknowledged => {
+                            self.needs_cleanup |= error.is_some();
+                        }
+                    }
+                    if let Some(kind) = error {
+                        self.command_failed(kind);
                     }
                 }
             }
             ControlEvent::Disconnected => self.connection_ended(),
+        }
+    }
+
+    /// What the error of a command says about its connection (spec section 2.5, CR-16).
+    ///
+    /// The result of the command is settled before, and nothing here changes it. Whatever
+    /// forbids the next command closes input in this same moment. Nobody waits for an event
+    /// or a health check that says the same again: a backend without events sends none.
+    fn command_failed(&mut self, kind: ErrorKind) {
+        let is_leaving = self.s.control.replacement.is_some();
+        match kind {
+            ErrorKind::DeviceLocked => {
+                self.device_locked(false);
+                self.s.control.lock_proven_us = Some(self.core.now_us);
+            }
+            ErrorKind::AuthExpired => self.authorization_lost(),
+            // This connection is over. A release cannot reach the phone through it.
+            ErrorKind::TransportLost | ErrorKind::StaleSession => {
+                self.control_failed(kind, Failed::Command);
+            }
+            // The link still works, so what is pressed can be released.
+            ErrorKind::PermissionDenied if !is_leaving => self.needs_user(ControlState::Failed),
+            ErrorKind::HardwareUnsupported | ErrorKind::ProtocolMismatch if !is_leaving => {
+                self.needs_user(ControlState::Unsupported);
+            }
+            ErrorKind::StaleGeometry => self.phone_changed(),
+            // The abilities are not the ones that the command was made for.
+            ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
+            ErrorKind::Internal => {
+                self.report(Report::InternalDefect);
+                self.check_again();
+            }
+            // The backend disagrees about what is pressed.
+            ErrorKind::InvalidSequence => {
+                self.report(Report::InternalDefect);
+                self.needs_cleanup = true;
+            }
+            ErrorKind::InvalidArgument => self.report(Report::InternalDefect),
+            // These say nothing about the next command.
+            ErrorKind::Transient | ErrorKind::Timeout | ErrorKind::Cancelled => {}
+            // Another backend follows anyway.
+            ErrorKind::PermissionDenied
+            | ErrorKind::HardwareUnsupported
+            | ErrorKind::ProtocolMismatch => {}
         }
     }
 
@@ -1157,12 +1211,10 @@ impl Step<'_> {
             self.s.cleanup.repeat();
         }
         if news.locked {
-            self.device_locked(news.unlocked);
+            self.device_locked(news.unlocked_us.is_some());
         }
         if news.authorization_lost {
-            self.needs_user(ControlState::Unauthorized);
-            // Also from another state in which only the user can go on.
-            self.s.control.set(ControlState::Unauthorized, None);
+            self.authorization_lost();
         }
         if news.ended {
             // A repeated read of the same end changes nothing.
@@ -1171,8 +1223,8 @@ impl Step<'_> {
             }
             return;
         }
-        if news.unlocked {
-            self.device_unlocked();
+        if let Some(at_us) = news.unlocked_us {
+            self.device_unlocked(at_us);
         }
         if !self.s.control.connected || !self.is_running() {
             return;
@@ -1185,15 +1237,39 @@ impl Step<'_> {
             self.check_again();
         }
         if news.geometry || news.events_lost {
+            self.phone_changed();
+        }
+    }
+
+    /// The size or the orientation of the phone is not the known one any more.
+    fn phone_changed(&mut self) {
+        if self.s.control.connected && self.is_running() {
             self.s.geometry.phone_changed(self.core.now_us);
             self.restart_geometry();
         }
     }
 
-    fn device_unlocked(&mut self) {
+    /// Only the user can authorize again, and nothing tries it before. The next backend has
+    /// an authorization of its own.
+    fn authorization_lost(&mut self) {
+        if self.s.control.replacement.is_some() {
+            return;
+        }
+        self.needs_user(ControlState::Unauthorized);
+        // Also from another state in which only the user can go on.
+        self.s.control.set(ControlState::Unauthorized, None);
+    }
+
+    fn device_unlocked(&mut self, observed_us: u64) {
         let running = self.is_running();
         let control = &mut self.s.control;
         control.awaits_unlock = false;
+        if control
+            .lock_proven_us
+            .is_some_and(|at_us| observed_us > at_us)
+        {
+            control.lock_proven_us = None;
+        }
         // A check that already runs may still answer with the lock from before.
         let is_read = matches!(control.validation, Validation::Reading { .. });
         if !running {
@@ -1210,8 +1286,9 @@ impl Step<'_> {
 
     /// The connection works, but nobody knows its state any more.
     fn check_again(&mut self) {
+        let is_useless = !self.s.control.connected || !self.is_running();
         let control = &mut self.s.control;
-        if control.needs_user() || control.replacement.is_some() {
+        if is_useless || control.needs_user() || control.replacement.is_some() {
             return;
         }
         control.validation = Validation::Needed;
@@ -1252,9 +1329,13 @@ impl Step<'_> {
             Some(false) => {
                 self.s.control.locked = false;
                 self.s.control.awaits_unlock = false;
+                self.s.control.lock_proven_us = None;
             }
             // It cannot tell. Only a reported unlock counts then.
-            None => self.s.control.locked &= self.s.control.awaits_unlock,
+            None => {
+                let control = &mut self.s.control;
+                control.locked &= control.awaits_unlock || control.lock_proven_us.is_some();
+            }
         }
 
         let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
@@ -1520,6 +1601,7 @@ impl Step<'_> {
                 control.target_confirmed = false;
                 // The new backend decides whether the phone is still locked.
                 control.awaits_unlock = false;
+                control.lock_proven_us = None;
                 self.connect();
             }
             return;

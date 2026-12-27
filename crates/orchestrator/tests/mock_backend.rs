@@ -170,7 +170,11 @@ impl Rig {
                     Err(error) => error.delivery,
                 };
                 let sequence = identity.sequence;
-                let event = ControlEvent::CommandFinished { sequence, delivery };
+                let event = ControlEvent::CommandFinished {
+                    sequence,
+                    delivery,
+                    error: None,
+                };
                 self.catch_up();
                 self.sim.send_control(identity.control_epoch, event);
             }

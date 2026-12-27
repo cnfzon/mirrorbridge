@@ -89,6 +89,7 @@ fn rt_03_02_no_ordinary_event_removes_a_pending_release() {
         control(ControlEvent::CommandFinished {
             sequence: 1,
             delivery: Delivery::BackendAcknowledged,
+            error: None,
         }),
         control(ControlEvent::GeometryRead {
             request_id: 1,

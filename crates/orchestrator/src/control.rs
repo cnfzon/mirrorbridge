@@ -64,8 +64,8 @@ pub(crate) struct News {
     pub authorization_lost: bool,
     /// The phone was locked, even if it is unlocked again.
     pub locked: bool,
-    /// The last word is that the phone is unlocked.
-    pub unlocked: bool,
+    /// The last word is that the phone is unlocked, since this time.
+    pub unlocked_us: Option<u64>,
     pub capabilities: Option<u64>,
     pub geometry: bool,
     pub events_lost: bool,
@@ -109,6 +109,9 @@ pub(crate) struct Control {
     pub locked: bool,
     /// No unlock was reported yet, so a health check would be useless.
     pub awaits_unlock: bool,
+    /// When a command failed because the phone is locked. An unlock that was seen earlier
+    /// may be older than that lock, so it is no proof of the opposite.
+    pub lock_proven_us: Option<u64>,
     pub target_confirmed: bool,
 
     pub last_sequence: u64,
@@ -152,6 +155,7 @@ impl Control {
             },
             locked: false,
             awaits_unlock: false,
+            lock_proven_us: None,
             target_confirmed: false,
             last_sequence: 0,
             running: None,
@@ -246,10 +250,11 @@ impl Control {
         };
         let locks = fresh(&snapshot.lock, &mut seen.lock);
         if locks > 0 {
-            let kind = snapshot.lock.latest.map(|event| event.kind);
-            news.unlocked = kind == Some(BackendEventKind::DeviceUnlocked);
+            let latest = snapshot.lock.latest;
+            let unlock = latest.filter(|event| event.kind == BackendEventKind::DeviceUnlocked);
+            news.unlocked_us = unlock.map(|event| event.observed_us);
             // An overwritten event may have been a lock.
-            news.locked = locks > 1 || !news.unlocked;
+            news.locked = locks > 1 || unlock.is_none();
         }
         if fresh(&snapshot.capabilities, &mut seen.capabilities) > 0 {
             if let Some(BackendEventKind::CapabilitiesChanged {

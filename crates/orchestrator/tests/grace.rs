@@ -172,7 +172,11 @@ fn a_command_that_ends_with_its_grace_time_keeps_its_result() {
         sim.wait(500 * MS - 1);
         sim.now += 1 + late;
         let (sequence, delivery) = (sim.sequence, Delivery::BackendAcknowledged);
-        sim.control(ControlEvent::CommandFinished { sequence, delivery });
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery,
+            error: None,
+        });
         assert_eq!(dropped(&sim, 0), [], "{late}");
         assert!(sim.state.doubt().is_none(), "it finished");
     }
@@ -188,7 +192,11 @@ fn a_command_that_ends_with_its_own_limit_keeps_its_result() {
         sim.run(1_500 * MS - 1);
         sim.now = limit + late;
         let (sequence, delivery) = (sim.sequence, Delivery::BackendAcknowledged);
-        sim.control(ControlEvent::CommandFinished { sequence, delivery });
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery,
+            error: None,
+        });
         assert_eq!(dropped(&sim, 0), [], "{late}");
         assert!(sim.state.doubt().is_none(), "it finished");
     }
@@ -214,6 +222,7 @@ fn a_command_that_ends_with_the_session_keeps_its_result() {
             event: ControlEvent::CommandFinished {
                 sequence: sim.sequence,
                 delivery,
+                error: None,
             },
         };
         let end = reduce_batch(&sim.state, [Event::Tick, finished], sim.now + MS).next;
@@ -292,7 +301,11 @@ fn rt_04_06_the_limit_closes_drops_and_releases_in_one_transition() {
         "the actor says what became of it"
     );
     let (sequence, delivery) = (sim.sequence, Delivery::Unknown);
-    sim.control(ControlEvent::CommandFinished { sequence, delivery });
+    sim.control(ControlEvent::CommandFinished {
+        sequence,
+        delivery,
+        error: None,
+    });
     assert!(sim.state.doubt().is_some());
     assert_eq!(sim.releases(), 1);
 }
@@ -387,6 +400,7 @@ fn taking_the_command_changes_no_replay() {
         event: ControlEvent::CommandFinished {
             sequence: sim.sequence,
             delivery: Delivery::Submitted,
+            error: None,
         },
     };
     let mut states: [State; 2] = [kept, taken];
@@ -421,6 +435,7 @@ fn only_the_end_of_the_running_command_counts() {
         event: ControlEvent::CommandFinished {
             sequence,
             delivery: Delivery::BackendAcknowledged,
+            error: None,
         },
     };
     let sequence = 1;

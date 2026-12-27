@@ -412,8 +412,11 @@ pub enum ControlEvent {
     CommandFinished {
         /// The command.
         sequence: u64,
-        /// How far it got.
+        /// How far it got. Nothing overrules it.
         delivery: Delivery,
+        /// Why it failed, if the backend said so. It tells something about the connection
+        /// and never about the command: whether it may be sent again is no question.
+        error: Option<ErrorKind>,
     },
     /// `disconnect` returned.
     Disconnected,

@@ -234,6 +234,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         ControlEvent::CommandFinished {
             sequence: u64::MAX,
             delivery: Delivery::Unknown,
+            error: None,
         },
     ] {
         events.push(Event::Control {
@@ -555,6 +556,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
         control(ControlEvent::CommandFinished {
             sequence: sim.sequence,
             delivery: Delivery::Unknown,
+            error: None,
         }),
     ];
     for event in [

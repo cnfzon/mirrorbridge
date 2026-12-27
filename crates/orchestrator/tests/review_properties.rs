@@ -314,7 +314,11 @@ impl World {
             self.send(Event::Control {
                 session_id,
                 control_epoch,
-                event: ControlEvent::CommandFinished { sequence, delivery },
+                event: ControlEvent::CommandFinished {
+                    sequence,
+                    delivery,
+                    error: None,
+                },
             });
         }
     }

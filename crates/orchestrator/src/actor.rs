@@ -764,7 +764,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.ports.perform(Effect::Report(Report::InternalDefect));
                 Delivery::Unknown
             }
-            Err(error) => error.delivery,
+            // The state decides what the kind means for the connection, in the same turn and
+            // before the next command (CR-16).
+            Err(error) => return self.ended(identity, error.delivery, Some(error.kind)),
         };
         self.finished(identity, delivery);
     }
@@ -801,9 +803,16 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     // --- What the state hears -----------------------------------------------
 
     fn finished(&mut self, identity: CommandIdentity, delivery: Delivery) {
+        self.ended(identity, delivery, None);
+    }
+
+    fn ended(&mut self, identity: CommandIdentity, delivery: Delivery, error: Option<ErrorKind>) {
         let link = (identity.session_id, identity.control_epoch);
-        let sequence = identity.sequence;
-        let event = ControlEvent::CommandFinished { sequence, delivery };
+        let event = ControlEvent::CommandFinished {
+            sequence: identity.sequence,
+            delivery,
+            error,
+        };
         self.answers.push(control(link, event));
     }
 
@@ -939,6 +948,7 @@ mod tests {
             ControlEvent::CommandFinished {
                 sequence,
                 delivery: Delivery::NotSent,
+                error: None,
             },
         )
     }
@@ -1101,7 +1111,11 @@ mod tests {
             core.perform(Effect::DropCommand(identity), &mut None);
             assert!(core.gives_up());
             let sequence = identity.sequence;
-            let expected = ControlEvent::CommandFinished { sequence, delivery };
+            let expected = ControlEvent::CommandFinished {
+                sequence,
+                delivery,
+                error: None,
+            };
             assert_eq!(core.answers, [control((7, 3), expected)]);
         }
     }

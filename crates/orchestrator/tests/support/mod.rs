@@ -856,7 +856,14 @@ impl Sim {
     pub fn answer_command(&mut self) {
         if let Some((_, epoch, sequence)) = self.answers_at.take() {
             let delivery = Delivery::BackendAcknowledged;
-            self.send_control(epoch, ControlEvent::CommandFinished { sequence, delivery });
+            self.send_control(
+                epoch,
+                ControlEvent::CommandFinished {
+                    sequence,
+                    delivery,
+                    error: None,
+                },
+            );
         }
     }
 
@@ -909,7 +916,11 @@ impl Sim {
     }
 
     pub fn finish(&mut self, sequence: u64, delivery: Delivery) {
-        self.control(ControlEvent::CommandFinished { sequence, delivery });
+        self.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery,
+            error: None,
+        });
     }
 
     /// Dispatches a command that ends at once.

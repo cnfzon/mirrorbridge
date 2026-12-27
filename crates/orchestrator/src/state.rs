@@ -421,11 +421,12 @@ impl State {
         self.core.session.as_ref().map(|session| session.id)
     }
 
-    /// The backend's link with these numbers was not lost.
+    /// The connection with these numbers can still be used. After its end, a release or a
+    /// read could not reach the phone, and only `disconnect` is left.
     pub(crate) fn has_link(&self, session_id: u128, control_epoch: u64) -> bool {
         let session = self.core.session.as_ref();
         let session = session.filter(|session| session.id == session_id);
-        session.is_some_and(|s| s.control.open && s.control.epoch == control_epoch)
+        session.is_some_and(|s| s.control.connected && s.control.epoch == control_epoch)
     }
 
     /// Whether a dispatched command may still be handed to the backend. Between the

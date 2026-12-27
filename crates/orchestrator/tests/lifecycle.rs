@@ -320,6 +320,7 @@ fn a_reported_end_does_not_remove_the_doubt() {
         ControlEvent::CommandFinished {
             sequence,
             delivery: Delivery::BackendAcknowledged,
+            error: None,
         },
     ] {
         sim.send(Event::Control {

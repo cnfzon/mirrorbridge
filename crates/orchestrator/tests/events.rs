@@ -274,6 +274,7 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::CommandFinished {
             sequence: 1,
             delivery: Delivery::Unknown,
+            error: None,
         },
         ControlEvent::Disconnected,
     ];
@@ -442,6 +443,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
         ControlEvent::CommandFinished {
             sequence: 1,
             delivery: Delivery::Unknown,
+            error: None,
         },
     ] {
         let before = sim.state.clone();

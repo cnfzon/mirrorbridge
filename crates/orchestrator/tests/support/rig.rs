@@ -149,6 +149,11 @@ pub struct Stage {
     pub is_manual: bool,
     /// The next acknowledgement names another command.
     pub wrong_ack: bool,
+    /// The next commands fail with these errors. If one says `NotSent`, the phone never
+    /// hears of its command.
+    pub errors: VecDeque<ControlError>,
+    /// The running command fails with this error when it ends.
+    pub fails_with: Option<ControlError>,
     finish: bool,
     finish_waker: Option<Waker>,
     pub outbox: Option<InboxSender>,
@@ -356,11 +361,22 @@ impl ControlBackend for Watched {
         let visit = Visit::begin(self, Method::Execute(identity));
         let own_us = u64::from(command.command.timeout_ms()) * MS;
         self.note(Note::Began(identity, own_us));
-        let (is_stuck, is_manual) = {
-            let stage = enter(&self.shared);
-            (stage.stuck.execute, stage.is_manual)
+        let (is_stuck, is_manual, error) = {
+            let mut stage = enter(&self.shared);
+            (
+                stage.stuck.execute,
+                stage.is_manual,
+                stage.errors.pop_front(),
+            )
         };
-        let mut result = self.inner.execute(command).await;
+        let mut result = match error {
+            Some(error) if error.delivery == Delivery::NotSent => {
+                self.clock.sleep(MS).await;
+                Err(error)
+            }
+            Some(error) => self.inner.execute(command).await.and(Err(error)),
+            None => self.inner.execute(command).await,
+        };
         if let (true, Ok(ack)) = (enter(&self.shared).wrong_ack, &mut result) {
             ack.sequence += 1;
         }
@@ -369,6 +385,9 @@ impl ControlBackend for Watched {
         }
         if is_manual {
             finished(&self.shared).await;
+        }
+        if let Some(error) = enter(&self.shared).fails_with.take() {
+            result = Err(error);
         }
         let delivery = match &result {
             Ok(ack) => ack.delivery,
@@ -605,7 +624,9 @@ fn heard(event: &Event) -> Option<Note> {
         return None;
     };
     match event {
-        ControlEvent::CommandFinished { sequence, delivery } => {
+        ControlEvent::CommandFinished {
+            sequence, delivery, ..
+        } => {
             let identity = CommandIdentity {
                 session_id: *session_id,
                 control_epoch: *control_epoch,
@@ -1170,7 +1191,10 @@ impl Stage {
             if let Event::Control {
                 session_id,
                 control_epoch,
-                event: ControlEvent::CommandFinished { sequence, delivery },
+                event:
+                    ControlEvent::CommandFinished {
+                        sequence, delivery, ..
+                    },
             } = event
             {
                 let identity = CommandIdentity {

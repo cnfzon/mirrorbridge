@@ -104,6 +104,7 @@ impl Scene {
             Completion => Some(control(ControlEvent::CommandFinished {
                 sequence: self.sequence,
                 delivery: Delivery::BackendAcknowledged,
+                error: None,
             })),
             Timeout => Some(Event::Tick),
             UserStop => Some(Event::User {

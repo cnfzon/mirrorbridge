@@ -652,7 +652,11 @@ impl Desk {
             Step::Backend(time) => self.sim().backend_us = time,
             Step::Finish(delivery) => {
                 if let Some((_, epoch, sequence)) = self.sim().answers_at.take() {
-                    let event = ControlEvent::CommandFinished { sequence, delivery };
+                    let event = ControlEvent::CommandFinished {
+                        sequence,
+                        delivery,
+                        error: None,
+                    };
                     self.sim().send_control(epoch, event);
                 }
             }

@@ -31,14 +31,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - ADR-0011, accepted: the evidence of a late probe answer has the age of the sending.
 - Orchestrator: schedule of liveness probes, limits of the video pipeline by facts and their times, requests to rebuild the decoder, the renderer or the stream, and a deterministic stream model for tests.
 - Orchestrator: a bounded command queue with merging, deadlines, a rate limit, the dispatch policy of ADR-0002, and probes on demand. Every submitted command gets one result.
+- Design of the actor and the executor (step S3, not implemented), and proposed ADR-0014 about the first reconnect after a reported close.
 
 ### Changed
 
+- Orchestrator: a result names its command by session and number (`InputIdentity`). A command of a session that nobody knows gets no result.
 - Orchestrator: `ProbeSent` and `PeriodicMessage` carry the time at which it happened. A time in the future is refused.
 - Orchestrator: only the queue can record a dispatch. `ControlEvent::CommandDispatched` exists only for tests.
 
 ### Fixed
 
+- Orchestrator: a waiting command no longer keeps the spare capacity of its text or contacts (CR-13).
+- Orchestrator: no request for a probe or a rebuild remains for a stream that ended in the same transition (CR-14).
 - Orchestrator: a picture with an older geometry than the confirmed one now closes input until the current picture is back.
 - Orchestrator: a probe that was sent after an earlier closure of the input no longer counts for the reopening after a later one.
 - Orchestrator: a periodic message that is reported twice counts once for the reopening.

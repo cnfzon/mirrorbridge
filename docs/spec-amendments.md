@@ -124,6 +124,7 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
+| PP-15 | 3.6 | [0014](adr/0014-first-reconnect-after-a-close.md) | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for the first attempt of the stream | Undecided. Nothing starts a reconnect yet. |
 
 ## Decisions on open points of P1B-1
 
@@ -134,13 +135,28 @@ The maintainer decided these on 2026-12-26 in Master Task 005. They do not chang
 | Seventh event slot `stale`, in addition to the six of ADR-0004 | Accepted as a compatible extension | Events of another session or control epoch never change the current state, open the gate, end a doubt or count as an `OperationEnded`. They can be counted, and memory stays fixed. ADR-0004 still applies: the reader discards them and counts `REC-002`. |
 | Integers with a unit in the name (`_us`, `_ms`, `_px`) instead of new types | Accepted | Conversions, limits and counters are tested at their boundaries. Virtual and system time never mix. |
 | Strict reading of open cases in command validation | Accepted with constraints | Each rule names its basis or is marked as implementation policy, with an accepted and a refused case. See the [table](../crates/control/README.md#rules-and-their-basis). |
-| KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3 | Until then, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
+| KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3, [ruled below](#ruling-on-ki-14-for-step-s3) | Until S3, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
+
+### Ruling on KI-14 for step S3
+
+The maintainer ruled on 2026-12-27 in Master Task 007.2.1. It applies ADR-0004 and changes nothing in it.
+
+1. A command that was never handed over, with proof that no I/O began, is `NotSent`.
+2. If the backend can prove that nothing was given to the operating system or the transport, it is `NotSent`.
+3. A future that was started and then dropped is `Unknown`, unless there is such a proof.
+4. A timeout alone never proves `NotSent`.
+5. A command that finished keeps its real result.
+6. If the end and the timeout are ready together, the end is processed first (ADR-0004, point 3).
+7. An `Unknown` command is never sent again.
+8. No rule of ADR-0004 is relaxed only to get fewer `Unknown` results.
+
+An addition to `ControlBackend` that carries such a proof needs a design and an ADR of its own. Until then only case 1 can give `NotSent` after a drop. The [S3 design](phase-1b3-s3-design.md#9-cancellation-and-proof-of-delivery) applies these rules.
 
 The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies P-01 to P-14) are in the [design record](phase-1b2-design.md). They fill gaps and change no accepted record. P-14 is in force since ADR-0010 was accepted.
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
@@ -164,6 +180,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
+| PP-15 | — | Listed in ADR-0014 | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 

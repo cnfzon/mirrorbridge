@@ -12,7 +12,7 @@ fn next_deadline(state: &State) -> Option<u64>;
 fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal>;
 ```
 
-`reduce` performs no I/O, reads no clock and creates no random value. The caller performs the effects in their order and reports each result as an event. It sends `Event::Tick` at `next_deadline()`. After every transition it reads `State::results()`, and with `Effect::Dispatch` the command in `State::outgoing()`.
+`reduce` performs no I/O, reads no clock and creates no random value. The caller performs the effects in their order and reports each result as an event. It sends `Event::Tick` at `next_deadline()`. After every transition it reads `State::results()`, where each result names its command by session and `input_id`, and with `Effect::Dispatch` the command in `State::outgoing()`.
 
 | Module | Responsibility |
 |---|---|
@@ -34,13 +34,14 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 
 | Question | Rule |
 |---|---|
-| Event with a wrong session, epoch or request | Changes the counter `stale` and nothing else, not even the time |
+| Event with a wrong session, epoch or request | Changes the counter `stale` and nothing else, not even the time. Only a new command of the last session also gets its result, once. |
 | Event that fits but has no meaning now, such as a repetition | Counted as `ignored`. The time advances. |
 | Deadlines that have passed | Processed first, each at its own time. A caller that is late gets the same result as a punctual one. |
 | Deadline and event at the same moment | The deadline comes first. The event is compared with the state after it. |
 | Time that goes back | Replaced by the time of the last event |
 | Order inside one step | Event, stream, geometry, closing causes, cleanup, control, teardown |
 | Dispatch | At most one command, only after the event, and only if the gate is still open |
+| Request to a stream that ended later in the same transition | Removed: a probe and the rebuild of a part. A release, a stop and a disconnect are never removed. |
 | Several news in one `EventSnapshot` | End of an operation, lock, lost authorization, disconnect, unlock, capabilities, geometry |
 | Order of the effects | Drop a command, release, disconnect, stop and start the receiver, rebuild a part, request a probe, connect, reads, presentation, reports |
 | A counter ends | Never wraps. Control becomes `Failed`, input stays closed for the life of the process, and no session can start. Mirroring goes on until it needs a new number. |
@@ -138,7 +139,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 |---|---|
 | `State` | 1,920 bytes on x86-64 Linux |
 | Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
-| Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys |
+| Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |
 | `Event`, `Effect` | 112 bytes each. Large events are boxed. |
 | Probes | 1 requested, and the 4 newest unanswered ones |
@@ -172,6 +173,9 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/dispatch.rs` | The ten contracts of P1B-3 S2, and the consequences of commands that are not sent |
 | `tests/queue.rs` | Limits, merging, deadlines and rate, one microsecond around each limit |
 | `tests/queue_review.rs` | The findings of the review of S2 |
+| `tests/external_review.rs` | CR-12 to CR-14: identity of results, memory of the queue, requests to a stream that is gone |
+| `tests/review_properties.rs` | The same three rules with random sequences over several sessions |
+| `tests/simulated_round_trips.rs` | KI-23 in virtual time. A simulation and no measurement. |
 | `tests/simultaneous.rs` | A probe that is due in the moment of a stop |
 | `tests/queue_properties.rs` | Random sequences for the queue, long runs, a fast mouse. The judge is in `support/desk.rs`. |
 | `tests/redaction.rs` | `Debug` output of everything that can hold a command |

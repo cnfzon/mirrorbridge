@@ -20,8 +20,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 528 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 36 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 12 of P1B-3 S2), 100,000 cases each. One fixed grid of 163,216 cases, and two groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 557 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 39 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of P1B-3 S2), 100,000 cases each. One fixed grid of 163,216 cases, and two groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -87,6 +87,32 @@ The properties use the seed `0x4D420B32` and 1 to 16 steps, where one step can b
 
 The twelve properties also ran once with 100,000 cases for each of eight other seeds. The seed 987654321 found CR2-16, which the fixed seed had missed. After the fix, all eight pass: 1, 7, 20261227, 42424242, 987654321, 1311768467, 3735928559 and 18446744073709551615.
 
+### Tests of the external review
+
+| Kind | Count | Where |
+|---|---|---|
+| CR-12, identity and number of results | 11 test functions | `external_review.rs`, `cr12_…` |
+| CR-13, memory of the queue | 5 test functions | `external_review.rs`, `cr13_…` |
+| CR-14, requests to a stream that is gone | 8 test functions | `external_review.rs`, `cr14_…` |
+| Properties P13 to P15 | 3, with 100,000 cases each | `review_properties.rs`, seed `0x4D420B33` |
+| Simulation of KI-23 | 2 test functions | `simulated_round_trips.rs` |
+
+P13 to P15 also pass with the seed 987654321. Every transition of every other test now checks the same three rules, because they are part of the test support.
+
+Two tests recorded a defect and now expect the opposite, and one hash is new. Neither change hides a failure: the old expectations fail with the new code, and the new ones with the old code.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `queue.rs`: `a_foreign_command_changes_nothing` | A command of an unknown session gets `StaleSession` | No result, only counted | CR-12 |
+| `probes.rs`: `a_long_jump_requests_one_probe` | A pause of 2,000 ms or more leaves one request | None, and one after 1,900 ms | CR-14: the stream is `Recovering` |
+| `queue_properties.rs`: `an_hour_replays_to_the_same_trace` | Old hash | New hash | The printed results contain the session, and a command of an unknown session uses no number of the test's books |
+
+The new hash was not taken on trust. Both versions printed all 997,438 transitions of the replay. After removing the session and mapping the numbers, 997,288 are identical. The other 150 differ only in the result of an unknown session, which is missing now (CR-12).
+
+In `dispatch.rs`, `queue.rs` and the test support, the results are read by session and number instead of the number alone.
+
+### Older tests that changed in step S2
+
 Three older tests changed, none became weaker:
 
 | Test | Change | Reason |
@@ -149,6 +175,23 @@ Run on 2026-12-27 in copies outside the repository: 96 mutants chosen by hand. T
 - The timeout came from an endless loop in a test. Four other tests fail for this mutant without it, so it counts as killed. Some other mutants also caused an endless loop, but another test had failed for each of them.
 - The invalid one had an outdated text. It ran again with the text of today. The one that was not executed is new, and covers the last fix (CR2-16).
 - The mutants ran after the last change of the code. Since then, only tests were added.
+
+### Mutation tests of the external review
+
+Run on 2026-12-27 in copies outside the repository, in the same way: first all example tests, then `review_properties.rs` with 20,000 and `queue_properties.rs` with 3,000 cases for each property.
+
+| Result | CR-12 | CR-13 | CR-14 | All |
+|---|---|---|---|---|
+| Killed | 14 | 9 | 15 | 38 |
+| Equivalent | 0 | 0 | 1 | 1 |
+| Survived, timeout, invalid, not executed | 0 | 0 | 0 | 0 |
+| **Mutants** | **14** | **9** | **16** | **39** |
+
+- They cover the session in every kind of result, repeated and late numbers, the target of a merge, spare capacity of texts and contacts, both limits of the variable data, lost contents, the phase, the probe ID, `Fatal`, `TransportClosed`, a stop, rebuilds, and a filter that removes too much: a release, `StopReceiver`, a disconnect, `DropCommand`, or a probe that is needed while input is closed.
+- One mutant survived at first: a release that is removed when the connection ends in the same transition. The test had used an event that means nothing there. It now uses a real disconnect and kills the mutant.
+- Equivalent: without the comparison of the stream epoch, a request of an old epoch still finds no connected stream, because a new epoch begins without one.
+- In the first run, `queue_properties.rs` failed also without a mutant. Its judge expected no result for a command of the session before, which is wrong for a new number. The judge was wrong and not the code. It is corrected, and every mutant that had been killed only by the property tests ran again.
+- The 96 mutants of step S2 ran again on the new code: 94 killed, 1 equivalent as before, and 1 not applicable, because its line was replaced. The new mutants cover the line that took its place.
 
 ## GPU benchmark plan for P2
 

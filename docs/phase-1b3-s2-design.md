@@ -22,8 +22,8 @@ The public interface of the step:
 
 | Item | Purpose | Rules | On failure |
 |---|---|---|---|
-| `Event::Command { stream_epoch, input_id, envelope }` | The window submits a command | `input_id` starts at 1 and increases within a session. The sequence in the envelope is 0. | A result with the reason. A repeated number is only counted as `ignored`. |
-| `State::results()` | What this transition decided about submitted commands | One result for each command in its whole life: `Dispatched`, `MergedInto` or `NotSent`. At most 65. | — |
+| `Event::Command { stream_epoch, input_id, envelope }` | The window submits a command | `input_id` starts at 1 and increases within a session. The sequence in the envelope is 0. | A result with the reason. A repeated number is only counted as `ignored`, and a command of a session that is not known only as `stale`. |
+| `State::results()` | What this transition decided about submitted commands | One result for each command in its whole life: `Dispatched`, `MergedInto` or `NotSent`. It names the command by session and `input_id` (`InputIdentity`). At most 65. | — |
 | `Effect::Dispatch(identity)`, `State::outgoing()` | The order to start the I/O, and the command for it | At most one in a transition. The state has recorded the dispatch already. | The executor reports a `Delivery` |
 | `State::queued()` | The waiting commands, for a diagnosis | Read only | — |
 | `State::awaits_evidence_until()` | The limit of the wait for a probe | Read only | — |
@@ -145,9 +145,11 @@ The core owns the deadline: `min(deadline of the caller, created + time to live)
 | What counts | Limit |
 |---|---|
 | Waiting commands, including those that wait for a probe and both parts of a sum that does not fit | 64 |
-| Text, clipboard contents and contacts of all of them | 64 KiB |
+| Text, clipboard contents and contacts of all of them | 64 KiB, for the contents and for the memory that the queue owns for them |
 | Pressed keys, on the phone and waiting | 32 |
 | The running command | 1, not part of the 64 |
+
+A command can arrive with a large buffer around a small text. The queue counts the contents, so it also gives up the spare memory when it takes the command (CR-13). Nothing of the contents changes. A command without variable data costs nothing.
 
 A merged command has no entry of its own. When the queue is full:
 
@@ -190,6 +192,25 @@ A command that is never sent has consequences for later ones. `Step::lose` is th
 
 A repeated `input_id` changes nothing and has no second result. Its first result, if it is already there, stays true.
 
+**Every result names its session** (CR-12), because each session counts its inputs from 1. Four identities exist, and none stands for another one:
+
+| Identity | Fields | Names |
+|---|---|---|
+| Input (`InputIdentity`) | Session, `input_id` | What the window submitted. In every result, also in `MergedInto`. |
+| Dispatch (`CommandIdentity`) | Session, epochs, sequence, gesture | One I/O operation |
+| Delivery | Session, control epoch, sequence | The answer to that operation |
+| Cleanup | Session, control epoch, `cleanup_id`, attempt | One call of `release_all()` |
+
+| A late command | Result |
+|---|---|
+| Of the running session, new number | As decided |
+| Of the running session, repeated number | None, `ignored` |
+| Of the last session, new number | `NotSent(StaleSession)`, once |
+| Of the last session, repeated number | None, `stale`. It could have been sent, so "not sent" could be wrong. |
+| Of an older or unknown session | None, `stale` |
+
+For the last row the core could only guess. The window knows the rule instead: **if a session ended and a command of it has no result, it was never sent.** The memory for this is one number, the last `input_id` of the last session, and no list.
+
 ## 11. Resource bound proof
 
 | Bound | Why |
@@ -201,6 +222,7 @@ A repeated `input_id` changes nothing and has no second result. Its first result
 | ≤ 16 effects in a transition | Entries become results and not effects. A full queue adds nothing to the effects of a closure. The effects of S2 are the one dispatch, which excludes a release and a stop. |
 | The decision ends | Every round except the last one removes an entry, so at most 65 rounds |
 | Marks of lost movements | Only for gestures that are open. The validator allows one pointer and one touch gesture, and `max_contacts` fingers. |
+| Memory of the variable data | `push` gives up spare capacity. `outgoing()` takes the same buffer. The bound is for what the state owns, see the [memory table](performance-baseline.md#memory). The event itself belongs to its sender, and is freed before `reduce` returns. |
 | No history | Results and the outgoing command are replaced by the next transition |
 
 `MAX_EFFECTS` stays 16. A release build does not cut anything off and does not count, so Debug and Release do the same. The property tests check the number after every transition.
@@ -221,7 +243,9 @@ What the actor and the executor of S3 must do. None of it exists yet.
 | Report `ProbeSent` after the real sending, with its time | An earlier time would make old evidence look new |
 | Read all events first and the clock after them | An event with a time in the future is refused |
 | Wake up at `next_deadline()`, with an error below 50 ms in total: timer resolution, scheduler, events in the queue, and the running transition | A loop that looks only every 100 ms closes input after up to 950 ms instead of 850 ms, found in S1. The rate limit loses throughput with every late wake-up. |
-| Perform the effects in order. An effect of an old epoch is performed only if it releases or stops something. | Effects that a later one makes pointless are already removed: a stop or a new stream leaves no `SendProbe`, and a closure no `Dispatch` |
+| Perform the effects in order. An effect of an old epoch is performed only if it releases or stops something. | The transition already removes requests to a stream that is gone, see the [matrix](#effect-validity-matrix). A `ReadGeometry` or `PresentGeometry` of an old request can remain. It must not delay a `Release`. |
+| Never call `reduce` once for each of several events that are ready together | A command could be dispatched between them, see the [S3 design](phase-1b3-s3-design.md#6-simultaneous-ready-events) |
+| Limit the bytes in the inbox, before a command becomes an event | The core cannot refuse memory that already exists (CR-13) |
 | Read every result, and tell the window about `NotSent` | The window has to show that a tap was not sent |
 | The window sends a key-down again only if the user presses again | The core forgets a lost modifier when the gate closes |
 
@@ -231,7 +255,7 @@ Whether 850 ms are possible on Windows is `UNVERIFIED` `[VERIFY_ON_DEVICE]`.
 
 ## 13. Known limitations
 
-- **Slow answers on a quiet screen.** A movement lives for 50 ms. If a press waits for a probe longer than that, the movements behind it expire, and the whole drag is not sent. The user has to drag again. With a round trip above about 50 ms, this happens to every drag that begins on a quiet screen. An alternative is to give movements behind their own waiting press the deadline of the press. The specification says 50 ms, so this needs a decision of the maintainer. Measure in M4 first.
+- **Slow answers on a quiet screen (KI-23).** A movement lives for 50 ms. If a press waits for a probe for about as long, the drag fails, see the [simulation](#simulated-round-trips-ki-23). The maintainer decided on 2026-12-27 to keep the 50 ms and D4, and to measure in M4.
 - **A click after a lost movement is not sent.** This is the careful choice. Sending it would hit another place.
 - **Only what waits is protected.** A press that is submitted after the loss of a movement is sent. The window knew the result by then.
 - **A gesture is one thing.** If the end of one finger is lost, the whole gesture is released, although another finger could go on.
@@ -239,6 +263,7 @@ Whether 850 ms are possible on Windows is `UNVERIFIED` `[VERIFY_ON_DEVICE]`.
 - **A modifier that is still held when the gate closes** is not pressed again by the core.
 - **Continuous touch.** KI-15 is open. The rules for fingers exist and are tested, but no backend may use them before the maintainer decides.
 - **D4 for a receiver with a schedule of its own** cannot wait, because nobody can be asked. Unit tests cover it, the random tests do not.
+- **A full state is not the whole memory.** The bound does not cover the event that the caller built.
 - Nothing here was tested with an iPhone, a receiver, a window or a real clock.
 
 ## 14. Test traceability
@@ -251,6 +276,9 @@ Whether 850 ms are possible on Windows is `UNVERIFIED` `[VERIFY_ON_DEVICE]`.
 | Simultaneous events | `dispatch.rs`: `an_event_that_forbids_…`, `a_stop_comes_before_…`, `a_deadline_comes_before_…`, `several_reasons_…`; `simultaneous.rs`; `probes.rs`: `several_deadlines_…` | PASS, simulated |
 | Boundaries | `queue.rs`, 41 test functions | PASS, simulated |
 | Review findings | `queue_review.rs`, 27 test functions | PASS, simulated |
+| External review, CR-12 to CR-14 | `external_review.rs`, 24 test functions | PASS, simulated |
+| P13 to P15 | `review_properties.rs` | PASS, simulated |
+| KI-23 | `simulated_round_trips.rs`, 2 test functions | A simulation, no evidence for M4 |
 | P1 to P12, long sequences, replay, fast mouse | `queue_properties.rs` | PASS, simulated |
 
 The [test matrix](testing-matrix.md#contracts-of-p1b-3-step-s2) lists the contracts, and [testing.md](testing.md#tests-of-p1b-3-step-s2) the numbers.
@@ -308,3 +336,84 @@ Two AI contexts that had not written the code reviewed it, read only, in the rou
 | CR2-16 | P3 | A mark survived the lost press of its finger, so the next press of that finger caused a cleanup without need | Judge, with another seed |
 
 Each has a test that failed before its fix: `queue_review.rs` with the same number, `dispatch.rs` for the finger, and `simultaneous.rs` for S1. For CR2-12 to -16, the failing case came from the random tests.
+
+## 15. External review of 2026-12-27
+
+Master Task 007.2.1 named three candidates. Each was first reproduced with the unmodified code at `db5ff5b`. All three are real. The fixes change no accepted record and no frozen interface.
+
+| ID | Verdict | Severity | Before | After |
+|---|---|---|---|---|
+| CR-12 | Confirmed defect, for results only. The queue of a new session was never damaged. | P2 | A command of an ended session that arrived again got `NotSent(StaleSession)` each time, although it had been sent. The result had only an `input_id`, so it looked like command 1 of the new session. | Every result names its session. One result for each command, also across sessions. |
+| CR-13 | Confirmed defect | P2 | The limit counted the length, and the new state kept the capacity. One byte in a buffer of 1 MiB kept 1,049,216 bytes in the queue. | 641 bytes. Contents, order and limits are the same. |
+| CR-14 | Confirmed for periodic probes. Not reproducible for probes on request, because they are requested only in the last moment. | P2 | A probe that was due together with `TransportClosed`, `Fatal` or a pause of 2,000 ms stayed in the effects | Removed at the end of the transition |
+| — | Confirmed defect, same cause as CR-14, found while tracing it | P2 | `RebuildDecoder` and `RebuildRenderer` stayed too, also together with `UserStop` | Removed in the same way |
+| — | Integration risk, no change | — | An old `ReadGeometry` or `PresentGeometry` can stay after several deadlines. Both change nothing, and their answers are stale. | A rule for S3 in [section 12](#12-s3-integration-contract) |
+| — | Integration risk, no change | — | One call of `reduce` for each ready event can dispatch between them | Analyzed in the [S3 design](phase-1b3-s3-design.md#6-simultaneous-ready-events) |
+
+Two older tests had recorded defects and now expect the opposite: `queue.rs`, `a_foreign_command_changes_nothing`, for a session that nobody knows (CR-12), and `probes.rs`, `a_long_jump_requests_one_probe`, for a pause over 2,000 ms (CR-14). The judge of the random tests changed for the first of them, and with it the hash of the long replay. A comparison of all its transitions is in [testing.md](testing.md#tests-of-the-external-review). All other changes to existing tests follow the new type of the result.
+
+### Effect validity matrix
+
+Whether an effect may leave a transition, by the state **at its end**. "Stopped" means that `UserStop` was processed and the session still runs down. After the end of a session nothing is created.
+
+| Effect | Input closed, stream connected | Stream `Recovering` | Stream `Failed` | Stopped | How it is ensured |
+|---|---|---|---|---|---|
+| `Dispatch` | No | No | No | No | Only the last moment, only with an open gate |
+| `SendProbe` | **Yes.** Its answer can reopen input. | No | No | No | Filter: phase, epoch and probe ID |
+| `RebuildDecoder`, `RebuildRenderer` | Yes | No | No | No | Filter: phase and epoch |
+| `StartReceiver` | — | Yes, new epoch | No | No | Only from `Start` or a reconnect that is due, both in the last moment |
+| `StopReceiver` | — | — | — | **Always** | Never filtered |
+| `DropCommand` | Yes | Yes | Yes | **Always** | Never filtered |
+| `Release` | **Always** | **Always** | **Always** | **Always** | Never filtered, also if the connection is gone. The executor sees that. |
+| `Disconnect` | Yes | Yes | Yes | **Always** | Never filtered |
+| `Connect`, `ReadState` | Yes | Yes | Yes | No | Only in the last moment. Control does not depend on the stream. |
+| `ReadGeometry`, `PresentGeometry` | Yes | Can remain | Can remain | Can remain | Harmless: read only, the answer is stale |
+| `Report` | Yes | Yes | Yes | Yes | It says what happened |
+
+There is no general filter for old effects on purpose. Whatever releases, stops or closes has to survive, whatever else happened. Property P15 asks the reducer itself about each request that is left: a report for it has to count.
+
+### Memory
+
+Measured with a counting allocator outside the repository, heap of the new state in bytes:
+
+| Case | Before | After |
+|---|---|---|
+| 1 byte in 1 MiB waits | 1,049,216 | 641 |
+| 1 byte in 1 MiB goes straight out | 1,049,600 | 1,089 |
+| 64 KiB in 1 MiB waits | 1,049,216 | 66,176 |
+| 2 contacts in a list for 32,768 wait | 787,072 | 688 |
+| 63 commands wait, the 64th has 1 MiB of capacity | 1,134,008 | 85,696 |
+
+A later copy of the state had already lost the spare capacity, because `String::clone` allocates only the length. The standard library does not promise that, and the first state still kept it until the next event.
+
+`into_boxed_str` and `into_boxed_slice` ask the allocator for the exact size. The allocator may round it up, which this code cannot see.
+
+### Simulated round trips (KI-23)
+
+**Virtual time, a constant round trip and no lost packet. This is no result of M4 and says nothing about a real phone.** 50 presses are spread evenly over the time between two probes. A drag takes 240 ms. The backend needs up to 1 ms for each command.
+
+| Round trip | Taps sent | Of these without a wait | P95 of the others | Drags complete, 1,000 Hz | Drags cancelled on the phone, 1,000 Hz | Complete, 125 Hz | Cancelled, 125 Hz |
+|---|---|---|---|---|---|---|---|
+| 10 ms | 50 of 50 | 24 | 11 ms | 50 | 0 | 50 | 0 |
+| 20 ms | 50 | 23 | 21 ms | 50 | 0 | 50 | 0 |
+| 30 ms | 50 | 22 | 31 ms | 50 | 0 | 50 | 0 |
+| 40 ms | 50 | 21 | 41 ms | 50 | 0 | 50 | 0 |
+| 49 ms | 50 | 20 | 50 ms | 24 | 26 | 25 | 25 |
+| 50 ms | 50 | 20 | 51 ms | 24 | 1 | 24 | 26 |
+| 51 ms | 50 | 19 | 52 ms | 24 | 0 | 24 | 26 |
+| 60 ms | 50 | 19 | 61 ms | 23 | 1 | 23 | 1 |
+| 80 ms | 50 | 17 | 81 ms | 21 | 1 | 21 | 1 |
+| 100 ms | 50 | 15 | 101 ms | 19 | 1 | 19 | 1 |
+| 150 ms | 50 | 10 | 151 ms | 14 | 1 | 14 | 1 |
+| 200 ms | 24 | 5 | 190 ms | 9 | 1 | 9 | 1 |
+| 250 ms | 0, input is closed (`Slow`) | — | — | 0 | 0 | 0 | 0 |
+
+The drags that are neither complete nor cancelled were not sent at all. For a press that has to wait for a whole round trip, three zones follow from the rules, and `ki_23_simulated_thresholds` checks each millisecond from 30 to 70:
+
+| Zone | Condition | 1,000 Hz | 125 Hz |
+|---|---|---|---|
+| Complete | round trip + 1 ms + one slot of 8.3 ms < first movement + 50 ms | up to 41 ms | up to 48 ms |
+| Press sent, then cancelled | round trip + 1 ms < first movement + 50 ms | 42 to 49 ms | 49 to 56 ms |
+| Nothing sent | otherwise | from 50 ms | from 57 ms |
+
+The middle zone was not known before. The older text said that the whole drag is not sent. There the press reaches the phone, the first movement expires while it waits for its slot, and a cleanup releases the button. The phone may see that as a short tap where the drag began. This follows ADR-0003 and CR2-04, and no wrong position is sent. A tap fails from about 199 ms, its own time to live.

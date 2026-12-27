@@ -68,6 +68,25 @@ Use UxPlay, installed separately. Put the PC and iPhone on the same private Wi-F
 | M5 | Interrupt Wi-Fi for 5 s and for 60 s | Record whether the session returns or must be started again | Confirms the recovery rules |
 | M6 | Play protected content | No crash, no repeated reconnects | A black picture is expected |
 
+### M4 input measurements
+
+A plan for KI-23 and the time limits of ADR-0002. Every result is `UNVERIFIED`. The [simulation](phase-1b3-s2-design.md#simulated-round-trips-ki-23) shows where to look and is no result of M4.
+
+Record for each run: the backend and receiver with their versions, the Wi-Fi band and channel, the distance to the access point, and whether other devices were busy. Use at least 1,000 probes and 100 gestures for each row.
+
+| ID | Measurement | Method `[ASSUMPTION]` | Report |
+|---|---|---|---|
+| M4-1 | Probe round trip | From the sending to the answer, on a static screen, for 10 minutes | P50, P95, P99, maximum |
+| M4-2 | Latency of a tap on a static screen | From the click to the dispatch, clicks at random times | P50, P95, P99, and the share that waited for a probe |
+| M4-3 | Drags that begin on a static screen | A slider or an icon, 100 drags for each mouse rate (125 Hz and 1,000 Hz) | Share that arrived completely |
+| M4-4 | Expired movements | Results `NotSent` with `Timeout`, divided by all movements | Share, with and without a waiting press |
+| M4-5 | Cancelled drags | Drags that ended with a cleanup, and what the phone showed: nothing, a tap or a partial drag | Share, and the visible effect |
+| M4-6 | Network jitter | The difference between neighboring round trips of M4-1 | P50, P95, P99 |
+| M4-7 | Lost packets | Probes without an answer within 1,000 ms. Repeat with 1%, 2% and 5% added loss. | Share, and how often input closed |
+| M4-8 | Differences between backends | M4-2 to M4-5 for each backend that exists (BLE HID, WDA) and each coordinate mode | One table for each backend |
+
+**What the numbers decide.** If the P95 of M4-1 is below 40 ms, KI-23 is rare and nothing has to change. If it is higher, the maintainer decides about an ADR with the data of M4-3 to M4-5. No limit changes before that.
+
 ## W: WebDriverAgent
 
 Prerequisites: iOS 18 or later, Apple's device drivers, Node.js for Appium, and a signed WDA build. The probe reports the Apple service under `appleSupport`. The build needs a Mac with Xcode, your own or a hosted one.

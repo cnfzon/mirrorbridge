@@ -136,6 +136,8 @@ Tests of the specification that gained the queue's part, counted apart from the 
 | UT-I11, overflow of a relative movement | PASS | `queue.rs`: `ut_i11_…` | — |
 | UT-I12, stale stream | PASS | Property P3, RT-02-19 | — |
 
+The external review added 24 tests for CR-12 to CR-14, 3 properties and 2 simulations. They belong to no contract, so the numbers of this page stay the same.
+
 ## Partly implemented contracts
 
 | Contract | Tests of the backend's part, in `crates/control/tests/` | Missing |

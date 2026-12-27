@@ -126,7 +126,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is ready for review: 10 contracts `PASS`. Both stay in the reducer and need no actor. What S3 has to do for them is in its [integration contract](phase-1b3-s2-design.md#12-s3-integration-contract). S3 comes before S4 to S6.
+S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is ready for review: 10 contracts `PASS`. Both stay in the reducer and need no actor. What S3 has to do for them is in its [integration contract](phase-1b3-s2-design.md#12-s3-integration-contract). The [design of S3](phase-1b3-s3-design.md) is written, and wins over [Architecture](#architecture) where the two differ. S3 comes before S4 to S6.
 
 ## Exit criteria
 
@@ -145,11 +145,12 @@ S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconne
 
 ## Needed from the maintainer
 
+Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), and KI-23 (50 ms and D4 stay, measured in M4).
+
 | Decision | Before | Without it |
 |---|---|---|
 | Authorize S3 to S6, one after the other | Each step | No start |
-| KI-22: whether the first attempt waits after the transport reported its end | S5 | ADR-0002 and ADR-0006 contradict each other |
-| KI-23: the time to live of movements behind a press that waits for a probe | P3, after M4 | The specification's 50 ms |
-| KI-14: how a backend proves `NotSent` for a dropped future | S3 | Always `Unknown` |
+| Several ready events in one transition, see the [S3 design](phase-1b3-s3-design.md#17-open-points-for-the-maintainer) | S3 | RT-04-22 cannot pass |
+| [ADR-0014](adr/0014-first-reconnect-after-a-close.md): no delay for the first attempt after a reported close (KI-22) | S5 | ADR-0002 and ADR-0006 contradict each other |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

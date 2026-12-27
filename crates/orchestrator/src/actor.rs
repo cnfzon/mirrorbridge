@@ -53,8 +53,13 @@ use crate::inbox::Inbox;
 use crate::reducer::{next_deadline, reduce_batch, Transition};
 use crate::state::State;
 
-/// How many more turns the actor takes for news after it decided to send a command. If there
-/// is still some, the command is not sent, because more turns could hold it back for ever.
+/// How often news may go before a command that the state has decided to send. So the actor
+/// looks up to five times, and takes one more turn after each of the first four looks that
+/// find something. If the fifth look finds something too, the command is `NotSent`, because
+/// more turns could hold it back for ever.
+///
+/// Its deadline runs on all the time. Nothing sends the command again afterwards, neither
+/// the actor nor the window. Only a new action of the user is a new command.
 const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
@@ -97,8 +102,12 @@ pub trait Ports {
         drop((command, text));
     }
 
-    /// A command that was dispatched already is not handed to the backend, because something
-    /// changed in between. It is `NotSent`, and nothing sends it again.
+    /// The actor does not hand a dispatched command to the backend, because something changed
+    /// in between. It is `NotSent`, and nothing sends it again: not the actor, and the window
+    /// must not do it either.
+    ///
+    /// If the state takes a command back itself, with [`Effect::DropCommand`], it knows the
+    /// cause, and nobody calls this.
     fn withheld(&mut self, command: CommandIdentity, refusal: Refusal) {
         let _ = (command, refusal);
     }

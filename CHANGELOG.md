@@ -28,8 +28,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - The mock backend records how a command moved the pointer and scrolled.
 - CI check that a product build contains neither the mock nor a way to create test evidence.
 - Plan for phase P1B-3, and proposed ADR-0011 to ADR-0013 about late probe answers, the origin of a pending release, and recovery confirmed by the user.
+- ADR-0011, accepted: the evidence of a late probe answer has the age of the sending.
+- Orchestrator: schedule of liveness probes, limits of the video pipeline by facts and their times, requests to rebuild the decoder, the renderer or the stream, and a deterministic stream model for tests.
+
+### Changed
+
+- Orchestrator: `ProbeSent` and `PeriodicMessage` carry the time at which it happened. A time in the future is refused.
 
 ### Fixed
 
 - Orchestrator: a picture with an older geometry than the confirmed one now closes input until the current picture is back.
 - Orchestrator: a probe that was sent after an earlier closure of the input no longer counts for the reopening after a later one.
+- Orchestrator: a periodic message that is reported twice counts once for the reopening.

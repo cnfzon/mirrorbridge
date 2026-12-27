@@ -150,7 +150,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Done in P1B-2 | PASS, simulated. RT-X-02 and -06 are UNVERIFIED, P1B-4. |
 | AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2. The first-frame timeout is open, P1B-3. | RT-06-04 and -05 PASS, simulated. RT-06-03 is UNVERIFIED. |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
-| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2. Probes and dispatch policy are open, P1B-3 to P3. | RT-02-09, -12, -13 and -15 PASS, simulated. The rest is UNVERIFIED, also needs M4. |
+| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1. The dispatch policy is open, P1B-3 to P3. | RT-02-01, -03, -04, -06, -08 to -13, -15, -22 and -23 PASS, simulated. RT-02-02 is PARTIAL. The rest is UNVERIFIED, also needs M4. |
 | AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
 | AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor and the recovery are not started, P1B-3. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |

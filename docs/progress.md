@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: 2026-12-26
+Last updated: 2026-12-27
 
 | Phase | Status | Notes |
 |---|---|---|
@@ -9,7 +9,8 @@ Last updated: 2026-12-26
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
 | P1B-2 | Done, with one accepted exception | Deterministic session logic, [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Tested with virtual time and the mock only. P1B2-P08-02 is `PARTIAL` until P1B-3. Two findings of the review after the merge, CR-10 and CR-11, are [fixed](#phase-1b-2). |
-| P1B-3 and P1B-4 | Not started | Recovery and integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). P1B-3 needs the maintainer's approval. Its [plan](phase-1b3-plan.md) is ready. |
+| P1B-3 | Step S1 in review | [Probes and stream deadlines](#phase-1b-3). S2 to S6 are not authorized. See the [plan](phase-1b3-plan.md). |
+| P1B-4 | Not started | Integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
 
@@ -86,10 +87,25 @@ Merged with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6) on 2
 | Actor, scheduler, heartbeat, retries, recovery from a doubt | Not started | P1B-3 |
 | Any behavior with a real iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B |
 
+## Phase 1B-3
+
+Step S1 is on the branch `feat/probe-scheduler`. All results come from virtual time and a model.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Schedule of probes, stream deadlines, pipeline limits | PASS | [Design](phase-1b3-s1-design.md) |
+| RT-02-01, -03, -04, -06, -08, -10, -11, -22, -23 | 9 PASS | [Test matrix](testing-matrix.md#contracts-of-p1b-3-step-s1). All phases together: 67 of 122. |
+| RT-02-02 | PARTIAL | The start of a reconnect belongs to S5 |
+| Boundary tests, 11 properties, long replay | PASS | [Tests](testing.md#tests-of-p1b-3-step-s1) |
+| Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s1) |
+| Review by a second AI context | Done | It is no human review. It found two contract violations and six gaps. The defects are fixed, the rest is documented. |
+| S2 to S6 | Not authorized | |
+| Any behavior with a real receiver or iPhone | UNVERIFIED | Needs P2 and test M4 |
+
 ## Decisions waiting for the maintainer
 
-1. Review and merge the fixes of CR-10 and CR-11.
-2. Approve the start of P1B-3, and decide what its [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists: [ADR-0011](adr/0011-late-probe-answers.md), [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and KI-14. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
+1. Review step S1 of P1B-3, with two readings: the [reconnect delay](phase-1b3-s1-design.md#reconnect-threshold-and-backoff) (before S5) and the [recovery of the picture](phase-1b3-s1-design.md#recovery-of-the-picture).
+2. Authorize S2, and decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and KI-14. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
 3. Before E1: approve its implementation.
 4. Before P2: evaluate ADR-0007 again.
 5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

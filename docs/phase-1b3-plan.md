@@ -61,9 +61,9 @@ flowchart LR
 ### 4. Probes
 
 - One probe every 500 ms, and one on request for a command (ADR-0002, D4). At most one waits.
-- The reducer decides that a probe is due, through a deadline and a new effect. IDs come from the process-wide counter.
+- Done in S1, see its [design](phase-1b3-s1-design.md): the reducer decides that a probe is due, through a deadline and the effect `SendProbe`. IDs come from the process-wide counter.
 - "Recent" evidence for D4 is an answered probe that was sent less than 250 ms ago, or a fresh frame. It is not the newest evidence of any kind, because that also contains periodic messages.
-- The rules for old probes are tested in P1B-2 (CR-11). [ADR-0011](adr/0011-late-probe-answers.md) decides what a late answer changes. RT-02-06 and RT-02-11 depend on it.
+- The rules for old probes are tested in P1B-2 (CR-11). [ADR-0011](adr/0011-late-probe-answers.md) decides what a late answer changes.
 
 ### 5. Command queue
 
@@ -124,7 +124,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 and S2 stay in the reducer and need no actor. S3 comes before S4 to S6.
+S1 is ready for review: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S1 and S2 stay in the reducer and need no actor. S3 comes before S4 to S6.
 
 ## Exit criteria
 
@@ -146,6 +146,7 @@ S1 and S2 stay in the reducer and need no actor. S3 comes before S4 to S6.
 | Decision | Before | Without it |
 |---|---|---|
 | Authorize S2 to S6, one after the other | Each step | No start |
+| [Delay of the first reconnect](phase-1b3-s1-design.md#reconnect-threshold-and-backoff): counted from the failure | S5 | RT-02-02 stays `PARTIAL` |
 | KI-14: how a backend proves `NotSent` for a dropped future | S3 | Always `Unknown` |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

@@ -14,8 +14,8 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::backend_events;
 use mirrorbridge_control::mock::{Fault, MockScript, Outcome};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, ControlTarget, DeviceHandle, Event, Report, StreamEvent, Subsystem,
-    UiEvent, UserEvent,
+    ClosingCause, ControlEvent, ControlTarget, Event, Report, StreamEvent, Subsystem, UiEvent,
+    UserEvent,
 };
 use rig::{finish, Mark, Method, Point, Rig, Shared};
 use support::{
@@ -152,11 +152,11 @@ fn a_lock_stays_until_somebody_proves_the_opposite() {
         ..same_phone
     };
     for reports_events in [false, true] {
-        for (next, back, is_other) in [
-            (same_phone, false, false),
-            (unknown_phone, false, false),
-            (same_phone, true, false),
-            (other_target(), false, true),
+        for (next, back) in [
+            (same_phone, false),
+            (unknown_phone, false),
+            (same_phone, true),
+            (other_target(), false),
         ] {
             for hides_lock in [false, true] {
                 let mut rig = locked(reports_events, hides_lock, back);
@@ -170,9 +170,9 @@ fn a_lock_stays_until_somebody_proves_the_opposite() {
                 rig.stage().stuck.release = false;
                 confirm_and_wait(&mut rig);
                 let context = format!("{next:?} {back} events {reports_events} hides {hides_lock}");
-                // Another phone has its own lock. Another backend gets a new simulation of the
-                // phone, which is not locked, but only a backend that can tell proves it.
-                let opens = is_other || (!hides_lock && !back);
+                // Another backend gets a new simulation of the phone, which is not locked, but
+                // only a backend that can tell proves it.
+                let opens = !hides_lock && !back;
                 assert_eq!(rig.has(ClosingCause::DeviceLocked), !opens, "{context}");
                 assert_eq!(rig.is_open(), opens, "{context}");
                 rig.give(None, tap());
@@ -185,51 +185,60 @@ fn a_lock_stays_until_somebody_proves_the_opposite() {
     }
 }
 
-fn phone(number: u64) -> ControlTarget {
-    ControlTarget {
-        device: Some(DeviceHandle::new(number)),
-        ..target()
-    }
-}
-
-/// Another phone comes in between. That says nothing about the first one, and the lock of
-/// the first one says nothing about the other.
+/// Somebody left a locked phone. Nobody hears of its unlock, and not every target names its
+/// phone, so from then on every target of this session has to prove that its phone is not
+/// locked. A proof that belongs to one connection does not count for the next one.
 #[test]
-fn every_phone_keeps_its_own_lock() {
+fn a_locked_phone_that_was_left_makes_every_target_prove_itself() {
     let (a, b) = (target(), other_target());
-    let unknown = ControlTarget { device: None, ..a };
-    // The way after the lock of the phone `a`, and whether input opens at its end.
-    let ways: [(&[ControlTarget], bool); 8] = [
-        (&[b], true),
-        (&[b, a], false),
-        (&[b, a, b], true),
-        (&[b, a, b, a], false),
-        (&[unknown], false),
-        (&[unknown, b], true),
-        (&[unknown, b, a], false),
-        (&[unknown, b, unknown], false),
+    let unnamed = |target| ControlTarget {
+        device: None,
+        ..target
+    };
+    let ways: [&[ControlTarget]; 7] = [
+        &[b],
+        &[b, a],
+        &[unnamed(b), unnamed(a)],
+        &[unnamed(b), b],
+        &[b, a, b, a],
+        &[unnamed(a), b, unnamed(a)],
+        &[unnamed(a), a],
     ];
     for reports_events in [false, true] {
-        for (way, opens) in ways {
+        for way in ways {
             for is_fast in [false, true] {
                 let mut rig = locked(reports_events, true, false);
                 let before = rig.executions();
                 for next in way {
+                    rig.stage().hides_lock = false;
                     rig.run(if is_fast { 20 * MS } else { 1_000 * MS });
+                    // The last one cannot tell. The others could prove something.
+                    rig.stage().hides_lock = next == way.last().expect("a target");
                     rig.user(UserEvent::SelectControl(*next));
+                    if !is_fast && !rig.stage().hides_lock {
+                        confirm_and_wait(&mut rig);
+                        assert!(rig.is_open(), "{way:?}: {next:?} has proven it");
+                        rig.stage().hides_lock = true;
+                    }
                 }
+                rig.stage().hides_lock = true;
                 confirm_and_wait(&mut rig);
                 let context = format!("{way:?} fast {is_fast} events {reports_events}");
-                assert_eq!(rig.has(ClosingCause::DeviceLocked), !opens, "{context}");
-                assert_eq!(rig.is_open(), opens, "{context}");
-                // Somebody who can tell ends it, and only for this phone.
-                rig.stage().hides_lock = false;
-                rig.user(UserEvent::RetryControl);
-                confirm_and_wait(&mut rig);
-                assert!(rig.is_open(), "{context}");
+                assert!(rig.has(ClosingCause::DeviceLocked), "{context}");
                 rig.give(None, tap());
                 rig.run(50 * MS);
-                assert_eq!(rig.executions() - before, 1, "{context}");
+                assert_eq!(rig.executions(), before, "{context}");
+                // A report that the phone was unlocked and then a check that finds nothing
+                // wrong are enough. So is a check that can tell.
+                if reports_events {
+                    rig.fault(Fault::DeviceLocked);
+                    rig.fault(Fault::DeviceUnlocked);
+                } else {
+                    rig.stage().hides_lock = false;
+                    rig.user(UserEvent::RetryControl);
+                }
+                confirm_and_wait(&mut rig);
+                assert!(rig.is_open(), "{context}");
                 rig.check();
                 rig.check_replay();
             }
@@ -237,61 +246,27 @@ fn every_phone_keeps_its_own_lock() {
     }
 }
 
-/// The backend cannot name its phone, and that phone is locked. It can be the one that the
-/// next backend names.
+/// A lock that ended before the user left the phone costs nothing later.
 #[test]
-fn a_lock_of_an_unknown_phone_counts_for_every_phone() {
-    for reports_events in [false, true] {
-        let mut rig = ready(|_| {});
-        rig.stage().scripts.push_back(MockScript {
-            capabilities: support::capabilities(CoordinateMode::Both),
-            reports_events,
-            ..MockScript::default()
-        });
-        rig.user(UserEvent::SelectControl(ControlTarget {
-            device: None,
-            ..target()
-        }));
-        confirm_and_wait(&mut rig);
-        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+fn a_lock_that_ended_is_not_remembered() {
+    for next in [target(), other_target()] {
+        let mut rig = locked(true, false, false);
+        rig.fault(Fault::DeviceUnlocked);
+        rig.run(1_000 * MS);
+        assert!(rig.is_open());
         rig.stage().hides_lock = true;
-        rig.fault(Fault::DeviceLocked);
-        if !reports_events {
-            rig.give(None, tap());
-        }
-        rig.run(50 * MS);
-        for next in [target(), other_target()] {
+        let first = ControlTarget {
+            device: None,
+            ..other_target()
+        };
+        for next in [first, next] {
             rig.user(UserEvent::SelectControl(next));
             confirm_and_wait(&mut rig);
-            assert!(rig.has(ClosingCause::DeviceLocked), "{next:?}");
-            assert!(!rig.is_open(), "{next:?}");
+            assert!(rig.is_open(), "{next:?}");
         }
         rig.check();
         rig.check_replay();
     }
-}
-
-/// The memory for locked phones has an end. After that, nobody forgets a lock: it counts for
-/// every phone.
-#[test]
-fn more_locked_phones_than_places_open_nothing() {
-    let mut rig = ready(|_| {});
-    rig.stage().hides_lock = true;
-    for number in 100..120 {
-        rig.user(UserEvent::SelectControl(phone(number)));
-        confirm_and_wait(&mut rig);
-        rig.fault(Fault::DeviceLocked);
-        rig.run(50 * MS);
-        assert!(rig.has(ClosingCause::DeviceLocked), "{number}");
-    }
-    for number in 100..120 {
-        rig.user(UserEvent::SelectControl(phone(number)));
-        confirm_and_wait(&mut rig);
-        assert!(rig.has(ClosingCause::DeviceLocked), "{number}");
-        assert!(!rig.is_open(), "{number}");
-    }
-    rig.check();
-    rig.check_replay();
 }
 
 /// A backend without events said that the phone is locked. The user unlocks it and asks to
@@ -651,6 +626,40 @@ fn try_again_counts_only_if_there_is_a_need() {
         assert!(kind.is_some() || rig.is_open());
         rig.check();
         rig.check_replay();
+    }
+}
+
+/// The link ended before its command said that the geometry is old. The next connection must
+/// not use the old picture either.
+#[test]
+fn stale_geometry_counts_without_a_connection() {
+    for is_ended_first in [false, true] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let sequence = sim.dispatch(None, tap());
+        let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+        sender.send(BackendEventKind::Disconnected, sim.now);
+        if is_ended_first {
+            sim.observe(receiver.read());
+        }
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::BackendAcknowledged,
+            error: Some(ErrorKind::StaleGeometry),
+        });
+        if !is_ended_first {
+            sim.observe(receiver.read());
+        }
+        sim.run(100 * MS);
+        sim.user(UserEvent::RetryControl);
+        for has_new_picture in [false, true] {
+            if has_new_picture {
+                sim.frame();
+            }
+            sim.run(500 * MS);
+            sim.confirm();
+            sim.run(500 * MS);
+            assert_eq!(sim.is_open(), has_new_picture, "{is_ended_first}");
+        }
     }
 }
 

@@ -14,18 +14,6 @@ use crate::queue::{GestureMove, Keys};
 /// `[ASSUMPTION]`
 const UNREAD_LIMIT_US: u64 = 1_000_000;
 
-/// Phones whose lock is remembered while another one is controlled. `[ASSUMPTION]`
-const LEFT_PHONES: usize = 4;
-
-/// A phone that was locked when the user chose another target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LeftLocked {
-    /// `None` can be any phone.
-    device: Option<DeviceHandle>,
-    awaits_unlock: bool,
-    lock_proven_us: Option<u64>,
-}
-
 /// Whether the state of the connection has to be read before control is `Ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Validation {
@@ -141,17 +129,14 @@ pub(crate) struct Control {
 
     /// `DeviceLocked` is set until a health check after the unlock passed.
     pub locked: bool,
-    /// The lock was seen on this phone. Otherwise it is one of `left_locked`.
-    pub saw_lock: bool,
     /// No unlock was reported yet, so a health check would be useless.
     pub awaits_unlock: bool,
     /// When a command failed because the phone is locked. An unlock that was seen earlier
     /// may be older than that lock, so it is no proof of the opposite.
     pub lock_proven_us: Option<u64>,
-    /// A lock belongs to the phone, and only a proof ends it (ADR-0003).
-    left_locked: [Option<LeftLocked>; LEFT_PHONES],
-    /// There was no room for a locked phone, so every other one may be that phone.
-    has_left_more: bool,
+    /// The user left a locked phone, so every later target of this session has to prove that
+    /// its phone is not locked.
+    left_locked: bool,
     pub target_confirmed: bool,
 
     pub last_sequence: u64,
@@ -195,11 +180,9 @@ impl Control {
                 stale: 0,
             },
             locked: false,
-            saw_lock: false,
             awaits_unlock: false,
             lock_proven_us: None,
-            left_locked: [None; LEFT_PHONES],
-            has_left_more: false,
+            left_locked: false,
             target_confirmed: false,
             last_sequence: 0,
             running: None,
@@ -210,39 +193,14 @@ impl Control {
 
     /// The replacement takes the place of the old target, which has cleaned up.
     ///
-    /// The lock of the old phone is kept for the time when somebody chooses it again. A lock
-    /// counts for the new phone if both can be the same one.
+    /// Only an unlock and a health check after it end a lock (ADR-0003). Nobody hears of an
+    /// unlock of a phone that was left, and a target need not name its phone. So once a locked
+    /// phone was left, a health check that cannot tell is not enough for any target.
     pub fn change_target(&mut self, next: ControlTarget) {
-        let old = self.target.and_then(|target| target.device);
-        let is_locked = self.locked || self.awaits_unlock || self.lock_proven_us.is_some();
-        let saw_lock = std::mem::take(&mut self.saw_lock);
-        if saw_lock || !is_locked {
-            // What was seen on the old phone replaces what was known about it before.
-            for left in &mut self.left_locked {
-                left.take_if(|left| left.device == old);
-            }
-        }
-        if saw_lock && is_locked {
-            let left = LeftLocked {
-                device: old,
-                awaits_unlock: self.awaits_unlock,
-                lock_proven_us: self.lock_proven_us,
-            };
-            match self.left_locked.iter_mut().find(|place| place.is_none()) {
-                Some(place) => *place = Some(left),
-                None => self.has_left_more = true,
-            }
-        }
-        self.locked = self.has_left_more;
-        self.awaits_unlock = self.has_left_more;
+        self.left_locked |= self.locked || self.awaits_unlock || self.lock_proven_us.is_some();
+        self.locked = self.left_locked;
+        self.awaits_unlock = self.left_locked;
         self.lock_proven_us = None;
-        for left in self.left_locked.iter().flatten() {
-            if left.device.zip(next.device).is_none_or(|(a, b)| a == b) {
-                self.locked = true;
-                self.awaits_unlock |= left.awaits_unlock;
-                self.lock_proven_us = self.lock_proven_us.max(left.lock_proven_us);
-            }
-        }
         self.target = Some(next);
         self.replacement = None;
         self.target_confirmed = false;

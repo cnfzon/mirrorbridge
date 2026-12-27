@@ -508,6 +508,14 @@ fn is_new_effect(command: &ControlCommand) -> bool {
     }
 }
 
+fn is_movement(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::MoveRelative { .. } => true,
+        ControlCommand::Touch { contact, .. } => contact.phase == Phase::Move,
+        _ => false,
+    }
+}
+
 /// Whether the phone keeps something that is wrong if it never hears of the command.
 fn matters_when_lost(command: &ControlCommand) -> bool {
     match command {
@@ -1194,7 +1202,7 @@ impl Rig {
         };
         if matters_when_lost(&command) {
             self.stage().ends_of.insert(input, gesture_id);
-        } else if let Some(gesture) = gesture_id {
+        } else if let Some(gesture) = gesture_id.filter(|_| is_movement(&command)) {
             self.stage().moves_of.insert(input, gesture);
         }
         let envelope = Box::new(self.envelope(gesture_id, command));

@@ -998,7 +998,10 @@ impl Step<'_> {
             }
             // Nobody knows when it changed, so the picture may be older than that, even if
             // the next reading looks the same.
-            ErrorKind::StaleGeometry => self.phone_changed(),
+            ErrorKind::StaleGeometry => {
+                self.s.geometry.phone_changed(self.core.now_us);
+                self.restart_geometry();
+            }
             // The abilities are not the ones that the command was made for.
             ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
             ErrorKind::Internal => {
@@ -1210,7 +1213,6 @@ impl Step<'_> {
         }
         let control = &mut self.s.control;
         control.locked = true;
-        control.saw_lock = true;
         control.awaits_unlock = !unlocked_again;
         // A check that already runs may have seen the time before the lock.
         if matches!(control.validation, Validation::Reading { .. }) {

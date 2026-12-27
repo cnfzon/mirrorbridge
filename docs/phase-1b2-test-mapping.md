@@ -150,7 +150,7 @@ File names are in `crates/orchestrator/tests/`. The fixture and the expected res
 
 ## Tests of the review findings
 
-Found by an external review of [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). These 16 test functions are not entries of this mapping and not contracts.
+Found by an external review of [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). These 16 test functions are not entries of this mapping and not contracts. Those of CR-11 are also the regression tests of [ADR-0011](adr/0011-late-probe-answers.md), accepted on 2026-12-27.
 
 | Finding | Tests | File |
 |---|---|---|

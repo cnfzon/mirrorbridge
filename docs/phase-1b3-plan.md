@@ -1,6 +1,6 @@
 # Phase 1B-3 plan
 
-A plan only. **P1B-3 is not authorized, and no code of it exists.** Status of 2026-12-26. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
+The maintainer authorized **step S1** on 2026-12-27 (Master Task 007.1), as the first of six pull requests. **S2 to S6 are not authorized.** Status of 2026-12-27. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
 
 P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effects, sends probes and health checks, queues commands and starts reconnects. It still uses the mock and virtual time. It contains no real backend, receiver, window or file.
 
@@ -19,7 +19,7 @@ P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effec
 
 RT-04-03, -07, -17, -18, -22 and -26 already have their backend's part. RT-04-30, RT-05-13, -14 and RT-X belong to P1B-4.
 
-Counted apart: P1B2-D3-13, D4-04, D4-06, P08-03 and P08-04, and the rest of [P08-02](#exit-criteria). The tests of ADR-0011 to ADR-0013 are added if these records are accepted.
+Counted apart: P1B2-D3-13, D4-04, D4-06, P08-03 and P08-04, and the rest of [P08-02](#exit-criteria). The tests of ADR-0011 exist and are counted apart too. Those of ADR-0012 and ADR-0013 are added if these records are accepted.
 
 ## Architecture
 
@@ -63,7 +63,7 @@ flowchart LR
 - One probe every 500 ms, and one on request for a command (ADR-0002, D4). At most one waits.
 - The reducer decides that a probe is due, through a deadline and a new effect. IDs come from the process-wide counter.
 - "Recent" evidence for D4 is an answered probe that was sent less than 250 ms ago, or a fresh frame. It is not the newest evidence of any kind, because that also contains periodic messages.
-- The rules for old probes are tested in P1B-2 (CR-11). [ADR-0011](adr/0011-late-probe-answers.md) should be decided first, because RT-02-06 and RT-02-11 depend on it.
+- The rules for old probes are tested in P1B-2 (CR-11). [ADR-0011](adr/0011-late-probe-answers.md) decides what a late answer changes. RT-02-06 and RT-02-11 depend on it.
 
 ### 5. Command queue
 
@@ -145,8 +145,7 @@ S1 and S2 stay in the reducer and need no actor. S3 comes before S4 to S6.
 
 | Decision | Before | Without it |
 |---|---|---|
-| Authorize P1B-3 | S1 | No start |
-| [ADR-0011](adr/0011-late-probe-answers.md): what a late answer changes | S1 | The code follows points 2 to 4 of ADR-0002 |
+| Authorize S2 to S6, one after the other | Each step | No start |
 | KI-14: how a backend proves `NotSent` for a dropped future | S3 | Always `Unknown` |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

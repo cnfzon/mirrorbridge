@@ -12,7 +12,7 @@
 | [0008](0008-unknown-operation-persistence.md) | Keep the doubt after an unknown operation across process restarts | Proposed | A real control backend |
 | [0009](0009-event-sender-guarantee.md) | What an event sender guarantees | **Accepted** 2026-12-26 | First real backend, E1 or P4 |
 | [0010](0010-scroll-position-by-coordinate-mode.md) | Scroll position by coordinate mode | **Accepted** 2026-12-26 | P1B-2 |
-| [0011](0011-late-probe-answers.md) | What a late probe answer changes | Proposed | P1B-3 |
+| [0011](0011-late-probe-answers.md) | What a late probe answer changes | **Accepted** 2026-12-27, option 1 | P1B-3 |
 | [0012](0012-release-ownership.md) | A pending release belongs to the backend that caused it | Proposed. Direction approved. | A second real backend |
 | [0013](0013-user-confirmed-recovery.md) | Recovery confirmed by the user, also in a later session | Proposed. Design accepted with constraints. | P1B-3, path C |
 

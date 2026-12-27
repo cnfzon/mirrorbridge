@@ -1,11 +1,25 @@
 # ADR-0011: What a late probe answer changes
 
-- Status: Proposed
+- Status: Accepted, option 1
+- Accepted: 2026-12-27, by the maintainer in Master Task 007.1, with the rules under [Decision](#decision)
 - Date: 2026-12-26
 - Clarifies: [ADR-0002](0002-static-screen-liveness.md), points 2, 3 and 7
 - Classification: Ambiguous contract
 
-Not accepted. The code follows option 1, which it did before this record. Option 2 needs a small change of the code.
+The sections after "Decision" are the proposal as it was accepted. The code followed option 1 before this record. Option 2 was not chosen.
+
+## Decision
+
+Option 1. These rules are in force:
+
+| Rule | Content |
+|---|---|
+| Transport liveness | A valid answer to a probe of the current stream epoch is evidence. Its age counts from `sent_us`, never from the time of the answer. It may change the transport state and the reconnect threshold (ADR-0002, points 2 to 4). The time of the evidence never goes back. |
+| Reopening | A probe that was sent before the current closure adds no step towards the reopening, does not remove `StreamStale` and does not open the gate. This includes a probe that was sent during an earlier closure. |
+| Freshness of a command | A late answer never makes an expired command valid again. "Recent evidence" (ADR-0002, point 6, D4) is judged by `sent_us` of the answered probe, and never derived from the newest transport evidence alone. |
+| Old stream epochs | An answer from an older epoch changes neither the evidence nor the count of fast probes. It does not move the reconnect and opens no input. |
+
+Reference case: evidence at 0 ms, probe A sent at 500 ms, input closed at 750 ms, transport `Dead` at 1,000 ms, answer to A at 1,200 ms. Expected: evidence at 500 ms, transport `Slow`, input closed, no step towards the reopening, no freshness for a command, reconnect at 2,500 ms. If there is newer valid evidence, the newest one counts.
 
 ## Original requirement
 

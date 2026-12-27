@@ -261,7 +261,7 @@ Rule in `scripts/check-dependencies.sh`: `mirrorbridge-orchestrator: mirrorbridg
 |---|---|---|---|
 | May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. The maintainer approved the direction. [ADR-0012](adr/0012-release-ownership.md) is proposed. | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
 | How does the user state in path C, in a later session, that this is the affected phone? | Accepted as a design, with safety constraints. [ADR-0013](adr/0013-user-confirmed-recovery.md) is proposed for the formal ruling. | No doubt ends in a later session | P1B-3 |
-| What does a late answer to a probe change besides the reopening? ADR-0002, points 2 and 7 differ if point 7 is read literally. | Points 2 to 4 apply. [ADR-0011](adr/0011-late-probe-answers.md) is proposed. | As recommended | P1B-3 |
+| What does a late answer to a probe change besides the reopening? ADR-0002, points 2 and 7 differ if point 7 is read literally. | Points 2 to 4 apply. [ADR-0011](adr/0011-late-probe-answers.md) was accepted with this answer on 2026-12-27. | As recommended | P1B-3 |
 | Accept [ADR-0008](adr/0008-unknown-operation-persistence.md) about the doubt after a restart? | Decide after its open points are tested | The gap after a restart or crash remains | A real backend is used |
 
 ## Details found during the implementation

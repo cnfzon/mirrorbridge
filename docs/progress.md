@@ -78,7 +78,7 @@ Merged with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6) on 2
 | The 51 contracts of this phase | 51 PASS | [Test matrix](testing-matrix.md#implemented-contracts-of-p1b-2). Together with P1B-1: 58 of 122. |
 | Additional tests | 37 PASS, 1 PARTIAL | [Test mapping](phase-1b2-test-mapping.md#test-functions). The maintainer accepted P08-02 as `PARTIAL`. Its complete test is an [exit criterion of P1B-3](phase-1b3-plan.md#exit-criteria). |
 | Finding CR-10 (picture with an older geometry) | Fixed | A frame with a newer ID and an older geometry revision left the snapshot in place, and a tap was admitted. Now it ends the snapshot. Reproduced before the fix. |
-| Finding CR-11 (late answers to probes) | One defect fixed, one question open | Late answers never opened input. But a probe from an earlier closure counted for a later one, which is fixed. Whether a late answer may move the reconnect is [ADR-0011](adr/0011-late-probe-answers.md). |
+| Finding CR-11 (late answers to probes) | One defect fixed, one question decided | Late answers never opened input. But a probe from an earlier closure counted for a later one, which is fixed. A late answer may move the reconnect, by [ADR-0011](adr/0011-late-probe-answers.md), accepted on 2026-12-27. |
 | 13 properties with 100,000 random cases each | PASS | `crates/orchestrator/tests/properties.rs` |
 | Mutation tests | PASS | [Result](testing.md#mutation-tests-of-the-orchestrator) |
 | Product build without mock and test evidence | PASS | `scripts/check-production-isolation.sh` |

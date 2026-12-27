@@ -719,3 +719,38 @@ fn cr2_15_a_waiting_end_does_not_hide_a_lost_distance() {
     drain(&mut sim);
     assert!(!sim.was_dispatched(later) && !sim.was_dispatched(up));
 }
+
+/// CR2-16 (P3). The press of a second finger was lost together with its movement. The
+/// next press of that finger has nothing to do with them.
+#[test]
+fn cr2_16_a_mark_does_not_outlive_its_finger() {
+    for modifier_lost in [false, true] {
+        let mut sim = open_sim(CoordinateMode::Both);
+        sim.submit(DRAG, touch(0, Phase::Down));
+        if modifier_lost {
+            // The finger goes down with Shift, and Shift is lost before it.
+            short(&mut sim, None, press(0xE1, true), 60 * MS);
+        }
+        let down = sim.submit(DRAG, touch(1, Phase::Down));
+        let movement = sim.submit(DRAG, touch(1, Phase::Move));
+        sim.wait(TAP_TTL_US);
+        for id in [down, movement] {
+            assert!(sim.refusal(id).is_some());
+        }
+        sim.submit(None, press(0xE1, false));
+        sim.probe(0);
+        sim.answer_command();
+        for command in [
+            touch(1, Phase::Down),
+            touch(1, Phase::Up),
+            touch(0, Phase::Up),
+        ] {
+            let id = sim.submit(DRAG, command);
+            sim.wait(SLOT);
+            sim.answer_command();
+            assert!(sim.was_dispatched(id), "{:?}", sim.outcome(id));
+        }
+        assert_eq!(sim.releases(), 0);
+        assert!(sim.is_open());
+    }
+}

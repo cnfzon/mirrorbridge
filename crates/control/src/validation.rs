@@ -264,6 +264,14 @@ impl CommandValidator {
                 .is_some_and(|pointer| pointer.gesture_id == gesture_id)
     }
 
+    /// Whether this finger of a touch gesture is down.
+    #[must_use]
+    pub fn is_finger_down(&self, gesture_id: u64, finger: u8) -> bool {
+        self.touch
+            .as_ref()
+            .is_some_and(|touch| touch.gesture_id == gesture_id && touch.fingers.contains(&finger))
+    }
+
     /// Records that I/O for a checked command begins.
     ///
     /// The gesture changes now and not when the command succeeds, because the

@@ -469,7 +469,10 @@ impl Step<'_> {
             }
         }
         let validator = &pressed.validator;
-        self.s.queue.keep_lost_moves(|id| validator.is_active(id));
+        self.s.queue.keep_lost_moves(|(id, finger)| match finger {
+            Some(finger) => validator.is_finger_down(id, finger),
+            None => validator.is_active(id),
+        });
     }
 
     /// Removes every command whose time is over.

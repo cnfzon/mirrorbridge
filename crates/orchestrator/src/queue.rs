@@ -437,9 +437,9 @@ impl CommandQueue {
         lost.any(|m| Next::of(envelope, *m) == Some(Next::End))
     }
 
-    pub fn keep_lost_moves(&mut self, is_open: impl Fn(u64) -> bool) {
-        self.lost_moves
-            .retain(|(gesture_id, _)| is_open(*gesture_id));
+    /// Forgets the marks of every gesture or finger that is not pressed any more.
+    pub fn keep_lost_moves(&mut self, is_pressed: impl Fn(GestureMove) -> bool) {
+        self.lost_moves.retain(|movement| is_pressed(*movement));
     }
 
     /// Every time at which the queue changes without an event.

@@ -66,7 +66,7 @@ CPU time of the orchestrator core, measured on 2026-12-27 on the branch of P1B-3
 | A mouse with 1,000 Hz: 142259 events, for each event | 513 | 502 | 512 | 515 | 541 | 50 |
 
 - The column "Before" is `db5ff5b` with the same benchmark file, measured in the same minutes on the same machine.
-- **The fixes cost nothing that can be measured.** Every row differs by at most 7%, and the medians of one row differ by up to 60% between two runs. Only a text with spare capacity has a reason to be slower: it is copied once into a smaller buffer, about 40 ns for 64 bytes.
+- **The fixes cost nothing that can be measured.** Every row differs by at most 7%, apart from the gate evaluation with 3 and 2 ns, and the medians of one row differ by up to 60% between two runs. Only a text with spare capacity has a reason to be slower: it is copied once into a smaller buffer, about 40 ns for 64 bytes.
 - The machine was quieter than for the baseline before, so the values are lower than in older versions of this page. They must not be compared with each other. Measured side by side at `db5ff5b`, step S2 had made an ordinary transition up to about 140 ns slower than S1.
 - Everything that depends on the number of waiting commands grows with it. The worst case is 64 commands that expire one after the other: about 18 µs. This time grows with the square of the number, which cannot exceed 64.
 - "A mouse with 1,000 Hz" is one minute of virtual time with 60,000 movements, which became 7,200 commands: exactly 120 for each second.

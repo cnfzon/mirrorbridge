@@ -19,10 +19,11 @@ use std::time::Instant;
 use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, SessionLifecycle};
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
-    admit, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event, State, StreamEvent,
-    UiEvent, MAX_EFFECTS,
+    admit, next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event,
+    PartState, PipelineReport, State, StreamEvent, UiEvent, MAX_EFFECTS, PROBE_INTERVAL_US,
+    SLOW_PROBE_US,
 };
-use support::{acknowledgement, dpi, motion, tap, Sim, MS};
+use support::{acknowledgement, dpi, motion, tap, Sim, BOTH, MS};
 
 const SAMPLES: usize = 200_000;
 const GROUP: u32 = 100;
@@ -220,7 +221,9 @@ fn main() {
         |next, _| next.is_closed_by(ClosingCause::DeviceLocked),
     );
 
+    probes();
     replay();
+    probe_replay();
 
     println!();
     println!("State: {} bytes", size_of::<State>());
@@ -263,5 +266,179 @@ fn replay() {
         })
         .collect();
     let name = format!("Replay of {} events, for each event", events.len());
+    print(&name, samples);
+}
+
+/// Input is open, and the receiver takes requests. The last probe was answered now.
+fn probed() -> Sim {
+    let mut sim = Sim::new(CoordinateMode::Both);
+    sim.support = BOTH;
+    sim.verify(support::ALL_VERIFIED);
+    sim.start(Some(support::target()));
+    sim.connect_sender(None);
+    sim.pipeline(mirrorbridge_orchestrator::PipelineHealth::Healthy);
+    sim.frame();
+    for _ in 0..3 {
+        serve(&mut sim);
+        sim.wait(PROBE_INTERVAL_US);
+    }
+    serve(&mut sim);
+    sim.confirm();
+    assert!(sim.is_open());
+    sim
+}
+
+/// The requested probe leaves and is answered at once.
+fn serve(sim: &mut Sim) {
+    let probe_id = requested(sim);
+    let sent_us = sim.now;
+    sim.stream(StreamEvent::ProbeSent { probe_id, sent_us });
+    sim.stream(StreamEvent::ProbeAnswered { probe_id });
+}
+
+fn requested(sim: &Sim) -> u64 {
+    let view = sim.state.evidence_view().expect("connected");
+    view.requested_probe.expect("requested")
+}
+
+fn probes() {
+    let sim = probed();
+    let stream = |sim: &Sim, event| Event::Stream {
+        session_id: sim.session,
+        stream_epoch: sim.stream_epoch(),
+        event,
+    };
+    let stale = |state: &State| state.is_closed_by(ClosingCause::StreamStale);
+    let probe = |effects: &[Effect]| matches!(effects, [Effect::SendProbe { .. }]);
+
+    grouped("Next deadline (groups of 100)", |_| {
+        next_deadline(black_box(&sim.state))
+    });
+    grouped("Liveness evaluation (groups of 100)", |_| {
+        black_box(&sim.state)
+            .stream_conditions()
+            .map(|c| c.assess())
+    });
+
+    let mut due = sim.clone();
+    due.now += PROBE_INTERVAL_US;
+    transition(
+        "Probe: the next one is requested",
+        &due,
+        &Event::Tick,
+        |_, effects| probe(effects),
+    );
+    due.send(Event::Tick);
+    let probe_id = requested(&due);
+    let sent_us = due.now;
+    let event = stream(&due, StreamEvent::ProbeSent { probe_id, sent_us });
+    transition("Probe: it was sent", &due, &event, |next, _| {
+        !next.same_core(&due.state)
+    });
+    let mut waiting = due.clone();
+    waiting.send(event);
+    let answer = stream(&waiting, StreamEvent::ProbeAnswered { probe_id });
+    transition("Probe: it was answered", &waiting, &answer, |next, _| {
+        !next.same_core(&waiting.state)
+    });
+    let old = Event::Stream {
+        session_id: sim.session,
+        stream_epoch: sim.stream_epoch() - 1,
+        event: StreamEvent::ProbeAnswered { probe_id },
+    };
+    transition(
+        "Probe: an answer of an old epoch",
+        &waiting,
+        &old,
+        |next, _| next.same_core(&waiting.state),
+    );
+    let mut answered = waiting.clone();
+    answered.send(answer.clone());
+    transition(
+        "Probe: an answer arrives twice",
+        &answered,
+        &answer,
+        |next, _| next.same_core(&answered.state),
+    );
+
+    let mut slow = waiting.clone();
+    slow.now += SLOW_PROBE_US;
+    transition(
+        "Liveness: a slow probe closes input",
+        &slow,
+        &Event::Tick,
+        |next, _| stale(next),
+    );
+    slow.send(Event::Tick);
+    slow.wait(PROBE_INTERVAL_US);
+    serve(&mut slow);
+    slow.wait(PROBE_INTERVAL_US);
+    let probe_id = requested(&slow);
+    let sent_us = slow.now;
+    slow.stream(StreamEvent::ProbeSent { probe_id, sent_us });
+    let event = stream(&slow, StreamEvent::ProbeAnswered { probe_id });
+    transition(
+        "Liveness: the second fast probe opens input",
+        &slow,
+        &event,
+        |next, _| !stale(next),
+    );
+    let failed = PipelineReport {
+        decoder: PartState::Failed,
+        renderer: PartState::Working,
+        ..PipelineReport::default()
+    };
+    let event = stream(&sim, StreamEvent::PipelineReported(failed));
+    transition(
+        "Pipeline: the decoder fails and input closes",
+        &sim,
+        &event,
+        |next, _| stale(next),
+    );
+    let mut stalled = sim.clone();
+    stalled.now += 60_000 * MS;
+    transition(
+        "Catch-up after a loop that stood still for 60 s",
+        &stalled,
+        &Event::Tick,
+        |next, _| next.stream_reconnect().is_some(),
+    );
+}
+
+/// One hour of virtual time on a static screen, with a probe every 500 ms.
+fn probe_replay() {
+    let mut sim = probed();
+    let start = sim.state.clone();
+    sim.keep_history = usize::MAX;
+    let mut times = Vec::new();
+    for _ in 0..7_200 {
+        sim.wait(PROBE_INTERVAL_US);
+        times.resize(sim.history.len(), sim.now);
+        serve(&mut sim);
+        times.resize(sim.history.len(), sim.now);
+    }
+    assert!(sim.is_open());
+    let events: Vec<(Event, u64)> = sim.history.iter().cloned().zip(times).collect();
+    let replay = || {
+        let mut state = start.clone();
+        for (event, now_us) in &events {
+            state = reduce(&state, event.clone(), *now_us).next;
+        }
+        state
+    };
+    let expected = replay();
+    let samples = (0..200)
+        .map(|_| {
+            let started = Instant::now();
+            let state = replay();
+            let elapsed = started.elapsed().as_nanos() as f64;
+            assert!(state == expected, "a replay must give the same state");
+            elapsed / events.len() as f64
+        })
+        .collect();
+    let name = format!(
+        "One hour with probes: {} events, for each event",
+        events.len()
+    );
     print(&name, samples);
 }

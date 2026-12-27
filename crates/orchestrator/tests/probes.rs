@@ -602,6 +602,30 @@ fn a_message_that_arrives_twice_counts_once() {
     assert!(sim.is_open(), "{:?}", sim.causes());
 }
 
+/// Two messages must follow each other too. A second of silence starts again.
+#[test]
+fn silence_between_two_messages_starts_the_count_again() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.support = E2;
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.confirm();
+    sim.wait(LIVENESS_TIMEOUT_US);
+    let message = |sim: &mut Sim| {
+        sim.wait(MS);
+        let received_us = sim.now;
+        sim.stream(StreamEvent::PeriodicMessage { received_us });
+    };
+    message(&mut sim);
+    assert_eq!(transport(&sim), TransportEvidence::Alive);
+    sim.wait(LIVENESS_TIMEOUT_US);
+    assert_eq!(transport(&sim), TransportEvidence::Dead);
+    message(&mut sim);
+    assert!(!sim.is_open());
+    message(&mut sim);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+}
+
 #[test]
 fn answers_out_of_order_twice_and_in_a_burst() {
     let mut model = open(E1_ON_REQUEST);
@@ -1436,6 +1460,42 @@ fn the_end_of_the_clock_extends_nothing() {
         sim.step(Event::Tick);
         assert_eq!(sim.state, once);
     }
+}
+
+/// A limit that lies after the end of the clock applies at its end. The evidence is
+/// only 100 ms old there, but nobody could ever see it time out.
+#[test]
+fn the_last_moment_of_the_clock_accepts_no_evidence() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.support = E1_ON_REQUEST;
+    sim.now = u64::MAX - 100 * MS - 2 * PROBE_INTERVAL_US;
+    sim.start(Some(target()));
+    sim.connect_sender(None);
+    sim.pipeline(PipelineHealth::Healthy);
+    sim.frame();
+    serve(&mut sim, 0);
+    sim.wait(PROBE_INTERVAL_US);
+    serve(&mut sim, 0);
+    sim.wait(PROBE_INTERVAL_US);
+    serve(&mut sim, 0);
+    sim.frame();
+    sim.confirm();
+    assert!(sim.is_open(), "{:?}", sim.causes());
+    sim.wait(100 * MS - 1);
+    assert!(sim.is_open());
+    assert!(sim.state.has_recent_evidence(sim.now));
+    assert_eq!(next_deadline(&sim.state), Some(u64::MAX));
+    assert!(!sim.state.has_recent_evidence(u64::MAX));
+
+    // Each of the two alone: without the frame, and without the probe.
+    let mut only_probe = sim.clone();
+    only_probe.stream(StreamEvent::FramesMissing);
+    assert!(only_probe.state.has_recent_evidence(only_probe.now));
+    assert!(!only_probe.state.has_recent_evidence(u64::MAX));
+
+    sim.wait(1);
+    assert_eq!(sim.gate(), InputGate::StreamStale);
+    assert_eq!(next_deadline(&sim.state), None);
 }
 
 #[test]

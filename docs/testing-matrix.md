@@ -4,14 +4,14 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 67 | The complete contract is tested |
+| Implemented | 77 | The complete contract is tested |
 | Partly implemented | 8 | One part is tested: the backend's, or for RT-02-02 the reducer's. The part of a later phase is missing, so the contract counts as **not** implemented. |
-| Not implemented | 47 | No test exists |
+| Not implemented | 37 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) are on the branch `feat/probe-scheduler`.
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) are on the branch `feat/command-queue`.
 
 ## Implemented contracts of P1B-1
 
@@ -101,8 +101,42 @@ File names are in `crates/orchestrator/tests/`. Everything runs in virtual time 
 | RT-02-08 | PASS | `stream_model.rs`: `rt_02_08_…` | The reason is `StreamStale` with its conditions. No window shows it yet. |
 | RT-02-10 | PASS | `stream_model.rs`: `rt_02_10_…` | Answers alone never open a damaged picture |
 | RT-02-11 | PASS | `stream_model.rs`: `rt_02_11_…` | 3 s of slow answers, no reconnect |
-| RT-02-22 | PASS | `stream_model.rs`: `rt_02_22_after_…`, `mock_backend.rs`: `rt_02_22_a_new_tap_…` | The reducer opens with the second answer. A new tap reaches the mock once. D4 at dispatch belongs to S2. |
+| RT-02-22 | PASS | `stream_model.rs`: `rt_02_22_after_…`, `mock_backend.rs`: `rt_02_22_a_new_tap_…` | The reducer opens with the second answer. A new tap reaches the mock once. D4 at dispatch is tested in S2. |
 | RT-02-23 | PASS | `stream_model.rs`: `rt_02_23_…` | Documents a limit: input stays open. M4 is `UNVERIFIED`. |
+
+## Contracts of P1B-3, step S2
+
+| Contract | State | Tests | Evidence and limit |
+|---|---|---|---|
+| RT-02-07 | PASS | `dispatch.rs`: `rt_02_07_…` | The gate closes and opens again within the 200 ms of a tap. Also a late submission with new numbers. |
+| RT-02-14 | PASS | `dispatch.rs`: `rt_02_14_…` | One microsecond around 250 ms, for a new and for a waiting tap |
+| RT-02-16 | PASS | `dispatch.rs`: `rt_02_16_…` | E1, E2 and both. The stall is virtual, no real loop. |
+| RT-02-17 | PASS | `dispatch.rs`: `rt_02_17_…` | A probe on demand, or the one on its way. The tap is sent once. The real round trip needs M4. |
+| RT-02-18 | PASS | `dispatch.rs`: `rt_02_18_…` | The deadline does not move, and the late answer sends nothing |
+| RT-02-19 | PASS | `dispatch.rs`: `rt_02_19_…` | The whole gesture gets `NotSent`, no cleanup |
+| RT-02-20 | PASS | `dispatch.rs`: `rt_02_20_…` | An `Up` and a cleanup pass the waiting command |
+| RT-02-21 | PASS | `dispatch.rs`: `rt_02_21_…` | One probe for ten taps, in order |
+| RT-03-04 | PASS | `dispatch.rs`: `rt_03_04_…` | One cleanup request. The release itself is performed by the scripted backend. |
+| RT-03-05 | PASS | `dispatch.rs`: `rt_03_05_…` | One cleanup each |
+
+Tests of the specification that gained the queue's part, counted apart from the 122:
+
+| Test | State | Where | Missing |
+|---|---|---|---|
+| UT-I01, 1,000 absolute movements in 1 s | PASS | `queue.rs`: `ut_i01_…` | — |
+| UT-I02, sum of 1,000 relative movements | PASS | `queue.rs`: `ut_i02_…`, property P5 | — |
+| UT-I03, order of down, move and up | PASS | `queue.rs`: `ut_i03_…`, property P6 | — |
+| UT-I04, full queue loses no release | PASS | `dispatch.rs`: `rt_03_04_…`, property P10 | — |
+| UT-I05, repeated sequence | PASS | `queue.rs`: `ut_i05_…`, property P8 | — |
+| UT-I06, expired tap | PASS | `queue.rs`: `every_command_expires_…`, property P2 | — |
+| UT-I07, no answer after the execution | PASS | `mock_backend.rs`: `a_lost_answer_…` | The executor's timeout, S3 |
+| UT-I08, rotation during a drag | PASS | `queue.rs`: `whatever_closes_the_gate_…` | — |
+| UT-I09, reconnect with waiting input | PASS | `queue.rs`: `a_disconnect_during_a_dispatch_…`, property P3 | The reconnect itself is started by the test, S5 |
+| UT-I10, unsupported multi-touch | PASS | `geometry.rs`: `ut_i10_…` | — |
+| UT-I11, overflow of a relative movement | PASS | `queue.rs`: `ut_i11_…` | — |
+| UT-I12, stale stream | PASS | Property P3, RT-02-19 | — |
+
+The external review added 24 tests for CR-12 to CR-14, 3 properties and 2 simulations. They belong to no contract, so the numbers of this page stay the same.
 
 ## Partly implemented contracts
 
@@ -128,21 +162,21 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 | RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-05 | orchestrator | P1B-2 | Rotation barrier | Yes | PASS | No |
 | RT-02-06 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
-| RT-02-07 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
+| RT-02-07 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
 | RT-02-08 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-09 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-10 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-11 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-12 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
 | RT-02-13 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
-| RT-02-14 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
+| RT-02-14 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
 | RT-02-15 | orchestrator | P1B-2 | Stream model | Yes | PASS | No |
-| RT-02-16 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-17 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | M4 |
-| RT-02-18 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-19 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-20 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
-| RT-02-21 | orchestrator | P1B-3 | Dispatch policy | No | UNVERIFIED | No |
+| RT-02-16 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
+| RT-02-17 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | M4 |
+| RT-02-18 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
+| RT-02-19 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
+| RT-02-20 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
+| RT-02-21 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
 | RT-02-22 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-23 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 
@@ -155,8 +189,8 @@ Situations and expected results: [source](adr/0003-input-gate-and-release.md#req
 | RT-03-01 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-02 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-03 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
-| RT-03-04 | orchestrator | P1B-3 | Scheduler | No | UNVERIFIED | No |
-| RT-03-05 | orchestrator | P1B-3 | Scheduler | No | UNVERIFIED | No |
+| RT-03-04 | orchestrator | P1B-3 | Scheduler | Yes | PASS | No |
+| RT-03-05 | orchestrator | P1B-3 | Scheduler | Yes | PASS | No |
 | RT-03-06 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-07 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-08 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |

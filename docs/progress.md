@@ -9,7 +9,7 @@ Last updated: 2026-12-27
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
 | P1B-2 | Done, with one accepted exception | Deterministic session logic, [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Tested with virtual time and the mock only. P1B2-P08-02 is `PARTIAL` until P1B-3. Two findings of the review after the merge, CR-10 and CR-11, are [fixed](#phase-1b-2). |
-| P1B-3 | Step S1 in review | [Probes and stream deadlines](#phase-1b-3). S2 to S6 are not authorized. See the [plan](phase-1b3-plan.md). |
+| P1B-3 | Step S1 done, step S2 in review | [Probes and stream deadlines](#phase-1b-3), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8), and [command queue and dispatch policy](#step-s2). S3 to S6 are not authorized. See the [plan](phase-1b3-plan.md). |
 | P1B-4 | Not started | Integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
@@ -89,23 +89,44 @@ Merged with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6) on 2
 
 ## Phase 1B-3
 
-Step S1 is on the branch `feat/probe-scheduler`. All results come from virtual time and a model.
+All results come from virtual time, a model and a scripted backend.
+
+### Step S1
+
+Merged with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8) on 2026-12-27.
 
 | Item | Status | Evidence |
 |---|---|---|
 | Schedule of probes, stream deadlines, pipeline limits | PASS | [Design](phase-1b3-s1-design.md) |
-| RT-02-01, -03, -04, -06, -08, -10, -11, -22, -23 | 9 PASS | [Test matrix](testing-matrix.md#contracts-of-p1b-3-step-s1). All phases together: 67 of 122. |
+| RT-02-01, -03, -04, -06, -08, -10, -11, -22, -23 | 9 PASS | [Test matrix](testing-matrix.md#contracts-of-p1b-3-step-s1). 67 of 122 at the end of this step. |
 | RT-02-02 | PARTIAL | The start of a reconnect belongs to S5 |
 | Boundary tests, 11 properties, long replay | PASS | [Tests](testing.md#tests-of-p1b-3-step-s1) |
 | Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s1) |
 | Review by a second AI context | Done | It is no human review. It found two contract violations and six gaps. The defects are fixed, the rest is documented. |
-| S2 to S6 | Not authorized | |
-| Any behavior with a real receiver or iPhone | UNVERIFIED | Needs P2 and test M4 |
+| One defect found in S2 | Fixed | A probe that was due together with a stop was still requested |
+
+### Step S2
+
+On the branch `feat/command-queue`.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Queue, coalescing, rate, deadlines, dispatch policy, probe on demand | PASS | [Design](phase-1b3-s2-design.md) |
+| RT-02-07, -14, -16 to -21, RT-03-04, -05 | 10 PASS | [Test matrix](testing-matrix.md#contracts-of-p1b-3-step-s2). All phases together: 77 of 122. |
+| P1B2-D3-13 | PASS | `dispatch.rs` |
+| Boundary tests, 12 properties, long sequences, replay | PASS | [Tests](testing.md#tests-of-p1b-3-step-s2) |
+| Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s2) |
+| Review by two other AI contexts | Done | It is no human review. It found no P0, and five defects of severity P1. All are [fixed](phase-1b3-s2-design.md#defects-found-and-fixed-in-this-step). |
+| S3 to S6 | Not authorized | |
+| External review, Master Task 007.2.1 | Done | [CR-12, CR-13 and CR-14](phase-1b3-s2-design.md#15-external-review-of-2026-12-27) are confirmed and fixed, with 24 tests and 3 properties. A related defect in the rebuild of the decoder and renderer is fixed too. |
+| KI-23 | Simulated | [Virtual time only](phase-1b3-s2-design.md#simulated-round-trips-ki-23). M4 is `UNVERIFIED`. |
+| Design of S3 | Written, not authorized | [Design](phase-1b3-s3-design.md) |
+| Any behavior with a real receiver, backend or iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B, and test M4 |
 
 ## Decisions waiting for the maintainer
 
-1. Review step S1 of P1B-3, with two readings: the [reconnect delay](phase-1b3-s1-design.md#reconnect-threshold-and-backoff) (before S5) and the [recovery of the picture](phase-1b3-s1-design.md#recovery-of-the-picture).
-2. Authorize S2, and decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and KI-14. [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
+1. Review step S2 of P1B-3. One of its choices refuses input that another reading would send: a [click behind a lost movement](phase-1b3-s2-design.md#13-known-limitations).
+2. Authorize S3, and decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md), and before S5 [ADR-0014](adr/0014-first-reconnect-after-a-close.md) (KI-22). S3 itself needs an answer to the [open points of its design](phase-1b3-s3-design.md#17-open-points-for-the-maintainer). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed until then.
 3. Before E1: approve its implementation.
 4. Before P2: evaluate ADR-0007 again.
 5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

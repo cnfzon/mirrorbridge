@@ -124,6 +124,7 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
+| PP-15 | 3.6 | [0014](adr/0014-first-reconnect-after-a-close.md) | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for the first attempt of the stream | Undecided. Nothing starts a reconnect yet. |
 
 ## Decisions on open points of P1B-1
 
@@ -134,23 +135,38 @@ The maintainer decided these on 2026-12-26 in Master Task 005. They do not chang
 | Seventh event slot `stale`, in addition to the six of ADR-0004 | Accepted as a compatible extension | Events of another session or control epoch never change the current state, open the gate, end a doubt or count as an `OperationEnded`. They can be counted, and memory stays fixed. ADR-0004 still applies: the reader discards them and counts `REC-002`. |
 | Integers with a unit in the name (`_us`, `_ms`, `_px`) instead of new types | Accepted | Conversions, limits and counters are tested at their boundaries. Virtual and system time never mix. |
 | Strict reading of open cases in command validation | Accepted with constraints | Each rule names its basis or is marked as implementation policy, with an accepted and a refused case. See the [table](../crates/control/README.md#rules-and-their-basis). |
-| KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3 | Until then, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
+| KI-14, proof that nothing was sent after a dropped future | Deferred to P1B-3, [ruled below](#ruling-on-ki-14-for-step-s3) | Until S3, a dropped future or a timeout without proof is `Unknown`. It is never sent again, and neither waiting, reconnecting nor a late answer changes it. Isolation is `NotGuaranteed` by default. |
+
+### Ruling on KI-14 for step S3
+
+The maintainer ruled on 2026-12-27 in Master Task 007.2.1. It applies ADR-0004 and changes nothing in it.
+
+1. A command that was never handed over, with proof that no I/O began, is `NotSent`.
+2. If the backend can prove that nothing was given to the operating system or the transport, it is `NotSent`.
+3. A future that was started and then dropped is `Unknown`, unless there is such a proof.
+4. A timeout alone never proves `NotSent`.
+5. A command that finished keeps its real result.
+6. If the end and the timeout are ready together, the end is processed first (ADR-0004, point 3).
+7. An `Unknown` command is never sent again.
+8. No rule of ADR-0004 is relaxed only to get fewer `Unknown` results.
+
+An addition to `ControlBackend` that carries such a proof needs a design and an ADR of its own. Until then only case 1 can give `NotSent` after a drop. The [S3 design](phase-1b3-s3-design.md#9-cancellation-and-proof-of-delivery) applies these rules.
 
 The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies P-01 to P-14) are in the [design record](phase-1b2-design.md). They fill gaps and change no accepted record. P-14 is in force since ADR-0010 was accepted.
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
 | AM-01 | UT-S04, UT-I12 | RT-03-01, -02, -11 | Done in P1B-2 | PASS, simulated |
-| AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Reducer done in P1B-2. The scheduler is open, P1B-3. | RT-03-03 and -06 PASS, simulated. The rest is UNVERIFIED. |
+| AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Done in P1B-2 and P1B-3 S2 | RT-03-03 to -06 PASS, simulated |
 | AM-03 | UT-I08, UT-S11, IT-15 | RT-03-07 to -10, RT-X-03 | Requests and attempts done in P1B-2. Actor and recovery are open, P1B-3 and P3. | RT-03-07 and -08 PASS, simulated. The rest is UNVERIFIED. |
 | AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Done in P1B-2 | PASS, simulated. RT-X-02 and -06 are UNVERIFIED, P1B-4. |
 | AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2. The first-frame timeout is open, P1B-3. | RT-06-04 and -05 PASS, simulated. RT-06-03 is UNVERIFIED. |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
-| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1. The dispatch policy is open, P1B-3 to P3. | RT-02-01, -03, -04, -06, -08 to -13, -15, -22 and -23 PASS, simulated. RT-02-02 is PARTIAL. The rest is UNVERIFIED, also needs M4. |
+| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2. Reconnects are open, S5. | RT-02-01, -03, -04 and -06 to -23 PASS, simulated. RT-02-02 is PARTIAL, and RT-X-09 is UNVERIFIED. The times also need M4. |
 | AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
 | AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor and the recovery are not started, P1B-3. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
@@ -164,6 +180,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
+| PP-15 | — | Listed in ADR-0014 | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 
@@ -191,7 +208,7 @@ Status: **Accepted** means that the contract is settled but not implemented. **P
 | SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Partly done |
 | SR-17 | Six error kinds without a strategy | S2 | Documented defaults; the command is never resent | `contracts`, `orchestrator` | P1B | None needed | One reducer test for each kind | Planned |
 | SR-18 | Scroll position, two gesture IDs | S5 | Optional position, IDs compared where both exist | `control` | P1B | 0004 | RT-04-15, -16 | Done |
-| SR-19 | First sequence number undefined | S2 | Starts at 1 | `orchestrator` | P1B | None needed | Test of the first command | Partly done |
+| SR-19 | First sequence number undefined | S2 | Starts at 1 | `orchestrator` | P1B | None needed | Test of the first command | Done |
 | SR-20 | Audio drift from 80 to 200 ms, shorter than 500 ms | S2 | Keep adjusting the presentation time | `stream` | P2 | None needed | IT-09 | Planned |
 
 Totals: 1 done, 4 partly done, 10 accepted, 5 planned.

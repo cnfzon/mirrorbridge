@@ -1,15 +1,15 @@
 //! The check directly before a command is handed to the backend.
 //!
-//! It can only refuse a command. It never opens the gate and changes nothing.
-//! The part of ADR-0002, point 6 that waits for recent evidence (D4) belongs to
-//! P1B-3.
+//! It can only refuse a command. It never opens the gate and changes nothing. It is
+//! the whole check of ADR-0002, point 6 except the recent evidence (D4), for which a
+//! command can wait. The reducer asks for that before a dispatch.
 
 use mirrorbridge_contracts::{
     CommandEnvelope, ControlCommand, CoordinateMode, ErrorKind, InputGate, StreamEligibility,
 };
 
 use crate::geometry::TransformValidity;
-use crate::state::State;
+use crate::state::{Session, State};
 
 /// Why a command must not be sent. Nothing was sent, so it is `NotSent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,20 @@ pub enum Refusal {
     Busy,
     /// The command does not fit the session, the connection or the geometry.
     Rejected(ErrorKind),
+    /// The queue is full, and nothing in it can go without harm.
+    QueueFull,
+    /// The queue was full, and this movement could go without harm.
+    Evicted,
+    /// Its text or contacts are larger than the whole queue may hold.
+    TooLarge,
+    /// More keys would be pressed than the state can remember.
+    TooManyKeys,
+    /// Something that it was meant with is not sent: the rest of its gesture, the press
+    /// of its key, a modifier, or the movement that aimed it. Or the gesture was
+    /// cancelled.
+    GestureEnded,
+    /// The iPhone did not answer a probe in time (ADR-0002, point 6, D4).
+    NoRecentEvidence,
 }
 
 /// The frozen dispatch guard (spec section 3.8), without a change.
@@ -47,9 +61,10 @@ pub fn may_dispatch(
 
 /// Decides whether a command may be sent at this moment.
 ///
-/// Process every waiting event with [`reduce`](crate::reduce) first. After `Ok`,
-/// report [`CommandDispatched`](crate::ControlEvent::CommandDispatched) for the
-/// same state and time, and begin the I/O after that.
+/// The reducer asks this for a waiting command directly before it dispatches it. An
+/// answer allows nobody else to send a command. It says nothing about the recent
+/// evidence that a new effect needs too, see
+/// [`State::has_recent_evidence`](crate::State::has_recent_evidence).
 ///
 /// `CancelGesture` gets no exception from the gate. ADR-0003 allows one, but a
 /// closed gate has already ended every gesture, and its cleanup releases it.
@@ -59,13 +74,26 @@ pub fn may_dispatch(
 /// The [`Refusal`] with the first reason that applies.
 pub fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal> {
     let now_us = now_us.max(state.core.now_us);
+    match &state.core.session {
+        Some(session) => admit_to(session, envelope, now_us),
+        None => {
+            envelope.validate().map_err(Refusal::Rejected)?;
+            Err(Refusal::Rejected(ErrorKind::TransportLost))
+        }
+    }
+}
+
+pub(crate) fn admit_to(
+    session: &Session,
+    envelope: &CommandEnvelope,
+    now_us: u64,
+) -> Result<(), Refusal> {
     envelope.validate().map_err(Refusal::Rejected)?;
     // Only the cleanup path releases everything (ADR-0003, point 2).
     if envelope.command == ControlCommand::ReleaseAll {
         return Err(Refusal::Rejected(ErrorKind::UnsupportedOperation));
     }
     let lost = Refusal::Rejected(ErrorKind::TransportLost);
-    let session = state.core.session.as_ref().ok_or(lost)?;
     let control = &session.control;
     let capabilities = control.capabilities.as_ref().ok_or(lost)?;
     let validator = control.validator.as_ref().ok_or(lost)?;
@@ -135,15 +163,4 @@ fn needs_transform(command: &ControlCommand, mode: CoordinateMode) -> bool {
         | ControlCommand::CancelGesture { .. }
         | ControlCommand::ReleaseAll => false,
     }
-}
-
-/// A command that waits for its dispatch. The queue itself belongs to P1B-3.
-///
-/// `Debug` shows only what the envelope shows.
-#[derive(Debug, Clone, PartialEq)]
-pub struct QueuedCommand {
-    /// The command.
-    pub envelope: CommandEnvelope,
-    /// When it entered the queue, in monotonic microseconds.
-    pub queued_us: u64,
 }

@@ -1299,8 +1299,9 @@ fn a_stopped_session_requests_nothing_and_ignores_answers() {
     }
 }
 
-/// A stop that arrives late: the probe that was due before it comes first, as with a
-/// punctual loop, and none comes after it.
+/// A stop that arrives late: the probe that was due before it is not requested any more,
+/// because the receiver stops in the same transition. (Until P1B-3 S2 the request came
+/// before the stop, so an executor would have sent it through a receiver that stops.)
 #[test]
 fn a_late_stop_has_no_probe_after_it() {
     let sim = by_hand(E1_ON_REQUEST);
@@ -1309,26 +1310,31 @@ fn a_late_stop_has_no_probe_after_it() {
         event: UserEvent::Stop,
     };
     let result = reduce(&sim.state, stop, sim.now + 700 * MS);
-    let position = |find: fn(&Effect) -> bool| result.effects.iter().position(find);
-    let probe = position(|e| matches!(e, Effect::SendProbe { .. })).expect("due before");
-    let stopped = position(|e| matches!(e, Effect::StopReceiver { .. })).expect("stopped");
-    assert!(probe < stopped);
-    let probes = |e: &&Effect| matches!(e, Effect::SendProbe { .. });
-    assert_eq!(result.effects.iter().filter(probes).count(), 1);
+    let count = |find: fn(&Effect) -> bool| result.effects.iter().filter(|e| find(e)).count();
+    assert_eq!(count(|e| matches!(e, Effect::StopReceiver { .. })), 1);
+    assert_eq!(count(|e| matches!(e, Effect::SendProbe { .. })), 0);
 }
 
 // --- Time -------------------------------------------------------------------------
 
 /// The loop wakes up after a long time. It gets one request and not one for each
-/// interval, and the result is the same as with a punctual loop.
+/// interval, and the result is the same as with a punctual loop. After 2,000 ms the
+/// stream needs a reconnect, so it gets none (CR-14).
 #[test]
 fn a_long_jump_requests_one_probe() {
     for support in [E1_ON_REQUEST, BOTH] {
         let sim = by_hand(support);
-        for jump in [600 * MS, 60_000 * MS, 86_400_000 * MS, u64::MAX - sim.now] {
+        for (jump, requests) in [
+            (600 * MS, 1),
+            (1_900 * MS, 1),
+            (60_000 * MS, 0),
+            (86_400_000 * MS, 0),
+            (u64::MAX - sim.now, 0),
+        ] {
             let late = reduce(&sim.state, Event::Tick, sim.now + jump);
             let probes = |e: &&Effect| matches!(e, Effect::SendProbe { .. });
-            assert_eq!(late.effects.iter().filter(probes).count(), 1, "{jump}");
+            assert_eq!(late.effects.iter().filter(probes).count(), requests);
+            assert_eq!(late.next.evidence_view().is_some(), requests == 1, "{jump}");
             assert!(late.effects.len() <= MAX_EFFECTS);
             let mut punctual = sim.clone();
             let mut wakes = 0;

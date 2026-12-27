@@ -2,6 +2,8 @@
 
 Design record of the first step of [P1B-3](phase-1b3-plan.md), authorized on 2026-12-27. It implements [ADR-0002](adr/0002-static-screen-liveness.md) and [ADR-0011](adr/0011-late-probe-answers.md) in the reducer and changes neither. All results come from virtual time and a model. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 
+It was merged with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8).
+
 Not part of S1: the command queue, the check of recent evidence at dispatch, an actor or executor, the heartbeat, the delays and budgets of reconnects, and every way out of a doubt.
 
 ## States of a probe
@@ -76,7 +78,18 @@ ADR-0002, row 3: after 2,000 ms, rebuild the part that failed, otherwise the str
 | Renderer failed or does not show a frame | `RebuildRenderer` | Stream |
 | Missing or incomplete frame, unknown | Stream | — |
 
-The last column is an addition. The ADR does not say what follows a rebuild that does not help. Without it, input would stay closed for ever, or a part would be rebuilt without limit. Starts of the stream have a budget (ADR-0006). A reconnect that is needed only for the picture is cancelled if the picture recovers first. While the transport is `Dead`, only row 1 applies.
+The last column is an addition. The ADR does not say what follows a rebuild that does not help. Without it, input would stay closed for ever, or a part would be rebuilt without limit. **The maintainer accepted it on 2026-12-27** (KI-20), with these rules:
+
+1. A fault of the decoder or the renderer that can be identified leads to a rebuild of that part first.
+2. The rebuild is requested after the existing 2,000 ms.
+3. If it does not help, the next step after another 2,000 ms is a new stream.
+4. A part may be rebuilt again only after a good picture for 30 s.
+5. No part is rebuilt without limit.
+6. A healthy control backend is never reconnected because of this.
+7. A successful rebuild does not open the gate. The normal conditions of the reopening apply.
+8. All times stay `[ASSUMPTION]`.
+
+Starts of the stream have a budget (ADR-0006). A reconnect that is needed only for the picture is cancelled if the picture recovers first. While the transport is `Dead`, only row 1 applies.
 
 ## Reconnect threshold and backoff
 
@@ -89,15 +102,19 @@ ADR-0002 starts a reconnect 2,000 ms after the newest evidence. ADR-0006 waits 4
 | Delay of attempt 1 is over | S5 | `failed_us` + 400 to 600 ms = 1,400 to 1,600 ms |
 | Started | S5, with `AttemptDue` | The later of the two: 2,000 ms |
 
-S1 records both times and starts nothing. The two rules fit together if the delay counts from the failure, and that is the reading that keeps RT-02-02 as it is. The maintainer has to confirm it before S5.
+S1 records both times and starts nothing. The two rules fit together if the delay counts from the failure, and that is the reading that keeps RT-02-02 as it is. **The maintainer accepted option A on 2026-12-27** (KI-21). S5 implements:
+
+`earliest_start_us = max(requested_us, failed_us + backoff_us)`
+
+The waiting times are never added together. The cooldown, the rolling window and the budgets of ADR-0006 stay, and an attempt uses the budget only when it really starts. RT-02-02 stays `PARTIAL` until S5.
 
 | Option | Start | RT-02-02 | Follow-up |
 |---|---|---|---|
-| **A. The delay counts from `failed_us` (recommended)** | 2,000 ms | Unchanged | None |
+| **A. The delay counts from `failed_us` (accepted)** | 2,000 ms | Unchanged | None |
 | B. The delay counts from the request | 2,400 to 2,600 ms | Must be relaxed by an ADR | Longer outage |
 | C. No delay before attempt 1 | 2,000 ms | Unchanged | An ADR changes the table of ADR-0006 |
 
-With option A, later attempts (1,000 to 8,000 ms) also count from the failure of the attempt before. If the transport reports its end, `failed_us` and `requested_us` are equal, so S5 waits 400 to 600 ms.
+With option A, later attempts (1,000 to 8,000 ms) also count from the failure of the attempt before. If the transport reports its end, `failed_us` and `requested_us` are equal, so the formula waits 400 to 600 ms. ADR-0002, row 1 says "at once if the transport closed". The two records contradict each other here. This is open, [KI-22](known-issues.md), and has to be decided before S5.
 
 ## Stream model for tests
 
@@ -110,4 +127,4 @@ With option A, later attempts (1,000 to 8,000 ms) also count from the failure of
 - **A loop that stands still** for more than 250 ms closes input. After about 1,500 to 2,000 ms it also asks for a reconnect, although answers wait in the inbox: deadlines come before events.
 - **A stopped encoder** looks like a static screen (RT-02-23, KI-11). Only test M4 on a device can show whether this happens.
 - **The first picture** has no time limit until S5 (RT-06-03).
-- **Recent evidence** for a command can be asked with `State::has_recent_evidence`. `admit()` does not use it before S2.
+- **Recent evidence** for a command can be asked with `State::has_recent_evidence`. `admit()` does not use it. The queue of [S2](phase-1b3-s2-design.md) does.

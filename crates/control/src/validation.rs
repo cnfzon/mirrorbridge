@@ -193,7 +193,15 @@ impl CommandValidator {
         self.check_gestures(envelope, capabilities)
     }
 
-    fn check_gestures(
+    /// Only the last part of [`check`](Self::check): whether the command fits the
+    /// gestures. The orchestrator asks this again for commands that wait, when one
+    /// before them is not sent.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorKind::InvalidSequence`] if it does not
+    /// - [`ErrorKind::UnsupportedOperation`] for more fingers than the backend allows
+    pub fn check_gestures(
         &self,
         envelope: &CommandEnvelope,
         capabilities: &Capabilities,
@@ -244,7 +252,9 @@ impl CommandValidator {
         }
     }
 
-    fn is_active(&self, gesture_id: u64) -> bool {
+    /// Whether a button or finger of the gesture is down.
+    #[must_use]
+    pub fn is_active(&self, gesture_id: u64) -> bool {
         self.touch
             .as_ref()
             .is_some_and(|touch| touch.gesture_id == gesture_id)
@@ -252,6 +262,14 @@ impl CommandValidator {
                 .pointer
                 .as_ref()
                 .is_some_and(|pointer| pointer.gesture_id == gesture_id)
+    }
+
+    /// Whether this finger of a touch gesture is down.
+    #[must_use]
+    pub fn is_finger_down(&self, gesture_id: u64, finger: u8) -> bool {
+        self.touch
+            .as_ref()
+            .is_some_and(|touch| touch.gesture_id == gesture_id && touch.fingers.contains(&finger))
     }
 
     /// Records that I/O for a checked command begins.

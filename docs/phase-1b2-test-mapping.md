@@ -17,9 +17,9 @@ Each entry has three independent properties: its class, the phase that implement
 
 | Status | Entries | P1B-2 | P1B-3 |
 |---|---|---|---|
-| PASS | 44 | 44 | 0 |
+| PASS | 45 | 44 | 1 (D3-13) |
 | PARTIAL | 1 (P08-02) | 1 | 0 |
-| UNVERIFIED | 5 | 0 | 5 |
+| UNVERIFIED | 4 | 0 | 4 |
 | **Total** | **50** | **45** | **5** |
 
 42 entries count as tests of their own: 38 for P1B-2 and 4 for P1B-3. No entry needs a device. No number on this page may be added to the coverage of the 122 contracts.
@@ -58,7 +58,7 @@ All IDs start with `P1B2-`. "Original contract" names the covering contract for 
 | D3-10 | Two older acknowledgements arrive late, in both orders | Ignored | Two reconnects | Existing | RT-05-32 | P1B-2 | PASS |
 | D3-11 | The same acknowledgement again after a new barrier started | Ignored | Repeated acknowledgement | Existing | RT-05-32 | P1B-2 | PASS |
 | D3-12 | Acknowledgement missing, then 501 ms late | Diagnostic at 500 ms, input closed; then committed if all conditions hold | Clock | Policy | Spec 3.10 | P1B-2 | PASS |
-| D3-13 | Barrier completed with the current frame, then a tap without recent evidence | Refused or waits by ADR-0002, D4 | Dispatch policy | Additional | RT-02-14, -17 | P1B-3 | UNVERIFIED |
+| D3-13 | Barrier completed with the current frame, then a tap without recent evidence | Refused or waits by ADR-0002, D4 | Dispatch policy | Additional | RT-02-14, -17 | P1B-3 | PASS |
 | D3-14 | First control connection on a static screen, `Relative` and `Absolute` | Barrier completes without a new frame. `TargetUnconfirmed` still closes input until confirmed. | Mirroring for 10 s, then control | Additional | RT-05-11 does not fix the picture | P1B-2 | PASS |
 | D3-15 | Window resize on a static screen, no gesture | New snapshot after 50 ms without a new frame | Static screen, viewport events | Additional | RT-05-29 covers a drag | P1B-2 | PASS |
 | D3-16 | DPI change in place on a static screen | New physical rectangle, no mixed values, no new frame | Static screen, DPI event | Additional | RT-05-28 covers a press | P1B-2 | PASS |
@@ -146,7 +146,8 @@ File names are in `crates/orchestrator/tests/`. The fixture and the expected res
 - **P08-02 is `PARTIAL`.** P1B-2 has no heartbeat, so a failed reading of the state stands for its loss. That is partial evidence and no test of a heartbeat. The complete test is an [exit criterion of P1B-3](phase-1b3-plan.md#exit-criteria).
 - P13-02 and P13-03 are checked by the test support after every transition of every test. The property is the test that reaches the most states.
 - `p1b2_p14_a_scroll_is_admitted_as_adr_0010_says` in `geometry.rs` tests the decision before the dispatch for P14-01.
-- D3-13, D4-04, D4-06, P08-03 and P08-04 need the actor or the scheduler. They stay `UNVERIFIED` until P1B-3.
+- D3-13 passes since step S2 of P1B-3: `p1b2_d3_13_…` in `dispatch.rs`.
+- D4-04, D4-06, P08-03 and P08-04 need the actor or the recovery. They stay `UNVERIFIED` until later steps of P1B-3.
 
 ## Tests of the review findings
 

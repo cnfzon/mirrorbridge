@@ -95,6 +95,20 @@ pub enum Event {
         /// What the user did.
         event: UserEvent,
     },
+    /// The user did something on the phone's picture. The command waits in the queue
+    /// until it can be sent, see [`State::results`](crate::State::results).
+    Command {
+        /// The stream whose picture the user saw.
+        stream_epoch: u64,
+        /// The window numbers its commands from 1 in increasing order within a session.
+        /// A number that is not higher than the last one is ignored without a result.
+        /// Together with the session in the envelope, it is the
+        /// [`InputIdentity`](crate::InputIdentity) of the command.
+        input_id: u64,
+        /// The command. Its sequence must be 0, because the reducer chooses it. The
+        /// reducer also limits the time until the deadline.
+        envelope: Box<CommandEnvelope>,
+    },
     /// The user confirmed the target.
     TargetConfirmed(TargetConfirmation),
     /// From the window.
@@ -306,9 +320,10 @@ pub enum ControlEvent {
         /// The result.
         result: Result<(), ErrorKind>,
     },
-    /// The actor is about to hand a command to the backend. It checked the command
-    /// with [`admit`](crate::admit) on this same state, and must send this event
-    /// **before** any I/O.
+    /// A test sends a command past the queue. It checked it with
+    /// [`admit`](crate::admit) on this same state. In a product only the reducer
+    /// decides about a dispatch.
+    #[cfg(feature = "test-fixtures")]
     CommandDispatched(Box<CommandEnvelope>),
     /// The command ended, or the actor dropped it.
     CommandFinished {

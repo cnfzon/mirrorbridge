@@ -15,6 +15,7 @@
 | [0011](0011-late-probe-answers.md) | What a late probe answer changes | **Accepted** 2026-12-27, option 1 | P1B-3 |
 | [0012](0012-release-ownership.md) | A pending release belongs to the backend that caused it | Proposed. Direction approved. | A second real backend |
 | [0013](0013-user-confirmed-recovery.md) | Recovery confirmed by the user, also in a later session | Proposed. Design accepted with constraints. | P1B-3, path C |
+| [0014](0014-first-reconnect-after-a-close.md) | The first reconnect after a reported close | Proposed. Direction agreed. | P1B-3, step S5 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

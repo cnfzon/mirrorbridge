@@ -1,6 +1,6 @@
 # mirrorbridge-orchestrator
 
-The deterministic core of a session, of phases P1B-2 and P1B-3 (step S1). It decides when input is open, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md) and [P1B-3 S1](../../docs/phase-1b3-s1-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
+The deterministic core of a session, of phases P1B-2 and P1B-3 (steps S1 and S2). It decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md) and [P1B-3 S2](../../docs/phase-1b3-s2-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
 
 It is a library without an executor. Nothing here has been tested with an iPhone, a receiver or a real control backend.
 
@@ -12,7 +12,7 @@ fn next_deadline(state: &State) -> Option<u64>;
 fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal>;
 ```
 
-`reduce` performs no I/O, reads no clock and creates no random value. The caller performs the effects in their order and reports each result as an event. It sends `Event::Tick` at `next_deadline()`.
+`reduce` performs no I/O, reads no clock and creates no random value. The caller performs the effects in their order and reports each result as an event. It sends `Event::Tick` at `next_deadline()`. After every transition it reads `State::results()`, where each result names its command by session and `input_id`, and with `Effect::Dispatch` the command in `State::outgoing()`.
 
 | Module | Responsibility |
 |---|---|
@@ -26,18 +26,22 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | `geometry` | Barrier, snapshot, validity of the transform |
 | `control` | The connection, and what one read of the event channel newly shows |
 | `admission` | The check directly before a command is sent |
+| `queue`, `coalesce`, `pace` | The waiting commands, which of them become one, and the rate |
+| `reducer/dispatch` | Submission, the consequences of a command that is not sent, and the decision to send one |
 | `evidence` | Confirmed target, same device, W4 records. Only tests can create them. |
 
 ## One transition
 
 | Question | Rule |
 |---|---|
-| Event with a wrong session, epoch or request | Changes the counter `stale` and nothing else, not even the time |
+| Event with a wrong session, epoch or request | Changes the counter `stale` and nothing else, not even the time. Only a new command of the last session also gets its result, once. |
 | Event that fits but has no meaning now, such as a repetition | Counted as `ignored`. The time advances. |
 | Deadlines that have passed | Processed first, each at its own time. A caller that is late gets the same result as a punctual one. |
 | Deadline and event at the same moment | The deadline comes first. The event is compared with the state after it. |
 | Time that goes back | Replaced by the time of the last event |
 | Order inside one step | Event, stream, geometry, closing causes, cleanup, control, teardown |
+| Dispatch | At most one command, only after the event, and only if the gate is still open |
+| Request to a stream that ended later in the same transition | Removed: a probe and the rebuild of a part. A release, a stop and a disconnect are never removed. |
 | Several news in one `EventSnapshot` | End of an operation, lock, lost authorization, disconnect, unlock, capabilities, geometry |
 | Order of the effects | Drop a command, release, disconnect, stop and start the receiver, rebuild a part, request a probe, connect, reads, presentation, reports |
 | A counter ends | Never wraps. Control becomes `Failed`, input stays closed for the life of the process, and no session can start. Mirroring goes on until it needs a new number. |
@@ -133,18 +137,20 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 
 | Item | Limit |
 |---|---|
-| `State` | 1,712 bytes on x86-64 Linux |
-| Heap in the state | Only the pressed buttons and fingers of the current gesture. The abilities of the backend limit them. |
+| `State` | 1,920 bytes on x86-64 Linux |
+| Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
+| Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
+| Results of one transition | 65 |
 | `Event`, `Effect` | 112 bytes each. Large events are boxed. |
 | Probes | 1 requested, and the 4 newest unanswered ones |
 | Running commands, doubts, cleanup requests, reconnects for each side | 1 each |
-| Heap allocations in one transition | None without effects and gestures, one for the list of effects, and one more while a button or finger is pressed |
+| Heap allocations in one transition | None without effects, gestures and commands. See the [baseline](../../docs/performance-baseline.md#memory). |
 
 The CPU times are in the [performance baseline](../../docs/performance-baseline.md).
 
 ## Not in this phase
 
-- Actor, command queue, merging of events, health checks, delays and budgets of reconnects, grace times, and every way out of a doubt: later steps of P1B-3.
+- Actor, merging of backend events, health checks, delays and budgets of reconnects, grace times, and every way out of a doubt: later steps of P1B-3.
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
 - A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 
@@ -164,6 +170,14 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/stream_model.rs` | The ten contracts of P1B-3 S1, with the model in `support/stream_model.rs` |
 | `tests/probes.rs` | Schedule, limits and faults of the probes, one microsecond around each limit |
 | `tests/probe_properties.rs` | Random sequences for the probes, and a long replay |
+| `tests/dispatch.rs` | The ten contracts of P1B-3 S2, and the consequences of commands that are not sent |
+| `tests/queue.rs` | Limits, merging, deadlines and rate, one microsecond around each limit |
+| `tests/queue_review.rs` | The findings of the review of S2 |
+| `tests/external_review.rs` | CR-12 to CR-14: identity of results, memory of the queue, requests to a stream that is gone |
+| `tests/review_properties.rs` | The same three rules with random sequences over several sessions |
+| `tests/simulated_round_trips.rs` | KI-23 in virtual time. A simulation and no measurement. |
+| `tests/simultaneous.rs` | A probe that is due in the moment of a stop |
+| `tests/queue_properties.rs` | Random sequences for the queue, long runs, a fast mouse. The judge is in `support/desk.rs`. |
 | `tests/redaction.rs` | `Debug` output of everything that can hold a command |
 | `tests/mock_backend.rs` | The reducer drives the mock backend |
 | `tests/scenarios.rs` | Combined failures, end of counters, recorded trace |

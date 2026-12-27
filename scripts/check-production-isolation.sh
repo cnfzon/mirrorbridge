@@ -106,6 +106,8 @@ forbid counter_near_its_end E0433 feature \
   "$o::State::new().with_remaining($o::TestCounter::CleanupId, 0);"
 forbid derivation_inputs E0599 feature "$o::State::new().session_inputs();"
 forbid evidence_view E0599 feature "$o::State::new().evidence_view();"
+forbid no_merging E0599 feature "$o::State::new().without_merging();"
+forbid command_dispatched E0599 feature "let f = $o::ControlEvent::CommandDispatched;"
 forbid mock_backend E0433 feature \
   "let clock = mirrorbridge_control::mock::VirtualClock::new();
    mirrorbridge_control::mock::MockBackend::new(Default::default(), &clock);"

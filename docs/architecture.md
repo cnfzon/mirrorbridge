@@ -29,7 +29,7 @@ flowchart LR
 | `contracts` | Shared types, errors, clock, commands, capabilities, backend events | Depend on another project crate | Yes, extended by later phases | P0, P1 |
 | `coord` | Pure coordinate and rotation functions | Do I/O; use `windows`, `tokio` or `reqwest` | Yes | P1 |
 | `control` | `ControlBackend`, commands, capabilities, mock | Depend on `stream` or a renderer | Yes, with the mock as the only backend | P1 |
-| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry, admission, and the schedule of probes, see the [crate README](../crates/orchestrator/README.md). Everything that performs an effect is missing, and so are the command queue and the recovery. | P1, P3 |
+| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry, admission, the schedule of probes, and the command queue with its dispatch policy, see the [crate README](../crates/orchestrator/README.md). Everything that performs an effect is missing, and so is the recovery. | P1, P3 |
 | `diag` | Diagnostic codes, reports, redaction | Reconnect or change settings | No | P1 |
 | `stream` | Jitter buffer, clocks, frame queue | Depend on `control` or the UI | No | P2 |
 | `adapters/*` | Receiver, decoder, BLE and WDA integrations | Hold session policy | No | P2, P4 |
@@ -53,6 +53,7 @@ CI checks these rules for the existing core crates with `scripts/check-dependenc
 - The session state is computed from the stream state, the control state and the closing causes. Nothing assigns it (ADR-0006).
 - Input is open only when the set of closing causes is empty (ADR-0003).
 - Cleanup of pressed keys and buttons runs outside the command queue. Each invalidation creates one request (ADR-0003).
+- The command queue is part of the reducer's state, with at most 64 entries. A command that is not sent has a result with the reason. The reducer records a dispatch before the executor may start the I/O.
 - Each subsystem has its own retry budget and at most one reconnect task (ADR-0006).
 - The stream's input eligibility comes from one table. A visible picture does not mean that input is allowed (ADR-0002).
 - A command that starts a new effect needs recent evidence from the iPhone at dispatch (ADR-0002).

@@ -91,6 +91,8 @@ pub struct Model {
     pub encoder_stopped: bool,
     /// Time between two changes of the picture, or `None` for a static one.
     pub frame_interval: Option<u64>,
+    /// The picture stays static for good, so nobody has to look again.
+    pub always_static: bool,
 
     // The PC.
     pub decoder: PartState,
@@ -163,6 +165,7 @@ impl Model {
             messages: true,
             encoder_stopped: false,
             frame_interval: None,
+            always_static: false,
             decoder: PartState::Working,
             decoder_stuck: false,
             renderer: PartState::Working,
@@ -339,7 +342,11 @@ impl Model {
             // The loop does not know its deadlines any better than its next turn.
             Some(u64::MAX) => None,
             Some(every) => Some((self.now / every + 1) * every),
-            None => next_deadline(&self.sim.state),
+            None => {
+                let deadline = next_deadline(&self.sim.state);
+                let reconnect = self.reconnect_at().filter(|at| *at > self.now);
+                deadline.into_iter().chain(reconnect).min()
+            }
         }
     }
 
@@ -387,14 +394,15 @@ impl Model {
     /// Stands for the scheduler of a later step. It takes the delay of ADR-0006 as
     /// time since the failure, and never starts before the reconnect is needed.
     fn start_reconnect(&mut self) {
-        let Some(backoff) = self.backoff else { return };
-        if let Some(needed) = self.sim.state.stream_reconnect() {
-            let start = needed.requested_us.max(needed.failed_us + backoff);
-            if self.now >= start {
-                self.sim.attempt(Subsystem::Stream);
-                self.note();
-            }
+        if self.reconnect_at().is_some_and(|start| self.now >= start) {
+            self.sim.attempt(Subsystem::Stream);
+            self.note();
         }
+    }
+
+    fn reconnect_at(&self) -> Option<u64> {
+        let needed = self.sim.state.stream_reconnect()?;
+        Some(needed.requested_us.max(needed.failed_us + self.backoff?))
     }
 
     fn later(&mut self, at: u64, happening: Happening) {
@@ -507,7 +515,7 @@ impl Model {
                         self.begin_frame(now);
                     }
                     self.later(now + interval, happening);
-                } else {
+                } else if !self.always_static {
                     // Look again whether the picture moves.
                     self.later(now + 10 * MS, happening);
                 }

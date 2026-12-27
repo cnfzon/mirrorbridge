@@ -7,20 +7,21 @@
 use std::collections::VecDeque;
 
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, CommandEnvelope, ControlCommand, ControlState, CoordinateMode,
-    Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint, Orientation,
-    PointerButton, RelativeMotion, Reliability, Rotation, SessionLifecycle, SessionSnapshot,
-    SessionState, StreamEligibility, StreamState,
+    BackendKind, Capabilities, CommandEnvelope, Contact, ControlCommand, ControlState,
+    CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint,
+    Orientation, PointerButton, RelativeMotion, Reliability, Rotation, SessionLifecycle,
+    SessionSnapshot, SessionState, StreamEligibility, StreamState,
 };
 use mirrorbridge_control::mock::MockScript;
 use mirrorbridge_control::{EventSnapshot, SlotReading};
 use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
-    admit, next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, ControlTarget, Crop,
-    DeviceHandle, Effect, Event, EvidenceSupport, Frame, GeometryReading, OrientationReading,
-    OrientationRecords, OrientationSource, PipelineHealth, PresentationRequest, Refusal, Report,
-    SameDeviceProof, SenderAppearance, State, StateReading, StreamEvent, Subsystem,
-    TargetConfirmation, TransformValidity, Transition, UiEvent, UserEvent, Versions, MAX_EFFECTS,
+    admit, next_deadline, reduce, ClosingCause, ClosingCauses, CommandOutcome, CommandResult,
+    ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport, Frame,
+    GeometryReading, InputIdentity, OrientationReading, OrientationRecords, OrientationSource,
+    PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof, SenderAppearance, State,
+    StateReading, StreamEvent, Subsystem, TargetConfirmation, TransformValidity, Transition,
+    UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED, MAX_QUEUED_BYTES,
 };
 
 pub const SESSION: u128 = 0xA11CE;
@@ -117,6 +118,110 @@ pub fn size(width_px: u32, height_px: u32) -> PixelSize {
     }
 }
 
+/// CR-14. A request to the receiver is of use if its report would count in the next
+/// transition. The reducer itself answers that, so its filter is not repeated here.
+fn is_of_use(after: &State, effect: &Effect) -> bool {
+    let running = after
+        .snapshot()
+        .is_some_and(|view| view.lifecycle == SessionLifecycle::Running);
+    let counts = |event| {
+        let next = reduce(after, event, after.now_us()).next.counters();
+        let old = after.counters();
+        (next.stale, next.ignored) == (old.stale, old.ignored)
+    };
+    match *effect {
+        Effect::SendProbe {
+            session_id,
+            stream_epoch,
+            probe_id,
+        } => {
+            running
+                && counts(Event::Stream {
+                    session_id,
+                    stream_epoch,
+                    event: StreamEvent::ProbeSent {
+                        probe_id,
+                        sent_us: after.now_us(),
+                    },
+                })
+        }
+        Effect::RebuildDecoder {
+            session_id,
+            stream_epoch,
+        }
+        | Effect::RebuildRenderer {
+            session_id,
+            stream_epoch,
+        } => {
+            running
+                && counts(Event::Stream {
+                    session_id,
+                    stream_epoch,
+                    event: StreamEvent::PipelineChanged(PipelineHealth::Healthy),
+                })
+        }
+        _ => true,
+    }
+}
+
+/// CR-12. A result names a command of the session that was there, or of the last one.
+fn check_results(before: &State, after: &State) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    let known = [before, after].map(|state| state.snapshot().map(|view| view.session_id));
+    let results = after.results();
+    for (index, result) in results.iter().enumerate() {
+        let session_id = result.input.session_id;
+        let late =
+            result.outcome == CommandOutcome::NotSent(Refusal::Rejected(ErrorKind::StaleSession));
+        ensure(
+            known.contains(&Some(session_id)) || late,
+            "a result belongs to a session",
+        )?;
+        ensure(
+            results[..index].iter().all(|r| r.input != result.input),
+            "one result for each command",
+        )?;
+        match result.outcome {
+            CommandOutcome::Dispatched(identity) => {
+                ensure(identity.session_id == session_id, "a dispatch stays inside")?;
+            }
+            CommandOutcome::MergedInto(into) => ensure(
+                into.session_id == session_id && into != result.input,
+                "a merge stays inside",
+            )?,
+            CommandOutcome::NotSent(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The size of the variable data of a command, and the memory that it owns for it.
+pub fn variable_data(command: &ControlCommand) -> (usize, usize) {
+    match command {
+        ControlCommand::Text { text } | ControlCommand::ClipboardWrite { text } => {
+            (text.len(), text.capacity())
+        }
+        ControlCommand::MultiTouch { contacts } => {
+            let size = size_of::<Contact>();
+            (contacts.len() * size, contacts.capacity() * size)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// CR-13. The state owns no more memory for the variable data than its size.
+fn check_memory(state: &State) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    let queued = state.queued().map(|waiting| &waiting.envelope);
+    let mut total = 0;
+    for envelope in queued.chain(state.outgoing()) {
+        let (size, owned) = variable_data(&envelope.command);
+        ensure(owned == size, "no spare memory")?;
+        total += owned;
+    }
+    ensure(total <= MAX_QUEUED_BYTES, "the variable data is bounded")
+}
+
 pub const PORTRAIT_FRAME: PixelSize = PixelSize {
     width_px: 1170,
     height_px: 2532,
@@ -167,6 +272,26 @@ impl Auto {
     };
 }
 
+/// Everything that one transition did, for a model that judges the order.
+#[derive(Debug, Clone)]
+pub struct Moment {
+    pub at_us: u64,
+    pub was_open: bool,
+    pub is_open: bool,
+    pub control_epoch: Option<u64>,
+    /// The number of the command, if the event submitted one.
+    pub submitted: Option<u64>,
+    /// The event said that the running command ended, and how.
+    pub finished: Option<Delivery>,
+    /// The event was only a command, its end, a probe or the time. Nothing else happened
+    /// to the phone, the user or the window.
+    pub routine: bool,
+    pub causes: ClosingCauses,
+    pub effects: Vec<Effect>,
+    pub results: Vec<CommandResult>,
+    pub outgoing: Option<CommandEnvelope>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sim {
     pub state: State,
@@ -199,6 +324,19 @@ pub struct Sim {
     pub probe_id: u64,
     /// Sequence of the last dispatched command.
     pub sequence: u64,
+
+    /// Number of the last submitted command.
+    pub input_id: u64,
+    /// Every result of a submitted command and its time.
+    pub results: Vec<(u64, CommandResult)>,
+    /// Every command that the reducer dispatched and its time.
+    pub sent: Vec<(u64, CommandEnvelope)>,
+    /// The backend answers this long after a dispatch. `None`: the test does.
+    pub backend_us: Option<u64>,
+    /// When the backend answers the running command: time, control epoch, sequence.
+    pub answers_at: Option<(u64, u64, u64)>,
+    /// Every transition, if somebody takes them.
+    pub tape: Option<Vec<Moment>>,
 }
 
 impl Sim {
@@ -230,6 +368,12 @@ impl Sim {
             frame_id: 0,
             probe_id: 0,
             sequence: 0,
+            input_id: 0,
+            results: Vec::new(),
+            sent: Vec::new(),
+            backend_us: None,
+            answers_at: None,
+            tape: None,
         }
     }
 
@@ -354,9 +498,17 @@ impl Sim {
 
     /// Time passes without any evidence.
     pub fn wait(&mut self, duration: u64) {
-        let end = self.now + duration;
-        while let Some(at) = next_deadline(&self.state).filter(|at| *at <= end) {
+        let end = self.now.saturating_add(duration);
+        loop {
+            let answer = self.answers_at.map(|(at, ..)| at);
+            let next = next_deadline(&self.state).into_iter().chain(answer).min();
+            let Some(at) = next.filter(|at| *at <= end) else {
+                break;
+            };
             self.now = at;
+            if answer == Some(at) {
+                self.answer_command();
+            }
             self.send(Event::Tick);
         }
         self.now = end;
@@ -452,15 +604,63 @@ impl Sim {
             }
             self.history.push_back(event.clone());
         }
+        let submitted = match &event {
+            Event::Command { input_id, .. } => Some(*input_id),
+            _ => None,
+        };
+        let finished = match &event {
+            Event::Control {
+                event: ControlEvent::CommandFinished { delivery, .. },
+                ..
+            } => Some(*delivery),
+            _ => None,
+        };
+        let probes = matches!(
+            &event,
+            Event::Stream {
+                event: StreamEvent::ProbeSent { .. } | StreamEvent::ProbeAnswered { .. },
+                ..
+            }
+        );
+        let routine =
+            submitted.is_some() || finished.is_some() || probes || matches!(event, Event::Tick);
         let before = self.state.clone();
         let Transition { next, effects } = reduce(&self.state, event, self.now);
         self.state = next;
+        if let Some(tape) = &mut self.tape {
+            let open = |state: &State| {
+                let view = state.snapshot();
+                view.is_some_and(|view| view.control.gate == InputGate::Open)
+            };
+            tape.push(Moment {
+                at_us: self.now,
+                was_open: open(&before),
+                is_open: open(&self.state),
+                control_epoch: self.state.control_epoch(),
+                submitted,
+                finished,
+                routine,
+                causes: self.state.closing_causes().unwrap_or_default(),
+                effects: effects.clone(),
+                results: self.state.results().to_vec(),
+                outgoing: self.state.outgoing().cloned(),
+            });
+        }
         self.most_effects = self.most_effects.max(effects.len());
         assert_invariants(&self.state);
         assert_transition(&before, &self.state, &effects);
         assert_revision(&before, &self.state, self.now);
         self.log
             .extend(effects.iter().map(|effect| (self.now, *effect)));
+        let results = self.state.results().iter();
+        self.results
+            .extend(results.map(|result| (self.now, *result)));
+        if let Some(outgoing) = self.state.outgoing() {
+            self.sequence = outgoing.sequence;
+            self.sent.push((self.now, outgoing.clone()));
+            let at = self.now.saturating_add(self.backend_us.unwrap_or(u64::MAX));
+            self.answers_at = Some((at, outgoing.control_epoch, outgoing.sequence));
+        }
         effects
     }
 
@@ -609,10 +809,10 @@ impl Sim {
             control_epoch: self.state.control_epoch().unwrap_or(1),
             geometry_epoch: self.state.geometry_epoch().unwrap_or(1),
             capability_revision: self.state.capability_revision().unwrap_or(1),
-            sequence: self.sequence + 1,
+            sequence: self.sequence.saturating_add(1),
             gesture_id,
             created_us: self.now,
-            deadline_us: self.now + 200 * MS,
+            deadline_us: self.now.saturating_add(200 * MS),
             command,
         }
     }
@@ -631,7 +831,73 @@ impl Sim {
         self.admit(&self.envelope(gesture_id, command))
     }
 
-    /// Dispatches a new command. It stays running.
+    /// Submits a command that was just created. The core limits its deadline.
+    pub fn submit(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
+        let envelope = CommandEnvelope {
+            sequence: 0,
+            deadline_us: u64::MAX,
+            ..self.envelope(gesture_id, command)
+        };
+        self.submit_envelope(envelope)
+    }
+
+    pub fn submit_envelope(&mut self, envelope: CommandEnvelope) -> u64 {
+        self.input_id += 1;
+        let event = Event::Command {
+            stream_epoch: self.stream_epoch(),
+            input_id: self.input_id,
+            envelope: Box::new(envelope),
+        };
+        self.send(event);
+        self.input_id
+    }
+
+    /// The backend finishes the running command, if there is one.
+    pub fn answer_command(&mut self) {
+        if let Some((_, epoch, sequence)) = self.answers_at.take() {
+            let delivery = Delivery::BackendAcknowledged;
+            self.send_control(epoch, ControlEvent::CommandFinished { sequence, delivery });
+        }
+    }
+
+    /// A command of the current session.
+    pub const fn input(&self, input_id: u64) -> InputIdentity {
+        InputIdentity {
+            session_id: self.session,
+            input_id,
+        }
+    }
+
+    /// The only result of a command of the current session, or `None` while it waits.
+    pub fn outcome(&self, input_id: u64) -> Option<CommandOutcome> {
+        let input = self.input(input_id);
+        let mut own = self.results.iter().filter(|(_, r)| r.input == input);
+        let outcome = own.next().map(|(_, result)| result.outcome);
+        assert!(own.next().is_none(), "one result for each command");
+        outcome
+    }
+
+    pub fn refusal(&self, input_id: u64) -> Option<Refusal> {
+        match self.outcome(input_id) {
+            Some(CommandOutcome::NotSent(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    pub fn was_dispatched(&self, input_id: u64) -> bool {
+        matches!(self.outcome(input_id), Some(CommandOutcome::Dispatched(_)))
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.state.queued().count()
+    }
+
+    /// The names of the dispatched commands.
+    pub fn sent_names(&self) -> Vec<&'static str> {
+        self.sent.iter().map(|(_, e)| e.command.name()).collect()
+    }
+
+    /// Dispatches a new command past the queue. It stays running.
     pub fn dispatch(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
         self.wait(1);
         let envelope = self.envelope(gesture_id, command);
@@ -697,6 +963,8 @@ impl Sim {
     /// Forgets the effects so far.
     pub fn clear(&mut self) {
         self.log.clear();
+        self.results.clear();
+        self.sent.clear();
     }
 
     pub fn effects(&self) -> Vec<Effect> {
@@ -866,10 +1134,30 @@ pub fn check_invariants(state: &State) -> Result<(), &'static str> {
         next_deadline(state).is_none_or(|at| at > state.now_us()),
         "a deadline is in the future",
     )?;
+    ensure(state.queued().count() <= MAX_QUEUED, "the queue is bounded")?;
+    ensure(
+        state.results().len() <= MAX_QUEUED + 1,
+        "one result for each waiting command and the new one",
+    )?;
+    ensure(
+        state.queued().all(|waiting| {
+            let envelope = &waiting.envelope;
+            envelope.sequence == 0
+                && state.now_us() < envelope.deadline_us
+                && Some(envelope.control_epoch) == state.control_epoch()
+                && Some(envelope.geometry_epoch) == state.geometry_epoch()
+                && Some(envelope.capability_revision) == state.capability_revision()
+        }),
+        "only commands that could still be sent wait",
+    )?;
     let Some(view) = state.snapshot() else {
         return ensure(state.closing_causes().is_none(), "no session, no causes");
     };
     let open = view.control.gate == InputGate::Open;
+    ensure(
+        open || state.queued().next().is_none(),
+        "a closed gate has an empty queue",
+    )?;
     if open {
         ensure(
             view.lifecycle == SessionLifecycle::Running
@@ -975,6 +1263,34 @@ pub fn check_transition(
     let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
     ensure(effects.len() <= MAX_EFFECTS, "the effects are bounded")?;
     ensure(after.now_us() >= before.now_us(), "time never goes back")?;
+    let count = |find: fn(&Effect) -> bool| effects.iter().filter(|e| find(e)).count();
+    let dispatches = count(|e| matches!(e, Effect::Dispatch(_)));
+    ensure(
+        dispatches == usize::from(after.outgoing().is_some()),
+        "a dispatch has one command",
+    )?;
+    ensure(
+        after.outgoing().is_none_or(|sent| {
+            let session = after.snapshot().map(|view| view.session_id);
+            after.now_us() < sent.deadline_us
+                && Some(sent.session_id) == session
+                && Some(sent.control_epoch) == after.control_epoch()
+                && Some(sent.geometry_epoch) == after.geometry_epoch()
+                && Some(sent.capability_revision) == after.capability_revision()
+        }),
+        "a dispatched command is in time and belongs to the present",
+    )?;
+    ensure(
+        dispatches == 0
+            || count(|e| matches!(e, Effect::Release { .. } | Effect::StopReceiver { .. })) == 0,
+        "nothing is dispatched next to a cleanup or a stop",
+    )?;
+    ensure(
+        effects.iter().all(|effect| is_of_use(after, effect)),
+        "the receiver still needs every request",
+    )?;
+    check_results(before, after)?;
+    check_memory(after)?;
     ensure(
         after.doubt().map(|d| d.command()) == before.doubt().map(|d| d.command())
             || before.doubt().is_none(),

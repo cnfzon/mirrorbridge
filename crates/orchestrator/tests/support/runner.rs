@@ -1,10 +1,12 @@
 //! Runs a property with a fixed seed and an exact number of cases.
+#![allow(dead_code)] // Each test binary uses only a part.
 
 use std::cell::Cell;
 use std::fmt::Debug;
 use std::time::Instant;
 
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
 use proptest::test_runner::{FileFailurePersistence, RngAlgorithm, RngSeed, TestRunner};
 
 /// Runs exactly `cases` cases and prints the count, so that a log proves it.
@@ -61,4 +63,19 @@ impl Met {
         println!("  {}: {} times", self.0, self.1.get());
         assert!(self.1.get() >= times, "{} is too rare", self.0);
     }
+}
+
+/// The first `count` values of a strategy for a seed.
+pub fn sample<S: Strategy>(seed: u64, count: usize, strategy: &S) -> Vec<S::Value> {
+    let mut runner = TestRunner::new(ProptestConfig {
+        rng_algorithm: RngAlgorithm::ChaCha,
+        rng_seed: RngSeed::Fixed(seed),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let value = |_| {
+        let tree = strategy.new_tree(&mut runner);
+        tree.expect("nothing is filtered out").current()
+    };
+    (0..count).map(value).collect()
 }

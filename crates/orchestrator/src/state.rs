@@ -4,9 +4,9 @@
 use std::fmt;
 
 use mirrorbridge_contracts::{
-    BackendKind, CommandIdentity, ControlState, ControlStatus, Counter, DisplayAvailability,
-    InputGate, PresentationStatus, SessionLifecycle, SessionSnapshot, StreamEligibility,
-    StreamState,
+    BackendKind, CommandEnvelope, CommandIdentity, ControlState, ControlStatus, Counter,
+    DisplayAvailability, InputGate, PresentationStatus, SessionLifecycle, SessionSnapshot,
+    StreamEligibility, StreamState,
 };
 
 use crate::cleanup::{Cleanup, ReleaseOwner};
@@ -18,6 +18,8 @@ use crate::geometry::{Geometry, GeometrySnapshot, TransformValidity};
 #[cfg(feature = "test-fixtures")]
 use crate::liveness::EvidenceView;
 use crate::liveness::{Liveness, PipelineFault, StreamAssessment, StreamConditions};
+use crate::pace::dispatch_rate;
+use crate::queue::{CommandQueue, CommandResult, QueuedCommand};
 use crate::session::SessionInputs;
 
 /// Identifiers of the whole process. A new session does not reset them.
@@ -197,6 +199,8 @@ pub(crate) struct Session {
     pub causes: ClosingCauses,
     /// When the gate opened last. Older commands are refused.
     pub opened_us: u64,
+    /// Empty while the gate is closed.
+    pub queue: CommandQueue,
 }
 
 impl Session {
@@ -213,6 +217,22 @@ impl Session {
 
     pub fn is_open(&self) -> bool {
         self.gate() == InputGate::Open
+    }
+
+    /// Every time at which something happens to the queue without an event.
+    pub fn queue_deadlines(&self) -> impl Iterator<Item = u64> + '_ {
+        let control = &self.control;
+        let waits_for_a_slot = !self.queue.is_empty() && control.running.is_none();
+        let slot = control
+            .capabilities
+            .as_ref()
+            .filter(|_| waits_for_a_slot)
+            .and_then(|c| {
+                control
+                    .pace
+                    .earliest_us(dispatch_rate(c.max_event_rate_hz)?)
+            });
+        self.queue.deadlines().chain(slot)
     }
 
     pub fn inputs(&self, now_us: u64) -> SessionInputs {
@@ -255,6 +275,8 @@ impl Session {
 pub(crate) struct EndedSession {
     pub id: u128,
     pub revision: u64,
+    /// The highest number of a command that has its result. A late command can raise it.
+    pub last_input_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -268,6 +290,8 @@ pub(crate) struct Core {
     pub versions: Option<Versions>,
     pub session: Option<Session>,
     pub last: Option<EndedSession>,
+    /// Merges nothing, to compare the result with and without it.
+    pub keeps_every_input: bool,
 }
 
 impl Core {
@@ -316,11 +340,19 @@ pub struct EventCounters {
     pub dropped_notices: u64,
 }
 
+/// What one transition says about commands. The next transition begins without it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Output {
+    pub results: Vec<CommandResult>,
+    pub outgoing: Option<Box<CommandEnvelope>>,
+}
+
 /// The complete state. Create it once for each process.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
     pub(crate) core: Core,
     pub(crate) counters: EventCounters,
+    pub(crate) output: Output,
 }
 
 impl State {
@@ -330,7 +362,8 @@ impl State {
         Self::default()
     }
 
-    /// Whether everything except the diagnostic counters is equal.
+    /// Whether everything is equal except the diagnostic counters and what the last
+    /// transition said about commands.
     #[must_use]
     pub fn same_core(&self, other: &Self) -> bool {
         self.core == other.core
@@ -352,6 +385,38 @@ impl State {
     #[must_use]
     pub fn closing_causes(&self) -> Option<ClosingCauses> {
         self.core.session.as_ref().map(|s| s.causes)
+    }
+
+    /// What the last transition decided about submitted commands. Every command of the
+    /// current and of the last session gets exactly one result. There are at most 65 of
+    /// them: one for each command that waited, and one for a new one. Read them after
+    /// every transition, because the next one drops them.
+    ///
+    /// A command of any other session gets none, because the state remembers no older
+    /// numbers. When a session has ended, no command of it waits, and every one that was
+    /// sent has its result. So one without a result was never sent.
+    #[must_use]
+    pub fn results(&self) -> &[CommandResult] {
+        &self.output.results
+    }
+
+    /// The command of the [`Dispatch`](crate::Effect::Dispatch) of the last transition.
+    #[must_use]
+    pub fn outgoing(&self) -> Option<&CommandEnvelope> {
+        self.output.outgoing.as_deref()
+    }
+
+    /// The commands that wait, in their order.
+    pub fn queued(&self) -> impl Iterator<Item = &QueuedCommand> {
+        let session = self.core.session.iter();
+        session.flat_map(|s| s.queue.iter().map(|entry| &entry.command))
+    }
+
+    /// Until when the first command waits for the answer to a probe (ADR-0002, point 6).
+    #[must_use]
+    pub fn awaits_evidence_until(&self) -> Option<u64> {
+        let waiting = self.core.session.as_ref()?.queue.waiting?;
+        (!waiting.satisfied).then_some(waiting.until_us)
     }
 
     /// The diagnostic counters.
@@ -430,8 +495,7 @@ impl State {
 
     /// Whether the evidence is recent enough for a command that starts something new
     /// (ADR-0002, point 6, D4): a fresh frame, or an answered probe that was sent less
-    /// than 250 ms ago. It allows nothing by itself, and [`admit`](crate::admit) does
-    /// not ask it yet.
+    /// than 250 ms ago. It allows nothing by itself.
     #[must_use]
     pub fn has_recent_evidence(&self, now_us: u64) -> bool {
         let now_us = now_us.max(self.core.now_us);
@@ -484,6 +548,8 @@ pub enum TestCounter {
     ProbeId,
     /// Revision of the current session's snapshot.
     Revision,
+    /// Sequence of the commands of the current connection.
+    Sequence,
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -499,6 +565,12 @@ impl State {
             TestCounter::CleanupId => &mut ids.cleanup_id,
             TestCounter::RequestId => &mut ids.request_id,
             TestCounter::ProbeId => &mut ids.probe_id,
+            TestCounter::Sequence => {
+                if let Some(session) = &mut self.core.session {
+                    session.control.last_sequence = u64::MAX - remaining;
+                }
+                return self;
+            }
             TestCounter::Revision => match &mut self.core.session {
                 Some(session) => &mut session.revision,
                 None => return self,
@@ -506,6 +578,13 @@ impl State {
         };
         let skipped = u64::MAX - remaining - counter.last();
         let _ = counter.advance_by(skipped);
+        self
+    }
+
+    /// Merges no input, to compare the result with the normal one.
+    #[must_use]
+    pub const fn without_merging(mut self) -> Self {
+        self.core.keeps_every_input = true;
         self
     }
 

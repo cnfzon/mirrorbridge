@@ -17,9 +17,9 @@ use mirrorbridge_contracts::{
     PointerButton,
 };
 use mirrorbridge_control::mock::Fault;
-use mirrorbridge_orchestrator::{ClosingCause, CommandOutcome, Refusal, Subsystem};
+use mirrorbridge_orchestrator::{ClosingCause, CommandOutcome, ControlEvent, Refusal, Subsystem};
 use rig::{Mark, Method, Note, Rig};
-use support::{button, capabilities, key, landscape, motion, scroll, tap, CENTER, MS};
+use support::{button, capabilities, key, landscape, motion, scroll, tap, Sim, CENTER, MS};
 
 const S: u64 = 1_000 * MS;
 /// The mock needs this long for the two parts of a check together.
@@ -730,4 +730,152 @@ fn another_button_of_the_held_gesture_belongs_to_it() {
     assert_eq!(sent(&rig, from, &own), own);
     assert_eq!(rig.refusal(other), DUE);
     rig.check();
+}
+
+fn hold_key(usage_id: u16, pressed: bool) -> ControlCommand {
+    ControlCommand::Key { usage_id, pressed }
+}
+
+/// A key and a gesture are held, the gesture moves, and a check is overdue.
+fn overdue_with_a_key(usage_id: u16, is_finger: bool) -> (Rig, u64) {
+    let (mut rig, _) = start(CoordinateMode::Both, true, 100 * MS);
+    rig.begin(None, hold_key(usage_id, true));
+    let press = if is_finger {
+        touch(7, 0, Phase::Down)
+    } else {
+        button(true)
+    };
+    rig.begin(Some(7), press);
+    let end = rig.now() + 3 * S;
+    while rig.now() < end {
+        rig.submit(Some(7), own_move(is_finger)).expect("room");
+        rig.run(8 * MS);
+    }
+    let now = rig.now();
+    (rig, now)
+}
+
+fn another_press(is_finger: bool) -> ControlCommand {
+    if is_finger {
+        touch(7, 1, Phase::Down)
+    } else {
+        ControlCommand::PointerButton {
+            button: PointerButton::Secondary,
+            pressed: true,
+        }
+    }
+}
+
+/// The end of a key waits in front of another press of the held gesture. An end is never
+/// refused: that would leave the key pressed, and only a release of everything helps then.
+#[test]
+fn the_end_of_a_key_goes_before_another_press_of_the_gesture() {
+    for is_finger in [false, true] {
+        for has_other in [false, true] {
+            let context = format!("finger: {is_finger}, unrelated input: {has_other}");
+            let (mut rig, from) = overdue_with_a_key(4, is_finger);
+            let other = has_other.then(|| rig.submit(None, tap()).expect("room"));
+            let own = [
+                rig.submit(None, hold_key(4, false)).expect("room"),
+                rig.submit(Some(7), another_press(is_finger)).expect("room"),
+                rig.submit(Some(7), own_move(is_finger)).expect("room"),
+            ];
+            rig.run(35 * MS);
+            assert_eq!(sent(&rig, from, &own), own, "{context}");
+            assert_eq!(rig.calls(Method::Release), 0, "{context}");
+            assert!(rig.is_open(), "{context}");
+            assert!(other.is_none_or(|id| rig.refusal(id) == DUE), "{context}");
+            rig.check();
+        }
+    }
+}
+
+/// The same for the cancellation of a gesture of the other kind.
+#[test]
+fn a_cancellation_goes_before_another_press_of_the_other_gesture() {
+    let (mut rig, _) = start(CoordinateMode::Both, true, 100 * MS);
+    rig.begin(Some(7), touch(7, 0, Phase::Down));
+    rig.begin(Some(8), button(true));
+    let end = rig.now() + 3 * S;
+    while rig.now() < end {
+        rig.submit(Some(7), own_move(true)).expect("room");
+        rig.run(8 * MS);
+    }
+    let from = rig.now();
+    let cancel = ControlCommand::CancelGesture { gesture_id: 8 };
+    let ids = [
+        rig.submit(Some(8), cancel).expect("room"),
+        rig.submit(Some(7), touch(7, 1, Phase::Down)).expect("room"),
+    ];
+    rig.run(30 * MS);
+    assert_eq!(sent(&rig, from, &ids), ids);
+    assert_eq!(rig.calls(Method::Release), 0);
+    assert!(rig.is_open());
+    rig.check();
+}
+
+/// A modifier changes what the end of the drag does: with it, a file is copied and not moved.
+/// Refusing it alone would let the drop happen with another meaning.
+#[test]
+fn a_modifier_pressed_during_the_gesture_belongs_to_it() {
+    for is_finger in [false, true] {
+        for has_other in [false, true] {
+            let context = format!("finger: {is_finger}, unrelated input: {has_other}");
+            let (mut rig, from) = overdue(CoordinateMode::Both, true, is_finger);
+            let other = has_other.then(|| rig.submit(None, key(true)).expect("room"));
+            let own = [
+                rig.submit(None, hold_key(0xE2, true)).expect("room"),
+                rig.submit(Some(7), own_move(is_finger)).expect("room"),
+                rig.submit(Some(7), own_end(is_finger)).expect("room"),
+            ];
+            rig.run(35 * MS);
+            assert_eq!(sent(&rig, from, &own), own, "{context}");
+            assert!(other.is_none_or(|id| rig.refusal(id) == DUE), "{context}");
+            rig.run(300 * MS);
+            assert_eq!(rig.calls(Method::Release), 0, "{context}");
+            rig.check();
+        }
+    }
+}
+
+/// Without a gesture a modifier has nothing to belong to, so it waits for the check, also if a
+/// key is held.
+#[test]
+fn a_modifier_without_a_gesture_waits_for_the_check() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    sim.auto.read_state = false;
+    sim.backend_us = Some(MS);
+    sim.run(MS);
+    let held = sim.submit(None, hold_key(4, true));
+    assert!(sim.was_dispatched(held));
+    sim.run(2_100 * MS);
+    let modifier = sim.submit(None, hold_key(0xE1, true));
+    sim.run(20 * MS);
+    assert_eq!(sim.outcome(modifier), None, "it waits");
+    sim.control(ControlEvent::StateRead {
+        request_id: sim.state_request(),
+        began_us: sim.now,
+        result: Ok(Box::new(sim.state_reading())),
+    });
+    sim.run(20 * MS);
+    assert!(sim.was_dispatched(modifier), "{:?}", sim.outcome(modifier));
+}
+
+/// The release of a modifier changes what an earlier movement of the drag means, so it does not
+/// go before that movement.
+#[test]
+fn the_end_of_a_modifier_stays_behind_an_earlier_movement() {
+    for is_finger in [false, true] {
+        let (mut rig, from) = overdue_with_a_key(0xE1, is_finger);
+        let other = rig.submit(None, tap()).expect("room");
+        let own = [
+            rig.submit(Some(7), own_move(is_finger)).expect("room"),
+            rig.submit(None, hold_key(0xE1, false)).expect("room"),
+        ];
+        rig.run(30 * MS);
+        assert_eq!(sent(&rig, from, &own), own, "{is_finger}");
+        assert!(rig.refusal(other).is_some());
+        assert_eq!(rig.calls(Method::Release), 0);
+        rig.check();
+    }
 }

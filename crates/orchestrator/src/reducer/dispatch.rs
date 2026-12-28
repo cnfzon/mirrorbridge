@@ -572,23 +572,20 @@ impl Step<'_> {
             return Decision::Reject(0, Refusal::CheckIsDue);
         }
         if self.s.control.is_overdue(now_us) {
-            match self.next_of_held_gesture() {
-                Some((0, _)) => {}
-                // Its commands keep their order, so an extra finger or button goes nowhere before
-                // what waits in front of it.
-                Some((_, true)) => return Decision::Reject(0, Refusal::CheckIsDue),
-                own => {
-                    // The end of something that is pressed never waits, also if it interrupts the
-                    // check once more. Nothing new is pressed meanwhile, so that has an end.
-                    if let Some(index) = self.overtaking() {
-                        return self.decide_about(index);
-                    }
-                    return match own {
-                        // The gesture cannot wait, and nothing else may go before the check.
-                        Some(_) => Decision::Reject(0, Refusal::CheckIsDue),
-                        None => Decision::Idle,
-                    };
+            let own = self.next_of_held_gesture();
+            if own != Some(0) {
+                // The end of something that is pressed never waits, also if it interrupts the
+                // check once more. But it does not go before an earlier command of the gesture,
+                // which would mean something else without a modifier.
+                let end = self.overtaking();
+                if let Some(index) = end.filter(|end| own.is_none_or(|own| *end <= own)) {
+                    return self.decide_about(index);
                 }
+                return match own {
+                    // The gesture cannot wait, and nothing else may go before the check.
+                    Some(_) => Decision::Reject(0, Refusal::CheckIsDue),
+                    None => Decision::Idle,
+                };
             }
         }
         let lacks = lacks_evidence(&self.s, first.envelope(), now_us);
@@ -614,18 +611,26 @@ impl Step<'_> {
         }
     }
 
-    /// The first waiting command that belongs to a gesture that is held, and whether it is
-    /// another press.
+    /// The first waiting command that belongs to a gesture that is held.
     ///
     /// It goes on although a check has waited for so long that everything else waits for it
     /// (ADR-0016, ADR-0020). The movements of a gesture live only for 50 ms, and one that is
     /// lost ends the whole gesture. So a slow check would cancel a drag that works.
-    fn next_of_held_gesture(&self) -> Option<(usize, bool)> {
+    ///
+    /// A modifier key belongs to it too, because it decides what the end of a drag does: whether
+    /// a file is copied or moved, for example. The end is sent in any case.
+    fn next_of_held_gesture(&self) -> Option<usize> {
         let validator = self.s.control.validator.as_ref()?;
-        let queue = self.s.queue.iter().map(Entry::envelope).enumerate();
-        let mut own = queue.filter(|(_, envelope)| validator.continues_gesture(envelope));
-        own.next()
-            .map(|(index, envelope)| (index, envelope.starts_effect()))
+        if validator.is_idle() {
+            return None;
+        }
+        self.s
+            .queue
+            .iter()
+            .map(Entry::envelope)
+            .position(|envelope| {
+                validator.continues_gesture(envelope) || envelope.modifier().is_some()
+            })
     }
 
     /// A check waits for the end of a gesture, and this would begin the next one before that.

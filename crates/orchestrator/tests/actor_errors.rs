@@ -263,7 +263,10 @@ fn cr_16_every_kind_with_every_delivery() {
                     rig.frame();
                 }
                 rig.settle();
-                let opens = verdict.reopens && !in_doubt;
+                // The phone is not really locked. Without events, the heartbeat finds that out.
+                // With them, the unlock has to be reported (ADR-0018).
+                let is_polled = kind == ErrorKind::DeviceLocked && !reports_events;
+                let opens = (verdict.reopens || is_polled) && !in_doubt;
                 assert_eq!(
                     rig.is_open(),
                     opens,
@@ -549,16 +552,19 @@ fn cr_16_an_older_unlock_does_not_open_a_locked_phone() {
     }
 }
 
-/// A backend without events reports no unlock either. Input stays closed. The heartbeat of
-/// S4 has to look again. Until then the user asks for it (`fix_review.rs`) or leaves.
+/// A backend without events reports no unlock either. The heartbeat looks again, and only
+/// "not locked" ends the lock. If the backend cannot tell, input stays closed until the user
+/// leaves for another target that can (ADR-0018).
 #[test]
-fn cr_16_a_lock_without_events_waits_for_somebody_who_looks() {
+fn cr_16_a_lock_without_events_waits_for_a_heartbeat_that_can_tell() {
     let error = ControlError::new(ErrorKind::DeviceLocked, Delivery::BackendAcknowledged);
     let (mut rig, _) = fail(false, false, error);
     rig.stage().is_manual = false;
+    rig.stage().hides_lock = true;
     rig.run(10_000 * MS);
     assert!(!rig.is_open() && rig.has(ClosingCause::DeviceLocked));
-    assert_eq!(rig.calls(Method::Health), 0, "no polling before S4");
+    assert!(rig.calls(Method::Health) >= 9, "it keeps asking");
+    rig.stage().hides_lock = false;
     rig.user(UserEvent::SelectControl(other_target()));
     rig.run(1_000 * MS);
     rig.confirm();
@@ -659,11 +665,11 @@ fn an_old_authorization_does_not_follow_to_the_next_backend() {
 
 // --- What is still open --------------------------------------------------------------
 
-/// KI-25, a record of today and no rule. The health check and the metrics are one reading
-/// with one result, so a failure of the metrics alone counts as a lost connection. That is
-/// stricter than ADR-0005, points 7 and 8, and closes input. S4 has to tell them apart.
+/// KI-25. In step S3, a failure of the metrics alone counted as a lost connection. ADR-0005,
+/// points 7 and 8, forbids that also after lost events (ADR-0017). Control goes on, and input
+/// at a position waits for the metrics, which the next heartbeat brings back.
 #[test]
-fn ki_25_a_failed_read_of_the_metrics_ends_the_connection() {
+fn ki_25_a_failed_read_of_the_metrics_keeps_the_connection() {
     for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
         // One reading of the state and two of the barrier work.
         let good = Outcome::Succeed;
@@ -674,14 +680,19 @@ fn ki_25_a_failed_read_of_the_metrics_ends_the_connection() {
         rig.clear();
         rig.fault(Fault::EventsLost(1));
         rig.run(1_600 * MS);
-        let calls = [Method::Health, Method::Metrics].map(|method| rig.calls(method));
-        assert_eq!(calls, [1, 1], "{mode:?}");
         let state = rig.state();
         let control = state.snapshot().expect("a session").control;
-        assert_eq!(control.state, ControlState::Recovering, "{mode:?}");
-        assert_eq!(control.recovery, Some(RecoveryReason::Reconnecting));
-        assert!(state.needed_attempt(Subsystem::Control).is_some());
-        assert!(!rig.is_open());
+        assert_eq!(control.state, ControlState::Ready, "{mode:?}");
+        assert_eq!(control.recovery, None);
+        assert!(state.needed_attempt(Subsystem::Control).is_none());
+        assert_eq!(state.failed_checks(), Some(0), "health was good");
+        for method in [Method::Disconnect, Method::Connect] {
+            assert_eq!(rig.calls(method), 0, "{mode:?} {method:?}");
+        }
+        rig.frame();
+        rig.run(100 * MS);
+        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
         rig.check();
+        rig.check_replay();
     }
 }

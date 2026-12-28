@@ -318,7 +318,8 @@ fn the_user_can_have_a_locked_phone_checked_again() {
             if !unlocks {
                 rig.fault(Fault::DeviceLocked);
             }
-            rig.run(1_000 * MS);
+            // The heartbeat of a backend without events looks by itself (ADR-0018).
+            rig.run(500 * MS);
             assert!(rig.has(ClosingCause::DeviceLocked));
             rig.user(UserEvent::RetryControl);
             confirm_and_wait(&mut rig);
@@ -1243,10 +1244,17 @@ fn a_slow_check_does_not_lock_the_phone_for_ever() {
         rig.run(20 * MS); // Now the check has seen the lock, and still runs.
         rig.stage().hides_lock = !can_tell;
         rig.fault(Fault::DeviceUnlocked);
+        rig.run(500 * MS);
+        // The second one is a heartbeat, which also looks at a locked phone.
+        assert_eq!(rig.calls(Method::Health), 3);
         confirm_and_wait(&mut rig);
-        let causes = rig.state().closing_causes();
-        assert_eq!(rig.is_open(), can_tell, "{causes:?}");
-        assert_eq!(rig.calls(Method::Health), 2);
+        // The lock was known when the health part ended, so it is older than the unlock that
+        // was reported later. In step S3 it was known only after the metrics.
+        assert!(
+            rig.is_open(),
+            "{can_tell}: {:?}",
+            rig.state().closing_causes()
+        );
         rig.fault(Fault::DeviceLocked);
         rig.fault(Fault::DeviceUnlocked);
         confirm_and_wait(&mut rig);

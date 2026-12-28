@@ -568,6 +568,14 @@ impl Step<'_> {
         let Some(first) = self.s.queue.get(0) else {
             return Decision::Idle;
         };
+        if self.check_is_first() {
+            // The end of something that is pressed never waits, also if it interrupts the check
+            // once more. Nothing new is pressed meanwhile, so that has an end.
+            return match self.overtaking() {
+                Some(index) => self.decide_about(index),
+                None => Decision::Idle,
+            };
+        }
         let lacks = lacks_evidence(&self.s, first.envelope(), now_us);
         let waiting = self.s.queue.waiting;
         let waiting = waiting.filter(|waiting| waiting.input_id == first.input_id);
@@ -579,12 +587,30 @@ impl Step<'_> {
             return Decision::Dispatch(0);
         }
         match self.overtaking() {
-            Some(index) => match self.admit_entry(index) {
-                Ok(()) => Decision::Dispatch(index),
-                Err(refusal) => Decision::Reject(index, refusal),
-            },
+            Some(index) => self.decide_about(index),
             None => Decision::Wait,
         }
+    }
+
+    fn decide_about(&mut self, index: usize) -> Decision {
+        match self.admit_entry(index) {
+            Ok(()) => Decision::Dispatch(index),
+            Err(refusal) => Decision::Reject(index, refusal),
+        }
+    }
+
+    /// A check has waited for so long that new commands wait for it (ADR-0016). No deadline is
+    /// extended.
+    ///
+    /// Not within a gesture: its movements live only for 50 ms, and one that is lost ends the
+    /// whole gesture. So a slow check would cancel a drag that works.
+    fn check_is_first(&self) -> bool {
+        let control = &self.s.control;
+        control.is_overdue(self.core.now_us)
+            && control
+                .validator
+                .as_ref()
+                .is_some_and(CommandValidator::is_idle)
     }
 
     /// The command that must not wait behind the first one: the end of something that

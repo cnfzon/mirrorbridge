@@ -69,8 +69,10 @@ fn rt_02_01_a_static_picture_with_answered_probes_stays_live() {
         } else {
             assert!(model.probes.is_empty());
         }
-        let others = |e: &Effect| !matches!(e, Effect::SendProbe { .. });
-        assert_eq!(model.sim.count(others), 0, "nothing but probes");
+        let checks = |e: &Effect| matches!(e, Effect::ReadState { .. });
+        assert_eq!(model.sim.count(checks), 10, "a heartbeat every second");
+        let others = |e: &Effect| !matches!(e, Effect::SendProbe { .. } | Effect::ReadState { .. });
+        assert_eq!(model.sim.count(others), 0, "nothing but these");
     }
 }
 
@@ -408,7 +410,8 @@ fn rt_02_08_a_static_screen_without_any_evidence_stays_closed_without_a_reconnec
         assert_eq!(model.sim.state.pipeline_fault(), None, "nothing is broken");
         assert_eq!(model.sim.state.stream_reconnect(), None);
     }
-    assert!(model.sim.log.is_empty(), "{:?}", model.sim.log);
+    let others = |e: &Effect| !matches!(e, Effect::ReadState { .. });
+    assert_eq!(model.sim.count(others), 0, "{:?}", model.sim.log);
     assert_eq!(model.sim.stream_epoch(), epoch);
     assert_eq!(
         model.sim.state.automatic_starts(Subsystem::Stream),

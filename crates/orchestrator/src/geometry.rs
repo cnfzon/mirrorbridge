@@ -14,7 +14,7 @@
 //! the picture. Only its pixels are used again, never an old layout or reading.
 
 use mirrorbridge_contracts::{
-    CoordinateMode, DeviceMetrics, Orientation, Reliability, StreamEligibility,
+    CoordinateMode, DeviceMetrics, ErrorKind, Orientation, Reliability, StreamEligibility,
 };
 use mirrorbridge_coord::{aspect_fit, CoordinateTransform, Dpi, PhysicalRect, PixelSize};
 
@@ -62,6 +62,9 @@ pub struct GeometryReading {
     pub metrics: Option<DeviceMetrics>,
     /// Orientation readings, at most one for each source.
     pub orientations: [Option<OrientationReading>; 2],
+    /// The backend gave no metrics and said that the phone is locked, or that the link or the
+    /// authorization is gone. That is more than missing metrics. Every other error is not.
+    pub refusal: Option<ErrorKind>,
 }
 
 /// Whether a position on the picture can be mapped to the phone (ADR-0005,
@@ -246,9 +249,44 @@ impl PhoneGeometry {
                 .is_some_and(|(a, b)| a != b)
     }
 
+    /// A missing value is taken from the older reading.
+    fn or(self, older: Self) -> Self {
+        Self {
+            metrics: self.metrics.or(older.metrics),
+            orientation: self.orientation.or(older.orientation),
+        }
+    }
+
     fn is_landscape(&self) -> Option<bool> {
         self.metrics.and_then(|m| class(m.width_pt, m.height_pt))
     }
+}
+
+/// Only this source says how the interface is drawn (ADR-0005, point 2).
+fn interface(readings: &[Option<OrientationReading>; 2]) -> Option<&OrientationReading> {
+    let mut readings = readings.iter().flatten();
+    readings.find(|reading| reading.source == OrientationSource::Interface)
+}
+
+/// The value, if it is worth anything.
+fn usable(reading: &OrientationReading) -> Option<Orientation> {
+    let is_reliable = matches!(
+        reading.reliability,
+        Reliability::Verified | Reliability::Reported
+    );
+    (is_reliable && reading.orientation != Orientation::Unknown).then_some(reading.orientation)
+}
+
+/// What a check says about the geometry that is in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Same,
+    /// The phone is not the same any more, and the picture may be older than that.
+    Changed,
+    /// The metrics cannot be read any more. The old ones are never used again.
+    Lost,
+    /// Something that the snapshot does not have can be read again.
+    Returned,
 }
 
 /// The current picture and window, as the barrier sees them.
@@ -440,12 +478,43 @@ impl Geometry {
         self.shape = None;
     }
 
-    /// The metrics differ from the ones that were read last.
-    pub fn knows_other_metrics(&self, metrics: Option<DeviceMetrics>) -> bool {
-        self.known
-            .metrics
-            .zip(metrics)
-            .is_some_and(|(known, new)| known != new)
+    /// A heartbeat or a proof read the phone. Says what follows (ADR-0017).
+    ///
+    /// Without a snapshot, a barrier runs. It reads the phone itself, twice, and knows which
+    /// change the picture already shows. A restart from here would only ask for one more new
+    /// frame, and a static screen does not send one.
+    pub fn compare(
+        &mut self,
+        metrics: Option<DeviceMetrics>,
+        orientations: &[Option<OrientationReading>; 2],
+        asked_us: u64,
+        now_us: u64,
+    ) -> Comparison {
+        let orientation = interface(orientations)
+            .filter(|reading| reading.observed_us >= asked_us && reading.observed_us <= now_us)
+            .and_then(usable);
+        let fresh = PhoneGeometry {
+            metrics,
+            orientation,
+        };
+        let Some(snapshot) = &self.snapshot else {
+            return Comparison::Same;
+        };
+        // An orientation without metrics gives no transform, so it is no reason to close input.
+        let returns = metrics.is_some()
+            && (snapshot.metrics.is_none()
+                || (snapshot.orientation.is_none() && orientation.is_some()));
+        // The barrier reads again and finds out whether the phone turned meanwhile.
+        if returns {
+            Comparison::Returned
+        } else if snapshot.metrics.is_some() && metrics.is_none() {
+            Comparison::Lost
+        } else if fresh.differs_from(&self.known) {
+            self.known = fresh.or(self.known);
+            Comparison::Changed
+        } else {
+            Comparison::Same
+        }
     }
 
     /// Another backend starts without metrics and readings.
@@ -617,6 +686,16 @@ impl Geometry {
         }
     }
 
+    /// When the running read was asked for.
+    pub const fn read_since_us(&self) -> u64 {
+        self.read_since_us
+    }
+
+    /// The barrier waits for an answer of the backend.
+    pub const fn is_reading(&self) -> bool {
+        matches!(self.step, Step::FirstRead { .. } | Step::SecondRead { .. })
+    }
+
     /// Whether the read with this ID is running.
     pub fn awaits_read(&self, id: u64) -> bool {
         matches!(self.step, Step::FirstRead { request_id } | Step::SecondRead { request_id }
@@ -632,11 +711,7 @@ impl Geometry {
         now_us: u64,
     ) -> bool {
         let second = matches!(self.step, Step::SecondRead { .. });
-        let interface = reading
-            .orientations
-            .iter()
-            .flatten()
-            .find(|reading| reading.source == OrientationSource::Interface);
+        let interface = interface(&reading.orientations);
         if interface.is_some_and(|r| r.observed_us < self.read_since_us || r.observed_us > now_us) {
             // An old value says nothing about the last change or presentation.
             if self.repeated_reads == MAX_REPEATED_READS {
@@ -649,20 +724,14 @@ impl Geometry {
         }
         let fresh = PhoneGeometry {
             metrics: reading.metrics.and_then(|metrics| metrics.validate().ok()),
-            orientation: interface
-                .filter(|r| matches!(r.reliability, Reliability::Verified | Reliability::Reported))
-                .map(|r| r.orientation)
-                .filter(|orientation| *orientation != Orientation::Unknown),
+            orientation: interface.and_then(usable),
         };
         let turned = if second {
             fresh.differs_from(&self.reading)
         } else {
             fresh.differs_from(&self.known) && !self.is_explained(&fresh, around)
         };
-        self.known = PhoneGeometry {
-            metrics: fresh.metrics.or(self.known.metrics),
-            orientation: fresh.orientation.or(self.known.orientation),
-        };
+        self.known = fresh.or(self.known);
         if turned {
             return false;
         }

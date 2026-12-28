@@ -474,5 +474,5 @@ fn an_hour_of_faults_replays_to_the_same_trace() {
     println!("{first:?}, {:#x}", first.trace);
     assert_eq!(first, second);
     assert!(first.virtual_us >= 3_600_000 * support::MS);
-    assert_eq!(first.trace, 0xC5E0_A771_9768_80B1, "{:#x}", first.trace);
+    assert_eq!(first.trace, 0x64FF_F0F3_089B_6994, "{:#x}", first.trace);
 }

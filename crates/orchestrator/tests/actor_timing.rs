@@ -27,12 +27,13 @@ fn closure(phase_us: u64, late_ms: u64, is_used: bool) -> u64 {
     rig.stage().probe_latency = Some(MS); // An almost ideal link.
     set_late(&rig, late_ms);
     rig.run(3_000 * MS);
-    if !rig.is_open() {
+    let is_open = rig.is_open();
+    rig.run(phase_us);
+    if !is_open || !rig.is_open() {
         // So late that the answers of a working link do not count any more.
         assert!(late_ms >= 250, "{late_ms}");
         return 0;
     }
-    rig.run(phase_us);
     rig.stage().probe_latency = None;
     rig.clear();
     let cut = rig.now();
@@ -216,14 +217,22 @@ fn an_idle_hour_drifts_by_one_lateness_for_each_probe_and_does_not_spin() {
         rig.run(600_000 * MS);
         let probes = |(_, effect): &&(u64, Effect)| matches!(effect, Effect::SendProbe { .. });
         let count = rig.stage().performed.iter().filter(probes).count() as u64;
-        let expected = 600_000 / (500 + late_ms);
+        // A turn for the heartbeat can come in time for a probe whose own timer is late.
+        let (fewest, most) = (600_000 / (500 + late_ms), 600_000 / 500);
         assert!(
-            count.abs_diff(expected) <= 2,
-            "{late_ms}: {count} for {expected}"
+            (fewest - 2..=most + 2).contains(&count),
+            "{late_ms}: {count} for {fewest} to {most}"
+        );
+        let checks = rig.calls(Method::Health) as u64;
+        let (fewest, most) = (600_000 / (1_000 + late_ms), 600_000 / 1_000);
+        assert!(
+            (fewest - 2..=most + 1).contains(&checks),
+            "{late_ms}: {checks} for {fewest} to {most}"
         );
         assert_eq!(rig.stage().gates, [], "input never closed");
         let polls = rig.polls - polls;
-        assert!(polls <= count * 8, "{polls} polls for {count} probes");
+        let turns = count + checks;
+        assert!(polls <= turns * 8, "{polls} polls for {turns} reasons");
         rig.check();
     }
 }

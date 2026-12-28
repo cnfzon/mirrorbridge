@@ -39,14 +39,14 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use mirrorbridge_contracts::{
-    Clock, CommandAck, CommandEnvelope, CommandIdentity, ControlError, Delivery, ErrorKind,
-    SessionLifecycle,
+    Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ControlError, Delivery,
+    DeviceMetrics, ErrorKind, HealthReport, SessionLifecycle,
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend, EventSnapshot};
 
 use crate::admission::Refusal;
 use crate::effect::{Effect, Report};
-use crate::event::{ControlEvent, ControlTarget, Event, UserEvent, MAX_BATCH_EVENTS};
+use crate::event::{ControlEvent, ControlTarget, Event, StateReading, UserEvent, MAX_BATCH_EVENTS};
 use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
 use crate::geometry::{GeometryReading, OrientationReading};
 use crate::inbox::{Inbox, MAX_WAITING};
@@ -172,6 +172,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 seen_sequence: 0,
                 places: Places::default(),
                 current: None,
+                check: None,
                 link: None,
                 answers: Vec::new(),
                 batch: Vec::new(),
@@ -255,6 +256,13 @@ struct Current {
     is_broken: bool,
 }
 
+/// A health check that has ended, while its metrics are read.
+struct Check {
+    began_us: u64,
+    /// Boxed, because the abilities are large.
+    found: Box<(HealthReport, Capabilities)>,
+}
+
 struct Core<C, T, P> {
     state: State,
     inbox: Inbox,
@@ -268,6 +276,8 @@ struct Core<C, T, P> {
 
     places: Places,
     current: Option<Current>,
+    /// The first part of a check whose metrics are still to come.
+    check: Option<Check>,
     /// The connection that is open.
     link: Option<Link>,
 
@@ -575,6 +585,16 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         if !self.answers.is_empty() {
             return None;
         }
+        // A check that has not begun can only bring news that nobody waits for any more.
+        if let Some(
+            purpose @ (Purpose::ReadState { link, request_id }
+            | Purpose::ReadMetrics { link, request_id }),
+        ) = self.places.first()
+        {
+            if !self.state.awaits_check(link.0, link.1, request_id) {
+                self.places.remove(purpose);
+            }
+        }
         let purpose = self.places.first()?;
         match purpose {
             Purpose::Release { link, .. } if self.link != Some(link) => {
@@ -583,7 +603,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.release_failed(purpose, ErrorKind::TransportLost);
                 None
             }
-            Purpose::ReadState { link, .. } | Purpose::ReadGeometry { link, .. }
+            Purpose::ReadState { link, .. }
+            | Purpose::ReadMetrics { link, .. }
+            | Purpose::ReadGeometry { link, .. }
                 if self.link != Some(link) =>
             {
                 self.places.remove(purpose);
@@ -641,15 +663,22 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 None
             }
         };
+        if !purpose.is_read() {
+            self.places.restart_check();
+        }
         match purpose {
             Purpose::Connect { .. } => self.events = None, // ADR-0004, point 6.
             Purpose::Disconnect { .. } => self.link = None,
             _ => {}
         }
+        // Both parts of a check share one limit, so the second one began with the first.
+        let is_second = matches!(purpose, Purpose::ReadMetrics { .. });
+        self.check.take_if(|_| !is_second);
         let (began_us, until_us) = match purpose.limit_us() {
             Some(limit_us) => {
-                let now_us = self.clock.now_us();
-                (now_us, now_us.saturating_add(limit_us))
+                let check = self.check.as_ref();
+                let began_us = check.map_or_else(|| self.clock.now_us(), |check| check.began_us);
+                (began_us, began_us.saturating_add(limit_us))
             }
             // The state limits a command. Nothing comes between the last look and its call, not
             // even another look at the clock.
@@ -689,6 +718,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             Purpose::Release { link, .. }
             | Purpose::ReadState { link, .. }
             | Purpose::ReadGeometry { link, .. } => !self.state.has_link(link.0, link.1),
+            Purpose::ReadMetrics { link, request_id } => {
+                !self.state.awaits_check(link.0, link.1, request_id)
+            }
             _ => false,
         };
         if !is_over && !is_useless && !self.places.preempts(purpose) {
@@ -716,11 +748,17 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     self.connect_failed(purpose, ErrorKind::Timeout);
                 }
             }
+            // The health check was in time. Only the metrics are missing (ADR-0017).
+            Purpose::ReadMetrics { link, request_id } if is_over => {
+                self.checked(link, request_id, None);
+            }
             Purpose::ReadState { .. } | Purpose::ReadGeometry { .. } if is_over => {
                 self.read_failed(purpose, ErrorKind::Timeout);
             }
             // It changes nothing on the phone, so it can begin again.
-            Purpose::ReadState { link, .. } | Purpose::ReadGeometry { link, .. } => {
+            Purpose::ReadState { link, .. }
+            | Purpose::ReadMetrics { link, .. }
+            | Purpose::ReadGeometry { link, .. } => {
                 if !is_useless && self.places.keeps(link) {
                     self.places.put_back(purpose);
                 }
@@ -761,18 +799,37 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             (Purpose::Execute(identity), Answer::Executed(result)) => {
                 self.executed(identity, result);
             }
-            (Purpose::ReadState { link, request_id }, Answer::State(result)) => {
-                let event = ControlEvent::StateRead {
+            (Purpose::ReadState { link, request_id }, Answer::Health(Ok(found))) => {
+                let health = found.0;
+                let needs_metrics = found.1.coordinate_mode.accepts_absolute();
+                self.check = Some(Check { began_us, found });
+                if !needs_metrics {
+                    return self.checked(link, request_id, None);
+                }
+                self.places.go_on(link, request_id);
+                let event = ControlEvent::HealthChecked {
                     request_id,
                     began_us,
-                    result,
+                    health,
                 };
                 self.answers.push(control(link, event));
             }
+            (Purpose::ReadState { .. }, Answer::Health(Err(kind))) => {
+                self.check_failed(purpose, began_us, kind);
+            }
+            (Purpose::ReadMetrics { link, request_id }, Answer::Metrics(result)) => match result {
+                Err(kind) if is_about_the_phone(kind) => {
+                    self.check_failed(purpose, began_us, kind);
+                }
+                // Everything else is about the metrics alone (ADR-0005, point 7).
+                other => self.checked(link, request_id, other.ok().flatten()),
+            },
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
+                let refusal = metrics.err().filter(|kind| is_about_the_phone(*kind));
                 let reading = GeometryReading {
-                    metrics,
+                    metrics: metrics.ok().flatten(),
                     orientations: self.ports.orientations(),
+                    refusal,
                 };
                 let event = ControlEvent::GeometryRead {
                     request_id,
@@ -826,7 +883,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.places.take_command(identity);
                 self.finished(identity, Delivery::NotSent);
             }
-            Purpose::ReadState { .. } | Purpose::ReadGeometry { .. } => {
+            Purpose::ReadState { .. }
+            | Purpose::ReadMetrics { .. }
+            | Purpose::ReadGeometry { .. } => {
                 self.places.remove(purpose);
                 self.read_failed(purpose, ErrorKind::TransportLost);
             }
@@ -896,15 +955,43 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         }
     }
 
+    /// Both parts of a check have ended. The metrics are `None` if only they failed.
+    fn checked(&mut self, link: Link, request_id: u64, metrics: Option<DeviceMetrics>) {
+        let Some(check) = self.check.take() else {
+            return self.ports.perform(Effect::Report(Report::InternalDefect));
+        };
+        let (health, capabilities) = *check.found;
+        let reading = StateReading {
+            health,
+            capabilities,
+            metrics,
+            orientations: self.ports.orientations(),
+        };
+        let event = ControlEvent::StateRead {
+            request_id,
+            began_us: check.began_us,
+            result: Ok(Box::new(reading)),
+        };
+        self.answers.push(control(link, event));
+    }
+
+    fn check_failed(&mut self, purpose: Purpose, began_us: u64, kind: ErrorKind) {
+        if let Purpose::ReadState { link, request_id } | Purpose::ReadMetrics { link, request_id } =
+            purpose
+        {
+            let event = ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result: Err(kind),
+            };
+            self.answers.push(control(link, event));
+        }
+    }
+
     fn read_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
         let (link, event) = match purpose {
-            Purpose::ReadState { link, request_id } => {
-                let event = ControlEvent::StateRead {
-                    request_id,
-                    began_us: self.began_us(),
-                    result: Err(kind),
-                };
-                (link, event)
+            Purpose::ReadState { .. } | Purpose::ReadMetrics { .. } => {
+                return self.check_failed(purpose, self.began_us(), kind);
             }
             Purpose::ReadGeometry { link, request_id } => {
                 let reading = GeometryReading::default();
@@ -918,6 +1005,18 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         };
         self.answers.push(control(link, event));
     }
+}
+
+/// These errors are about the connection or the phone, whichever call finds out. Every other
+/// error of a read of the metrics is about the metrics alone (ADR-0005, point 7).
+const fn is_about_the_phone(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::TransportLost
+            | ErrorKind::AuthExpired
+            | ErrorKind::DeviceLocked
+            | ErrorKind::StaleSession
+    )
 }
 
 const fn control(link: Link, event: ControlEvent) -> Event {

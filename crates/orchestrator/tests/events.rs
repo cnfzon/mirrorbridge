@@ -180,8 +180,9 @@ fn rt_04_24_an_empty_receiver_says_nothing() {
         sim.observe(empty_snapshot());
         sim.run(100 * MS);
     }
+    // Neither does a heartbeat, because this backend reports the unlock (ADR-0018).
     assert!(sim.has(ClosingCause::DeviceLocked));
-    assert_eq!(sim.count(|e| matches!(e, Effect::ReadState { .. })), 1);
+    assert_eq!(sim.count(|e| matches!(e, Effect::ReadState { .. })), 2);
 }
 
 #[test]

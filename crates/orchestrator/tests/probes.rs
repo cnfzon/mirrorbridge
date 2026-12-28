@@ -524,7 +524,16 @@ fn every_limit_applies_at_exactly_its_time() {
         wait_until(&mut punctual, start + after);
         late.now = start + after;
         late.send(Event::Tick);
-        assert_eq!(punctual.state, late.state, "{after}");
+        // The heartbeat is no limit of a probe, and it counts from its real start.
+        let seen = |sim: &Sim| (sim.state.evidence_view(), sim.state.stream_conditions());
+        assert_eq!(seen(&punctual), seen(&late), "{after}");
+        assert_eq!(punctual.view(), late.view(), "{after}");
+        assert_eq!(punctual.causes(), late.causes(), "{after}");
+        let needed = |sim: &Sim| {
+            let needed = sim.state.stream_reconnect();
+            needed.map(|n| (n.failed_us, n.requested_us)) // A heartbeat uses IDs too.
+        };
+        assert_eq!(needed(&punctual), needed(&late), "{after}");
     }
 }
 

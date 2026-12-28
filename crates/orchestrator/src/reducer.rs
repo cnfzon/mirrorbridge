@@ -3,7 +3,8 @@
 mod dispatch;
 
 use mirrorbridge_contracts::{
-    CommandEnvelope, ControlState, Counter, Delivery, ErrorKind, RecoveryReason, SessionLifecycle,
+    CommandEnvelope, ControlState, CoordinateMode, Counter, Delivery, DeviceMetrics, ErrorKind,
+    HealthReport, RecoveryReason, SessionLifecycle,
 };
 use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
 
@@ -18,7 +19,7 @@ use crate::event::{
     MAX_BATCH_EVENTS,
 };
 use crate::gate::{ClosingCause, ClosingCauses};
-use crate::geometry::{Geometry, Request, Surroundings};
+use crate::geometry::{Comparison, Geometry, OrientationReading, Request, Surroundings};
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
 use crate::state::{
@@ -297,7 +298,17 @@ fn deadline(state: &State, command_ended: bool) -> Option<u64> {
     let geometry = session.geometry.deadlines();
     let command = session.control.running.as_ref();
     let command = command.filter(|command| !command_ended && !command.is_dropped);
+    let control = Some(&session.control).filter(|control| {
+        session.teardown.is_none() && !control.is_checking() && !control.needs_user()
+    });
+    // A check that waits for the reading of the barrier waits no longer than for the user.
+    let heartbeat = control.into_iter().flat_map(|control| {
+        let is_reading = session.geometry.is_reading();
+        let overdue_us = control.heartbeat.overdue_us().filter(|_| is_reading);
+        control.heartbeat.due_us().into_iter().chain(overdue_us)
+    });
     teardown
+        .chain(heartbeat)
         .chain(command.map(RunningCommand::drop_at_us))
         .chain(stream)
         .chain(geometry)
@@ -397,9 +408,13 @@ fn fit_user(session: &Session, event: &UserEvent, exhausted: bool) -> Fit {
             UserEvent::RetryControl => {
                 // One attempt at a time. The result of a running command comes first. A check
                 // that waits for a failed release would wait for ever, so it counts for nothing.
+                // Neither does a heartbeat, which comes back every second.
                 let busy = control.connecting
                     || control.running.is_some()
-                    || matches!(control.validation, Validation::Reading { .. })
+                    || matches!(
+                        control.validation,
+                        Validation::Reading { is_proof: true, .. }
+                    )
                     || control.replacement.is_some()
                     || (control.connected && session.cleanup.is_calling());
                 // Never without authorization, and not without need. Nobody has to report that
@@ -480,11 +495,17 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
         ControlEvent::Observed(_) => Fit::Current,
         #[cfg(feature = "test-fixtures")]
         ControlEvent::CommandDispatched(_) => Fit::Current,
-        ControlEvent::StateRead { request_id, .. } => {
+        ControlEvent::StateRead { request_id, .. }
+        | ControlEvent::HealthChecked { request_id, .. } => {
             // An answer that nobody waits for any more can still show a lock, and only a
-            // proof ends one (ADR-0003). A newer check may not be able to tell.
+            // proof ends one (ADR-0003). A newer check may not be able to tell. The end of the
+            // link is final too, as long as there is one and the check still ran.
             let is_awaited = control.awaits_state(*request_id);
-            Fit::when(is_awaited || event.shows_lock(), Fit::Stale)
+            let ends_link =
+                control.connected && session.teardown.is_none() && event.ends_link().is_some();
+            let is_final = (ends_link && control.is_unanswered(*request_id))
+                || (event.shows_lock() && control.was_asked(*request_id));
+            Fit::when(is_awaited || is_final, Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
             Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
@@ -913,7 +934,9 @@ impl Step<'_> {
                 control.connecting = false;
                 control.connected = true;
                 control.capabilities = Some(*capabilities);
+                control.reports_events = reports_events;
                 control.validator = Some(validator);
+                control.heartbeat.begin(self.core.now_us);
                 // Without authorization, only the user can go on.
                 if !control.needs_user() {
                     control.validation = Validation::Needed;
@@ -930,38 +953,55 @@ impl Step<'_> {
                 self.control_failed(kind, Failed::Connect);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
+            ControlEvent::HealthChecked {
+                request_id,
+                began_us,
+                health,
+            } => {
+                let is_awaited = self.s.control.awaits_state(request_id);
+                let event = ControlEvent::HealthChecked {
+                    request_id,
+                    began_us,
+                    health,
+                };
+                if is_awaited {
+                    self.health_checked(&event, &health, began_us);
+                } else {
+                    self.late_news(&event, began_us);
+                }
+            }
+            ControlEvent::StateRead { request_id, .. }
+                if !self.s.control.awaits_state(request_id) =>
+            {
+                self.s.control.check_ended(request_id);
+                if let ControlEvent::StateRead { began_us, .. } = event {
+                    self.late_news(&event, began_us);
+                }
+            }
             ControlEvent::StateRead {
                 request_id,
                 began_us,
                 result,
             } => {
                 let control = &mut self.s.control;
-                if !control.awaits_state(request_id) {
-                    // Nothing else of this answer counts.
-                    self.device_locked();
-                    let control = &mut self.s.control;
-                    if control.was_unlocked_since(began_us) {
-                        // Perhaps an unlock was the newer one, and no other one follows. So
-                        // nobody waits for it, and a new check finds out.
-                        control.awaits_unlock = false;
-                        if !control.needs_user() {
-                            control.validation = Validation::Needed;
-                        }
-                    }
-                    return;
-                }
+                control.check_ended(request_id);
+                let is_proof = matches!(
+                    control.validation,
+                    Validation::Reading { is_proof: true, .. }
+                );
+                let is_untimely = control.is_untimely();
                 control.validation = Validation::NotNeeded;
+                control.heartbeat.finished(began_us, self.core.now_us);
                 match result {
-                    Ok(reading) => self.state_read(*reading, began_us),
-                    Err(kind) => {
-                        if kind == ErrorKind::DeviceLocked {
-                            self.device_locked();
-                        }
-                        self.control_failed(kind, Failed::Read);
+                    Ok(reading) => {
+                        let is_fresh = !is_untimely && self.is_fresh(&reading.health, began_us);
+                        self.state_read(*reading, began_us, is_proof, is_fresh);
                     }
+                    Err(kind) => self.check_failed(kind, is_proof),
                 }
             }
             ControlEvent::GeometryRead { reading, .. } => {
+                let since_us = self.s.geometry.read_since_us();
                 let around = surroundings(self.core, &self.s.stream, &self.s.control);
                 if !self
                     .s
@@ -972,6 +1012,8 @@ impl Step<'_> {
                     self.s.geometry.phone_changed(self.core.now_us);
                     self.restart_geometry();
                 }
+                // The same answer can be about more than the metrics.
+                self.late_news(&event, since_us);
             }
             ControlEvent::CleanupFinished {
                 cleanup_id,
@@ -1259,9 +1301,7 @@ impl Step<'_> {
         control.awaits_unlock = true;
         control.unlock_from_us = control.unlock_from_us.max(Some(at_us));
         // A check that already runs may have seen the time before the lock.
-        if matches!(control.validation, Validation::Reading { .. }) {
-            control.validation = Validation::Needed;
-        }
+        control.void_check();
     }
 
     /// The link is gone.
@@ -1361,7 +1401,7 @@ impl Step<'_> {
         control.end_older_lock(observed_us, self.core.now_us);
         control.awaits_unlock = false;
         // A check that already runs may still answer with the lock from before.
-        let is_read = matches!(control.validation, Validation::Reading { .. });
+        control.void_check();
         if !running {
             return;
         }
@@ -1369,8 +1409,8 @@ impl Step<'_> {
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
             self.need_attempt();
-        } else if (control.locked || is_read) && control.connected && !control.needs_user() {
-            control.validation = Validation::Needed;
+        } else if control.locked && control.connected && !control.needs_user() {
+            control.need_proof();
         }
     }
 
@@ -1381,45 +1421,154 @@ impl Step<'_> {
         if is_useless || control.needs_user() || control.replacement.is_some() {
             return;
         }
-        control.validation = Validation::Needed;
+        control.need_proof();
         if control.is_ready() {
             control.set(ControlState::Recovering, None);
         }
     }
 
-    fn state_read(&mut self, reading: StateReading, began_us: u64) {
+    /// The health part of the check that the state waits for. Whatever closes input counts at
+    /// once, and the metrics may still take a second (CR-18). What can open input waits for the
+    /// whole answer.
+    fn health_checked(&mut self, event: &ControlEvent, health: &HealthReport, began_us: u64) {
+        let is_proof = matches!(
+            self.s.control.validation,
+            Validation::Reading { is_proof: true, .. }
+        );
+        if health.device_locked == Some(true) {
+            // The check itself is not older than this lock.
+            let validation = self.s.control.validation;
+            self.device_locked();
+            self.s.control.validation = validation;
+        }
+        if let Some(kind) = event.ends_link() {
+            self.s.control.validation = Validation::NotNeeded;
+            self.check_failed(kind, is_proof);
+        } else {
+            // A report from the future does not become good while the metrics are read.
+            let is_fresh = self.is_fresh(health, began_us);
+            self.s.control.report_came(is_fresh);
+            if is_fresh {
+                self.s.control.heartbeat.succeeded();
+            }
+        }
+    }
+
+    /// The backend made the report for this check, by the clock of the application.
+    fn is_fresh(&self, health: &HealthReport, began_us: u64) -> bool {
+        (began_us..=self.core.now_us).contains(&health.observed_us)
+    }
+
+    /// Bad news about the lock or the link count, whoever asked and whatever else is awaited.
+    fn late_news(&mut self, event: &ControlEvent, began_us: u64) {
+        if event.shows_lock() {
+            self.device_locked();
+            let control = &mut self.s.control;
+            if control.was_unlocked_since(began_us) {
+                // Perhaps an unlock was the newer one, and no other one follows. So nobody waits
+                // for it, and a new check finds out.
+                control.awaits_unlock = false;
+                if !control.needs_user() {
+                    control.need_proof();
+                }
+            }
+        }
+        if let Some(kind) = event.ends_link().filter(|_| self.is_running()) {
+            self.command_failed(kind);
+        }
+    }
+
+    /// A check gave no usable answer.
+    ///
+    /// If it had to prove something, one failure is enough. A heartbeat may fail twice in a
+    /// row, unless the error itself says what is wrong: then it means the same as the error of
+    /// a command.
+    fn check_failed(&mut self, kind: ErrorKind, is_proof: bool) {
+        if is_proof {
+            if kind == ErrorKind::DeviceLocked {
+                self.device_locked();
+            }
+            return self.control_failed(kind, Failed::Read);
+        }
+        match kind {
+            ErrorKind::Transient
+            | ErrorKind::Timeout
+            | ErrorKind::Cancelled
+            | ErrorKind::Internal => {}
+            // A health check has no arguments, no order and no position.
+            ErrorKind::InvalidArgument | ErrorKind::InvalidSequence | ErrorKind::StaleGeometry => {
+                self.report(Report::InternalDefect)
+            }
+            ErrorKind::DeviceLocked
+            | ErrorKind::AuthExpired
+            | ErrorKind::TransportLost
+            | ErrorKind::StaleSession
+            | ErrorKind::PermissionDenied
+            | ErrorKind::HardwareUnsupported
+            | ErrorKind::ProtocolMismatch
+            | ErrorKind::CapabilityChanged
+            | ErrorKind::UnsupportedOperation => return self.command_failed(kind),
+        }
+        if self.s.control.heartbeat.failed() {
+            self.connection_failed();
+        }
+    }
+
+    fn state_read(&mut self, reading: StateReading, began_us: u64, is_proof: bool, is_fresh: bool) {
         let health = reading.health;
         // Whatever else is wrong with the connection, the phone is locked.
         if health.device_locked == Some(true) {
             self.device_locked();
         }
         if !health.connected {
-            return self.control_failed(ErrorKind::TransportLost, Failed::Read);
+            return self.check_failed(ErrorKind::TransportLost, is_proof);
         }
         if !health.authenticated {
-            return self.control_failed(ErrorKind::AuthExpired, Failed::Read);
+            return self.check_failed(ErrorKind::AuthExpired, is_proof);
         }
-        let old_mode = self.s.control.mode();
         let capabilities = reading.capabilities;
         let known = self.s.control.capabilities.as_ref();
         let known = known.map_or(0, |c| c.capability_revision);
-        if capabilities.capability_revision < self.s.control.min_revision.max(known) {
-            // Reading again at once could go on for ever.
-            return self.control_failed(ErrorKind::Transient, Failed::Read);
+        let known = known.max(self.s.control.min_revision);
+        // Reading again at once could go on for ever.
+        if capabilities.capability_revision < known {
+            return self.check_failed(ErrorKind::Transient, is_proof);
         }
+        let old_mode = self.s.control.mode();
         let mode = capabilities.coordinate_mode;
         let metrics = reading.metrics.and_then(|metrics| metrics.validate().ok());
-        self.s.control.capabilities = Some(capabilities);
-
-        if mode.accepts_absolute() && self.s.geometry.knows_other_metrics(metrics) {
-            self.s.geometry.phone_changed(self.core.now_us);
-            self.restart_geometry();
-        } else if old_mode != Some(mode) {
-            self.restart_geometry();
+        if !is_fresh {
+            // The report is not from this check. The metrics are another answer, and if they are
+            // gone or different, the old ones must not be used until the next check.
+            let old_mode = old_mode.unwrap_or(mode);
+            self.geometry_checked(
+                old_mode,
+                metrics,
+                &reading.orientations,
+                began_us,
+                Some(old_mode),
+            );
+            return self.check_failed(ErrorKind::Transient, is_proof);
         }
+        self.s.control.heartbeat.succeeded();
+        if capabilities.capability_revision > known && self.s.control.is_ready() {
+            // The same as the event `CapabilitiesChanged`: what is pressed belongs to the old
+            // abilities. The next check adopts the new ones.
+            self.s.control.min_revision = capabilities.capability_revision;
+            return self.check_again();
+        }
+        self.s.control.capabilities = Some(capabilities);
+        self.geometry_checked(mode, metrics, &reading.orientations, began_us, old_mode);
 
         match health.device_locked {
             Some(true) => {} // Known already.
+            // Its own report of the unlock is still to come, or it is lost, and then a proof
+            // follows. A heartbeat alone does not replace it (ADR-0003, ADR-0018).
+            Some(false)
+                if !is_proof
+                    && self.s.control.locked
+                    && self.s.control.awaits_unlock
+                    && self.s.control.reports_events => {}
             Some(false) => {
                 self.s.control.locked = false;
                 self.s.control.awaits_unlock = false;
@@ -1440,8 +1589,39 @@ impl Step<'_> {
             control.set(ControlState::Recovering, Some(reason));
         } else if !metrics_needed || metrics.is_some() {
             control.set(ControlState::Ready, None);
+        } else if control.is_ready() {
+            // Without metrics, this mode is not `Ready` (ADR-0005, point 8). The next heartbeat
+            // reads them again.
+            control.set(ControlState::Recovering, None);
         }
-        // Otherwise the health checks of P1B-3 read again (ADR-0005, point 7).
+    }
+
+    /// Compares what the check read with the geometry that is in use (ADR-0005, points 7 and
+    /// 8). The metrics have no effect on a backend that only knows distances.
+    fn geometry_checked(
+        &mut self,
+        mode: CoordinateMode,
+        metrics: Option<DeviceMetrics>,
+        orientations: &[Option<OrientationReading>; 2],
+        began_us: u64,
+        old_mode: Option<CoordinateMode>,
+    ) {
+        let now_us = self.core.now_us;
+        let comparison = if mode.accepts_absolute() {
+            let geometry = &mut self.s.geometry;
+            geometry.compare(metrics, orientations, began_us, now_us)
+        } else {
+            Comparison::Same
+        };
+        match comparison {
+            Comparison::Changed => {
+                self.s.geometry.phone_changed(now_us);
+                self.restart_geometry();
+            }
+            Comparison::Lost | Comparison::Returned => self.restart_geometry(),
+            Comparison::Same if old_mode != Some(mode) => self.restart_geometry(),
+            Comparison::Same => {}
+        }
     }
 
     // --- Cleanup ------------------------------------------------------------
@@ -1453,6 +1633,12 @@ impl Step<'_> {
             validator.released();
         }
         control.keys.clear();
+        // The release interrupts a check that has waited for too long already. So input opens
+        // again only after that check. Otherwise, closing and opening again and again could hold
+        // it back for ever (ADR-0016).
+        if control.is_ready() && control.is_overdue(self.core.now_us) {
+            control.set(ControlState::Recovering, None);
+        }
         let Some(target) = control.target else { return };
         let owner = ReleaseOwner {
             backend: target.backend,
@@ -1737,14 +1923,22 @@ impl Step<'_> {
             }
             return;
         }
-        let useful = !(control.is_ready() && control.awaits_unlock);
-        if control.validation == Validation::Needed
-            && control.connected
-            && useful
-            && !self.s.cleanup.is_pending()
+        let now_us = self.core.now_us;
+        let is_useful = !(control.is_ready() && control.awaits_unlock);
+        let is_needed = control.validation == Validation::Needed && is_useful;
+        // A heartbeat also goes on while a release is missing, and only the call has priority:
+        // in doubt, the connection stays (ADR-0004, point 5), and it can still end.
+        // The barrier reads the phone in between. Otherwise a backend that needs a second or
+        // more for one check would never have time for it.
+        let is_waiting = self.s.geometry.is_reading() && !control.is_overdue(now_us);
+        let is_due =
+            control.heartbeat.is_due(now_us) && !is_busy && !is_waiting && !control.is_checking();
+        if control.connected
+            && !control.needs_user()
+            && (is_due || (is_needed && !self.s.cleanup.is_pending()))
         {
             if let Some(request_id) = self.next_request_id() {
-                self.s.control.validation = Validation::Reading { request_id };
+                self.s.control.check(request_id, is_needed);
                 self.effects.push(Effect::ReadState {
                     session_id: self.s.id,
                     control_epoch: self.s.control.epoch,

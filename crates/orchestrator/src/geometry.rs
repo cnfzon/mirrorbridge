@@ -781,18 +781,12 @@ impl Geometry {
 
     /// Remembers an answer. Returns whether it shows a change that the picture may not show.
     ///
-    /// An answer is compared with the other one of the same barrier. What that one could not tell
-    /// is compared with what was known before. Otherwise a turn between them would become the
-    /// known state, and nothing would ever notice it.
+    /// An answer is compared with the other one of the same barrier, which is what is known by
+    /// then. What that one could not tell is compared with what was known before. Otherwise a turn
+    /// between them would become the known state, and nothing would ever notice it.
     fn hear(&mut self, fresh: PhoneGeometry, around: &Surroundings) -> bool {
-        let untold = PhoneGeometry {
-            metrics: fresh.metrics.filter(|_| self.heard.metrics.is_none()),
-            orientation: fresh
-                .orientation
-                .filter(|_| self.heard.orientation.is_none()),
-        };
         let turned = fresh.differs_from(&self.heard)
-            || (untold.differs_from(&self.known) && !self.is_explained(&fresh, around));
+            || (fresh.differs_from(&self.known) && !self.is_explained(&fresh, around));
         self.heard = fresh.or(self.heard);
         self.known = fresh.or(self.known);
         turned

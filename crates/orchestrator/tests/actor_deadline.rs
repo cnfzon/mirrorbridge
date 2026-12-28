@@ -866,6 +866,47 @@ fn two_answers_of_a_barrier_that_differ_mean_a_turn() {
     }
 }
 
+/// Nobody reported the turn, and one of the two reads does not tell everything. Input waits for a
+/// new picture, whichever read shows the turn.
+#[test]
+fn a_turn_that_only_one_answer_shows_waits_for_a_new_picture() {
+    let half = (support::PORTRAIT_FRAME, Orientation::PortraitUpsideDown);
+    let quarter = (support::LANDSCAPE_FRAME, Orientation::LandscapeLeft);
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        // The first read has only metrics, and a half turn does not change them. Or it has only
+        // the orientation, and without metrics nobody knows if the picture is as old as this turn.
+        for (first_has_metrics, (picture, orientation)) in [(true, half), (false, quarter)] {
+            let context = format!("{mode:?} {orientation:?}");
+            let mut sim = Sim::active(mode);
+            sim.auto.read_geometry = false;
+            sim.ui(UiEvent::DpiChanged(dpi(144))); // A barrier starts.
+            sim.set_picture(picture);
+            sim.frame();
+            sim.run(100 * MS);
+            if !first_has_metrics {
+                sim.metrics = Some(support::landscape());
+            }
+            sim.orientation = Some(orientation);
+            answer(&mut sim, |reading| {
+                if first_has_metrics {
+                    reading.orientations = [None, None];
+                } else {
+                    reading.metrics = None;
+                }
+            });
+            sim.auto.read_geometry = true;
+            if first_has_metrics {
+                answer(&mut sim, |_| {});
+            }
+            sim.run(5_000 * MS); // No new picture.
+            assert!(!sim.is_open(), "{context}");
+            sim.frame();
+            sim.run(2_000 * MS);
+            assert!(sim.is_open(), "{context}: {:?}", sim.causes());
+        }
+    }
+}
+
 /// The rule is about questions. A command that has finished keeps its result, however late the
 /// actor hears it (ADR-0004, point 3).
 #[test]

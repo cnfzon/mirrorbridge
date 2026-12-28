@@ -259,6 +259,12 @@ pub struct Stage {
     pub hides_lock: bool,
     /// The next reports of the backend are changed in this way, at the given time.
     pub reports: VecDeque<Change>,
+    /// The time of a call passes after the mock has answered and not before. So the call ends by
+    /// itself while nobody polls the actor.
+    pub asks_first: bool,
+    /// The next reports say that the phone was observed at these times. The mock knows only the
+    /// moment at which somebody polls it.
+    pub made_us: VecDeque<u64>,
     /// Every health check fails with this error.
     pub health_fails: Option<ErrorKind>,
     /// Every read of the metrics fails, or finds none.
@@ -529,8 +535,13 @@ impl ControlBackend for Watched {
     async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
         visit!(self, Method::Health, |s| s.health, async {
             let hides_lock = enter(&self.shared).hides_lock;
-            self.wait(|stage| stage.health_us).await;
+            let asks_first = enter(&self.shared).asks_first;
+            self.wait(|stage| if stage.asks_first { 0 } else { stage.health_us })
+                .await;
             let mut report = self.inner.health_check().await?;
+            if asks_first {
+                self.wait(|stage| stage.health_us).await;
+            }
             if let Some(kind) = enter(&self.shared).health_fails {
                 return Err(ControlError::not_sent(kind));
             }
@@ -538,6 +549,9 @@ impl ControlBackend for Watched {
             let change = enter(&self.shared).reports.pop_front();
             if let Some(change) = change {
                 change(self.clock.now_us(), &mut report);
+            }
+            if let Some(at_us) = enter(&self.shared).made_us.pop_front() {
+                report.observed_us = at_us;
             }
             self.note(Note::Locked(report.device_locked));
             let now = self.clock.now_us();
@@ -548,8 +562,19 @@ impl ControlBackend for Watched {
 
     async fn device_metrics(&mut self) -> Result<Option<DeviceMetrics>, ControlError> {
         visit!(self, Method::Metrics, |s| s.metrics, async {
-            self.wait(|stage| stage.metrics_us).await;
+            let asks_first = enter(&self.shared).asks_first;
+            self.wait(|stage| {
+                if stage.asks_first {
+                    0
+                } else {
+                    stage.metrics_us
+                }
+            })
+            .await;
             let metrics = self.inner.device_metrics().await?;
+            if asks_first {
+                self.wait(|stage| stage.metrics_us).await;
+            }
             let (fails, other) = {
                 let stage = enter(&self.shared);
                 (stage.metrics_fail, stage.metrics_are)

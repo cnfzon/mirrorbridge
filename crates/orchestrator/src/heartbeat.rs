@@ -5,6 +5,8 @@
 
 /// From the start of one check to the start of the next. `[ASSUMPTION]`
 pub(crate) const HEARTBEAT_US: u64 = 1_000_000;
+/// Limit for both parts of one check, and for one read of the barrier. `[ASSUMPTION]`
+pub(crate) const CHECK_LIMIT_US: u64 = 1_500_000;
 /// A check that has been due for this long goes before new commands. `[ASSUMPTION]`
 pub(crate) const PATIENCE_US: u64 = 1_000_000;
 /// With this many failures in a row, the control connection is lost. `[ASSUMPTION]`

@@ -625,6 +625,12 @@ struct Check {
 }
 
 impl Check {
+    /// The report was made for this check and within its limit, also if it is heard later
+    /// (ADR-0021).
+    fn is_in_time(&self, report: &HealthReport, at: u64) -> bool {
+        (self.began..=at.min(self.began + LIMIT)).contains(&report.observed_us)
+    }
+
     /// An unlock since then can be newer than a lock that the check has seen.
     fn unclear_since(&self) -> Option<u64> {
         (self.is_useless || self.saw_unlock).then_some(self.began)
@@ -907,7 +913,7 @@ impl Judge {
                 }
                 let report = check.report.expect("a report");
                 self.hear(at, &check, &report);
-                let is_fresh = check.began <= report.observed_us && report.observed_us <= at;
+                let is_fresh = check.is_in_time(&report, at);
                 if !report.connected || !report.authenticated {
                     self.is_unusable = true;
                     self.may_end = true;
@@ -1044,7 +1050,7 @@ impl Judge {
             self.tally.half_locks += u64::from(self.mode.has_positions);
             self.proof_from = self.proof_from.max(Some(check.began + 1));
         }
-        let is_fresh = check.began <= report.observed_us && report.observed_us <= at;
+        let is_fresh = check.is_in_time(report, at);
         // Whoever reports a lock has to report the unlock too (ADR-0018).
         let is_enough = check.is_proof || !self.reports_events || !self.owes_unlock;
         if report.device_locked == Some(false) && is_fresh && !check.is_useless && is_enough {

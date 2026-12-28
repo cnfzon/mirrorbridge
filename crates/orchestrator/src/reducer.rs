@@ -20,6 +20,7 @@ use crate::event::{
 };
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Comparison, Geometry, OrientationReading, Request, Surroundings};
+use crate::heartbeat::CHECK_LIMIT_US;
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
 use crate::state::{
@@ -1517,9 +1518,12 @@ impl Step<'_> {
         }
     }
 
-    /// The backend made the report for this check, by the clock of the application.
+    /// The backend made the report for this check and within its limit, by the clock of the
+    /// application. If nobody polled the actor in between, it can hear one that was made later.
+    /// That is no answer in time, so it proves nothing (ADR-0021).
     fn is_fresh(&self, health: &HealthReport, began_us: u64) -> bool {
-        (began_us..=self.core.now_us).contains(&health.observed_us)
+        let until_us = began_us.saturating_add(CHECK_LIMIT_US);
+        (began_us..=until_us.min(self.core.now_us)).contains(&health.observed_us)
     }
 
     /// An answer to a call that began at this time says that the phone is locked. Returns

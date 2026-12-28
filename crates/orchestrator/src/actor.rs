@@ -352,9 +352,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let Poll::Ready(answer) = call.as_mut().poll(cx) else {
             return false;
         };
-        let (purpose, began_us) = (current.purpose, current.began_us);
+        let current = *current;
         self.current = None;
-        self.answered(purpose, began_us, answer);
+        self.answered(&current, answer);
         true
     }
 
@@ -774,7 +774,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     }
 
     /// The call returned by itself.
-    fn answered(&mut self, purpose: Purpose, began_us: u64, answer: Answer) {
+    fn answered(&mut self, call: &Current, answer: Answer) {
+        let (purpose, began_us) = (call.purpose, call.began_us);
         match (purpose, answer) {
             (Purpose::Release { .. }, Answer::Released(result)) => {
                 self.released(purpose, began_us, result);
@@ -835,8 +836,11 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
                 let refusal = metrics.err().filter(|kind| is_about_the_phone(*kind));
                 let refusal = refusal.map(|kind| ReadRefusal { kind, began_us });
+                // They carry no time of their own. After the limit, nobody knows when they were
+                // read, so they open nothing. The next check asks again (ADR-0021).
+                let is_late = self.clock.now_us() > call.until_us;
                 let reading = GeometryReading {
-                    metrics: metrics.ok().flatten(),
+                    metrics: metrics.ok().flatten().filter(|_| !is_late),
                     orientations: self.ports.orientations(),
                     refusal,
                 };

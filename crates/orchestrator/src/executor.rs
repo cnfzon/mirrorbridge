@@ -28,6 +28,7 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 
 use crate::event::ControlTarget;
+use crate::heartbeat::CHECK_LIMIT_US;
 
 /// Limit for one `release_all()` (ADR-0004, point 4). `[ASSUMPTION]`
 pub(crate) const RELEASE_CALL_US: u64 = 1_000_000;
@@ -35,8 +36,8 @@ pub(crate) const RELEASE_CALL_US: u64 = 1_000_000;
 pub(crate) const DISCONNECT_CALL_US: u64 = 800_000;
 /// Limit for one connection attempt. `[ASSUMPTION]`
 pub(crate) const CONNECT_CALL_US: u64 = 5_000_000;
-/// Limit for one read of the state or the geometry. `[ASSUMPTION]`
-pub(crate) const READ_CALL_US: u64 = 1_500_000;
+/// Limit for one read of the state or the geometry.
+pub(crate) const READ_CALL_US: u64 = CHECK_LIMIT_US;
 
 /// Session and control epoch of one connection.
 pub(crate) type Link = (u128, u64);

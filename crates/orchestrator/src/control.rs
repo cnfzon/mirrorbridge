@@ -134,8 +134,6 @@ pub(crate) struct Control {
     /// Only an unlock that was seen at this time or later ends the lock. A backend may report
     /// an older one, for example from another connection.
     pub unlock_from_us: Option<u64>,
-    /// When the state heard of the last lock.
-    pub lock_heard_us: u64,
     /// The phone was unlocked at this time, by its own report or by a health check that began
     /// then. A check that began earlier says nothing about a lock any more.
     pub unlocked_us: Option<u64>,
@@ -187,7 +185,6 @@ impl Control {
             locked: false,
             awaits_unlock: false,
             unlock_from_us: None,
-            lock_heard_us: 0,
             unlocked_us: None,
             left_locked: false,
             target_confirmed: false,
@@ -209,7 +206,6 @@ impl Control {
         self.locked = self.left_locked;
         self.awaits_unlock = self.left_locked;
         self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
-        self.lock_heard_us = now_us;
         self.target = Some(next);
         self.replacement = None;
         self.target_confirmed = false;
@@ -223,14 +219,16 @@ impl Control {
 
     /// An unlock was reported. It ends every lock that was seen before.
     ///
-    /// Both times come from the backend. If its clock was ahead when it saw the lock, no unlock
-    /// would be late enough. So one that was seen after the state heard of the lock is enough,
-    /// unless it is from the future too.
+    /// The backend and the actor use the same clock. If the unlock is from the future, they do
+    /// not, and nobody can compare its time with the time of a lock. Then only a health check
+    /// proves that the phone is not locked.
     pub fn end_older_lock(&mut self, observed_us: u64, now_us: u64) {
-        let is_after_news = self.lock_heard_us < observed_us && observed_us <= now_us;
+        if observed_us > now_us {
+            return;
+        }
         self.unlock_from_us
-            .take_if(|from_us| is_after_news || observed_us >= *from_us);
-        self.unlocked_at(observed_us.min(now_us));
+            .take_if(|from_us| observed_us >= *from_us);
+        self.unlocked_at(observed_us);
     }
 
     /// Whether an answer "locked" to a call that began at this time can be older than the last

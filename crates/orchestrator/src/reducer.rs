@@ -480,16 +480,11 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
         ControlEvent::Observed(_) => Fit::Current,
         #[cfg(feature = "test-fixtures")]
         ControlEvent::CommandDispatched(_) => Fit::Current,
-        ControlEvent::StateRead {
-            request_id,
-            began_us,
-            ..
-        } => {
+        ControlEvent::StateRead { request_id, .. } => {
             // An answer that nobody waits for any more can still show a lock, and only a
             // proof ends one (ADR-0003). A newer check may not be able to tell.
-            let is_late_lock = event.shows_lock() && !control.was_unlocked_since(*began_us);
             let is_awaited = control.awaits_state(*request_id);
-            Fit::when(is_awaited || is_late_lock, Fit::Stale)
+            Fit::when(is_awaited || event.shows_lock(), Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
             Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
@@ -943,7 +938,17 @@ impl Step<'_> {
                 let control = &mut self.s.control;
                 if !control.awaits_state(request_id) {
                     // Nothing else of this answer counts.
-                    return self.device_locked();
+                    self.device_locked();
+                    let control = &mut self.s.control;
+                    if control.was_unlocked_since(began_us) {
+                        // Perhaps an unlock was the newer one, and no other one follows. So
+                        // nobody waits for it, and a new check finds out.
+                        control.awaits_unlock = false;
+                        if control.connected && !control.needs_user() {
+                            control.validation = Validation::Needed;
+                        }
+                    }
+                    return;
                 }
                 control.validation = Validation::NotNeeded;
                 match result {
@@ -1253,7 +1258,6 @@ impl Step<'_> {
         control.locked = true;
         control.awaits_unlock = true;
         control.unlock_from_us = control.unlock_from_us.max(Some(at_us));
-        control.lock_heard_us = self.core.now_us;
         // A check that already runs may have seen the time before the lock.
         if matches!(control.validation, Validation::Reading { .. }) {
             control.validation = Validation::Needed;
@@ -1480,9 +1484,10 @@ impl Step<'_> {
         if result == Err(ErrorKind::DeviceLocked) {
             // Also if only the next attempt counts, or if the link has ended.
             self.device_locked();
-            if self.s.control.was_unlocked_since(began_us) {
-                // Perhaps the unlock was the newer one. No other one may follow, so nobody waits
-                // for it, and the next connection finds out.
+            // Perhaps an unlock was the newer one, and no other one follows. A dead link reports
+            // none either. So nobody waits for it, and the next connection finds out.
+            let control = &self.s.control;
+            if control.is_dying || control.was_unlocked_since(began_us) {
                 result = Err(ErrorKind::Transient);
             }
         }

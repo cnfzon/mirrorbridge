@@ -300,7 +300,7 @@ No test was removed or ignored, no number of cases and no minimum went down.
 | `hardening_properties.rs`: H2 | Weight 6 for errors | Weight 7 | Heartbeats use some of the time. **The minimum did not change.** |
 | `scenarios.rs`, `actor_properties.rs`, `queue_properties.rs` | Old hashes | New hashes | New fields and new effects |
 
-Changed again under Master Task 007.4.1. All 971 tests are still there, and 57 are new.
+Changed again under Master Task 007.4.1. All 971 tests are still there, and 58 are new.
 
 | Test | Before | Now | Reason |
 |---|---|---|---|

@@ -756,6 +756,43 @@ fn a_turn_after_a_first_read_without_metrics_keeps_input_closed() {
     }
 }
 
+/// Late metrics of a check have a say only about the geometry that is in use. A barrier that runs
+/// reads the phone itself, and a backend that has become relative has no positions. So neither
+/// waits for a new picture, which a static screen does not send.
+#[test]
+fn late_metrics_of_a_check_mean_nothing_to_a_barrier_and_to_a_relative_backend() {
+    for becomes_relative in [false, true] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        sim.auto.read_state = false;
+        sim.run(S);
+        let mut reading = sim.state_reading();
+        reading.are_metrics_late = true;
+        reading.metrics = Some(support::landscape());
+        if becomes_relative {
+            sim.capabilities = support::capabilities(CoordinateMode::Relative);
+            sim.capabilities.capability_revision += 1;
+            reading.capabilities = sim.capabilities.clone();
+        } else {
+            sim.auto.read_geometry = false;
+            sim.ui(UiEvent::DpiChanged(dpi(144)));
+        }
+        let (request_id, began_us) = (sim.state_request(), sim.state_request_us());
+        sim.auto.read_state = true;
+        sim.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result: Ok(Box::new(reading)),
+        });
+        assert!(!sim.is_open());
+        sim.auto.read_geometry = true;
+        if !becomes_relative {
+            sim.ui(UiEvent::DpiChanged(dpi(120)));
+        }
+        sim.run(5_000 * MS); // No new picture.
+        assert!(sim.is_open(), "{becomes_relative}: {:?}", sim.causes());
+    }
+}
+
 /// Answers the read of the barrier that is waited for.
 fn answer(sim: &mut Sim, change: impl Fn(&mut GeometryReading)) {
     let request_id = sim.geometry_request();

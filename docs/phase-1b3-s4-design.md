@@ -113,17 +113,24 @@ Ten minutes of movements at 120 Hz without a pause, mode `Relative`. "Longest wa
 
 | Time of one check | Answered | Interrupted | Longest wait | Longest time between two answers | Movements done |
 |---|---|---|---|---|---|
-STARVE
+| 2 ms | 600 | 0 | 2.0 ms | 1,002.0 ms | 100.00% |
+| 20 ms | 300 | 36,060 | 997.0 ms | 1,997.0 ms | 100.00% |
+| 50 ms | 301 | 35,831 | 1,000.0 ms | 2,000.0 ms | 99.98% |
+| 200 ms | 301 | 35,819 | 993.7 ms | 1,993.7 ms | 98.75% |
+| 500 ms | 301 | 35,819 | 993.7 ms | 1,993.7 ms | 96.66% |
+| 1,000 ms | 301 | 35,807 | 993.7 ms | 1,993.7 ms | 92.89% |
+| 1,499 ms | 240 | 28,667 | 994.7 ms | 2,493.7 ms | 91.65% |
+| 1,500 ms | 240 | 28,667 | 993.7 ms | 2,493.7 ms | 91.65% |
 
 No command had an unknown result, no release was needed, and no connection was lost. A backend that never answers was given up after three timeouts, 2.5 s apart. With 1,000 Hz, at least 98.8% of the movements arrived.
 
 | Gesture without a pause | Longest wait |
 |---|---|
 | Taps, clicks and keys | 1,009 ms |
-| Drags of 1, 3, 10 and 30 s | 1.6, 3.6, 10.6 and 30.6 s |
+| Drags of 1, 3, 10 and 30 s, one after the other | 1.6, 3.6, 10.6 and 30.6 s |
 | Ten held keys, let go one by one at the worst moment, checks of 1.4 s | 16.3 s until the answer |
 
-With checks of 1,000 ms or more, taps that arrive during a check expire after 200 ms, and only 40 to 50% of them are done. That is the price of a backend that is this slow. It is never sent later.
+With checks of 1,000 ms or more, taps that arrive during a check expire after 200 ms, and only 40 to 50% of them are done. That is the price of a backend that is this slow. It is never sent later. For drags that follow each other without a pause, this begins at checks of 200 ms: a drag whose start expires during the check is refused as a whole, and that happened to 37 to 62% of the commands. **No drag that had begun was cancelled for a check**, and there was no release and no unknown result.
 
 ## 6. Metrics
 
@@ -219,7 +226,15 @@ One turn has at most one deadline more than in S3. It never repeats within a tra
 | Effects in one batch, found by the search | 13 | 10 to 13 | |
 | Checks at a time | 1 | 1 | One place in the executor |
 
-SIZES
+| | S3 | S4 |
+|---|---|---|
+| `State` | 2,048 bytes | 2,080 |
+| Future of the actor with the ports of the benchmark | 6,016 bytes | 6,048 |
+| `Event`, `Effect` | 112 bytes each | 128 and 112 |
+| Everything at once: running text, full queue, full inbox, full batch | 312,992 bytes above an idle actor | 314,080 |
+| Turns and calls in one poll | 8 and 16 | 8 and 16 |
+
+Both columns come from the same program on the same day. A whole check allocates 18 times in its three polls and needs at most 832 bytes at once. The CPU times are in the [performance baseline](performance-baseline.md#the-actor-before-and-after-step-s4).
 
 ## 11. Tests that had to change
 

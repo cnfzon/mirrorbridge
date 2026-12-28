@@ -1927,6 +1927,8 @@ impl Step<'_> {
         let mismatch = self.s.geometry.commit(&around) == Some(true);
         let delayed = self.s.geometry.report_delay(&around, now_us);
         match request {
+            // Only the user can go on, so nobody asks the phone. The next connection begins again.
+            Some(Request::Read) if self.s.control.needs_user() => {}
             Some(Request::Read) => {
                 if let Some(request_id) = self.next_request_id() {
                     self.s.geometry.read_started(request_id, now_us);

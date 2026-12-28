@@ -1016,16 +1016,34 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     }
 }
 
-/// These errors are about the connection or the phone, whichever call finds out. Every other
-/// error of a read of the metrics is about the metrics alone (ADR-0005, point 7).
+/// Whether an error of `device_metrics` says more than that there are no metrics (ADR-0019).
+///
+/// Every kind is listed, so that a new one needs a decision here.
 const fn is_about_the_phone(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
+    match kind {
+        // The connection, the authorization, the lock or the abilities, whichever call finds out.
         ErrorKind::TransportLost
-            | ErrorKind::AuthExpired
-            | ErrorKind::DeviceLocked
-            | ErrorKind::StaleSession
-    )
+        | ErrorKind::StaleSession
+        | ErrorKind::AuthExpired
+        | ErrorKind::DeviceLocked
+        | ErrorKind::CapabilityChanged
+        // The backend cannot or may not work with this phone. Nothing in the contract says that
+        // only the metrics are meant.
+        | ErrorKind::HardwareUnsupported
+        | ErrorKind::ProtocolMismatch
+        | ErrorKind::PermissionDenied => true,
+        // This one names the operation, and only that has no answer (ADR-0005, point 7).
+        ErrorKind::UnsupportedOperation
+        // The question failed, and the next check asks again.
+        | ErrorKind::Transient
+        | ErrorKind::Timeout
+        | ErrorKind::Cancelled
+        | ErrorKind::Internal
+        // A question without arguments, order or position cannot cause these.
+        | ErrorKind::InvalidArgument
+        | ErrorKind::InvalidSequence
+        | ErrorKind::StaleGeometry => false,
+    }
 }
 
 const fn control(link: Link, event: ControlEvent) -> Event {

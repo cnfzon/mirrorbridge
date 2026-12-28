@@ -755,6 +755,29 @@ fn overdue_with_a_key(usage_id: u16, is_finger: bool) -> (Rig, u64) {
     (rig, now)
 }
 
+/// Nothing of the held gesture waits behind the press of another one. It is refused at once all the
+/// same, and the caller does not have to wait until it expires. A finger and a button are two
+/// gestures, also if they have the same ID.
+#[test]
+fn the_press_of_another_gesture_is_refused_at_once() {
+    for is_finger in [false, true] {
+        for id in [7, 8] {
+            let (mut rig, from) = overdue(CoordinateMode::Both, true, is_finger);
+            rig.run(10 * MS);
+            let press = if is_finger {
+                button(true)
+            } else {
+                touch(id, 0, Phase::Down)
+            };
+            let press = rig.submit(Some(id), press).expect("room");
+            rig.run(10 * MS);
+            assert_eq!(rig.refusal(press), DUE, "finger: {is_finger}, ID {id}");
+            assert_eq!(sent(&rig, from, &[press]), []);
+            rig.check();
+        }
+    }
+}
+
 fn another_press(is_finger: bool) -> ControlCommand {
     if is_finger {
         touch(7, 1, Phase::Down)

@@ -161,9 +161,10 @@ fn p6_a_later_reason_never_extends_the_grace_time() {
 #[test]
 fn p7_a_release_never_runs_next_to_a_command() {
     let focus = Focus {
-        commands: 12,
+        commands: 16,
         news: 8,
         stuck: 6,
+        time: 12,
         ..Focus::ALL
     };
     let tally = check("P7", focus, nothing);
@@ -174,8 +175,9 @@ fn p7_a_release_never_runs_next_to_a_command() {
 #[test]
 fn p8_one_obligation_has_one_request() {
     let focus = Focus {
-        news: 16,
+        news: 12,
         hidden: 4,
+        time: 12,
         ..Focus::ALL
     };
     let tally = check("P8", focus, nothing);

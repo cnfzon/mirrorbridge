@@ -86,6 +86,7 @@ fn half_answer(sim: &mut Sim, id: u64, change: impl FnOnce(&mut HealthReport)) {
         request_id: id,
         began_us,
         health,
+        capability_revision: sim.capabilities.capability_revision,
     });
 }
 
@@ -477,6 +478,7 @@ fn an_answer_of_another_connection_or_check_changes_nothing() {
                     request_id,
                     began_us,
                     health,
+                    capability_revision: sim.capabilities.capability_revision,
                 }
             } else {
                 let mut reading = sim.state_reading();
@@ -775,5 +777,147 @@ fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_re
                 assert_eq!(last, needed.first().copied(), "{context}");
             }
         }
+    }
+}
+
+// --- Found by the independent review -------------------------------------------------------
+
+fn unlocked(sim: &mut Sim) {
+    let (sender, mut events) = backend_events(sim.session, sim.control_epoch());
+    sender.send(BackendEventKind::DeviceUnlocked, sim.now);
+    sim.observe(events.read());
+}
+
+/// Revision 7 is in use, and from now on the backend reports revision 1.
+fn with_an_older_revision(mode: CoordinateMode) -> Sim {
+    let (mut sim, id) = checking(mode);
+    sim.capabilities.capability_revision = 7;
+    answer(&mut sim, id, |_| {});
+    let id = checks(&sim).last().expect("a proof").1;
+    answer(&mut sim, id, |_| {});
+    sim.run(100 * MS);
+    assert!(sim.is_open(), "{:?}", sim.causes());
+    sim.capabilities.capability_revision = 1;
+    sim
+}
+
+/// CR-19: the health part came first and was good, so it set the count to zero each time.
+#[test]
+fn three_checks_with_an_older_revision_end_the_connection() {
+    for mode in MODES {
+        for has_parts in [false, true] {
+            let mut sim = with_an_older_revision(mode);
+            for count in 1..=3 {
+                let id = next_check(&mut sim);
+                if has_parts {
+                    half_answer(&mut sim, id, |_| {});
+                }
+                answer(&mut sim, id, |_| {});
+                // The count ends with the connection.
+                assert_eq!(failures(&sim), count % 3, "{mode:?} {has_parts}");
+            }
+            sim.run(100 * MS);
+            assert!(needs_attempt(&sim), "{mode:?} {has_parts}");
+        }
+    }
+}
+
+/// CR-20: a check that fails for its revision still says that the metrics are gone.
+#[test]
+fn metrics_that_are_gone_count_also_with_an_older_revision() {
+    let mut sim = with_an_older_revision(CoordinateMode::Absolute);
+    sim.metrics = None;
+    let id = next_check(&mut sim);
+    answer(&mut sim, id, |_| {});
+    assert!(sim.has(ClosingCause::GeometryPending));
+    assert!(!sim.is_open());
+}
+
+/// CR-21: newer abilities close input before the metrics have an answer.
+#[test]
+fn a_newer_revision_counts_with_the_health_part() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        let (mut sim, id) = checking(mode);
+        sim.capabilities.capability_revision = 7;
+        half_answer(&mut sim, id, |_| {});
+        assert!(sim.has(ClosingCause::ControlUnavailable), "{mode:?}");
+        sim.auto.read_state = true;
+        sim.run(100 * MS);
+        let proof = checks(&sim).last().expect("a proof").1;
+        assert!(proof > id, "{mode:?}");
+        sim.auto.read_state = false;
+        answer(&mut sim, proof, |_| {});
+        sim.run(500 * MS);
+        assert!(sim.is_open(), "{mode:?}: {:?}", sim.causes());
+        assert_eq!(sim.state.capability_revision(), Some(7), "{mode:?}");
+    }
+}
+
+/// CR-22: these errors are final for the connection, whoever still waits for the check.
+#[test]
+fn a_final_error_of_a_replaced_check_counts() {
+    let kinds = [
+        ErrorKind::PermissionDenied,
+        ErrorKind::HardwareUnsupported,
+        ErrorKind::ProtocolMismatch,
+        ErrorKind::StaleSession,
+        ErrorKind::TransportLost,
+        ErrorKind::AuthExpired,
+        ErrorKind::DeviceLocked,
+    ];
+    for kind in kinds {
+        let (mut sim, id) = checking(CoordinateMode::Both);
+        let events = [
+            BackendEventKind::DeviceLocked,
+            BackendEventKind::DeviceUnlocked,
+        ];
+        let (sender, mut channel) = backend_events(sim.session, sim.control_epoch());
+        for event in events {
+            sender.send(event, sim.now);
+        }
+        sim.observe(channel.read());
+        fail(&mut sim, id, kind);
+        if kind != ErrorKind::DeviceLocked {
+            assert!(sim.has(ClosingCause::ControlUnavailable), "{kind:?}");
+        }
+        sim.run(100 * MS);
+        let input = sim.submit(None, tap());
+        assert!(!sim.was_dispatched(input), "{kind:?}");
+    }
+}
+
+/// CR-23: the phone was never locked, so an unlock says nothing new, and no check has to begin
+/// again for it.
+#[test]
+fn an_unlock_without_a_lock_replaces_no_check() {
+    let (mut sim, first) = checking(CoordinateMode::Both);
+    for _ in 0..100 {
+        sim.run(10 * MS);
+        unlocked(&mut sim);
+    }
+    assert_eq!(checks(&sim).last().expect("one").1, first);
+    answer(&mut sim, first, |_| {});
+    sim.run(20 * MS);
+    let input = sim.submit(None, tap());
+    assert!(sim.was_dispatched(input));
+}
+
+/// Such a check can still have seen a lock from before the unlock. The next one finds out.
+#[test]
+fn an_unlock_during_a_check_that_says_locked_asks_for_another_one() {
+    for has_parts in [false, true] {
+        let (mut sim, id) = checking(CoordinateMode::Both);
+        sim.run(5 * MS);
+        unlocked(&mut sim);
+        let lock = |health: &mut HealthReport| health.device_locked = Some(true);
+        sim.auto.read_state = true;
+        if has_parts {
+            half_answer(&mut sim, id, lock);
+        } else {
+            answer(&mut sim, id, lock);
+        }
+        assert!(checks(&sim).last().expect("a proof").1 > id, "{has_parts}");
+        sim.run(500 * MS);
+        assert!(sim.is_open(), "{has_parts}: {:?}", sim.causes());
     }
 }

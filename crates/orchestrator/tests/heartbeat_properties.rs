@@ -309,6 +309,7 @@ fn forge(sim: &Sim, owner: Owner, forged: Forged, answered: Option<u64>) -> Opti
             request_id,
             began_us,
             health: reading.health,
+            capability_revision: reading.capabilities.capability_revision,
         },
         _ => ControlEvent::StateRead {
             request_id,

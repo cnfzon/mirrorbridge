@@ -62,9 +62,18 @@ pub struct GeometryReading {
     pub metrics: Option<DeviceMetrics>,
     /// Orientation readings, at most one for each source.
     pub orientations: [Option<OrientationReading>; 2],
-    /// The backend gave no metrics and said that the phone is locked, or that the link or the
-    /// authorization is gone. That is more than missing metrics. Every other error is not.
-    pub refusal: Option<ErrorKind>,
+    /// The backend gave no metrics, for a reason that is about more than the metrics.
+    pub refusal: Option<ReadRefusal>,
+}
+
+/// The backend said that the phone is locked, or that the link or the authorization is gone.
+/// Every other error of the read only means that the metrics are missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRefusal {
+    /// What the backend said.
+    pub kind: ErrorKind,
+    /// When the backend was called. The answer says nothing about the time before.
+    pub began_us: u64,
 }
 
 /// Whether a position on the picture can be mapped to the phone (ADR-0005,
@@ -383,6 +392,7 @@ pub(crate) struct Geometry {
     shown_frame: u64,
     /// When the running read was requested.
     read_since_us: u64,
+    last_read: u64,
     repeated_reads: u8,
     reported: bool,
     /// New frames since the change, and the arrival of the first and last one.
@@ -415,6 +425,7 @@ impl Geometry {
             layout: None,
             shown_frame: 0,
             read_since_us: 0,
+            last_read: 0,
             repeated_reads: 0,
             reported: false,
             frames: 0,
@@ -648,6 +659,7 @@ impl Geometry {
     pub fn read_started(&mut self, request_id: u64, now_us: u64) {
         if let Step::ReadDue { second } = self.step {
             self.read_since_us = now_us;
+            self.last_read = request_id;
             self.step = if second {
                 Step::SecondRead { request_id }
             } else {
@@ -686,14 +698,14 @@ impl Geometry {
         }
     }
 
-    /// When the running read was asked for.
-    pub const fn read_since_us(&self) -> u64 {
-        self.read_since_us
-    }
-
     /// The barrier waits for an answer of the backend.
     pub const fn is_reading(&self) -> bool {
         matches!(self.step, Step::FirstRead { .. } | Step::SecondRead { .. })
+    }
+
+    /// This read was requested. A newer one may have taken its place.
+    pub const fn was_read(&self, id: u64) -> bool {
+        id <= self.last_read
     }
 
     /// Whether the read with this ID is running.

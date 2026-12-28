@@ -48,7 +48,7 @@ use crate::admission::Refusal;
 use crate::effect::{Effect, Report};
 use crate::event::{ControlEvent, ControlTarget, Event, StateReading, UserEvent, MAX_BATCH_EVENTS};
 use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
-use crate::geometry::{GeometryReading, OrientationReading};
+use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::inbox::{Inbox, MAX_WAITING};
 use crate::reducer::{next_deadline, reduce_batch, Transition};
 use crate::state::State;
@@ -800,7 +800,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.executed(identity, result);
             }
             (Purpose::ReadState { link, request_id }, Answer::Health(Ok(found))) => {
-                let health = found.0;
+                let (health, capability_revision) = (found.0, found.1.capability_revision);
                 let needs_metrics = found.1.coordinate_mode.accepts_absolute();
                 self.check = Some(Check { began_us, found });
                 if !needs_metrics {
@@ -811,6 +811,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     request_id,
                     began_us,
                     health,
+                    capability_revision,
                 };
                 self.answers.push(control(link, event));
             }
@@ -818,6 +819,13 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.check_failed(purpose, began_us, kind);
             }
             (Purpose::ReadMetrics { link, request_id }, Answer::Metrics(result)) => match result {
+                // The connection works, and the phone was locked after the health part.
+                Err(ErrorKind::DeviceLocked) => {
+                    if let Some(check) = &mut self.check {
+                        check.found.0.device_locked = Some(true);
+                    }
+                    self.checked(link, request_id, None);
+                }
                 Err(kind) if is_about_the_phone(kind) => {
                     self.check_failed(purpose, began_us, kind);
                 }
@@ -826,6 +834,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             },
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
                 let refusal = metrics.err().filter(|kind| is_about_the_phone(*kind));
+                let refusal = refusal.map(|kind| ReadRefusal { kind, began_us });
                 let reading = GeometryReading {
                     metrics: metrics.ok().flatten(),
                     orientations: self.ports.orientations(),

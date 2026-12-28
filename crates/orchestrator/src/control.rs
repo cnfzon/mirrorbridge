@@ -25,8 +25,12 @@ pub(crate) enum Validation {
         /// Something has to be proven: a new connection, or one whose state nobody knows. One
         /// failure is enough then. Otherwise it is a regular heartbeat.
         is_proof: bool,
-        /// Its health report came already, and it was not from the time of the check.
-        is_untimely: bool,
+        /// Its health report came already, and it was no good one: not from the time of the
+        /// check, or with abilities that are older than the known ones.
+        is_useless: bool,
+        /// An unlock was reported since the check was requested. Every earlier one is older than
+        /// the answer.
+        saw_unlock: bool,
     },
 }
 
@@ -242,22 +246,40 @@ impl Control {
         matches!(self.validation, Validation::Reading { .. })
     }
 
-    /// Whether the health report of the running check is from its time. Otherwise the check is
-    /// no good one. A check that was interrupted brings a second report, and only that counts.
-    pub fn report_came(&mut self, is_fresh: bool) {
-        if let Validation::Reading { is_untimely, .. } = &mut self.validation {
-            *is_untimely = !is_fresh;
+    /// Whether the health report of the running check is a good one. Otherwise the check has
+    /// failed, whatever its rest says. A check that was interrupted brings a second report, and
+    /// only that counts.
+    pub fn report_came(&mut self, is_good: bool) {
+        if let Validation::Reading { is_useless, .. } = &mut self.validation {
+            *is_useless = !is_good;
         }
     }
 
-    pub const fn is_untimely(&self) -> bool {
+    pub const fn is_useless(&self) -> bool {
         matches!(
             self.validation,
             Validation::Reading {
-                is_untimely: true,
+                is_useless: true,
                 ..
             }
         )
+    }
+
+    pub const fn saw_unlock(&self) -> bool {
+        matches!(
+            self.validation,
+            Validation::Reading {
+                saw_unlock: true,
+                ..
+            }
+        )
+    }
+
+    /// The newest revision of the abilities that anybody has mentioned.
+    pub fn known_revision(&self) -> u64 {
+        let own = self.capabilities.as_ref();
+        own.map_or(0, |own| own.capability_revision)
+            .max(self.min_revision)
     }
 
     /// The running check may have seen the time before something that is known now. A new one
@@ -284,7 +306,8 @@ impl Control {
         self.validation = Validation::Reading {
             request_id,
             is_proof,
-            is_untimely: false,
+            is_useless: false,
+            saw_unlock: false,
         };
     }
 

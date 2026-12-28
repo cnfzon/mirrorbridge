@@ -93,8 +93,8 @@ pub use event::{
 pub use evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 pub use gate::{ClosingCause, ClosingCauses};
 pub use geometry::{
-    GeometryReading, GeometrySnapshot, OrientationReading, OrientationSource, TransformValidity,
-    BARRIER_REPORT_US, SETTLE_US,
+    GeometryReading, GeometrySnapshot, OrientationReading, OrientationSource, ReadRefusal,
+    TransformValidity, BARRIER_REPORT_US, SETTLE_US,
 };
 pub use inbox::{inbox, Inbox, InboxCounters, InboxSender};
 #[cfg(feature = "test-fixtures")]

@@ -5,10 +5,12 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{ControlCommand, ControlState, CoordinateMode, Delivery, ErrorKind};
+use mirrorbridge_contracts::{
+    Contact, ControlCommand, ControlState, CoordinateMode, Delivery, ErrorKind, Phase,
+};
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{
-    ClosingCause, CommandOutcome, Refusal, Subsystem, UiEvent, UserEvent,
+    ClosingCause, CommandOutcome, Event, Refusal, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Rig};
 use support::{area, button, key, motion, tap, CENTER, MS};
@@ -964,4 +966,131 @@ fn the_patience_ends_at_its_microsecond() {
         rig.check();
         rig.check_replay();
     }
+}
+
+// --- Found by the independent review -------------------------------------------------------
+
+/// CR-23: news about the phone replace a check again and again, and the backend hangs.
+#[test]
+fn news_do_not_hide_a_backend_that_hangs() {
+    for faults in [
+        vec![Fault::DeviceUnlocked],
+        vec![Fault::DeviceLocked, Fault::DeviceUnlocked],
+        vec![Fault::EventsLost(1)],
+    ] {
+        for every_ms in [500, 1_000, 1_400] {
+            let mut rig = after_a_check(CoordinateMode::Both);
+            rig.stage().stuck.health = true;
+            for _ in 0..12 * S / (every_ms * MS) {
+                for fault in &faults {
+                    rig.fault(fault.clone());
+                }
+                rig.run(every_ms * MS);
+            }
+            assert!(is_lost(&rig), "{faults:?} every {every_ms} ms");
+        }
+    }
+}
+
+/// CR-23: the same with a backend that is only slow. Commands go on.
+#[test]
+fn an_unlock_without_a_lock_does_not_hold_commands_back() {
+    let mut rig = after_a_check(CoordinateMode::Both);
+    rig.stage().health_us = 700 * MS;
+    for round in 0..3_000 {
+        if round % 50 == 0 {
+            rig.fault(Fault::DeviceUnlocked);
+        }
+        let _ = rig.submit(None, motion());
+        rig.run(10 * MS);
+        if round == 1_000 {
+            rig.clear();
+        }
+    }
+    assert!(rig.is_open());
+    assert!(rig.executions() > 1_000, "{}", rig.executions());
+}
+
+/// CR-25: a finger and a button in turn, and one of them is always down. Without a rule for the
+/// next press, no check would ever end.
+#[test]
+fn short_gestures_that_overlap_do_not_hold_a_check_back() {
+    let mut rig = after_a_check(CoordinateMode::Both);
+    rig.stage().health_us = 100 * MS;
+    let touch = |gesture_id, phase| ControlCommand::Touch {
+        gesture_id,
+        contact: Contact {
+            id: 0,
+            point: CENTER,
+            phase,
+            offset_ms: 0,
+        },
+    };
+    for round in 0..200_u64 {
+        let (finger, mouse) = (1_000 + 2 * round, 1_001 + 2 * round);
+        let steps = [
+            Some((finger, touch(finger, Phase::Down))),
+            (round > 0).then(|| (mouse - 2, button(false))),
+            Some((mouse, button(true))),
+            Some((finger, touch(finger, Phase::Up))),
+        ];
+        for (gesture_id, command) in steps.into_iter().flatten() {
+            // One whose press was refused has no end either.
+            let _ = rig.submit(Some(gesture_id), command);
+            rig.run(30 * MS);
+        }
+    }
+    let checks = checks(&rig);
+    let answered = checks.iter().filter(|check| check.end == End::Answered);
+    assert!(answered.count() >= 8, "{}", checks.len());
+    assert_eq!(rig.calls(Method::Release), 0, "nothing was cancelled");
+    rig.check();
+}
+
+/// CR-26: a release interrupts every check, and input opens and closes again all the time.
+#[test]
+fn input_that_is_lost_again_and_again_does_not_hold_a_check_back() {
+    let mut rig = after_a_check(CoordinateMode::Relative);
+    rig.stage().health_us = 300 * MS;
+    rig.clear();
+    for _ in 0..200 {
+        rig.send(Event::InputLost {
+            session_id: rig.session,
+        });
+        rig.run(100 * MS);
+    }
+    let checks = checks_of(&rig, CoordinateMode::Relative);
+    let answered: Vec<u64> = checks
+        .iter()
+        .filter(|check| check.end == End::Answered)
+        .map(|check| check.ended)
+        .collect();
+    assert!(answered.len() >= 8, "{answered:?}");
+    let gaps = answered.windows(2).map(|pair| pair[1] - pair[0]);
+    assert!(gaps.max().expect("several") <= 2_500 * MS, "{answered:?}");
+}
+
+/// CR-27: a backend that reports the same end during every release gets one more release, not
+/// one after another.
+#[test]
+fn an_end_that_is_reported_again_and_again_does_not_repeat_the_release() {
+    let mut rig = after_a_check(CoordinateMode::Both);
+    rig.stage().stuck.execute = true;
+    let id = rig.begin(None, key(true));
+    let command_sequence = rig.identity(id).expect("it began").sequence;
+    rig.stage().hook = Some(Box::new(move |point, shared| {
+        if point == rig::Point::Called(Method::Release) {
+            let phone = shared.lock().expect("one thread").phones.last().cloned();
+            let end = Fault::OperationEnded { command_sequence };
+            phone.expect("connected").inject(end);
+        }
+    }));
+    rig.clear();
+    rig.run(10 * S);
+    assert!(
+        rig.calls(Method::Release) <= 2,
+        "{}",
+        rig.calls(Method::Release)
+    );
+    assert!(rig.calls(Method::Health) >= 5);
 }

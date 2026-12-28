@@ -15,8 +15,8 @@ use std::cell::Cell;
 use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Delivery, ErrorKind};
 use mirrorbridge_orchestrator::{
     next_deadline, reduce, reduce_batch, ControlEvent, Effect, Event, GeometryReading, PartState,
-    PipelineHealth, PipelineReport, Report, State, StateReading, StreamEvent, Subsystem, UserEvent,
-    MAX_BATCH_EFFECTS, MAX_BATCH_EVENTS, MAX_EFFECTS, MAX_QUEUED,
+    PipelineHealth, PipelineReport, ReadRefusal, Report, State, StateReading, StreamEvent,
+    Subsystem, UserEvent, MAX_BATCH_EFFECTS, MAX_BATCH_EVENTS, MAX_EFFECTS, MAX_QUEUED,
 };
 use proptest::prelude::*;
 use random::{any_step, mode, step, Step, World};
@@ -363,6 +363,7 @@ fn checks(world: &Sim) -> Vec<Event> {
             request_id,
             began_us,
             health: reading.health,
+            capability_revision: reading.capabilities.capability_revision,
         });
         found.push(ControlEvent::StateRead {
             request_id,
@@ -378,7 +379,7 @@ fn checks(world: &Sim) -> Vec<Event> {
         found.extend(asked.map(|request_id| ControlEvent::GeometryRead {
             request_id,
             reading: GeometryReading {
-                refusal: Some(kind),
+                refusal: Some(ReadRefusal { kind, began_us: 0 }),
                 ..GeometryReading::default()
             },
         }));

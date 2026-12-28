@@ -13,7 +13,7 @@ use mirrorbridge_control::EventSnapshot;
 use mirrorbridge_coord::{Dpi, PhysicalRect};
 
 use crate::evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
-use crate::geometry::{GeometryReading, OrientationReading};
+use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::liveness::{EvidenceSupport, Frame, PipelineHealth, PipelineReport};
 
 /// An opaque in-process name for a device. The application maps it to the real
@@ -400,6 +400,9 @@ pub enum ControlEvent {
         began_us: u64,
         /// What the health check said.
         health: HealthReport,
+        /// The revision of the abilities after it. The abilities themselves come with the
+        /// whole answer.
+        capability_revision: u64,
     },
     /// The answer to [`Effect::ReadState`](crate::Effect::ReadState).
     StateRead {
@@ -463,14 +466,15 @@ impl ControlEvent {
                 result: Err(kind), ..
             } => matches!(kind, ErrorKind::DeviceLocked),
             Self::GeometryRead { reading, .. } => {
-                matches!(reading.refusal, Some(ErrorKind::DeviceLocked))
+                let refusal = reading.refusal.as_ref();
+                matches!(refusal, Some(refusal) if matches!(refusal.kind, ErrorKind::DeviceLocked))
             }
             _ => false,
         }
     }
 
-    /// The answer to a question says that its connection is over: the link is gone, or the
-    /// authorization. That is final for the connection, so it counts also if nobody waits for
+    /// The answer to a question says that its connection is over: the link is gone or the
+    /// authorization, or the backend cannot or may not work with this phone. That is final for the connection, so it counts also if nobody waits for
     /// the answer any more.
     pub(crate) const fn ends_link(&self) -> Option<ErrorKind> {
         let health = match self {
@@ -480,13 +484,23 @@ impl ControlEvent {
                 ..
             } => &reading.health,
             Self::StateRead {
-                result: Err(kind @ (ErrorKind::AuthExpired | ErrorKind::TransportLost)),
+                result:
+                    Err(
+                        kind @ (ErrorKind::AuthExpired
+                        | ErrorKind::TransportLost
+                        | ErrorKind::StaleSession
+                        | ErrorKind::PermissionDenied
+                        | ErrorKind::HardwareUnsupported
+                        | ErrorKind::ProtocolMismatch),
+                    ),
                 ..
             } => return Some(*kind),
             Self::GeometryRead { reading, .. } => {
                 return match reading.refusal {
-                    Some(ErrorKind::DeviceLocked) => None,
-                    other => other,
+                    Some(ReadRefusal { kind, .. }) if !matches!(kind, ErrorKind::DeviceLocked) => {
+                        Some(kind)
+                    }
+                    _ => None,
                 };
             }
             _ => return None,

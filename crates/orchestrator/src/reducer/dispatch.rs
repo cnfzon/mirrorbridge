@@ -568,6 +568,9 @@ impl Step<'_> {
         let Some(first) = self.s.queue.get(0) else {
             return Decision::Idle;
         };
+        if self.starts_another_gesture(first.envelope()) {
+            return Decision::Reject(0, Refusal::CheckIsDue);
+        }
         if self.check_is_first() {
             // The end of something that is pressed never waits, also if it interrupts the check
             // once more. Nothing new is pressed meanwhile, so that has an end.
@@ -611,6 +614,19 @@ impl Step<'_> {
                 .validator
                 .as_ref()
                 .is_some_and(CommandValidator::is_idle)
+    }
+
+    /// A check waits for the end of a gesture, and this would begin the next one before that.
+    /// With a finger and a button in turn, nothing would ever be released. It does not wait
+    /// either, because the movements of the first gesture may be behind it.
+    fn starts_another_gesture(&self, envelope: &CommandEnvelope) -> bool {
+        let control = &self.s.control;
+        let validator = control.validator.as_ref();
+        control.is_overdue(self.core.now_us)
+            && envelope.starts_effect()
+            && envelope.gesture_id.is_some_and(|gesture_id| {
+                validator.is_some_and(|v| !v.is_idle() && !v.is_active(gesture_id))
+            })
     }
 
     /// The command that must not wait behind the first one: the end of something that

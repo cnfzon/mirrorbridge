@@ -27,7 +27,8 @@ const LONGEST_COMMAND: u64 = 6_500 * MS;
 const UNREAD_LIMIT: u64 = 1_000 * MS;
 const RELEASE: u64 = 1_000 * MS;
 const CONNECT: u64 = 5_000 * MS;
-const MOST_TURNS: usize = 29;
+/// ADR-0006 and the design of the actor.
+const MOST_TURNS: usize = 8;
 
 /// What the metrics say from now on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,6 +621,14 @@ struct Check {
     has_new_abilities: bool,
     /// The report is not from the time of the check.
     is_untimely: bool,
+    saw_unlock: bool,
+}
+
+impl Check {
+    /// An unlock since then can be newer than a lock that the check has seen.
+    fn unclear_since(&self) -> Option<u64> {
+        (self.is_useless || self.saw_unlock).then_some(self.began)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -648,6 +657,8 @@ struct Judge {
     is_locked: bool,
     /// The backend still has to report the end of this lock.
     owes_unlock: bool,
+    /// Nobody knows whether the last lock or the last unlock was first.
+    is_unclear: bool,
     unlocked_at: Option<u64>,
     is_unusable: bool,
     /// The last answer about the metrics, if there is one.
@@ -658,6 +669,8 @@ struct Judge {
     /// For how long the user held something, and since when.
     held_us: u64,
     held_since: Option<u64>,
+    /// What may still follow after the user let go: the last movement and the end itself.
+    ends: u8,
     late_us: u64,
     /// Input closed at this time while a check ran.
     closed_during_check: Option<u64>,
@@ -673,8 +686,14 @@ impl Judge {
     fn bad(&mut self, at: u64) -> Result<(), String> {
         let check = self.check.take().expect("a check ends");
         if check.is_useless {
+            // It proves nothing, but the backend did not answer.
             self.new_abilities |= check.has_new_abilities;
             self.tally.useless += 1;
+            self.failures += 1;
+            if self.failures >= 3 {
+                self.tally.third_failures += 1;
+                self.may_end = true;
+            }
             return Ok(());
         }
         self.ended(&check, at)?;
@@ -711,7 +730,7 @@ impl Judge {
         self.is_vague = false;
         if check.is_proof {
             self.tally.proofs += 1;
-            self.needs_proof = false;
+            self.needs_proof = std::mem::take(&mut self.is_unclear);
         }
         if check.has_new_abilities && self.view.is_ready {
             self.needs_proof = true;
@@ -780,6 +799,10 @@ impl Judge {
         match method {
             Method::Health => {
                 rule!(self.is_connected, "a check without a connection at {at}");
+                rule!(
+                    self.failures < 3,
+                    "P3: a check at {at} after the third failure"
+                );
                 // P2: only something new to prove makes one before its time.
                 rule!(
                     self.needs_proof || self.is_vague || self.due.is_some_and(|due| at >= due),
@@ -794,6 +817,7 @@ impl Judge {
                     report: None,
                     healthy_at: None,
                     is_useless: false,
+                    saw_unlock: false,
                     has_new_abilities: false,
                     is_untimely: false,
                 });
@@ -811,6 +835,18 @@ impl Judge {
                     "P6: a command at {at} although the phone is locked"
                 );
                 rule!(!self.is_unusable, "P6: a command at {at} after the end");
+                rule!(
+                    self.failures < 3,
+                    "P3: a command at {at} after the third failure"
+                );
+                let is_overdue = self.due.is_some_and(|due| at >= due + PATIENCE);
+                let is_end = is_overdue && self.held_since.is_none();
+                rule!(
+                    !is_end || self.ends > 0,
+                    "P11: a command at {at}, and a check was due at {:?}",
+                    self.due
+                );
+                self.ends -= u8::from(is_end);
                 rule!(!self.view.in_doubt, "P13: a command at {at} in doubt");
                 // A wheel without positions ignores the one of a scroll (ADR-0010).
                 if let Some((_, Look::Aimed)) = next.filter(|_| self.mode.has_positions) {
@@ -857,7 +893,7 @@ impl Judge {
             (Method::Health, Mark::Returned) => {
                 let check = self.check.expect("it runs");
                 if let Some(kind) = self.erred {
-                    if self.is_certain(at, check.is_useless.then_some(check.began), kind) {
+                    if self.is_certain(at, check.unclear_since(), kind) {
                         return self.no_answer(at);
                     }
                     return self.bad(at);
@@ -879,8 +915,19 @@ impl Judge {
                 if !self.mode.has_positions {
                     return self.good(at);
                 }
-                if !check.is_useless && is_fresh {
-                    self.failures = 0; // This question is answered.
+                if !check.is_useless {
+                    if is_fresh {
+                        self.failures = 0; // This question is answered.
+                    }
+                    // P10: newer abilities count at once, and the metrics do not matter any more.
+                    if let Some(check) = &mut self.check {
+                        if check.has_new_abilities && self.view.is_ready {
+                            check.has_new_abilities = false;
+                            check.is_useless = true;
+                            self.needs_proof = true;
+                            self.proof_from = Some(at);
+                        }
+                    }
                 }
             }
             (Method::Health, _) => {
@@ -894,7 +941,7 @@ impl Judge {
                 if let Some(kind) = self.erred {
                     self.lose_metrics();
                     let since = match self.check {
-                        Some(check) => check.is_useless.then_some(check.began),
+                        Some(check) => check.unclear_since(),
                         None => Some(self.asked_metrics),
                     };
                     if self.is_certain(at, since, kind) {
@@ -974,6 +1021,7 @@ impl Judge {
         self.owes_unlock = true;
         if since.is_some_and(|since| self.unlocked_at.is_some_and(|unlock| unlock >= since)) {
             self.owes_unlock = false;
+            self.is_unclear = true;
             self.proof_from = Some(at);
             self.needs_proof = true;
         }
@@ -982,7 +1030,7 @@ impl Judge {
     /// What a report says about the lock.
     fn hear(&mut self, at: u64, check: &Check, report: &HealthReport) {
         if report.device_locked == Some(true) {
-            self.lock(at, check.is_useless.then_some(check.began));
+            self.lock(at, check.unclear_since());
             self.tally.locks_from_checks += 1;
             self.tally.half_locks += u64::from(self.mode.has_positions);
             self.proof_from = self.proof_from.max(Some(check.began + 1));
@@ -1010,7 +1058,12 @@ impl Judge {
                 self.needs_proof = true;
             }
             Act::Unlock => {
-                spoil();
+                // It says something new only if a lock was known or something is to be proven.
+                if self.is_locked || self.view.is_locked || self.needs_proof {
+                    spoil();
+                } else if let Some(check) = &mut self.check {
+                    check.saw_unlock = true;
+                }
                 self.unlocked_at = Some(at);
                 // The user can leave a phone before the application has heard of its unlock. It then
                 // still shows the lock, and the next unlock is worth a check too.
@@ -1032,6 +1085,7 @@ impl Judge {
             Act::Leave | Act::Stop => self.may_end = true,
             Act::Hold(true) => self.held_since = Some(at),
             Act::Hold(false) => {
+                self.ends = 2;
                 if let Some(since) = self.held_since.take() {
                     self.held_us += at - since;
                 }

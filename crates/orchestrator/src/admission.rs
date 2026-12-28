@@ -41,6 +41,9 @@ pub enum Refusal {
     /// of its key, a modifier, or the movement that aimed it. Or the gesture was
     /// cancelled.
     GestureEnded,
+    /// It presses something new while something else is still pressed, and the connection has
+    /// to be checked as soon as nothing is (ADR-0016).
+    CheckIsDue,
     /// The iPhone did not answer a probe in time (ADR-0002, point 6, D4).
     NoRecentEvidence,
     /// Before the backend could be called, something new arrived again and again. So nobody

@@ -270,8 +270,9 @@ impl CommandValidator {
                 .is_some_and(|pointer| pointer.gesture_id == gesture_id)
     }
 
-    /// Whether this press adds to a gesture that is held: another finger or another button of the
-    /// same one. A touch and a pointer gesture are different, also if they have the same ID.
+    /// Whether this command belongs to a gesture that is held: a movement, another finger or
+    /// another button of the same one. A touch and a pointer gesture are different, also if they
+    /// have the same ID.
     #[must_use]
     pub fn continues_gesture(&self, envelope: &CommandEnvelope) -> bool {
         match &envelope.command {
@@ -279,7 +280,7 @@ impl CommandValidator {
                 .touch
                 .as_ref()
                 .is_some_and(|touch| touch.gesture_id == *gesture_id),
-            ControlCommand::PointerButton { .. } => self
+            ControlCommand::PointerButton { .. } | ControlCommand::MoveRelative { .. } => self
                 .pointer
                 .as_ref()
                 .is_some_and(|pointer| envelope.gesture_id == Some(pointer.gesture_id)),

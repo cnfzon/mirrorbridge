@@ -815,6 +815,7 @@ impl Sim {
             },
             capabilities: self.capabilities.clone(),
             metrics: self.metrics,
+            are_metrics_late: false,
             orientations: self.geometry_reading().orientations,
         }
     }
@@ -835,6 +836,7 @@ impl Sim {
                 reading(OrientationSource::Interface, self.orientation),
             ],
             refusal: None,
+            is_late: false,
         }
     }
 

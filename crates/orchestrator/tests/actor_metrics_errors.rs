@@ -16,7 +16,7 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::backend_events;
 use mirrorbridge_control::mock::{Fault, Outcome};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, GeometryReading, ReadRefusal, Subsystem, UiEvent, UserEvent,
+    ClosingCause, ControlEvent, GeometryReading, ReadRefusal, Report, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Rig};
 use support::{button, dpi, motion, other_target, tap, Sim, MS};
@@ -218,10 +218,6 @@ fn every_error_of_the_metrics_has_one_meaning_whoever_asks() {
                                     && calls == 0
                             }
                             Meaning::Locked => is_locked && closed && !needs_attempt && !sent,
-                            // A proof has failed then, so its connection is over.
-                            Meaning::Recheck if source == Source::Proof => {
-                                closed && needs_attempt && !sent
-                            }
                             Meaning::Recheck => {
                                 at_once != ControlState::Ready
                                     && closed
@@ -456,6 +452,111 @@ fn the_user_can_go_on_after_a_fatal_error() {
         let id = rig.begin(None, tap());
         rig.run(50 * MS);
         assert_eq!(rig.delivery(id), Some(Delivery::BackendAcknowledged));
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// The backend says again and again that its abilities change, although the health part is good.
+/// The connection works, so nothing connects again. Input stays closed, one check a second asks,
+/// and the first good answer opens input.
+#[test]
+fn abilities_that_keep_changing_do_not_end_the_connection() {
+    for mode in MODES {
+        for source in [Source::Heartbeat, Source::Proof] {
+            let context = format!("{mode:?} {source:?}");
+            let mut rig = ready(mode, true);
+            during_the_read(&mut rig, ErrorKind::CapabilityChanged, source);
+            answer(&mut rig);
+            rig.stage().metrics_us = 0;
+            rig.clear();
+            for _ in 0..10 {
+                live(&mut rig, S);
+                assert!(!rig.is_open() && !attempt(&rig), "{context}");
+            }
+            let checks = rig.calls(Method::Health);
+            assert!((9..=11).contains(&checks), "{context}: {checks}");
+            assert_eq!(rig.reports(Report::InternalDefect), 0, "{context}");
+            assert_eq!(rig.executions(), 0, "{context}");
+            rig.stage().metrics_fail = None;
+            live(&mut rig, 1_500 * MS);
+            assert!(
+                rig.is_open(),
+                "{context}: {:?}",
+                rig.state().closing_causes()
+            );
+            assert_eq!(rig.calls(Method::Connect), 0, "{context}");
+            rig.check();
+            rig.check_replay();
+        }
+    }
+}
+
+/// The same from the health part. Three in a row say that this connection does not work.
+#[test]
+fn a_health_check_that_never_finishes_ends_the_connection() {
+    let mut rig = ready(CoordinateMode::Both, true);
+    rig.stage().health_fails = Some(ErrorKind::CapabilityChanged);
+    rig.fault(Fault::EventsLost(1));
+    live(&mut rig, 500 * MS);
+    assert!(!rig.is_open() && !attempt(&rig));
+    live(&mut rig, 3 * S);
+    assert!(attempt(&rig) && !rig.is_open());
+    assert!(rig.calls(Method::Health) <= 3);
+    rig.check();
+    rig.check_replay();
+}
+
+/// The connection ends in the same moment as the answer. Only the user can go on all the same,
+/// and nothing tries again by itself.
+#[test]
+fn a_disconnect_in_the_same_batch_does_not_hide_that_the_user_is_needed() {
+    for source in SOURCES {
+        for kind in FATAL {
+            let mut rig = ready(CoordinateMode::Both, true);
+            rig.stage().asks_first = true;
+            during_the_read(&mut rig, kind, source);
+            let until = rig.times(|m| m == Method::Metrics, Mark::Called)[0] + 41 * MS;
+            rig.run_until(until - 1);
+            let batches = rig.stage().batches.len();
+            rig.fault(Fault::Disconnect);
+            rig.stall(1);
+            let together = format!("{:?}", rig.stage().batches[batches].1);
+            assert!(together.contains(&format!("{kind:?}")), "{together}");
+            assert_eq!(Meaning::User(state(&rig)), meaning(kind), "{source:?}");
+            live(&mut rig, S);
+            assert_eq!(Meaning::User(state(&rig)), meaning(kind), "{source:?}");
+            assert!(!attempt(&rig) && !rig.is_open(), "{source:?} {kind:?}");
+            rig.check();
+            rig.check_replay();
+        }
+    }
+}
+
+/// A read of the barrier waits behind the read that finds the error. It is not made any more.
+#[test]
+fn a_waiting_read_is_not_made_after_a_fatal_error() {
+    for kind in FATAL {
+        let mut rig = ready(CoordinateMode::Both, true);
+        rig.stage().metrics_fail = Some(Err(kind));
+        rig.stage().metrics_us = 200 * MS;
+        while rig.calls(Method::Metrics) == 0 {
+            rig.frame();
+            rig.run(5 * MS);
+        }
+        rig.ui(UiEvent::DpiChanged(dpi(144)));
+        while rig
+            .times(|m| m == Method::Metrics, Mark::Returned)
+            .is_empty()
+        {
+            rig.frame();
+            rig.run(5 * MS);
+        }
+        assert_eq!(Meaning::User(state(&rig)), meaning(kind));
+        live(&mut rig, 3 * S);
+        let failed = rig.times(|m| m == Method::Metrics, Mark::Returned)[0];
+        let later = rig.times(|m| m != Method::Release, Mark::Called);
+        assert!(later.iter().all(|at| *at < failed), "{kind:?}: {later:?}");
         rig.check();
         rig.check_replay();
     }

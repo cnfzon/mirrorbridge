@@ -729,8 +729,17 @@ impl Judge {
             return Ok(());
         }
         if check.is_untimely {
+            // Newer abilities count whatever the report is worth (ADR-0021).
+            let is_news = check.has_new_abilities && self.view.is_ready;
+            let mut check = check;
+            check.has_new_abilities &= !is_news;
             self.check = Some(check);
-            return self.bad(at);
+            self.bad(at)?;
+            if is_news {
+                self.needs_proof = true;
+                self.proof_from = Some(at);
+            }
+            return Ok(());
         }
         self.ended(&check, at)?;
         self.tally.good += 1;

@@ -19,7 +19,9 @@ use crate::event::{
     MAX_BATCH_EVENTS,
 };
 use crate::gate::{ClosingCause, ClosingCauses};
-use crate::geometry::{Comparison, Geometry, OrientationReading, Request, Surroundings};
+use crate::geometry::{
+    Comparison, Geometry, GeometryReading, OrientationReading, Request, Surroundings,
+};
 use crate::heartbeat::CHECK_LIMIT_US;
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
@@ -483,6 +485,25 @@ fn stream_accepts(session: &Session, event: &StreamEvent) -> bool {
     }
 }
 
+/// Whether an answer that nobody waits for any more ends the connection.
+///
+/// If the connection has just ended by itself, only one thing is still news: that the next one
+/// cannot work either until the user does something. A new connection has a new epoch, so this is
+/// never about that one.
+fn ends_connection(session: &Session, event: &ControlEvent) -> bool {
+    session.teardown.is_none()
+        && event.ends_link().is_some_and(|kind| {
+            let needs_user = matches!(
+                kind,
+                ErrorKind::AuthExpired
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::HardwareUnsupported
+                    | ErrorKind::ProtocolMismatch
+            );
+            session.control.connected || needs_user
+        })
+}
+
 fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
     let control = &session.control;
     match event {
@@ -501,15 +522,14 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
         | ControlEvent::HealthChecked { request_id, .. } => {
             let is_live = control.connected && session.teardown.is_none();
             let has_failed = matches!(event, ControlEvent::StateRead { result: Err(_), .. });
-            let is_news = is_live && (has_failed || event.ends_link().is_some());
+            let is_news = (is_live && has_failed) || ends_connection(session, event);
             let counts = control.awaits_state(*request_id)
                 || (is_news && control.is_unanswered(*request_id))
                 || (event.shows_lock() && control.was_asked(*request_id));
             Fit::when(counts, Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
-            let is_live = control.connected && session.teardown.is_none();
-            let is_news = event.shows_lock() || (is_live && event.ends_link().is_some());
+            let is_news = event.shows_lock() || ends_connection(session, event);
             let counts = session.geometry.awaits_read(*request_id)
                 || (is_news && session.geometry.was_read(*request_id));
             Fit::when(counts, Fit::Stale)
@@ -1020,6 +1040,9 @@ impl Step<'_> {
                             self.locked_by_answer(began_us, saw_unlock);
                             return;
                         }
+                        if is_proof && kind == ErrorKind::CapabilityChanged {
+                            return self.not_proven_yet();
+                        }
                         self.check_failed(kind, is_proof);
                     }
                 }
@@ -1028,17 +1051,8 @@ impl Step<'_> {
                 request_id,
                 reading,
             } => {
-                let around = surroundings(self.core, &self.s.stream, &self.s.control);
-                let is_awaited = self.s.geometry.awaits_read(request_id);
-                if is_awaited
-                    && !self
-                        .s
-                        .geometry
-                        .read_finished(&reading, &around, self.core.now_us)
-                {
-                    // The picture may be older than the change.
-                    self.s.geometry.phone_changed(self.core.now_us);
-                    self.restart_geometry();
+                if self.s.geometry.awaits_read(request_id) {
+                    self.barrier_read(reading);
                 }
                 // The same answer can be about more than the metrics, also if a newer barrier
                 // does not need them any more.
@@ -1479,6 +1493,35 @@ impl Step<'_> {
         }
     }
 
+    /// The abilities changed while a check should prove them. The connection works, so it stays,
+    /// and the next heartbeat proves them. Nobody asks again at once, because that could go on for
+    /// ever. If not even the health part can end, the connection is over after three failures.
+    fn not_proven_yet(&mut self) {
+        self.s.control.owes_proof = true;
+        if self.s.control.is_ready() {
+            self.s.control.set(ControlState::Recovering, None);
+        }
+        if self.s.control.heartbeat.failed() {
+            self.connection_failed();
+        }
+    }
+
+    /// The answer to a read of the barrier. If it came after its limit, it can only show that the
+    /// phone is not the known one any more. Otherwise it counts like missing metrics.
+    fn barrier_read(&mut self, mut reading: GeometryReading) {
+        let is_changed = reading.is_late && self.s.geometry.is_contradicted_by(reading.metrics);
+        if reading.is_late {
+            reading.metrics = None;
+        }
+        let around = surroundings(self.core, &self.s.stream, &self.s.control);
+        let geometry = &mut self.s.geometry;
+        if is_changed || !geometry.read_finished(&reading, &around, self.core.now_us) {
+            // The picture may be older than the change.
+            geometry.phone_changed(self.core.now_us);
+            self.restart_geometry();
+        }
+    }
+
     /// The health part of the check that the state waits for. Whatever closes input counts at
     /// once, and the metrics may still take a second (CR-18). What can open input waits for the
     /// whole answer.
@@ -1614,7 +1657,13 @@ impl Step<'_> {
         let known = self.s.control.known_revision();
         let old_mode = self.s.control.mode();
         let mode = capabilities.coordinate_mode;
-        let metrics = reading.metrics.and_then(|metrics| metrics.validate().ok());
+        let mut metrics = reading.metrics.and_then(|metrics| metrics.validate().ok());
+        if reading.are_metrics_late {
+            if mode.accepts_absolute() && self.s.geometry.is_contradicted_by(metrics) {
+                self.phone_changed();
+            }
+            metrics = None;
+        }
         if !is_good || capabilities.capability_revision < known {
             // The report is not from this check, or the abilities are old. The metrics are
             // another answer, and if they are gone or different, the old ones must not be used
@@ -1627,7 +1676,12 @@ impl Step<'_> {
                 began_us,
                 Some(old_mode),
             );
-            return self.check_failed(ErrorKind::Transient, is_proof);
+            self.check_failed(ErrorKind::Transient, is_proof);
+            // Nothing is sent with the old abilities, however late the news of the new ones are.
+            if capabilities.capability_revision > known && self.s.control.is_ready() {
+                self.abilities_changed(capabilities.capability_revision);
+            }
+            return;
         }
         self.s.control.heartbeat.succeeded();
         if capabilities.capability_revision > known && self.s.control.is_ready() {

@@ -64,6 +64,9 @@ pub struct GeometryReading {
     pub orientations: [Option<OrientationReading>; 2],
     /// The backend gave no metrics, for a reason that is about more than the metrics.
     pub refusal: Option<ReadRefusal>,
+    /// The metrics came after the limit of the read. They carry no time of their own, so they
+    /// can only show that something has changed (ADR-0021).
+    pub is_late: bool,
 }
 
 /// The backend said that the phone is locked, or that the link or the authorization is gone.
@@ -526,6 +529,16 @@ impl Geometry {
         } else {
             Comparison::Same
         }
+    }
+
+    /// Whether these metrics, which came too late, differ from what is known. If they do not,
+    /// they say nothing.
+    pub fn is_contradicted_by(&self, metrics: Option<DeviceMetrics>) -> bool {
+        let late = PhoneGeometry {
+            metrics: metrics.and_then(|metrics| metrics.validate().ok()),
+            orientation: None,
+        };
+        late.differs_from(&self.known) || late.differs_from(&self.reading)
     }
 
     /// Another backend starts without metrics and readings.

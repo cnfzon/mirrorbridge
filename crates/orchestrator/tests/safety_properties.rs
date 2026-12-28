@@ -157,16 +157,23 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
     let harmless = Met::new("only the metrics are missing");
     let went_on = Met::new("a relative command went on without metrics");
     let doubts = Met::new("a doubt stayed");
+    let together = Met::new("the connection ended at the same time");
     let replaced = Met::new("a newer barrier did not need the answer");
     check(
         "S1",
         || {
             let settings = (positions(), any::<bool>(), select(KINDS.to_vec()));
             // Who asks: the heartbeat, a proof or the barrier. And what else is there.
-            let world = (0..3_u8, any::<bool>(), any::<bool>(), 0..40_u64);
+            let world = (
+                0..3_u8,
+                any::<bool>(),
+                any::<bool>(),
+                0..40_u64,
+                any::<bool>(),
+            );
             (settings, world, vec((other_input(), 0..60_u64), 0..5))
         },
-        |((mode, reports_events, kind), (who, replaces, in_doubt, at), inputs)| {
+        |((mode, reports_events, kind), (who, replaces, in_doubt, at, disconnects), inputs)| {
             let mut rig = Rig::active(mode, |script| script.reports_events = reports_events);
             rig.run(20 * MS);
             if in_doubt {
@@ -184,6 +191,7 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
             rig.clear();
             rig.stage().metrics_fail = Some(Err(kind));
             rig.stage().metrics_us = 20 * MS;
+            rig.stage().asks_first = disconnects;
             match who {
                 0 => {}
                 1 => rig.fault(Fault::EventsLost(1)),
@@ -214,6 +222,25 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
                 let mut all = stage.journal.iter();
                 all.any(|(_, note)| *note == rig::Note::Failed(Method::Metrics))
             };
+            let disconnects = disconnects && reports_events && !has_failed(&rig);
+            if disconnects {
+                // The connection ends in the same moment in which the read fails.
+                let called = |rig: &Rig| rig.times(|m| m == Method::Metrics, Mark::Called);
+                let closed = |rig: &Rig| rig.times(|m| m == Method::Metrics, Mark::Dropped);
+                let start = rig.now();
+                while called(&rig).len() <= closed(&rig).len() && rig.now() < start + 3 * S {
+                    rig.frame();
+                    rig.run(MS);
+                }
+                let began = *called(&rig).last().expect("a read");
+                rig.run_until(began + 21 * MS - 1);
+                rig.fault(Fault::Disconnect);
+                rig.stall(1);
+                if !has_failed(&rig) {
+                    return Ok(()); // Something had interrupted the read once more.
+                }
+                together.count(true);
+            }
             let start = rig.now();
             while !has_failed(&rig) && rig.now() < start + 3 * S {
                 rig.frame();
@@ -243,7 +270,7 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
             let connects = after(|m| m == Method::Connect);
             prop_assert_eq!(rig.state().doubt().is_some(), had_doubt);
             doubts.count(had_doubt);
-            if ends_link(kind) {
+            if ends_link(kind) || disconnects {
                 fatal.count(true);
                 prop_assert!(!executes, "a command after {:?}", kind);
                 let asks = after(|m| matches!(m, Method::Health | Method::Metrics));
@@ -254,7 +281,7 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
             } else {
                 harmless.count(true);
                 prop_assert_eq!(rig.state().control_epoch(), epoch, "{:?}", kind);
-                prop_assert!(!is_lost(&rig) || kind == ErrorKind::CapabilityChanged);
+                prop_assert!(!is_lost(&rig), "{:?}", kind);
                 went_on.count(executes && kind != ErrorKind::CapabilityChanged);
             }
             // A position needs metrics, and there were none.
@@ -270,6 +297,7 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
     went_on.at_least(5_000);
     doubts.at_least(10_000);
     replaced.at_least(10_000);
+    together.at_least(5_000);
 }
 
 // --- S2 -------------------------------------------------------------------------------
@@ -291,6 +319,8 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
     let good = Met::new("a good report was made in time and heard late");
     let bad = Met::new("bad news were late");
     let lost = Met::new("the third failure");
+    let abilities = Met::new("a late report knew newer abilities");
+    let metrics = Met::new("only the metrics were late");
     let limit = i64::try_from(LIMIT).expect("small");
     check(
         "S2",
@@ -319,9 +349,13 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
                 CoordinateMode::Absolute,
                 CoordinateMode::Both,
             ]);
-            (mode, 0..3_u8, says, made, 0..5_000_000_u64, any::<bool>())
+            // Whether the health part comes alone before, whether it knows newer abilities, and
+            // whether the metrics come late and are different.
+            let parts = (any::<bool>(), 0..4_u8, any::<bool>(), 0..4_u8);
+            let settings = (mode, 0..3_u8, any::<bool>());
+            (settings, says, made, 0..5_000_000_u64, parts)
         },
-        |(mode, prior, says, made, asleep, was_locked)| {
+        |((mode, prior, was_locked), says, made, asleep, (in_parts, newer, late, other))| {
             let mut sim = Sim::active(mode);
             sim.auto.read_state = false;
             sim.wait(S);
@@ -351,6 +385,13 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
             let heard = made_us.max(sim.now) + asleep;
             let mut reading: StateReading = sim.state_reading();
             reading.health.observed_us = made_us;
+            let (is_newer, are_late) = (newer == 0, late && mode.accepts_absolute());
+            reading.capabilities.capability_revision += u64::from(is_newer);
+            let revision = reading.capabilities.capability_revision;
+            reading.are_metrics_late = are_late;
+            if other == 0 {
+                reading.metrics = Some(support::landscape());
+            }
             let mut error = None;
             match says {
                 Says::Good => {}
@@ -364,6 +405,15 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
             sim.now = heard;
             sim.frame();
             let was_open = was_open && sim.is_open();
+            if in_parts && error.is_none() && mode.accepts_absolute() {
+                sim.control(ControlEvent::HealthChecked {
+                    request_id,
+                    began_us,
+                    health: reading.health,
+                    capability_revision: revision,
+                });
+                prop_assert!(was_open || !sim.is_open(), "half a check opened input");
+            }
             let event = ControlEvent::StateRead {
                 request_id,
                 began_us,
@@ -379,7 +429,18 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
                 late_good.count(says == Says::Good);
                 // It counts as one more failure, and never as less.
                 let expected = prior + 1;
-                prop_assert!(is_over || count == Some(expected), "{:?}", count);
+                if is_over {
+                    prop_assert!(
+                        prior == 2 || was_locked,
+                        "ended after {} failures",
+                        expected
+                    );
+                } else {
+                    // News of other abilities replace a check that is only half done. The next one
+                    // knows them, so this happens once for each revision.
+                    let is_replaced = in_parts && is_newer && count == Some(prior);
+                    prop_assert!(is_replaced || count == Some(expected), "{:?}", count);
+                }
                 prop_assert!(!now_open || was_open, "opened by a late report");
                 lost.count(is_over);
             }
@@ -387,6 +448,23 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
                 good.count(heard > began_us + LIMIT);
                 prop_assert_eq!(count, Some(0));
                 prop_assert!(!is_over);
+            }
+            if is_answer && is_newer && now_open {
+                prop_assert_eq!(
+                    sim.state.capability_revision(),
+                    Some(revision),
+                    "old abilities"
+                );
+                prop_assert!(!was_open, "nothing was released");
+            }
+            abilities.count(is_answer && is_newer && !is_in_time);
+            if is_answer && are_late {
+                prop_assert!(was_open || !now_open, "opened with late metrics");
+                prop_assert!(
+                    !now_open || sim.state.geometry().is_none(),
+                    "late, but in use"
+                );
+                metrics.count(says == Says::Good && is_in_time);
             }
             // Whatever speaks against the connection counts at any time.
             let is_locked = matches!(says, Says::Locked | Says::Error(ErrorKind::DeviceLocked));
@@ -414,6 +492,8 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
     good.at_least(3_000);
     bad.at_least(10_000);
     lost.at_least(3_000);
+    abilities.at_least(3_000);
+    metrics.at_least(3_000);
 }
 
 /// The event channel of one connection.
@@ -460,6 +540,10 @@ enum Does {
     Wanders,
     BeginsAnother,
     Ends,
+    Cancels,
+    /// The key that is held besides the gesture goes up.
+    ReleasesKey,
+    PressesModifier,
 }
 
 fn finger(gesture_id: u64, id: u8, phase: Phase) -> ControlCommand {
@@ -482,6 +566,8 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
     let refused = Met::new("an unrelated command was refused");
     let after = Met::new("an unrelated command went after the check");
     let waited = Met::new("the end had others in front of it");
+    let modified = Met::new("a modifier went with the gesture");
+    let mixed = Met::new("a key went up while another press waited");
     check(
         "S3",
         || {
@@ -502,6 +588,10 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
                 Does::Wanders,
                 Does::BeginsAnother,
                 Does::Ends,
+                Does::Cancels,
+                Does::ReleasesKey,
+                Does::ReleasesKey,
+                Does::PressesModifier,
             ]);
             let steps = vec((does, 0..12_u64), 1..14);
             (
@@ -532,6 +622,10 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
                 (false, is_down) => button(is_down),
             };
             sim.run(MS); // A command has to be younger than the opening.
+            let hold = |usage_id, pressed| ControlCommand::Key { usage_id, pressed };
+            let first = sim.submit(None, hold(4, true));
+            prop_assert!(sim.was_dispatched(first), "{:?}", sim.outcome(first));
+            sim.run(50 * MS);
             let first = sim.submit(Some(7), press(7, true, true));
             prop_assert!(sim.was_dispatched(first), "{:?}", sim.outcome(first));
             // The check is asked for after 1,000 ms, and it is overdue 1,000 ms later. Without
@@ -539,7 +633,11 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
             sim.run((2_000 + extra) * MS);
             prop_assert!(sim.is_open(), "{:?}", sim.causes());
             let mut roles = Vec::new();
-            let mut has_ended = false;
+            // Nothing was released since the start, and only a lost movement may change that.
+            let releases = sim.releases();
+            let (mut has_ended, mut has_modifier, mut has_key) = (false, false, true);
+            // The gesture goes on while another finger or button is down.
+            let (mut has_cancelled, mut has_extra) = (false, false);
             let mut until = u64::MAX;
             for (index, (does, wait)) in steps.into_iter().enumerate() {
                 if index == answered {
@@ -560,23 +658,46 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
                     Does::Wanders => (2, None, motion()),
                     Does::BeginsAnother => (2, Some(8), press(8, true, true)),
                     Does::Ends => (1, Some(7), press(7, true, false)),
+                    Does::Cancels => {
+                        let cancel = ControlCommand::CancelGesture { gesture_id: 7 };
+                        (1, Some(7), cancel)
+                    }
+                    Does::ReleasesKey if has_key => (3, None, hold(4, false)),
+                    // It belongs to the gesture only while that is held.
+                    Does::PressesModifier if !has_modifier => {
+                        let is_over = has_cancelled || (has_ended && !has_extra);
+                        (if is_over { 2 } else { 4 }, None, hold(0xE2, true))
+                    }
+                    Does::ReleasesKey | Does::PressesModifier => continue,
                 };
-                if has_ended && role != 2 {
+                if has_ended && role < 2 {
                     continue;
                 }
                 has_ended |= role == 1;
+                has_cancelled |= does == Does::Cancels;
+                has_extra |= does == Does::AnotherPress;
+                has_key &= role != 3;
+                has_modifier |= does == Does::PressesModifier;
                 roles.push((sim.submit(gesture, command), role, sim.now));
                 sim.run(wait * MS);
             }
             sim.run(60 * MS);
-            for (id, role, submitted) in &roles {
-                let found = sim
-                    .results
-                    .iter()
-                    .find(|(_, result)| result.input.input_id == *id);
-                let sent = found
+            let sent_at = |id: u64| {
+                let mut all = sim.results.iter();
+                all.find(|(_, result)| result.input.input_id == id)
                     .filter(|(_, result)| matches!(result.outcome, CommandOutcome::Dispatched(_)))
-                    .map(|(at, _)| *at);
+                    .map(|(at, _)| *at)
+            };
+            let is_expired = |id| sim.refusal(id) == Some(Refusal::Rejected(ErrorKind::Timeout));
+            // A movement lives for 50 ms, and a drag that lost one ends with a release.
+            let has_lost = roles
+                .iter()
+                .any(|(id, role, _)| *role == 0 && is_expired(*id));
+            if !has_lost {
+                prop_assert_eq!(sim.releases(), releases, "something could not end");
+            }
+            for (id, role, submitted) in &roles {
+                let sent = sent_at(*id);
                 let is_before = sent.is_some_and(|at| at < until);
                 match role {
                     2 => {
@@ -584,16 +705,31 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
                         after.count(sent.is_some());
                         refused.count(sim.refusal(*id) == Some(Refusal::CheckIsDue));
                     }
-                    1 => {
-                        // It waits for the running command alone. If something of the gesture
-                        // was lost before, a release ends the gesture instead.
-                        let is_quick = sent.is_some_and(|at| at <= submitted + backend_ms * MS);
-                        prop_assert!(is_quick || sim.releases() > 0, "the end waited");
+                    1 | 3 => {
+                        // It waits for the running command and for what is sent before it. Until
+                        // the check has ended, that is only the gesture. One takes at most 9 ms by
+                        // the rate.
+                        let in_front = roles.iter().filter(|(other, _, at)| {
+                            at <= submitted && sent_at(*other).is_some_and(|at| at >= *submitted)
+                        });
+                        let limit = (in_front.count() as u64 + 1) * (backend_ms + 9) * MS;
+                        let is_quick = sent.is_some_and(|at| at <= submitted + limit);
+                        prop_assert!(is_quick || has_lost, "the end waited: {sent:?}");
                         ends.count(is_before);
                         let others = roles
                             .iter()
                             .any(|(_, role, at)| *role == 2 && at <= submitted);
                         waited.count(is_before && others);
+                        let presses = roles
+                            .iter()
+                            .any(|(_, other, at)| *other == 0 && at == submitted);
+                        mixed.count(*role == 3 && is_before && presses);
+                    }
+                    4 => {
+                        // A cancellation goes before everything. Then the gesture is over.
+                        let is_sent = sent.is_some() || has_lost || has_cancelled;
+                        prop_assert!(is_sent, "{:?}", sim.outcome(*id));
+                        modified.count(is_before);
                     }
                     _ => own.count(is_before),
                 }
@@ -610,6 +746,8 @@ fn s3_only_the_held_gesture_goes_before_an_overdue_check() {
     refused.at_least(20_000);
     after.at_least(5_000);
     waited.at_least(5_000);
+    modified.at_least(5_000);
+    mixed.at_least(1_000);
 }
 
 // --- S4 -------------------------------------------------------------------------------

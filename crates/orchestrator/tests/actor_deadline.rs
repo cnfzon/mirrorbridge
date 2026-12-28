@@ -12,9 +12,9 @@ mod support;
 
 use mirrorbridge_contracts::{ControlError, CoordinateMode, Delivery, ErrorKind, HealthReport};
 use mirrorbridge_control::mock::Fault;
-use mirrorbridge_orchestrator::{ClosingCause, Subsystem, UiEvent};
+use mirrorbridge_orchestrator::{ClosingCause, ControlEvent, Subsystem, UiEvent};
 use rig::{Mark, Method, Rig};
-use support::{dpi, motion, tap, MS};
+use support::{dpi, motion, tap, Sim, MS};
 
 const S: u64 = 1_000 * MS;
 const LIMIT: u64 = 1_500 * MS;
@@ -57,12 +57,20 @@ fn during_a_check(rig: &mut Rig, prior: u8) -> u64 {
     rig.times(|m| m == Method::Health, Mark::Called)[0]
 }
 
-/// Nobody polls the actor from now on, except for once, so that the mock waits. The report is
-/// made at `made` and heard at `heard`.
+/// Shortly before the limit, the actor falls asleep. The report is made at `made` and heard at
+/// `heard`. The picture goes on, but nobody hears of that either.
 fn oversleep(rig: &mut Rig, made: u64, heard: u64) {
-    rig.run(2 * MS);
+    let began = *rig
+        .times(|m| m == Method::Health, Mark::Called)
+        .last()
+        .expect("a check");
+    while rig.now() < began + LIMIT - 10 * MS {
+        rig.frame();
+        rig.run(5 * MS);
+    }
     rig.stage().made_us.push_back(made);
     rig.clock.advance_to(heard);
+    rig.frame();
     // The next check begins at once and says nothing for now.
     rig.stage().stuck.health = true;
     rig.poll_once();
@@ -117,10 +125,15 @@ fn only_a_report_that_was_made_in_time_counts_as_a_good_one() {
                     is_lost(&rig)
                 );
                 println!("{line}");
-                // The picture was silent for as long, so input closes, and the release interrupts
-                // a check that still has to read the metrics. That is no failure and no success.
-                let is_interrupted = mode != CoordinateMode::Relative && found == Some(prior);
-                if found != expected && !(is_interrupted && !is_good) {
+                // After a long sleep the picture is too old, so input closes, and the release
+                // interrupts a check that still has to read the metrics. That is no failure and
+                // no success.
+                let is_interrupted = mode.accepts_absolute()
+                    && rig.has(ClosingCause::StreamStale)
+                    && found == Some(prior)
+                    && !is_good;
+                assert!(!is_interrupted || heard >= 2 * S, "{line}");
+                if found != expected && !is_interrupted {
                     wrong.push(line);
                 }
                 rig.check();
@@ -376,6 +389,127 @@ fn a_late_read_of_the_barrier_never_opens_a_position() {
                 rig.check();
                 rig.check_replay();
             }
+        }
+    }
+}
+
+/// The metrics of a check come after its limit, with a good health part from before. They have no
+/// time of their own, so they prove nothing, and a proof opens no position with them.
+#[test]
+fn late_metrics_of_a_check_never_open_a_position() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        for late in [0, 1, 200 * MS] {
+            for has_changed in [false, true] {
+                let context = format!("{mode:?}, late: {late}, changed: {has_changed}");
+                let mut rig = ready(mode);
+                rig.fault(Fault::DeviceLocked);
+                rig.run(MS);
+                rig.fault(Fault::DeviceUnlocked);
+                rig.stage().metrics_us = LIMIT - 5 * MS;
+                while rig.calls(Method::Metrics) == 0 {
+                    rig.run(MS / 4);
+                }
+                assert!(!rig.is_open(), "{context}");
+                let began = *rig
+                    .times(|m| m == Method::Health, Mark::Called)
+                    .last()
+                    .expect("the first part");
+                while rig.now() < began + LIMIT - 10 * MS {
+                    rig.frame();
+                    rig.run(5 * MS);
+                }
+                if has_changed {
+                    rig.stage().metrics_are = Some(support::landscape());
+                }
+                rig.clock.advance_to(began + LIMIT + late);
+                rig.frame();
+                rig.stage().stuck.health = true;
+                rig.stage().stuck.metrics = true;
+                rig.poll_once();
+                let has_position = rig.is_open()
+                    && rig
+                        .state()
+                        .geometry()
+                        .is_some_and(|g| g.metrics().is_some());
+                assert_eq!(has_position, late == 0 && !has_changed, "{context}");
+                let id = rig.give(None, tap());
+                rig.run(30 * MS);
+                assert_eq!(rig.identity(id).is_some(), has_position, "{context}");
+                rig.check();
+                rig.check_replay();
+            }
+        }
+    }
+}
+
+/// A late read of the barrier shows that the phone has changed. That speaks against the picture
+/// on the screen, so it counts, and a relative command waits for a new picture too.
+#[test]
+fn a_late_read_that_shows_a_change_keeps_input_closed() {
+    for late in [0, 1, 400 * MS] {
+        let mut rig = ready(CoordinateMode::Both);
+        rig.ui(UiEvent::DpiChanged(dpi(144)));
+        while rig.calls(Method::Metrics) <= 1 {
+            rig.run(MS / 4);
+        }
+        rig.stage().metrics_us = LIMIT - 2 * MS;
+        let began = *rig
+            .times(|m| m == Method::Metrics, Mark::Called)
+            .last()
+            .expect("a read");
+        while rig.now() < began + LIMIT - 10 * MS {
+            rig.frame();
+            rig.run(5 * MS);
+        }
+        rig.stage().metrics_are = Some(support::landscape());
+        rig.clock.advance_to(began + LIMIT + late);
+        rig.frame();
+        rig.stage().metrics_us = 0;
+        rig.stage().stuck.health = true;
+        rig.poll_once();
+        assert!(!rig.is_open(), "{late}");
+        let id = rig.give(None, motion());
+        assert!(rig.refusal(id).is_some(), "{late}");
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// A report from after the limit knows newer abilities. It is no good news, but nothing may be
+/// sent with the old ones any more.
+#[test]
+fn a_late_report_of_new_abilities_counts() {
+    for mode in MODES {
+        for late in [0, 1, S] {
+            let mut sim = Sim::active(mode);
+            sim.auto.read_state = false;
+            sim.wait(S);
+            let (request_id, began_us) = (sim.state_request(), sim.state_request_us());
+            sim.run(began_us + LIMIT + late - sim.now);
+            assert!(sim.is_open(), "{mode:?} {late}: {:?}", sim.causes());
+            let mut reading = sim.state_reading();
+            reading.capabilities.capability_revision += 1;
+            let revision = reading.capabilities.capability_revision;
+            sim.control(ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result: Ok(Box::new(reading)),
+            });
+            assert!(!sim.is_open(), "{mode:?} {late}");
+            assert_eq!(sim.state.failed_checks(), Some(u8::from(late > 0)));
+            // The next check adopts them.
+            assert!(sim.state_request() > request_id, "{mode:?} {late}");
+            sim.capabilities.capability_revision = revision;
+            sim.auto.read_state = true;
+            let began_us = sim.now;
+            sim.control(ControlEvent::StateRead {
+                request_id: sim.state_request(),
+                began_us,
+                result: Ok(Box::new(sim.state_reading())),
+            });
+            sim.run(S);
+            assert!(sim.is_open(), "{mode:?} {late}: {:?}", sim.causes());
+            assert_eq!(sim.state.capability_revision(), Some(revision));
         }
     }
 }

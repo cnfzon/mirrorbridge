@@ -436,6 +436,12 @@ impl State {
         Some(session.control.heartbeat.failures())
     }
 
+    /// Only the user can go on with the control connection.
+    pub(crate) fn control_needs_user(&self) -> bool {
+        let session = self.core.session.as_ref();
+        session.is_some_and(|session| session.control.needs_user())
+    }
+
     /// The check with this number is still of use for the state.
     pub(crate) fn awaits_check(&self, session_id: u128, control_epoch: u64, id: u64) -> bool {
         let session = self.core.session.as_ref();

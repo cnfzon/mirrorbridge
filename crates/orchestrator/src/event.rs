@@ -372,6 +372,9 @@ pub struct StateReading {
     /// The metrics. `None` if only their read failed, or if the backend has none. The health
     /// check counts all the same (ADR-0017).
     pub metrics: Option<DeviceMetrics>,
+    /// The metrics came after the limit of the check. They carry no time of their own, so they
+    /// can only show that something has changed (ADR-0021).
+    pub are_metrics_late: bool,
     /// Orientation readings, at most one for each source.
     pub orientations: [Option<OrientationReading>; 2],
 }

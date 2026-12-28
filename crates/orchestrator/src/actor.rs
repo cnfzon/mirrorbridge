@@ -595,6 +595,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.places.remove(purpose);
             }
         }
+        // Neither does a read of the barrier once only the user can go on.
+        if let Some(purpose @ Purpose::ReadGeometry { .. }) = self.places.first() {
+            if self.state.control_needs_user() {
+                self.places.remove(purpose);
+            }
+        }
         let purpose = self.places.first()?;
         match purpose {
             Purpose::Release { link, .. } if self.link != Some(link) => {
@@ -750,7 +756,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             // The health check was in time. Only the metrics are missing (ADR-0017).
             Purpose::ReadMetrics { link, request_id } if is_over => {
-                self.checked(link, request_id, None);
+                self.checked(link, request_id, None, false);
             }
             Purpose::ReadState { .. } | Purpose::ReadGeometry { .. } if is_over => {
                 self.read_failed(purpose, ErrorKind::Timeout);
@@ -805,7 +811,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 let needs_metrics = found.1.coordinate_mode.accepts_absolute();
                 self.check = Some(Check { began_us, found });
                 if !needs_metrics {
-                    return self.checked(link, request_id, None);
+                    return self.checked(link, request_id, None, false);
                 }
                 self.places.go_on(link, request_id);
                 let event = ControlEvent::HealthChecked {
@@ -825,24 +831,25 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     if let Some(check) = &mut self.check {
                         check.found.0.device_locked = Some(true);
                     }
-                    self.checked(link, request_id, None);
+                    self.checked(link, request_id, None, false);
                 }
                 Err(kind) if is_about_the_phone(kind) => {
                     self.check_failed(purpose, began_us, kind);
                 }
                 // Everything else is about the metrics alone (ADR-0005, point 7).
-                other => self.checked(link, request_id, other.ok().flatten()),
+                other => {
+                    let is_late = self.clock.now_us() > call.until_us;
+                    self.checked(link, request_id, other.ok().flatten(), is_late);
+                }
             },
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
                 let refusal = metrics.err().filter(|kind| is_about_the_phone(*kind));
                 let refusal = refusal.map(|kind| ReadRefusal { kind, began_us });
-                // They carry no time of their own. After the limit, nobody knows when they were
-                // read, so they open nothing. The next check asks again (ADR-0021).
-                let is_late = self.clock.now_us() > call.until_us;
                 let reading = GeometryReading {
-                    metrics: metrics.ok().flatten().filter(|_| !is_late),
+                    metrics: metrics.ok().flatten(),
                     orientations: self.ports.orientations(),
                     refusal,
+                    is_late: self.clock.now_us() > call.until_us,
                 };
                 let event = ControlEvent::GeometryRead {
                     request_id,
@@ -969,7 +976,13 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     }
 
     /// Both parts of a check have ended. The metrics are `None` if only they failed.
-    fn checked(&mut self, link: Link, request_id: u64, metrics: Option<DeviceMetrics>) {
+    fn checked(
+        &mut self,
+        link: Link,
+        request_id: u64,
+        metrics: Option<DeviceMetrics>,
+        are_metrics_late: bool,
+    ) {
         let Some(check) = self.check.take() else {
             return self.ports.perform(Effect::Report(Report::InternalDefect));
         };
@@ -978,6 +991,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             health,
             capabilities,
             metrics,
+            are_metrics_late,
             orientations: self.ports.orientations(),
         };
         let event = ControlEvent::StateRead {

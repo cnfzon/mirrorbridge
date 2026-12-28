@@ -198,6 +198,7 @@ fn rt_03_07_a_foreign_cleanup_result_is_ignored() {
                 event: ControlEvent::CleanupFinished {
                     cleanup_id,
                     attempt,
+                    began_us: sim.now,
                     result,
                 },
             });

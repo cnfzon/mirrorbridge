@@ -14,8 +14,8 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::mock::{Fault, MockScript, Outcome};
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, ControlTarget, Effect, Event, Report, StateReading, StreamEvent,
-    Subsystem, UiEvent, UserEvent,
+    reduce_batch, ClosingCause, ControlEvent, ControlTarget, Effect, Event, Report, StateReading,
+    StreamEvent, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Point, Rig, Shared};
 use support::{
@@ -540,6 +540,18 @@ fn the_time_of_a_lock_counts_and_not_its_place() {
         wait_and_confirm(&mut sim);
         assert!(sim.is_open(), "{later_us}");
     }
+    // Only one report was ahead, perhaps because the backend began again. A real unlock ends
+    // the lock, but not one from before the state heard of the lock.
+    for (after_us, opens) in [(1, true), (0, false)] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let now = start(&mut sim);
+        let mut channel = Channel::of(&sim);
+        channel.report(&mut sim, &[(LOCKED, now + 3_600_000 * MS)]);
+        sim.run(100 * MS);
+        channel.report(&mut sim, &[(UNLOCKED, now + after_us)]);
+        wait_and_confirm(&mut sim);
+        assert_eq!(sim.is_open(), opens, "{after_us} us after the news");
+    }
 }
 
 /// The phone was unlocked just before its link ended. The next connection only has to check.
@@ -652,6 +664,7 @@ fn a_failed_call_can_show_a_lock_too() {
         ControlEvent::CleanupFinished {
             cleanup_id,
             attempt,
+            began_us: sim.now,
             result: Err(kind),
         }
     };
@@ -712,6 +725,7 @@ fn the_end_of_the_link_does_not_hide_a_locked_release() {
             let failed = ControlEvent::CleanupFinished {
                 cleanup_id,
                 attempt,
+                began_us: sim.now,
                 result: Err(kind),
             };
             let failed = control_event(&sim, failed);
@@ -760,6 +774,135 @@ fn a_release_of_an_ended_link_can_show_a_lock_once() {
             stale + 1 + u64::from(!is_locked)
         );
         assert_eq!(sim.state.closing_causes(), before.closing_causes());
+    }
+}
+
+/// The phone was unlocked while the release ran, which then says "locked". Nobody knows which
+/// was first, so the lock counts. But no other unlock may follow, so nobody waits for one: the
+/// next connection finds out. If its backend cannot tell, only a new unlock helps.
+#[test]
+fn an_unlock_during_a_locked_release_is_not_waited_for() {
+    for in_one_batch in [false, true] {
+        for tells in [Some(false), None] {
+            // Since the release began. An unlock from before says nothing about the answer.
+            for (offset_us, is_waiting) in [(-1, true), (0, false), (5_000, false)] {
+                let mut sim = Sim::active(CoordinateMode::Both);
+                let mut channel = Channel::of(&sim);
+                sim.auto.release = false;
+                check_again(&mut sim, &mut channel);
+                let (_, cleanup_id, attempt) = sim.release();
+                let began_us = sim.now;
+                sim.wait(10 * MS);
+                let failed = ControlEvent::CleanupFinished {
+                    cleanup_id,
+                    attempt,
+                    began_us,
+                    result: Err(ErrorKind::DeviceLocked),
+                };
+                let failed = control_event(&sim, failed);
+                let unlocked_us = began_us.saturating_add_signed(offset_us);
+                let unlocked = channel.read(&sim, &[(UNLOCKED, unlocked_us)]);
+                sim.auto = Auto::ALL;
+                sim.locked = tells;
+                arrive(&mut sim, in_one_batch, vec![unlocked, failed]);
+                let context = format!("{in_one_batch} {tells:?} {offset_us}");
+                assert!(sim.has(ClosingCause::DeviceLocked), "{context}");
+                let waits = sim.view().control.recovery == Some(RecoveryReason::WaitingForUnlock);
+                assert_eq!(waits, is_waiting, "{context}");
+                let attempt = sim.state.needed_attempt(Subsystem::Control);
+                assert_eq!(attempt.is_some(), !is_waiting, "{context}");
+                if is_waiting {
+                    continue;
+                }
+                sim.attempt(Subsystem::Control);
+                wait_and_confirm(&mut sim);
+                assert_eq!(sim.is_open(), tells.is_some(), "{context}");
+                let now = sim.now;
+                report(&mut sim, &[(LOCKED, now), (UNLOCKED, now)]);
+                wait_and_confirm(&mut sim);
+                assert!(sim.is_open(), "{context}: unlocked once more");
+            }
+        }
+    }
+}
+
+/// The same with the real actor. It finds the unlock before, together with or after the
+/// answer.
+#[test]
+fn a_quick_unlock_needs_no_help_of_the_user() {
+    for (after_ms, stall_ms) in [(0, 0), (10, 0), (19, 0), (15, 10), (20, 0), (21, 0)] {
+        let mut rig = ready(|script| {
+            script.latency_us = 20 * MS;
+            let results = [Outcome::Succeed, Outcome::Fail(ErrorKind::DeviceLocked)];
+            script.cleanups = results.into();
+        });
+        rig.run(300 * MS);
+        rig.frame();
+        rig.settle();
+        assert!(rig.is_open());
+        rig.fault(Fault::DeviceLocked);
+        rig.run(after_ms * MS);
+        rig.fault(Fault::DeviceUnlocked);
+        rig.stall(stall_ms * MS);
+        rig.run(100 * MS);
+        assert!(!rig.is_open());
+        let attempt_id = rig.state().needed_attempt(Subsystem::Control);
+        rig.send(Event::AttemptDue {
+            session_id: SESSION,
+            subsystem: Subsystem::Control,
+            attempt_id: attempt_id.expect("nobody waits for the user"),
+        });
+        confirm_and_wait(&mut rig);
+        assert!(
+            rig.is_open(),
+            "{after_ms}: {:?}",
+            rig.state().closing_causes()
+        );
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// The connection failed because the phone is locked, and its channel says that it is over.
+/// Only the reducer can meet this: the actor has no channel before the connection.
+#[test]
+fn a_locked_connection_counts_before_the_end_of_its_channel() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    sim.auto = Auto::NONE;
+    sim.auto.release = true;
+    sim.user(UserEvent::SelectControl(other_target()));
+    let now = sim.now;
+    let ended = Channel::of(&sim).read(&sim, &[(BackendEventKind::Disconnected, now)]);
+    let failed = ControlEvent::ConnectFailed(ErrorKind::DeviceLocked);
+    let failed = control_event(&sim, failed);
+    sim.send_batch(vec![ended, failed]);
+    assert!(sim.has(ClosingCause::DeviceLocked));
+}
+
+/// A lost input and a locked release are found in any order, also if another backend follows.
+#[test]
+fn a_locked_release_and_a_lost_input_have_one_order() {
+    for leaves in [false, true] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let mut channel = Channel::of(&sim);
+        sim.auto = Auto::NONE;
+        check_again(&mut sim, &mut channel);
+        if leaves {
+            sim.user(UserEvent::SelectControl(second_backend()));
+        }
+        let (_, cleanup_id, attempt) = sim.release();
+        let failed = ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            began_us: sim.now,
+            result: Err(ErrorKind::DeviceLocked),
+        };
+        let failed = control_event(&sim, failed);
+        let session_id = sim.session;
+        let lost = Event::InputLost { session_id };
+        let one = reduce_batch(&sim.state, [failed.clone(), lost.clone()], sim.now);
+        let other = reduce_batch(&sim.state, [lost, failed], sim.now);
+        assert_eq!(one, other, "{leaves}");
     }
 }
 
@@ -968,6 +1111,42 @@ fn a_slow_check_does_not_lock_the_phone_again() {
     }
 }
 
+/// The time of an unlock can be wrong. It must not hide what a later check has seen.
+#[test]
+fn an_unlock_from_the_future_does_not_hide_a_later_lock() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let mut channel = Channel::of(&sim);
+    let now = sim.now;
+    channel.report(&mut sim, &[(LOCKED, now)]);
+    channel.report(&mut sim, &[(UNLOCKED, now + 3_600_000 * MS)]);
+    sim.wait(5 * MS);
+    sim.auto.read_state = false;
+    check_again(&mut sim, &mut channel);
+    let late = answer(&sim, Err(ErrorKind::DeviceLocked));
+    check_again(&mut sim, &mut channel);
+    sim.send(late);
+    assert!(sim.has(ClosingCause::DeviceLocked));
+}
+
+/// A later check found the phone unlocked, so an answer from before it is old. The actor makes
+/// one call after another, so only the reducer can meet this.
+#[test]
+fn a_check_that_finds_no_lock_makes_older_answers_useless() {
+    for (says, is_locked) in [(Some(false), false), (None, true)] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let mut channel = Channel::of(&sim);
+        sim.auto.read_state = false;
+        check_again(&mut sim, &mut channel);
+        let first = answer(&sim, Err(ErrorKind::DeviceLocked));
+        sim.wait(5 * MS);
+        check_again(&mut sim, &mut channel);
+        let second = answer(&sim, Ok(says));
+        sim.send(second);
+        sim.send(first);
+        assert_eq!(sim.has(ClosingCause::DeviceLocked), is_locked, "{says:?}");
+    }
+}
+
 /// Two checks run one after the other, and the unlock was seen between their beginnings.
 /// Its report is late.
 #[test]
@@ -1026,6 +1205,7 @@ fn a_locked_release_does_not_hide_the_last_news() {
                 ControlEvent::CleanupFinished {
                     cleanup_id,
                     attempt,
+                    began_us: sim.now,
                     result,
                 },
             )

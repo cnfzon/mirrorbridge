@@ -486,11 +486,10 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
             ..
         } => {
             // An answer that nobody waits for any more can still show a lock, and only a
-            // proof ends one (ADR-0003). A newer check may not be able to tell. But nobody
-            // unlocks a phone twice, so a lock from before the unlock must not count.
-            let is_new = control.unlocked_us.is_none_or(|at_us| *began_us > at_us);
+            // proof ends one (ADR-0003). A newer check may not be able to tell.
+            let is_late_lock = event.shows_lock() && !control.was_unlocked_since(*began_us);
             let is_awaited = control.awaits_state(*request_id);
-            Fit::when(is_awaited || (event.shows_lock() && is_new), Fit::Stale)
+            Fit::when(is_awaited || is_late_lock, Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
             Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
@@ -930,6 +929,9 @@ impl Step<'_> {
             }
             ControlEvent::ConnectFailed(kind) => {
                 self.s.control.open = false;
+                if kind == ErrorKind::DeviceLocked {
+                    self.device_locked();
+                }
                 self.control_failed(kind, Failed::Connect);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
@@ -941,12 +943,17 @@ impl Step<'_> {
                 let control = &mut self.s.control;
                 if !control.awaits_state(request_id) {
                     // Nothing else of this answer counts.
-                    return self.device_locked(self.core.now_us);
+                    return self.device_locked();
                 }
                 control.validation = Validation::NotNeeded;
                 match result {
                     Ok(reading) => self.state_read(*reading, began_us),
-                    Err(kind) => self.control_failed(kind, Failed::Read),
+                    Err(kind) => {
+                        if kind == ErrorKind::DeviceLocked {
+                            self.device_locked();
+                        }
+                        self.control_failed(kind, Failed::Read);
+                    }
                 }
             }
             ControlEvent::GeometryRead { reading, .. } => {
@@ -964,13 +971,14 @@ impl Step<'_> {
             ControlEvent::CleanupFinished {
                 cleanup_id,
                 attempt,
+                began_us,
                 result,
             } => {
                 let call = Call {
                     cleanup_id,
                     attempt,
                 };
-                self.cleanup_finished(call, result);
+                self.cleanup_finished(call, began_us, result);
             }
             #[cfg(feature = "test-fixtures")]
             ControlEvent::CommandDispatched(envelope) => {
@@ -1011,7 +1019,7 @@ impl Step<'_> {
     fn command_failed(&mut self, kind: ErrorKind) {
         let is_leaving = self.s.control.replacement.is_some();
         match kind {
-            ErrorKind::DeviceLocked => self.device_locked(self.core.now_us),
+            ErrorKind::DeviceLocked => self.device_locked(),
             ErrorKind::AuthExpired => self.authorization_lost(),
             ErrorKind::TransportLost => self.connection_failed(),
             // The backend works with another connection than the state.
@@ -1169,7 +1177,8 @@ impl Step<'_> {
         }
     }
 
-    /// The table of P-08, also used for the other calls of a connection.
+    /// The table of P-08, also used for the other calls of a connection. The caller remembers
+    /// a lock, because only it knows since when.
     fn control_failed(&mut self, kind: ErrorKind, failed: Failed) {
         let next = match kind {
             ErrorKind::AuthExpired => ControlState::Unauthorized,
@@ -1192,9 +1201,6 @@ impl Step<'_> {
                 ControlState::Recovering
             }
         };
-        if kind == ErrorKind::DeviceLocked {
-            self.device_locked(self.core.now_us);
-        }
         // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
         let in_doubt = failed == Failed::Cleanup && self.core.doubt.is_some();
         if in_doubt && next == ControlState::Recovering {
@@ -1232,21 +1238,22 @@ impl Step<'_> {
         }
     }
 
-    /// The backend said at `at_us` that the phone is locked. An answer is not exact about its
-    /// time, so an unlock from the same moment may be older.
-    fn device_locked(&mut self, at_us: u64) {
-        self.locked_from(at_us.saturating_add(1));
+    /// An answer says now that the phone is locked. It is not exact about its time, so an
+    /// unlock from the same moment may be older.
+    fn device_locked(&mut self) {
+        self.locked_since(self.core.now_us.saturating_add(1));
     }
 
-    /// The phone is locked until an unlock that was seen at `unlock_from_us` or later.
-    fn locked_from(&mut self, unlock_from_us: u64) {
+    /// The phone was locked at `at_us` or later. An unlock that was seen then or later ends it.
+    fn locked_since(&mut self, at_us: u64) {
         if !self.s.control.locked {
             self.report(Report::DeviceLocked);
         }
         let control = &mut self.s.control;
         control.locked = true;
         control.awaits_unlock = true;
-        control.unlock_from_us = control.unlock_from_us.max(Some(unlock_from_us));
+        control.unlock_from_us = control.unlock_from_us.max(Some(at_us));
+        control.lock_heard_us = self.core.now_us;
         // A check that already runs may have seen the time before the lock.
         if matches!(control.validation, Validation::Reading { .. }) {
             control.validation = Validation::Needed;
@@ -1293,7 +1300,7 @@ impl Step<'_> {
         }
         // The channel keeps the order, so an unlock after a lock can have the same time.
         if let Some(at_us) = news.locked_us {
-            self.locked_from(at_us);
+            self.locked_since(at_us);
         }
         if let Some(at_us) = news.unlocked_us {
             self.device_unlocked(at_us);
@@ -1347,11 +1354,8 @@ impl Step<'_> {
     fn device_unlocked(&mut self, observed_us: u64) {
         let running = self.is_running();
         let control = &mut self.s.control;
-        control.unlocked_at(observed_us.min(self.core.now_us));
+        control.end_older_lock(observed_us, self.core.now_us);
         control.awaits_unlock = false;
-        control
-            .unlock_from_us
-            .take_if(|from_us| observed_us >= *from_us);
         // A check that already runs may still answer with the lock from before.
         let is_read = matches!(control.validation, Validation::Reading { .. });
         if !running {
@@ -1383,7 +1387,7 @@ impl Step<'_> {
         let health = reading.health;
         // Whatever else is wrong with the connection, the phone is locked.
         if health.device_locked == Some(true) {
-            self.device_locked(self.core.now_us);
+            self.device_locked();
         }
         if !health.connected {
             return self.control_failed(ErrorKind::TransportLost, Failed::Read);
@@ -1471,10 +1475,16 @@ impl Step<'_> {
         });
     }
 
-    fn cleanup_finished(&mut self, call: Call, result: Result<(), ErrorKind>) {
-        // Also if only the next attempt counts, or if the link has ended.
+    fn cleanup_finished(&mut self, call: Call, began_us: u64, result: Result<(), ErrorKind>) {
+        let mut result = result;
         if result == Err(ErrorKind::DeviceLocked) {
-            self.device_locked(self.core.now_us);
+            // Also if only the next attempt counts, or if the link has ended.
+            self.device_locked();
+            if self.s.control.was_unlocked_since(began_us) {
+                // Perhaps the unlock was the newer one. No other one may follow, so nobody waits
+                // for it, and the next connection finds out.
+                result = Err(ErrorKind::Transient);
+            }
         }
         if !self.s.cleanup.awaits(call) {
             return self.s.cleanup.forget_lost();

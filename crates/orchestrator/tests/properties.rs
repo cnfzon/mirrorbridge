@@ -230,6 +230,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         ControlEvent::CleanupFinished {
             cleanup_id: u64::MAX,
             attempt: 1,
+            began_us: sim.now,
             result: Ok(()),
         },
         ControlEvent::CommandFinished {
@@ -376,6 +377,7 @@ fn p6_an_old_release_never_ends_a_new_request() {
                     event: ControlEvent::CleanupFinished {
                         cleanup_id: *cleanup_id,
                         attempt: *attempt,
+                        began_us: sim.now,
                         result,
                     },
                 };
@@ -501,6 +503,7 @@ fn p9_removing_a_cause_keeps_all_others() {
                     event: ControlEvent::CleanupFinished {
                         cleanup_id,
                         attempt,
+                        began_us: sim.now,
                         result: Ok(()),
                     },
                 },
@@ -587,6 +590,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
             events.push(control(ControlEvent::CleanupFinished {
                 cleanup_id,
                 attempt,
+                began_us: sim.now,
                 result,
             }));
         }

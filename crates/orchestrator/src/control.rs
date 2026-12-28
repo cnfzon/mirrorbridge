@@ -134,6 +134,8 @@ pub(crate) struct Control {
     /// Only an unlock that was seen at this time or later ends the lock. A backend may report
     /// an older one, for example from another connection.
     pub unlock_from_us: Option<u64>,
+    /// When the state heard of the last lock.
+    pub lock_heard_us: u64,
     /// The phone was unlocked at this time, by its own report or by a health check that began
     /// then. A check that began earlier says nothing about a lock any more.
     pub unlocked_us: Option<u64>,
@@ -185,6 +187,7 @@ impl Control {
             locked: false,
             awaits_unlock: false,
             unlock_from_us: None,
+            lock_heard_us: 0,
             unlocked_us: None,
             left_locked: false,
             target_confirmed: false,
@@ -206,6 +209,7 @@ impl Control {
         self.locked = self.left_locked;
         self.awaits_unlock = self.left_locked;
         self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
+        self.lock_heard_us = now_us;
         self.target = Some(next);
         self.replacement = None;
         self.target_confirmed = false;
@@ -215,6 +219,24 @@ impl Control {
     /// useless.
     pub fn awaits_state(&self, answer: u64) -> bool {
         matches!(self.validation, Validation::Reading { request_id } if request_id == answer)
+    }
+
+    /// An unlock was reported. It ends every lock that was seen before.
+    ///
+    /// Both times come from the backend. If its clock was ahead when it saw the lock, no unlock
+    /// would be late enough. So one that was seen after the state heard of the lock is enough,
+    /// unless it is from the future too.
+    pub fn end_older_lock(&mut self, observed_us: u64, now_us: u64) {
+        let is_after_news = self.lock_heard_us < observed_us && observed_us <= now_us;
+        self.unlock_from_us
+            .take_if(|from_us| is_after_news || observed_us >= *from_us);
+        self.unlocked_at(observed_us.min(now_us));
+    }
+
+    /// Whether an answer "locked" to a call that began at this time can be older than the last
+    /// unlock. The call does not say when it saw the lock.
+    pub fn was_unlocked_since(&self, began_us: u64) -> bool {
+        self.unlocked_us.is_some_and(|at_us| at_us >= began_us)
     }
 
     /// The phone was unlocked at this time.

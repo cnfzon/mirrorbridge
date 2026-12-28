@@ -577,14 +577,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         }
         let purpose = self.places.first()?;
         match purpose {
-            Purpose::Release {
-                link,
-                cleanup_id,
-                attempt,
-            } if self.link != Some(link) => {
+            Purpose::Release { link, .. } if self.link != Some(link) => {
                 // Never silent: the state decides what becomes of the obligation.
                 self.places.remove(purpose);
-                self.released(link, cleanup_id, attempt, Err(ErrorKind::TransportLost));
+                self.release_failed(purpose, ErrorKind::TransportLost);
                 None
             }
             Purpose::ReadState { link, .. } | Purpose::ReadGeometry { link, .. }
@@ -699,17 +695,13 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             return false;
         }
         match purpose {
-            Purpose::Release {
-                link,
-                cleanup_id,
-                attempt,
-            } => {
+            Purpose::Release { .. } => {
                 let kind = if is_over {
                     ErrorKind::Timeout
                 } else {
                     ErrorKind::Cancelled
                 };
-                self.released(link, cleanup_id, attempt, Err(kind));
+                self.release_failed(purpose, kind);
             }
             Purpose::Disconnect { .. } => {
                 self.disconnected(purpose);
@@ -746,14 +738,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     /// The call returned by itself.
     fn answered(&mut self, purpose: Purpose, began_us: u64, answer: Answer) {
         match (purpose, answer) {
-            (
-                Purpose::Release {
-                    link,
-                    cleanup_id,
-                    attempt,
-                },
-                Answer::Released(result),
-            ) => self.released(link, cleanup_id, attempt, result),
+            (Purpose::Release { .. }, Answer::Released(result)) => {
+                self.released(purpose, began_us, result);
+            }
             (Purpose::Disconnect { .. }, Answer::Disconnected) => self.disconnected(purpose),
             (Purpose::Connect { link, .. }, Answer::Connected(Ok((capabilities, events)))) => {
                 self.link = Some(link);
@@ -823,13 +810,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     fn answer_without_backend(&mut self, purpose: Purpose) {
         match purpose {
-            Purpose::Release {
-                link,
-                cleanup_id,
-                attempt,
-            } => {
+            Purpose::Release { .. } => {
                 self.places.remove(purpose);
-                self.released(link, cleanup_id, attempt, Err(ErrorKind::TransportLost));
+                self.release_failed(purpose, ErrorKind::TransportLost);
             }
             Purpose::Disconnect { .. } => {
                 self.places.remove(purpose);
@@ -866,19 +849,32 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         self.answers.push(control(link, event));
     }
 
-    fn released(
-        &mut self,
-        link: Link,
-        cleanup_id: u64,
-        attempt: u32,
-        result: Result<(), ErrorKind>,
-    ) {
-        let event = ControlEvent::CleanupFinished {
+    /// When the running call began. Now, if the backend was not even called.
+    fn began_us(&self) -> u64 {
+        let current = self.current.as_ref();
+        current.map_or_else(|| self.clock.now_us(), |current| current.began_us)
+    }
+
+    /// The backend gave no answer.
+    fn release_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
+        self.released(purpose, self.began_us(), Err(kind));
+    }
+
+    fn released(&mut self, purpose: Purpose, began_us: u64, result: Result<(), ErrorKind>) {
+        if let Purpose::Release {
+            link,
             cleanup_id,
             attempt,
-            result,
-        };
-        self.answers.push(control(link, event));
+        } = purpose
+        {
+            let event = ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                began_us,
+                result,
+            };
+            self.answers.push(control(link, event));
+        }
     }
 
     fn disconnected(&mut self, purpose: Purpose) {
@@ -905,7 +901,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             Purpose::ReadState { link, request_id } => {
                 let event = ControlEvent::StateRead {
                     request_id,
-                    began_us: self.clock.now_us(),
+                    began_us: self.began_us(),
                     result: Err(kind),
                 };
                 (link, event)

@@ -265,11 +265,13 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::CleanupFinished {
             cleanup_id: 1,
             attempt: 1,
+            began_us: sim.now,
             result: Ok(()),
         },
         ControlEvent::CleanupFinished {
             cleanup_id: 1,
             attempt: 1,
+            began_us: sim.now,
             result: Err(ErrorKind::Timeout),
         },
         ControlEvent::CommandDispatched(Box::new(sim.envelope(None, key(true)))),
@@ -441,6 +443,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
         ControlEvent::CleanupFinished {
             cleanup_id: sim.release().1,
             attempt: 1,
+            began_us: sim.now,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::CommandFinished {

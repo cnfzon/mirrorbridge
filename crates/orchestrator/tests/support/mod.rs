@@ -794,6 +794,7 @@ impl Sim {
             ControlEvent::CleanupFinished {
                 cleanup_id,
                 attempt,
+                began_us: self.now,
                 result,
             },
         );

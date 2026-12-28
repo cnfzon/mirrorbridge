@@ -155,6 +155,11 @@ pub struct Stage {
     pub call_polls: usize,
     active: Option<Method>,
     pub overlaps: u32,
+    /// The time of the last turn.
+    turned_us: u64,
+    /// When the last health check and the last release began: not before the last turn, and not
+    /// after the mock was called. The test may move the clock in between.
+    began_us: [(u64, u64); 2],
 
     /// The input of every transition.
     pub batches: Vec<(u64, Vec<Event>)>,
@@ -317,6 +322,12 @@ impl Visit {
             stage.calls.push((now, method, Mark::Called));
             stage.journal.push((now, Note::Call(method, Mark::Called)));
             stage.overlaps += u32::from(stage.active.replace(method).is_some());
+            let began_us = (stage.turned_us, now);
+            match method {
+                Method::Health => stage.began_us[0] = began_us,
+                Method::Release => stage.began_us[1] = began_us,
+                _ => {}
+            }
         }
         reach(&watched.shared, Point::Called(method));
         Self {
@@ -732,7 +743,13 @@ impl Ports for Desk {
             if stage.is_quiet {
                 return;
             }
+            stage.turned_us = now_us;
             for event in events {
+                if let Some((call, began_us)) = answers_a_call(event) {
+                    let (first, last) = stage.began_us[call];
+                    let is_right = first <= began_us && began_us <= last;
+                    assert!(is_right, "{event:?} began in {first}..={last}");
+                }
                 if let Some(failure) = failure(&stage, events.len(), event, now_us) {
                     stage.failures.push(failure);
                 }
@@ -832,6 +849,7 @@ fn heard(event: &Event) -> Option<Note> {
             cleanup_id,
             attempt,
             result,
+            ..
         } => Some(Note::Cleaned(*cleanup_id, *attempt, result.is_ok())),
         _ => None,
     }
@@ -901,6 +919,27 @@ pub struct Rig {
     pub frame_id: u64,
     pub support: EvidenceSupport,
     pub orientation: Option<Orientation>,
+}
+
+/// The backend itself answered a health check (0) or a release (1), which began then. The
+/// actor speaks for a backend that does not answer, but it never says "locked".
+fn answers_a_call(event: &Event) -> Option<(usize, u64)> {
+    let Event::Control { event, .. } = event else {
+        return None;
+    };
+    match event {
+        ControlEvent::StateRead {
+            began_us,
+            result: Ok(_) | Err(ErrorKind::DeviceLocked),
+            ..
+        } => Some((0, *began_us)),
+        ControlEvent::CleanupFinished {
+            began_us,
+            result: Ok(()) | Err(ErrorKind::DeviceLocked),
+            ..
+        } => Some((1, *began_us)),
+        _ => None,
+    }
 }
 
 impl Rig {

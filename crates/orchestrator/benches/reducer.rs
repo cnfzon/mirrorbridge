@@ -171,6 +171,7 @@ fn main() {
         ControlEvent::CleanupFinished {
             cleanup_id,
             attempt,
+            began_us: 0,
             result: Ok(()),
         },
     );

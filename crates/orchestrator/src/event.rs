@@ -196,32 +196,34 @@ impl Event {
             // What the backend reported while it connected belongs to this connection. It
             // opens nothing by itself.
             Self::Control {
-                event: ControlEvent::Connected { .. },
+                event:
+                    ControlEvent::Connected { .. }
+                    | ControlEvent::ConnectFailed(ErrorKind::DeviceLocked),
                 ..
             } => 3,
             Self::Control {
                 event: ControlEvent::Observed(_),
                 ..
             } => 4,
-            // News about the phone too, but an unlock in the snapshot can be newer. If the user
-            // leaves the phone in the same batch, the lock comes first and is remembered.
+            // News about the phone too. If the user leaves it in the same batch, the lock comes
+            // first and is remembered.
             Self::Control { event, .. } if event.shows_lock() => 5,
-            Self::InputLost { .. } => 5,
-            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 6,
+            Self::InputLost { .. } => 6,
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 7,
             // What can open input comes after everything that closes it. Otherwise it
             // would open and close again, with one more cleanup.
             Self::Ui {
                 event: UiEvent::GeometryPresented { .. },
                 ..
-            } => 12,
-            Self::Ui { .. } => 7,
-            Self::User { .. } => 8,
-            Self::Stream { .. } => 9,
-            Self::AttemptDue { .. } => 10,
-            Self::Control { .. } => 11,
-            Self::TargetConfirmed(_) => 13,
-            Self::Tick => 14,
-            Self::Command { .. } => 15,
+            } => 13,
+            Self::Ui { .. } => 8,
+            Self::User { .. } => 9,
+            Self::Stream { .. } => 10,
+            Self::AttemptDue { .. } => 11,
+            Self::Control { .. } => 12,
+            Self::TargetConfirmed(_) => 14,
+            Self::Tick => 15,
+            Self::Command { .. } => 16,
         }
     }
 
@@ -407,6 +409,8 @@ pub enum ControlEvent {
         cleanup_id: u64,
         /// Copied from the request.
         attempt: u32,
+        /// When the backend was called. The answer says nothing about the time before.
+        began_us: u64,
         /// The result.
         result: Result<(), ErrorKind>,
     },
@@ -430,7 +434,8 @@ pub enum ControlEvent {
 }
 
 impl ControlEvent {
-    /// The answer to a request says that the phone is locked. It never opens input.
+    /// The answer to a health check or a release says that the phone is locked. It never opens
+    /// input.
     pub(crate) const fn shows_lock(&self) -> bool {
         match self {
             Self::StateRead {
@@ -442,8 +447,7 @@ impl ControlEvent {
             }
             | Self::CleanupFinished {
                 result: Err(kind), ..
-            }
-            | Self::ConnectFailed(kind) => matches!(kind, ErrorKind::DeviceLocked),
+            } => matches!(kind, ErrorKind::DeviceLocked),
             _ => false,
         }
     }

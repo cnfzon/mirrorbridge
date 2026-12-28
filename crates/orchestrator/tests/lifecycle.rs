@@ -427,6 +427,7 @@ fn p1b2_p10_02_a_new_session_waits_for_the_end_of_the_old_one() {
         ControlEvent::CleanupFinished {
             cleanup_id: request.1,
             attempt: request.2,
+            began_us: sim.now,
             result: Ok(()),
         },
         ControlEvent::Disconnected,

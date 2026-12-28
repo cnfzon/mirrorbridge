@@ -42,7 +42,7 @@ A cause that no row names gets 0 ms, until a record puts it into the other row.
 
 **What can be pressed** is decided when the command is dispatched: a key, a button or a finger is down, or the command itself presses, lets go or draws a gesture. Nothing else starts while it runs, so the answer cannot change.
 
-**Lost input** means the event that the inbox sends when it cannot keep an end, a cancellation, a modifier or a movement (ADR-0003, G3). An end that is lost **in the queue of the reducer** while its press is down follows the same rule, for the same reason.
+**Lost input** means the event that the inbox sends when it cannot keep an end, a cancellation, a modifier or a movement (ADR-0003, G3). An end that is lost **in the queue of the reducer** while its press is down follows the same rule, for the same reason. That includes an end that goes because the movement before it expired, in either order. If the queue is emptied because input closed for another reason, the end goes with it, and the time of that other reason counts.
 
 **Lost events** are those that the snapshot of the receiver counts as lost. An event that was overwritten in its slot is not lost: point 7 already treats it as if the worst of its group had happened.
 
@@ -60,7 +60,9 @@ A cause that no row names gets 0 ms, until a record puts it into the other row.
 
 No frozen interface changes, and `Event::InputLost` keeps its shape. More commands end as `Unknown`. That needs a way out of the doubt (ADR-0004, point 5), and until step S6 only a new session with a new backend state has one. For the five situations the ruling prefers this over a command that nobody controls.
 
-How often this happens is not known. Lost events and an overflow of the inbox should be rare. `[VERIFY_ON_DEVICE]` in P4.
+**A slow drag pays for it.** If the last movement of a drag expires after 50 ms in the queue, its end goes too. The running command then gets 0 ms, ends as `Unknown`, and input stays closed until step S6 or a new process. The ruling names the lost end of a drag, so this is what it asks for. If test M4 shows that real users meet it, an end that the state itself discards could keep the 500 ms. That would be a decision of the maintainer.
+
+How often the rest happens is not known. Lost events and an overflow of the inbox should be rare. `[VERIFY_ON_DEVICE]` in P4.
 
 ## Alternatives considered
 

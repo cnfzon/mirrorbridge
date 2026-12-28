@@ -125,6 +125,7 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
 | PP-15 | 3.6 | [0014](adr/0014-first-reconnect-after-a-close.md) | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for the first attempt of the stream | Undecided. Nothing starts a reconnect yet. |
+| PP-16 | 3.5, ADR-0004, points 1 and 3 | [0015](adr/0015-grace-time-of-unlisted-causes.md) | ADR-0004 names the grace time of eight causes and says nothing about others | 0 ms for a cause that can hide something worse, at most 500 ms for the two that cannot | As proposed, by the ruling of the maintainer in Master Task 007.3.1. The record itself is not accepted. |
 
 ## Decisions on open points of P1B-1
 
@@ -156,7 +157,7 @@ The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies 
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) is proposed too. It records a ruling that step S3 follows already. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
@@ -181,6 +182,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
 | PP-15 | — | Listed in ADR-0014 | Waits for the maintainer | UNVERIFIED |
+| PP-16 | — | Listed in ADR-0015: `grace_causes.rs`, `grace.rs` | Rules implemented in P1B-3 S3 by a ruling. The record waits for the maintainer. | PASS, simulated |
 
 ## Traceability of findings
 

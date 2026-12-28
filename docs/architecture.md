@@ -56,7 +56,7 @@ CI checks these rules for the existing core crates with `scripts/check-dependenc
 - The command queue is part of the reducer's state, with at most 64 entries. A command that is not sent has a result with the reason. The reducer records a dispatch before the executor may start the I/O.
 - Each subsystem has its own retry budget and at most one reconnect task (ADR-0006).
 - The stream's input eligibility comes from one table. A visible picture does not mean that input is allowed (ADR-0002).
-- A command that starts a new effect needs recent evidence from the iPhone at dispatch (ADR-0002).
+- A command that starts a new effect needs recent evidence from the iPhone at dispatch (ADR-0002), and again directly before the call of the backend.
 - The actor reacts to events while a command runs. A command with an unknown result is never sent again, and closes input until its end is confirmed (ADR-0004).
 - Only the orchestrator changes the geometry epoch. Absolute input needs an orientation that was tested on a device (ADR-0005).
 - The validation mode is separate from normal input and never opens it (ADR-0005).

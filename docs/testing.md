@@ -20,8 +20,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 727 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 55 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 858 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 65 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -175,6 +175,59 @@ cargo test -p mirrorbridge-orchestrator --test actor_properties -- --nocapture
 ACTOR_SEED=1001 ACTOR_CASES=100000 cargo test -p mirrorbridge-orchestrator --test actor_properties
 ```
 
+### Hardening of step S3
+
+Tests of Master Task 007.3.1. Each confirmed defect has tests that failed on the code before its fix.
+
+| Topic | Test functions | Where |
+|---|---|---|
+| CR-15: evidence at the moment of the call | 10 | `actor_authorization.rs`. 77 cases around the limit of 250 ms: 50 of them started something with old evidence before the fix. |
+| CR-16: errors of a command | 16 | `actor_errors.rs`. All 16 kinds with all 4 deliveries, with and without events, also in one batch with other causes. |
+| CR-17: deferrals | 10 | `actor_looks.rs`, with 9 kinds of news |
+| Bound of a poll | 5 | `actor_poll.rs`. 1,003 turns in one poll before the fix. |
+| Grace time of each cause | 9 | `grace_causes.rs`. The table of the ruling, every pair of causes, and which time counts. |
+| Limits of the calls, lateness, a slow stop | 12 | `actor_lateness.rs` |
+| Bounds of one batch for each kind of effect | 2 more | `bounds.rs` |
+| Findings of the nine reviews | 51 | `fix_review.rs` |
+| Records of KI-25 and KI-26 | 2 | `actor_errors.rs` (counted above), `geometry.rs` |
+
+**Ten more properties**, 100,000 cases each, seed `0x4D420B35`, in `hardening_properties.rs`. They use the world of `actor_properties.rs`, and add errors of every kind, lost events, sleeps inside the actor, and news while a command waits for its start. **All rules of both files are checked in every case.**
+
+| Property | Must occur at least |
+|---|---|
+| H1, at the call of `execute`, an admissible proof is younger than 250 ms if the command starts something | 50,000 starts, 500 late ones, 100 refused as too old |
+| H2, after an error that forbids it, no command goes out before a new proof | 50,000 errors that forbid, 2,000 commands after a proof |
+| H3, an error never changes the delivery | 50,000 failures, 10,000 of them unknown, each of the 64 pairs 200 times |
+| H4, no error ends a doubt. Also on the reducer alone, with old answers, new backends and new sessions. | 10,000 unknown failures, 20,000 doubts, 1,000 new sessions |
+| H5, the end of the grace time only ever comes earlier | 500 times earlier, 20,000 times the same |
+| H6, a loss that cannot wait drops the command and asks for the release in the same microsecond | 20,000 losses |
+| H7, news hold back a command four times at most | 20,000 deferrals, 5,000 commands taken back |
+| H8, every poll ends within 8 turns | 20,000 long polls |
+| H9, an error never asks for a second cleanup | 1,000 second attempts, 10,000 failures while input is closed |
+| H10, the end of a command with an error is never lost in a batch | 30,000 failures, 5,000 next to other causes |
+
+They also pass with the seeds 1001 and 20261227. To run them again:
+
+```sh
+HARDENING_SEED=1001 cargo test -p mirrorbridge-orchestrator --test hardening_properties -- --nocapture
+```
+
+**Older tests that changed.** The 727 tests of the state before the hardening are all still there. No assertion was removed without a stricter one in its place.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `grace.rs`: `rt_04_07_…`, row "lost input" | 500 ms | 0 ms, because the gesture touches the screen | Ruling on the grace time |
+| `dispatch.rs`: `rt_03_05_…` | The command under an expired `Up` got 500 ms, and input opened again | It is dropped at once. Its result is `Unknown`, so input stays closed. | The same |
+| `actor_overflow.rs`: `an_overflow_while_the_press_is_running` | The press ended by itself after 100 ms, then the release | The press is dropped at once, then the release. The order of the calls is still checked. | The same |
+| `external_review.rs`: `cr12_11_…` | The old session ended without a word about its running command | The end of the command comes first, as the actor always reports it | A new connection waits for this word (IR-2) |
+| `queue_properties.rs`, the long run | — | Must see more than 10 causes that cannot wait | Stricter |
+| `bounds.rs`, the search for a large batch | Had to find one with more than 16 effects | Has to find one with 3 effects more than its largest single event. A new test checks a bound for each kind of effect. | The large batches came from several targets in one batch, which all connected. Now only the last one does, so 13 effects is the highest number that was found. |
+| `actor_properties.rs`, P7 and P8 | With the seed 1001, P7 met its case 2,995 times and needs 3,000. The margin was as thin before the hardening: 3,015, and 103 of 100 for P8. | Commands and time are more frequent among the random events. P7 meets its case at least 3,415 times and P8 at least 133 times, with each of the three seeds. **No minimum changed.** | A property must not depend on the luck of a seed |
+| `mock_backend.rs`, `support/` | The error kind was dropped, and answers had no time | Both are passed on, and the rig checks the time of every answer | New fields |
+| Hashes in `scenarios.rs`, `queue_properties.rs`, `actor_properties.rs` | — | New | New fields in the state and new rules. For `scenarios.rs`, the 47 effects and their times are the same as before. |
+
+Other lines changed only because `CommandFinished` has the error, and `StateRead` and `CleanupFinished` have the time of the call.
+
 ### Properties of P1B-2 with the actor
 
 The invariants of the [crate](../crates/orchestrator/README.md#invariants) are checked after every transition of the actor. For the rest:
@@ -298,6 +351,33 @@ Run on 2026-12-27 in copies outside the repository: 85 mutants chosen by hand. T
 | The change of the target does not remove a confirmation | None can be accepted meanwhile. Mutant 84 removes both guards and is killed. Mutant 85 covers finding I-1. |
 | The end of a call without an answer is no reason to look for the next one | `gives_up()` also says so when no call runs |
 | A read that was interrupted for a command is forgotten | Cannot happen before the heartbeat of S4, which must [test it](phase-1b3-s3-design.md#19-what-s4-has-to-do) |
+
+### Mutation tests of the hardening
+
+Run on 2026-12-28 in copies outside the repository, on the final code of the hardening (`aa9f055`). 135 mutants are new, and 81 of the 85 above ran again. The other four no longer apply: the lines with the grace time and with the last check before `execute` were replaced, and new mutants cover the lines that took their place. The copy without a mutation passed with the same settings.
+
+Each mutant ran against the unit and example tests, then the races, batches and sequences, and then, if it survived, all properties, with 20,000 cases for the hardening and 6,000 for the actor. A mutant counts as killed only if a test failed. The run had a time limit, and a mutant that reached it would have its own row.
+
+| Result | In the run | At the end |
+|---|---|---|
+| Killed | 208 | 210 |
+| Survived | 1 | 0 |
+| Equivalent | 6 | 6 |
+| Timeout | 0 | 0 |
+| Invalid | 1 | 0 |
+| Not executed | 0 | 0 |
+| **Mutants** | **216** | **216** |
+
+- They cover the checks right before `execute` and their limits, every error of a command and its delivery, every grace time, the deferrals, the turns of one poll, one cleanup, the order of the causes, and every rule about a lock, an unlock and their times.
+- **Survived:** "look first, register the waker later". The older test for it could notice the mutant only at its first event, so it depended on luck: it failed in 1 of 8 runs. A new test uses up the waker in each of 20,000 rounds, and failed in 8 of 8. The product code was right and did not change.
+- **Invalid:** one older mutant no longer compiled, because its patch did not know a new caller. It was corrected and is killed.
+- Earlier runs on earlier versions had survivors too. Two showed gaps in the tests: the place of a locked answer in the order of a batch, and the time of the latest unlock. A comparison of both versions with random batches found that the first of them could open input on a locked phone. Both have tests now. Two others were redundant lines, which are gone.
+- In the first runs, the tool did not apply some mutants that need more than one replacement, so they looked like survivors. That was a defect of the tool and it was corrected. Every number above comes from the last run.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| A command of an old connection starts, with only one of its guards removed | `State::may_start()` checks the same. The mutant without both guards is killed. |
+| The five of the section above | As before |
 
 ## GPU benchmark plan for P2
 

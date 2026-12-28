@@ -105,41 +105,49 @@ The four rows with results grew by 16 bytes for each result that has space, calc
 
 ## Actor
 
-Step S3, measured on 2026-12-27 at `57cde12` on the same kind of machine: `cargo bench -p mirrorbridge-orchestrator --bench actor`. One run. The mock answers at once and the ports do nothing, so this is the cost of the actor alone. **It is no latency on Windows and none of an iPhone.**
+Step S3 after its hardening, measured on 2026-12-28 at `ef6a6e2`, and before it at `9b92482`: `cargo bench -p mirrorbridge-orchestrator --bench actor`. Both versions ran alternately, five times each, on the same kind of machine as above. Each value is the median of the five runs, and "Max" the highest value of all. The mock answers at once and the ports do nothing, so this is the cost of the actor alone. **It is no latency on Windows and none of an iPhone.**
 
-| Operation | Median ns | P95 ns | P99 ns | Max ns | Samples |
-|---|---|---|---|---|---|
-| Reading the clock | 35 | 40 | 45 | 36,520 | 100,000 |
-| Poll without any work | 402 | 471 | 676 | 71,710 | 100,000 |
-| Batch with one event | 1,091 | 1,562 | 5,035 | 158,032 | 100,000 |
-| Batch with 6 events | 2,013 | 3,551 | 7,913 | 2,118,239 | 100,000 |
-| Batch with many closing reasons | 8,461 | 11,045 | 25,509 | 131,506 | 10,000 |
-| Send a command and start it | 3,234 | 3,929 | 8,574 | 51,393 | 10,000 |
-| The command ends, and the reducer hears it | 1,763 | 2,296 | 5,911 | 47,548 | 10,000 |
-| Send a lock: drop the future, start the release | 4,190 | 7,114 | 11,431 | 129,694 | 10,000 |
-| The grace time ends | 5,473 | 10,264 | 22,907 | 69,936 | 10,000 |
-| Send a lost input: request and start the release | 2,101 | 2,772 | 4,212 | 292,456 | 10,000 |
-| Send UserStop during a command: start the release | 4,203 | 10,036 | 15,428 | 61,357 | 10,000 |
-| A tap that needs a new probe | 3,462 | 4,542 | 9,639 | 113,685 | 10,000 |
-| Full inbox: refuse a tap | 71 | 75 | 78 | 19,438 | 100,000 |
-| Full inbox: refuse an end that is lost already | 106 | 111 | 117 | 23,778 | 100,000 |
-| Reject an event of an old stream | 55 | 59 | 63 | 39,064 | 100,000 |
-| Full inbox and full queue: one poll | 26,192 | 39,293 | 69,374 | 235,325 | 2,000 |
-| Read a snapshot of the event channel | 62 | 70 | 82 | 41,659 | 100,000 |
+| Operation | Before, median ns | Median ns | P95 ns | P99 ns | Max ns | Samples per run |
+|---|---|---|---|---|---|---|
+| Reading the clock | 31 | 26 | 33 | 37 | 30,163 | 100,000 |
+| Poll without any work | 328 | 354 | 424 | 487 | 130,382 | 100,000 |
+| Batch with one event | 1,055 | 1,080 | 1,129 | 1,400 | 170,158 | 100,000 |
+| Batch with 6 events | 1,999 | 2,069 | 2,161 | 3,350 | 948,439 | 100,000 |
+| Batch with many closing reasons | 5,621 | 6,124 | 9,553 | 17,221 | 96,752 | 10,000 |
+| Send a command and start it | 2,476 | 2,649 | 3,431 | 4,804 | 276,455 | 10,000 |
+| The command ends, and the reducer hears it | 1,303 | 1,401 | 1,847 | 2,344 | 177,711 | 10,000 |
+| Send a lock: drop the future, start the release | 3,146 | 3,312 | 4,591 | 6,791 | 133,155 | 10,000 |
+| The grace time ends | 3,948 | 4,093 | 5,225 | 8,913 | 164,700 | 10,000 |
+| Send a lost input: request and start the release | 1,592 | 1,667 | 2,179 | 2,843 | 141,801 | 10,000 |
+| Send UserStop during a command: start the release | 3,095 | 3,244 | 4,573 | 6,382 | 227,109 | 10,000 |
+| A tap that needs a new probe | 2,530 | 2,561 | 3,407 | 4,776 | 88,158 | 10,000 |
+| The last look at the evidence, until `execute` is called | — | 264 | 354 | 474 | 23,071 | 10,000 |
+| Full inbox: refuse a tap | 57 | 55 | 58 | 61 | 26,429 | 100,000 |
+| Full inbox: refuse an end that is lost already | 82 | 82 | 83 | 87 | 118,698 | 100,000 |
+| Reject an event of an old stream | 43 | 44 | 45 | 53 | 36,924 | 100,000 |
+| Full inbox and full queue: one poll | 19,963 | 20,486 | 25,725 | 38,215 | 191,210 | 2,000 |
+| Read a snapshot of the event channel | 59 | 59 | 61 | 65 | 113,596 | 100,000 |
 
+- **The hardening costs about 4% in the median over all rows**, at most 9% in one row. That is below 0.6 µs everywhere. The new parts are the second check right before `execute` and the times of locks and calls.
+- "The last look at the evidence" is the time from the last reading of the clock to the call of the backend (CR-15). Its maximum is what was seen here, and no upper bound: the system can pause the thread there for longer.
 - "Full inbox and full queue" is the longest poll: 8 turns, and 64 commands wait in the queue. Then the actor returns and wakes itself.
 - One batch with six events costs about as much as two single ones, because it is one transition.
-- 600 s of virtual time with a busy user, 133,681 polls and 56,885 commands, took 392 ms: 2,936 ns for each poll.
+- 600 s of virtual time with a busy user, 133,681 polls and 56,885 commands, took 340 ms: 2,548 ns for each poll, and 2,305 ns before.
 - The maxima include interruptions by the operating system and other machines on the same host.
 
 ### Memory of the actor
 
 | Item | Value |
 |---|---|
-| `State`, `Event`, `Effect`, `CommandEnvelope` | 1,920, 112, 112 and 128 bytes |
-| Future of the actor, with the ports of the benchmark | 5,728 bytes |
-| Largest batch | 92 events and 96 effects by contract. The search found 21 effects at most. |
-| Peak with three texts of 64 KiB: one running, one in the queue, one in the inbox | 262,433 bytes above the running one |
+| `State`, `Event`, `Effect`, `CommandEnvelope` | 2,048, 112, 112 and 128 bytes. Before the hardening, `State` had 1,920. |
+| Future of the actor, with the ports of the benchmark | 6,016 bytes, before 5,728 |
+| Largest batch | 92 events and 96 effects by contract. The rules allow 85 events and 37 effects. The search found 13 effects at most. |
+| Peak of one poll with three texts of 64 KiB: one running, one in the queue, one in the inbox | 197,488 bytes above its start. 263,152 if the senders fill the inbox again. |
+| Everything at once: a running text, 64 texts in the queue, a full inbox, a full batch | 372,224 bytes above an idle actor. Calculated bound: about 440 KB. |
+
+An older version of this page had 262,433 bytes for the three texts. That number contained a copy that the test rig made itself. The [record of the step](phase-1b3-s3-design.md#memory) has all numbers with their kinds.
+
+The next table is from before the hardening:
 
 | Poll | Allocations | Bytes | Peak above the start |
 |---|---|---|---|
@@ -175,3 +183,25 @@ Both versions ran alternately, three times each, on the same machine: step S2 (`
 | A mouse with 1,000 Hz: 142259 events, for each event | 521 | 623 | 799 | 682 |
 
 The machine was noisy: single rows moved between 0.72 and 1.64 times the old value, in both directions. The median over all rows is 1.11. So one transition is probably about a tenth slower than in S2, which is below 0.1 µs. The new parts are the time limit of a command and the sorting of a batch.
+
+### The reducer before and after the hardening
+
+The same two versions and the same method, `--bench reducer`:
+
+| Operation | Before, median ns | After, median ns | Before, P99 ns | After, P99 ns |
+|---|---|---|---|---|
+| Transition: time only | 357 | 373 | 512 | 610 |
+| Transition: a new frame | 374 | 393 | 550 | 627 |
+| Transition: a command is dispatched | 432 | 438 | 612 | 734 |
+| Transition: a stale event | 163 | 162 | 225 | 240 |
+| Cleanup: a release returned | 369 | 391 | 450 | 585 |
+| Event snapshot with three events | 426 | 450 | 569 | 654 |
+| Probe: it was answered | 371 | 386 | 431 | 615 |
+| Queue: a command goes straight out | 568 | 593 | 919 | 781 |
+| Queue: the first of 64 is sent | 1,542 | 1,525 | 2,538 | 2,389 |
+| Queue: 64 commands expire | 16,926 | 16,839 | 32,178 | 32,850 |
+| Queue: a lost end closes input | 2,250 | 2,298 | 3,465 | 3,371 |
+| D4: the answer sends the tap | 489 | 523 | 763 | 731 |
+| A mouse with 1,000 Hz, for each event | 434 | 465 | 483 | 562 |
+
+All 51 rows stayed between 0.97 and 1.07 times the old value, and the median over all rows is 1.04. `State` grew from 1,920 to 2,048 bytes, and a transition copies it.

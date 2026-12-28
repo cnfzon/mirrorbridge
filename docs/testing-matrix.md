@@ -147,7 +147,7 @@ All tests run the real actor or `reduce_batch()` with the mock, in virtual time.
 | RT-03-10 | PASS | `actor_stop.rs`: `rt_03_10_…` (2) | A stop with a stuck release ends after 2,000 ms, and the release is reported as unconfirmed |
 | RT-04-03 | PASS | `actor_races.rs`: `rt_04_03_…`; `actor_defects.rs`: `rt_04_03_…` (2); `control/tests/mock.rs`: `rt_04_03_…` | Every event at every point of the actor where something can arrive |
 | RT-04-06 | **PARTIAL** | `actor_grace.rs`, `grace.rs`: `rt_04_06_…` | Close, discard, drop, record, release. "Recover" needs S6, and nothing simulates it. |
-| RT-04-07 | PASS | `actor_grace.rs`: `rt_04_07_…` (3); `grace.rs`: `rt_04_07_…` | One cleanup request, `Unknown` without a proof |
+| RT-04-07 | PASS | `actor_grace.rs`: `rt_04_07_…` (3); `grace.rs`: `rt_04_07_…`; `grace_causes.rs` | One cleanup request, `Unknown` without a proof |
 | RT-04-08 | PASS | `actor_stop.rs`: `case_01_…`, `case_03_…`, `case_08_…` | Counts requests. A second attempt of one request is allowed (ADR-0004). |
 | RT-04-22 | PASS | `batch.rs`: `rt_04_22_…` (2); `actor_simultaneous.rs`: `rt_04_22_…` | All 1,957 ordered subsets of the six events, and all of nine. The expected result comes from the test's own table. |
 | RT-04-23 | PASS | `actor_grace.rs`, `grace.rs`: `rt_04_23_…` (4) | A later cause only shortens the time |

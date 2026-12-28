@@ -126,7 +126,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is merged: 10 contracts `PASS`. S3 is ready for review: 6 contracts `PASS`, and RT-04-06 `PARTIAL` until S6 recovers. The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ, and says [what S4 has to do](phase-1b3-s3-design.md#19-what-s4-has-to-do).
+S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is merged: 10 contracts `PASS`. S3 is ready for review: 6 contracts `PASS`, and RT-04-06 `PARTIAL` until S6 recovers. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. The [readiness review of S4](phase-1b3-s4-design.md) is a design, and no part of S4 is implemented.
 
 ## Exit criteria
 
@@ -145,11 +145,13 @@ S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconne
 
 ## Needed from the maintainer
 
-Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`).
+Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`). In Master Task 007.3.1 the maintainer also ruled on the grace time, the limits of the calls, `InputLost` and four deferrals, see the [record of S3](phase-1b3-s3-design.md#1-decisions-of-the-maintainer).
 
 | Decision | Before | Without it |
 |---|---|---|
+| Accept [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), the wording of the ruling on grace times | With S3 | The code follows the ruling, and the record stays a proposal |
 | Authorize S4 to S6, one after the other | Each step | No start |
+| [Eight decisions](phase-1b3-s4-design.md#6-decisions-needed) about the heartbeat | S4 | Two accepted records contradict each other about the metrics, and a busy user could hold back every check |
 | [ADR-0014](adr/0014-first-reconnect-after-a-close.md): no delay for the first attempt after a reported close (KI-22) | S5 | ADR-0002 and ADR-0006 contradict each other |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

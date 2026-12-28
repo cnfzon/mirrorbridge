@@ -8,14 +8,14 @@
 
 | Part | State after S3 | Missing for S4 |
 |---|---|---|
-| `Effect::ReadState` | Requested after a connection, after a change of the capabilities, after lost events and after an unlock | A schedule |
+| `Effect::ReadState` | Requested after a connection, a change of the capabilities, lost events, an unlock, and some [errors of a command](phase-1b3-s3-design.md#errors-of-a-command) | A schedule |
 | `Purpose::ReadState` | `health_check()` and `device_metrics()` in one call, 1,500 ms together | Two results instead of one ([M1, M2](#5-metrics-that-fail)) |
 | Order of the calls | A read makes room for a release, a disconnect, a connection and a command, and begins again afterwards | A limit for how often that may happen ([section 4](#4-starvation)) |
 | Failure of a read | One failure ends the connection | Three in a row for a periodic check. One stays enough for a check that proves something. |
 | `next_deadline()` | One timer for everything | One more time |
 | `HealthReport::observed_us` | Nobody looks at it | The proof that the answer is new |
 
-## 2. The twenty topics
+## 2. The topics
 
 ### 2.1 State and schedule
 
@@ -43,8 +43,8 @@ Every timer that is late adds its lateness. Input stays open during the first tw
 | # | Topic | Proposal | Source |
 |---|---|---|---|
 | 7 | Interrupted by the user | The command ends the read, starts at once, and the read begins again afterwards. It counts neither as a failure nor as a success. The path exists since S3 and could not be reached. | S3, section 10 |
-| 8 | Interrupted by a cleanup | The same. `release_all` never waits for a check. If the cleanup fails, the connection ends and the check with it. No new check is requested while `ReleasePending` is set, as today. | ADR-0003; ADR-0004, point 4 |
-| 9 | Fresh results | An answer counts only if its request ID is the current one, its connection is the current one, and `observed_us` lies between the start of the request and now. A lock, an unlock, lost events or a change of the capabilities make a running check void, and a new one replaces it. | ADR-0005, check 2; S3, I-1 |
+| 8 | Interrupted by a cleanup | The same. `release_all` never waits for a check. If the cleanup fails, the connection ends and the check with it. **Exception:** while a command is in doubt, the connection stays (ADR-0004, point 5), and `ReleasePending` stays with it. Checks have to go on then, although today none is requested while a release is missing. No new check is requested while a call of `release_all` waits or runs. | ADR-0003; ADR-0004, point 4 |
+| 9 | Fresh results | An answer counts only if its request ID is the current one, its connection is the current one, and `observed_us` lies between the start of the request and now. A lock, an unlock, lost events or a change of the capabilities make a running check void, and a new one replaces it. One thing of a void check still counts since S3: that the phone is locked. If an unlock was seen since the check began, a new check follows. | ADR-0005, check 2; S3, I-1 |
 | 19 | `UserStop` during a check | The read is dropped in the same turn. Dropping needs no time, so the budget of 1,000 + 800 ms within 2,000 ms does not change. No check is requested during a stop. | ADR-0004, point 4 |
 
 A real backend has to survive a dropped check. If dropping a request closes its connection, every tap during a check costs a new one. `[VERIFY_ON_DEVICE]` in P4B.
@@ -64,10 +64,12 @@ A real backend has to survive a dropped check. If dropping a request closes its 
 | # | Topic | Proposal | Source |
 |---|---|---|---|
 | 15 | Lost events of the backend | Not a heartbeat. Input closes, the command ends, one release, and then **one** check that has to succeed. A periodic check that runs is void. | ADR-0004, point 7; RT-04-26 |
-| 16 | Errors of a command (KI-24) | They have their own rules since S3 and never count as failed checks. `TransportLost` ends the connection at once. `Timeout` and `Transient` of a command say nothing about the link. What S4 adds: a backend without events that reported `DeviceLocked` is asked again, until it says "unlocked" in a check that began after the lock. | [S3](phase-1b3-s3-design.md#errors-of-a-command) |
+| 16 | Errors of a command (KI-24) | They have their own rules since S3 and never count as failed checks. `TransportLost` ends the connection after one release, up to 1,000 ms later. No check is requested in that time. `Timeout` and `Transient` of a command say nothing about the link. What S4 adds: a backend without events that reported `DeviceLocked` is asked again, until it says "unlocked" in a check that began after the lock. | [S3](phase-1b3-s3-design.md#errors-of-a-command) |
 | 17 | Starvation | [Section 4](#4-starvation) | |
-| 18 | Bounds | One more deadline, which moves behind the time of the transition and so cannot repeat within it. At most one check is requested or running. The answer uses the place that S3 counts already, so a batch still has at most 84 events. The bound of `ReadState` in a batch (4) and the sum of 39 effects have to be derived again. | [S3, section 15](phase-1b3-s3-design.md#15-resource-bounds) |
-| 20 | Boundary to S5 | The third failure puts control into `Recovering` and asks for **one** attempt through `needed_attempt()`. S4 never connects, waits or counts attempts. After the loss there are no checks until the next `Connected`. | ADR-0006 |
+| 18 | Bounds | One more deadline, which moves behind the time of the transition and so cannot repeat within it. At most one check is requested or running. The answer uses the place that S3 counts already, so a batch still has at most 85 events. The bound of `ReadState` in a batch (4) and the sum of 37 effects have to be derived again. | [S3, section 15](phase-1b3-s3-design.md#15-resource-bounds) |
+| 21 | A lost link that only the check has noticed | Specification 3.5, case A, asks for a release before the connection is rebuilt. S3 does that for an error of a command. A failed check should do the same: one release with its limit, then the end. | [S3](phase-1b3-s3-design.md#errors-of-a-command) |
+| 22 | `RetryControl` | Asks for one check at once if the phone is locked, as in S3. In `Ready` without a lock it is refused, also with `GeometryPending`, because the schedule already asks. | S3 |
+| 20 | Boundary to S5 | The third failure puts control into `Recovering` and asks for **one** attempt through `needed_attempt()`. S4 never connects, waits or counts attempts. After the loss there are no checks until the next `Connected`. **For S5:** a release that says "locked" on a dead link, or after a fresh unlock, asks for an attempt at once and not for an unlock. If every connection ends that way, only the budget of S5 stops the attempts. | ADR-0006 |
 
 **In doubt.** Checks go on. ADR-0004, point 5, says that a healthy heartbeat never ends a doubt, and RT-04-05 tests it in S6. Three failures end the connection and keep the doubt.
 
@@ -183,7 +185,7 @@ M1 and M3 fail on the safe side: input stays closed. They are recorded as KI-25 
 | 3 | Does input stay open during the first and second failure? | Yes, as the specification says. A command that is sent into a dead link ends as `Unknown`. Closing at the first failure is safer and needs an ADR, because it changes when control stops to be `Ready`. | S4 follows the specification |
 | 4 | Does one failed refresh end a valid snapshot (M5)? | Yes, the strict reading | RT-05-31 cannot be tested for a snapshot in use |
 | 5 | After lost events, does a failure of the metrics alone end control (M4)? | No, ADR-0005 decides | The two records contradict each other |
-| 6 | A backend without events reported a lock through a command, and its health check cannot tell whether the phone is locked. What ends the lock? | Only a new connection by the user | Input stays closed, as today |
+| 6 | A backend without events reported a lock through a command, and its health check cannot tell whether the phone is locked. What ends the lock? | Nothing in this session, as today. The next session starts with a new connection. Such a backend should not be offered for control: ADR-0003 needs one of the two ways to see an unlock. | Input stays closed, as today |
 | 7 | Does an acknowledged command reset the failures? | No. It proves the link and nothing about the lock, the capabilities or the metrics. | — |
 | 8 | Does a new revision that a check finds count like the event? | Yes | A gesture could go on with abilities that have changed |
 

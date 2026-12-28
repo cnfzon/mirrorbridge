@@ -150,7 +150,10 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. |
 | Cancellation | Dropping a call ends only the waiting. `NotSent` needs a proof: `execute` was never called, or the backend says so. Everything else is `Unknown`, and is never sent again. |
 | Cleanup | One request for each obligation. It waits until the command ended or was dropped. |
-| Grace time | 0 for a stop, a lost link, a lost authorization and a lock. At most 500 ms for all other causes. A later cause can only shorten it. |
+| Grace time | 0 for a stop, a lost link, a lost authorization, a lock, and everything that can hide something worse. At most 500 ms for a change of the abilities, of the geometry or of the stream, and for lost input while nothing can be pressed. A later cause can only shorten it. |
+| Last look | Directly before `execute`, the state checks the command again with the time of this moment, also the evidence of D4. News before that wait for the next turn, four times at most. Then the command is `NotSent`. |
+| Errors of a command | The delivery decides about the command, and the kind about the connection, in one transition. No error ends a doubt. See the [matrix](../../docs/phase-1b3-s3-design.md#errors-of-a-command). |
+| One poll | 8 turns at most, with 16 calls that are begun or polled |
 | `UserStop` | Ends after 2,000 ms at the latest, also if the backend never answers. **Not if the backend blocks the thread.** |
 | Effects of an old epoch | Not performed, unless they release or stop something |
 | Time | Input closes within 850 ms if no timer is late by more than 50 ms. Whether Windows can do that is `UNVERIFIED`. |
@@ -166,7 +169,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 
 | Item | Limit |
 |---|---|
-| `State` | 1,920 bytes on x86-64 Linux |
+| `State` | 2,048 bytes on x86-64 Linux |
 | Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
 | Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |
@@ -181,7 +184,7 @@ The CPU times are in the [performance baseline](../../docs/performance-baseline.
 
 ## Not in this phase
 
-- Periodic health checks (S4), delays and budgets of reconnects (S5), and every way out of a doubt (S6). What S4 has to know is [here](../../docs/phase-1b3-s3-design.md#19-what-s4-has-to-do).
+- Periodic health checks (S4), delays and budgets of reconnects (S5), and every way out of a doubt (S6). What S4 has to know is in its [readiness review](../../docs/phase-1b3-s4-design.md).
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
 - A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 

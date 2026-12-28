@@ -139,6 +139,9 @@ pub(crate) struct Control {
     pub keys: Keys,
     pub pace: Pace,
     pub validation: Validation,
+    /// A proof ended with the error "locked". The connection works, but nothing was proven, so
+    /// the next heartbeat has to prove it. Asking at once could go on for ever.
+    pub owes_proof: bool,
     pub heartbeat: Heartbeat,
     /// The last check that was requested, and the last one that has ended. The backend works on
     /// one at a time and in this order, so everything in between can still answer.
@@ -193,6 +196,7 @@ impl Control {
             keys: Keys::new(),
             pace: Pace::new(),
             validation: Validation::NotNeeded,
+            owes_proof: false,
             heartbeat: Heartbeat::NONE,
             last_check: 0,
             ended_check: 0,
@@ -301,7 +305,8 @@ impl Control {
     }
 
     /// The next check.
-    pub fn check(&mut self, request_id: u64, is_proof: bool) {
+    pub fn check(&mut self, request_id: u64, is_needed: bool) {
+        let is_proof = std::mem::take(&mut self.owes_proof) || is_needed;
         self.last_check = request_id;
         self.validation = Validation::Reading {
             request_id,
@@ -380,6 +385,7 @@ impl Control {
         self.validator = None;
         self.keys.clear();
         self.validation = Validation::NotNeeded;
+        self.owes_proof = false;
         self.heartbeat = Heartbeat::NONE;
     }
 

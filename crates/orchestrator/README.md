@@ -154,7 +154,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Grace time | 0 for a stop, a lost link, a lost authorization, a lock, and everything that can hide something worse. At most 500 ms for a change of the abilities, of the geometry or of the stream, and for lost input while nothing can be pressed. A later cause can only shorten it. |
 | Last look | Directly before `execute`, the state checks the command again with the time of this moment, also the evidence of D4. News before that wait for the next turn, four times at most. Then the command is `NotSent`. |
 | Errors of a command | The delivery decides about the command, and the kind about the connection, in one transition. No error ends a doubt. See the [matrix](../../docs/phase-1b3-s3-design.md#errors-of-a-command). |
-| Heartbeat | One check each second, 1,500 ms for its two parts. A command interrupts it, but not for ever: after 1,000 ms it goes before new commands if nothing is held. See [ADR-0016](../../docs/adr/0016-heartbeat-schedule.md). |
+| Heartbeat | One check each second, 1,500 ms for its two parts. A command interrupts it, but not for ever: after 1,000 ms it goes before new commands, unless a gesture is held. See [ADR-0016](../../docs/adr/0016-heartbeat-schedule.md). |
 | One poll | 8 turns at most, with 16 calls that are begun or polled |
 | `UserStop` | Ends after 2,000 ms at the latest, also if the backend never answers. **Not if the backend blocks the thread.** |
 | Effects of an old epoch | Not performed, unless they release or stop something |
@@ -171,13 +171,13 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 
 | Item | Limit |
 |---|---|
-| `State` | 2,048 bytes on x86-64 Linux |
+| `State` | 2,080 bytes on x86-64 Linux |
 | Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
 | Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |
 | One batch | 92 events and 96 effects |
 | Inbox | 79 events, and 64 commands with 64 KiB of text and contacts |
-| `Event`, `Effect` | 112 bytes each. Large events are boxed. |
+| `Event`, `Effect` | 128 and 112 bytes. Large events are boxed. |
 | Probes | 1 requested, and the 4 newest unanswered ones |
 | Running commands, doubts, cleanup requests, reconnects for each side | 1 each |
 | Heap allocations in one transition | None without effects, gestures and commands. See the [baseline](../../docs/performance-baseline.md#memory). |
@@ -220,6 +220,8 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/properties.rs` | Random sequences, 100,000 cases for each property |
 | `tests/batch.rs`, `tests/grace.rs`, `tests/bounds.rs` | Batches, limits and grace times without the actor, and the largest batches |
 | `tests/actor.rs`, `tests/actor_*.rs` | The actor. The [list](../../docs/testing.md#tests-of-p1b-3-step-s3) says what each file does. The rig is `support/rig.rs`, the judge `support/world.rs`. |
+| `tests/heartbeat.rs` | The heartbeat without the actor (S4). With it: `actor_heartbeat.rs`, `actor_metrics.rs`, `actor_lost_events.rs`, `actor_health.rs`. |
+| `tests/heartbeat_properties.rs` | P1 to P16. The judge is `support/pulse.rs`. |
 | `benches/reducer.rs`, `benches/actor.rs` | CPU time |
 
 The [test matrix](../../docs/testing-matrix.md) maps the regression contracts to these tests, and the [test mapping](../../docs/phase-1b2-test-mapping.md) the additional ones.

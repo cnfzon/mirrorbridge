@@ -99,6 +99,12 @@ fn fail(sim: &mut Sim, id: u64, kind: ErrorKind) {
     });
 }
 
+fn events_are_lost(sim: &mut Sim) {
+    let mut lost = support::empty_snapshot();
+    (lost.last_sequence, lost.lost_events) = (5, 3);
+    sim.observe(lost);
+}
+
 fn failures(sim: &Sim) -> u8 {
     sim.state.failed_checks().expect("a connection")
 }
@@ -379,15 +385,40 @@ fn a_proof_fails_once_and_not_three_times() {
     for kind in UNCERTAIN {
         let mut sim = Sim::active(CoordinateMode::Both);
         sim.auto.read_state = false;
-        let mut lost = support::empty_snapshot();
-        (lost.last_sequence, lost.lost_events) = (5, 3);
         sim.clear();
-        sim.observe(lost);
+        events_are_lost(&mut sim);
         assert!(!sim.is_open());
         let id = checks(&sim)[0].1;
         fail(&mut sim, id, kind);
         assert!(needs_attempt(&sim), "{kind:?}");
         assert_eq!(control(&sim), ControlState::Recovering);
+    }
+}
+
+/// The error "locked" proves nothing, so the next check still has to. It comes with the
+/// heartbeat, because a phone can stay locked for hours.
+#[test]
+fn a_proof_that_only_says_locked_is_still_owed() {
+    for reports_events in [false, true] {
+        let mut sim = active(reports_events);
+        sim.auto.read_state = false;
+        sim.clear();
+        events_are_lost(&mut sim);
+        let mut id = checks(&sim)[0].1;
+        for _ in 0..3 {
+            let (asked, began) = (checks(&sim).len(), began_us(&sim, id));
+            fail(&mut sim, id, ErrorKind::DeviceLocked);
+            assert!(sim.has(ClosingCause::DeviceLocked));
+            assert_eq!(checks(&sim).len(), asked, "not at once");
+            id = next_check(&mut sim);
+            assert!(began_us(&sim, id) >= began + S);
+            assert!(!needs_attempt(&sim));
+        }
+        fail(&mut sim, id, ErrorKind::Transient);
+        assert!(
+            needs_attempt(&sim),
+            "{reports_events}: one failure is enough"
+        );
     }
 }
 
@@ -543,6 +574,30 @@ fn only_evidence_ends_a_lock() {
             assert_eq!(failures(&sim), 0, "a locked phone is no broken link");
             assert!(!needs_attempt(&sim));
         }
+    }
+}
+
+/// ADR-0018, point 5. The backend reports events, and it did not report the unlock. A heartbeat
+/// that says "unlocked" is not enough. A check that has to prove something is, whatever asked
+/// for it: it is newer than the lock and explicit.
+#[test]
+fn a_proof_ends_a_reported_lock_and_a_heartbeat_does_not() {
+    let mut sim = active(true);
+    let (sender, mut events) = backend_events(sim.session, sim.control_epoch());
+    sender.send(BackendEventKind::DeviceLocked, sim.now);
+    sim.observe(events.read());
+    sim.run(5 * S);
+    assert!(sim.has(ClosingCause::DeviceLocked), "five heartbeats");
+    for says in [None, Some(false)] {
+        sim.locked = says;
+        sim.capabilities.capability_revision += 1;
+        let news = BackendEventKind::CapabilitiesChanged {
+            capability_revision: sim.capabilities.capability_revision,
+        };
+        sender.send(news, sim.now);
+        sim.observe(events.read());
+        sim.run(500 * MS);
+        assert_eq!(sim.is_open(), says.is_some(), "{:?}", sim.causes());
     }
 }
 

@@ -75,7 +75,10 @@ How long a loss can stay unnoticed if the backend reports nothing and fails righ
 | Locked | The report or the error `DeviceLocked` | Not changed by an error | Input closes. The connection stays, and the next check asks again. |
 | Interrupted | A command, a release or a stop needed the backend | Unchanged | It begins again, with the old due time |
 | Replaced | News made its good answer useless | +1 only if it fails | A new check. Its bad news counts. |
-| Failed as a proof | Any failure after a connection, lost events or new abilities | — | The connection ends with the first one |
+| Failed as a proof | Any failure after a connection, lost events or new abilities, except "locked" | — | The connection ends with the first one |
+| "Locked" as the error of a proof | | Unchanged | The connection stays, and the next heartbeat has to prove it instead |
+| Wrong for a check | `InvalidArgument`, `InvalidSequence`, `StaleGeometry` | +1 | Reported as a defect of the backend |
+| New abilities | `CapabilityChanged`, `UnsupportedOperation` | — | Input closes, and a new check follows |
 | Metrics missing | An error, `None`, a senseless value or a timeout of the second part | Unchanged | [Section 6](#6-metrics) |
 
 A backend that answers with an old report in every check fails three times, and then the connection ends.
@@ -192,7 +195,17 @@ Independent AI contexts read the code and tried to break it. **This is no human 
 | Bound of ADR-0016 | P2 | The text left out what an interruption costs | Corrected |
 | Judge of the property tests | — | Two rules were wrong: a check from before a sleep counted as a proof, and a repeated unlock as news | Corrected. The product code was right. |
 
-ROUND3
+**Third round**, on the records, the contracts and the last change: no P0 and no P1.
+
+| Finding | Severity | Before | Now |
+|---|---|---|---|
+| CR-32 | P2 | A proof that ended with the error "locked" was used up, so the next failure counted as the first of three | The next heartbeat has to prove it |
+| Text of ADR-0018 | P2 | It left out that a check for new abilities can end a lock, as since S3 | Corrected, and [open point 3](#12-open-points-for-the-maintainer) |
+| Text of ADR-0016 | P2 | Four additions were not marked as additions | Marked |
+| S5 design | P2 | "Healthy for 30 s" did not consider that a good connection can leave `Ready` for a moment | Question 7 there |
+| Three tests of the contracts | P3 | No chain of gestures, a release that was allowed and not required, no refused position while the metrics hang | Added |
+
+**When the reviews stop.** Every fix of a P0 or P1 was read again by a context that did not write it. The last two rounds found neither. More rounds were not started. What remains: all four reviewers are the same kind of AI model and can share a blind spot, the third round found a P2 in the fixes of the second one, and CR-32 itself was only tested and not reviewed again.
 
 ## 10. Bounds
 
@@ -230,9 +243,10 @@ No test was removed or ignored, no number of cases and no minimum went down.
 | # | Question | As it is | Needed |
 |---|---|---|---|
 | 1 | Do `PermissionDenied`, `HardwareUnsupported` and `ProtocolMismatch` of the **metrics** call end the connection? D3 lists the kinds and does not say which call. | No, only the metrics are missing (ADR-0017) | With this review |
-| 2 | A gesture that the user never ends holds the check back without a limit | Accepted by condition 3 of D2. Its commands still show a lost link. | With this review |
-| 3 | KI-27, KI-28 and [KI-29](known-issues.md): what a backend has to say about a lock | Closed in every unclear case | Before P4 |
-| 4 | Input stays open during the first two failures. A command into a dead link ends as `Unknown`. | As the specification says | M4 |
-| 5 | A real backend must survive that a check is dropped. If that closes its connection, every tap during a check costs a new one. | `[VERIFY_ON_DEVICE]` | P4B |
+| 2 | A gesture that the user never ends holds the check back without a limit | It follows from conditions 2 and 3 of D2. Its commands still show a lost link. | Confirm with this review |
+| 3 | May a check that new abilities asked for end a reported lock before the unlock is reported? | Yes, as since S3: it is explicit and newer (ADR-0018) | Confirm with this review |
+| 4 | KI-27, KI-28 and [KI-29](known-issues.md): what a backend has to say about a lock | Closed in every unclear case | Before P4 |
+| 5 | Input stays open during the first two failures. A command into a dead link ends as `Unknown`. | As the specification says | M4 |
+| 6 | A real backend must survive that a check is dropped. If that closes its connection, every tap during a check costs a new one. | `[VERIFY_ON_DEVICE]` | P4B |
 
 What S5 needs is in its [design](phase-1b3-s5-design.md).

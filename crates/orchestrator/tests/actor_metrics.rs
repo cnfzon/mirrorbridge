@@ -165,7 +165,16 @@ fn rt_05_31_every_failure_in_every_mode_and_every_return() {
                         rig.state().geometry().is_none_or(|g| g.metrics().is_none()),
                         "{context}: the old ones are gone"
                     );
-                    if failure != Failure::Hangs {
+                    if failure == Failure::Hangs {
+                        // The next check runs already, so only the position can be tried.
+                        let before = rig.executions();
+                        let id = rig.give(None, tap());
+                        rig.run(260 * MS);
+                        let outcome = rig.outcome(id);
+                        let is_refused = matches!(outcome, Some(CommandOutcome::NotSent(_)));
+                        assert!(is_refused, "{context}: {outcome:?}");
+                        assert_eq!(rig.executions(), before, "{context}");
+                    } else {
                         assert_limited(&mut rig, mode, &context);
                     }
                     let expected = if other {

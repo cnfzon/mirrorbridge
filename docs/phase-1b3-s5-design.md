@@ -42,7 +42,7 @@ ADR-0008, ADR-0012, ADR-0013 and ADR-0014 stay `Proposed`. S5 contains no recove
 | 19 | Contracts, tests, limits | [Section 3](#3-contracts-and-tests) | |
 | 20 | Open questions | [Section 4](#4-open-questions) | |
 
-**Healthy for 30 s** needs no timer. The state remembers since when a side is `Live` or `Ready`, and looks at the next failure whether 30 s have passed. So 29,999 ms continue the count, and 30,000 ms start again at 1 (RT-06-14).
+**Healthy for 30 s** needs no timer. The state remembers since when a side is `Live` or `Ready`, and looks at the next failure whether 30 s have passed. So 29,999 ms continue the count, and 30,000 ms start again at 1 (RT-06-14). Since S4, a connection that works can leave `Ready` for a moment, see [question 7](#4-open-questions).
 
 **One start in the state:**
 
@@ -81,11 +81,12 @@ More tests: one microsecond around every time; a stop, a change of the target, a
 | # | Question | Recommendation | Without it |
 |---|---|---|---|
 | 1 | Accept [ADR-0014](adr/0014-first-reconnect-after-a-close.md), option B? | Yes | S5 cannot fulfil both records |
-| 2 | **What does a locked phone cost?** A backend that refuses the connection or the first release while the phone is locked fails each time. With the rules of today, ten attempts are used after some minutes, and control is `Failed` although nothing is broken. This happens whenever a phone stays locked for longer than that. | A lock ends the counting: with events, wait for the unlock without an attempt (as today). Without events, one attempt every 30 s that does not use the budget, but stays within the window. **This needs an ADR**, because ADR-0006 counts every automatic start. | The user has to press "retry" after each longer lock |
+| 2 | **What does a locked phone cost?** A backend that refuses the connection or the first release while the phone is locked fails each time. With the rules of today, ten attempts are used after about 80 s if each one is refused at once, and control is `Failed` although nothing is broken. This happens whenever a phone stays locked for longer than that. | A lock ends the counting: with events, wait for the unlock without an attempt (as today). Without events, one attempt every 30 s that does not use the budget, but stays within the window. **This needs an ADR**, because ADR-0006 counts every automatic start. | The user has to press "retry" after each longer lock |
 | 3 | Does `retry_after_ms` of an error have an effect? The specification has the field and no rule. | The later of it and the own delay, with an upper limit of 60 s, so that a backend cannot stop the recovery | It stays without effect |
 | 4 | Is `AttemptDue` still an event of the public interface? | No. The state starts attempts, and tests use virtual time. | Two ways to start |
 | 5 | Is a connection that authorizes and then fails its first health check a failed attempt or a new failure? | A failed attempt: only `Ready` for 30 s resets, so the result is the same | — |
 | 6 | Which part starts the receiver again after its process has ended? | The state asks as today, and the adapter of P2 does it | P2 |
+| 7 | Does the 30 s of a healthy side start again when it leaves `Ready` for a moment? Since S4 this happens on a connection that works: a cleanup while a check is overdue, new abilities, or metrics that are missing in the mode `Absolute`. | No. The time runs from the first `Ready` of a connection until that connection ends, so only a real failure starts it again. ADR-0006 says "`Live` or `Ready`" and does not consider this case. | A good connection could use up its budget over a day, because its count never starts again |
 
 ## 5. Order of the work, if it is authorized
 

@@ -93,7 +93,7 @@ fn rt_04_26_idle_input_closes_and_the_state_is_read_again() {
         let opened = gates.iter().find(|(_, open)| *open).expect("it opened").0;
         let returned = rig.times(|m| m == Method::Health, Mark::Returned)[0];
         assert!(opened >= returned, "{mode:?}: not before the proof");
-        assert!(rig.calls(Method::Release) <= 1, "{mode:?}");
+        assert_eq!(rig.calls(Method::Release), 1, "{mode:?}");
         assert_eq!(rig.calls(Method::Disconnect), 0, "{mode:?}");
         rig.check();
         rig.check_replay();

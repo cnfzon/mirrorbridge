@@ -25,7 +25,7 @@ Some backends report no events. Some cannot tell in a health check whether the p
    | Backend | Evidence |
    |---|---|
    | Reports events | The reported unlock, and then a check that passes and does not say "locked" |
-   | Reports events, and some were lost | A check that begins afterwards and says "unlocked" |
+   | Reports events, and the check has to prove something: after lost events, a new connection or new abilities | A check that begins after the lock and says "unlocked" |
    | Reports no events | A check that began after the lock and says "unlocked". Every heartbeat asks. |
    | Reports no events and cannot tell | Nothing in this session |
 
@@ -52,7 +52,8 @@ No frozen interface changes. A backend that can neither report nor answer keeps 
 
 | Detail | Reason |
 |---|---|
-| If a backend reports events and has not reported the unlock yet, "unlocked" in a heartbeat alone does not end the lock | Its own report has to follow, or it is lost, and then the third row applies. **A backend that has a channel but never reports an unlock stays closed until `RetryControl`.** |
+| If a backend reports events and has not reported the unlock yet, "unlocked" in a heartbeat alone does not end the lock | Its own report has to follow, or it is lost, and then the second row applies. **A backend that has a channel but never reports an unlock stays closed until `RetryControl` or another check that has to prove something.** |
+| New abilities also ask for such a check, although they have nothing to do with the lock | As since S3. The answer is explicit and newer than the lock, so it is evidence by point 4. To demand the reported unlock here too is possible and keeps input closed for longer. **To be confirmed by the maintainer.** |
 | A lock and an unlock were both reported while a call ran, and the call says "locked" | Nobody knows which was first. The lock counts, and a new check finds out. If that check cannot tell, the phone has to be locked and unlocked once more (KI-29). |
 | An unlock is reported and no lock is known, or the same unlock again | It means nothing, and a running check goes on. Otherwise a backend that repeats its report could hold every check back. |
 | The health check answers with the error `DeviceLocked` | The same as a report that says "locked". The connection works and stays, and the next check asks again. |

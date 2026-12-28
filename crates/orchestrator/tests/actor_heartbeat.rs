@@ -188,6 +188,37 @@ fn rt_04_01_failures_from_before_the_gesture_still_count_after_it() {
     rig.check_replay();
 }
 
+/// Three gestures of 5 s, each one asked for while the one before it runs. The check that waits
+/// goes between them, and none of them is a failure.
+#[test]
+fn rt_04_01_a_chain_of_gestures_lets_one_check_through_after_each() {
+    let mut rig = after_a_check(CoordinateMode::Both);
+    let mut last = rig.begin(Some(1), long_press(5_000));
+    for next in 2..=4 {
+        rig.run(4_900 * MS);
+        assert_eq!(
+            rig.calls(Method::Health),
+            next as usize - 2,
+            "none while it runs"
+        );
+        let id = (next < 4).then(|| rig.give(Some(next), long_press(5_000)));
+        rig.run(150 * MS);
+        assert_eq!(rig.delivery(last), Some(Delivery::BackendAcknowledged));
+        assert_eq!(
+            rig.calls(Method::Health),
+            next as usize - 1,
+            "one between them"
+        );
+        assert_eq!(failures(&rig), Some(0));
+        assert!(rig.is_open() && !is_lost(&rig));
+        last = id.unwrap_or(last);
+    }
+    assert_eq!(rig.executions(), 3);
+    assert_eq!(rig.calls(Method::Release), 0);
+    rig.check();
+    rig.check_replay();
+}
+
 /// The gesture reaches its limit. It stays `Unknown`, whatever the checks say afterwards.
 #[test]
 fn rt_04_01_a_gesture_without_an_end_is_unknown_and_good_checks_change_nothing() {

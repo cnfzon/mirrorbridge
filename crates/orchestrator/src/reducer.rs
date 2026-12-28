@@ -1015,6 +1015,7 @@ impl Step<'_> {
                     Err(kind) => {
                         if kind == ErrorKind::DeviceLocked {
                             // The connection works, and the next check finds out.
+                            self.s.control.owes_proof = is_proof;
                             self.locked_by_answer(began_us, saw_unlock);
                             return;
                         }

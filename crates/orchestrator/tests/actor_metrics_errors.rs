@@ -533,6 +533,64 @@ fn a_disconnect_in_the_same_batch_does_not_hide_that_the_user_is_needed() {
     }
 }
 
+/// The connection has ended already, so that the link is gone is no news. It is not reported as a
+/// defect, and there is still one attempt for the next connection. The barrier does not end with
+/// the connection, so somebody still waits for its read.
+#[test]
+fn a_lost_link_is_no_news_after_a_disconnect() {
+    for source in [Source::Heartbeat, Source::Proof, Source::ReplacedBarrier] {
+        for kind in [ErrorKind::TransportLost, ErrorKind::StaleSession] {
+            let mut rig = ready(CoordinateMode::Both, true);
+            rig.stage().asks_first = true;
+            during_the_read(&mut rig, kind, source);
+            let until = rig.times(|m| m == Method::Metrics, Mark::Called)[0] + 41 * MS;
+            rig.run_until(until - 1);
+            let batches = rig.stage().batches.len();
+            rig.fault(Fault::Disconnect);
+            rig.stall(1);
+            let together = format!("{:?}", rig.stage().batches[batches].1);
+            assert!(together.contains(&format!("{kind:?}")), "{together}");
+            assert_eq!(
+                rig.reports(Report::InternalDefect),
+                0,
+                "{source:?} {kind:?}"
+            );
+            assert_eq!(state(&rig), ControlState::Recovering, "{source:?}");
+            assert!(attempt(&rig) && !rig.is_open(), "{source:?} {kind:?}");
+            rig.check();
+            rig.check_replay();
+        }
+    }
+}
+
+/// An unlock is reported, and the check that has to prove it finds other abilities. Control is
+/// not ready then, although it was before the lock.
+#[test]
+fn a_proof_of_an_unlock_that_finds_other_abilities_leaves_ready() {
+    for mode in MODES {
+        let mut rig = ready(mode, true);
+        rig.fault(Fault::DeviceLocked);
+        live(&mut rig, 100 * MS);
+        assert_eq!(state(&rig), ControlState::Ready);
+        rig.stage().health_fails = Some(ErrorKind::CapabilityChanged);
+        rig.clear();
+        rig.fault(Fault::DeviceUnlocked);
+        rig.run(20 * MS);
+        assert_eq!(rig.calls(Method::Health), 1, "{mode:?}");
+        assert_eq!(state(&rig), ControlState::Recovering, "{mode:?}");
+        assert!(!rig.is_open() && !attempt(&rig), "{mode:?}");
+        rig.stage().health_fails = None;
+        live(&mut rig, 1_500 * MS);
+        assert!(
+            rig.is_open(),
+            "{mode:?}: {:?}",
+            rig.state().closing_causes()
+        );
+        rig.check();
+        rig.check_replay();
+    }
+}
+
 /// A read of the barrier waits behind the read that finds the error. It is not made any more.
 #[test]
 fn a_waiting_read_is_not_made_after_a_fatal_error() {

@@ -3,6 +3,8 @@
 - Status: Accepted
 - Accepted: 2026-12-28, by the maintainer in Master Task 007.4 (decisions D1, D2, D3, D7 and D8). Option B was accepted under conditions, and [the last section](#details-that-the-implementation-added) lists what the ruling did not say.
 - Date: 2026-12-28
+- Amended by: [ADR-0020](0020-what-goes-before-an-overdue-check.md) (point 7 during a gesture, `CheckIsDue`) and [ADR-0021](0021-evidence-after-the-limit.md) (answers from after the limit), both of 2026-12-28. The text below stays as it was accepted.
+- Ruled later, in Master Task 007.4.1: the wait during a held gesture is confirmed as a limit of the phase with a mock only (B2). The other rows of the last section are still details of the implementation.
 - Amends: [ADR-0004](0004-control-contract-amendments.md), point 1
 - Classification: Gap in an accepted record
 

@@ -119,8 +119,11 @@ Each situation has exactly one result.
 | AM-18 | 3.6, ADR-0004, point 1 | SR-14 | 0016 | The limit of a heartbeat is longer than its interval, and commands can hold it back for ever | From start to start, never twice at once, nothing caught up. After 1,000 ms, a check goes before new commands, unless a gesture is held. |
 | AM-19 | ADR-0004, point 7, ADR-0005, points 7 and 8 | SR-07 | 0017 | Two records disagree about metrics that fail after lost events | ADR-0005 decides about the metrics. The health part counts by itself and at once. |
 | AM-20 | ADR-0003 | SR-14 | 0018 | Nobody says what ends a lock if the backend cannot tell | Nothing without evidence that is newer than the lock |
+| AM-21 | 2.5, ADR-0005, point 7, ADR-0017 | SR-17 | 0019 | Every error of the metrics call that is not about the link was read as "no metrics" | The kind decides, whichever call finds it. Only `UnsupportedOperation` and errors that can pass mean missing metrics. |
+| AM-22 | ADR-0016, point 7 | SR-14 | 0020 | While something is held, every new command went before an overdue check | Only the held gesture and what ends something |
+| AM-23 | ADR-0004, point 3, ADR-0016 | — | 0021 | Nobody says what a good report proves that was made after the limit | Nothing. Bad news always count. The results of commands keep the rule of ADR-0004. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, and AM-17 was PP-16. AM-18 to AM-20 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) directly.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, and AM-17 was PP-16. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
 
 ## Pending proposals
 
@@ -131,6 +134,8 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
 | PP-15 | 3.6 | [0014](adr/0014-first-reconnect-after-a-close.md) | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for the first attempt of the stream | Undecided. Nothing starts a reconnect yet. |
+| PP-17 | 3.6 | [0022](adr/0022-gesture-that-never-ends.md) | A held gesture that moves holds a check back without a bound (ADR-0020) | Four options, decided with measurements | ADR-0020 |
+| PP-18 | 3.6 | [0023](adr/0023-evidence-heard-late.md) | A report from within the limit counts however late it is heard (ADR-0021) | Three options | ADR-0021 |
 
 ## Decisions on open points of P1B-1
 
@@ -186,11 +191,16 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-18 | — | RT-04-01, `actor_heartbeat.rs`, `heartbeat.rs` | Done in P1B-3 S4 | PASS, simulated |
 | AM-19 | — | RT-04-26, RT-05-31, CR-18: `actor_lost_events.rs`, `actor_metrics.rs`, `actor_health.rs` | Done in P1B-3 S4 | PASS, simulated |
 | AM-20 | — | `heartbeat.rs`, `actor_errors.rs` | Done in P1B-3 S4 | PASS, simulated. The real backends are UNVERIFIED (KI-27, KI-28). |
+| AM-21 | — | `actor_metrics_errors.rs`, S1 in `safety_properties.rs` | Done with S4 | PASS, simulated |
+| AM-22 | — | `actor_gestures.rs`, S3 | Done with S4 | PASS, simulated |
+| AM-23 | — | `actor_deadline.rs`, S2 | Done with S4 | PASS, simulated |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
 | PP-15 | — | Listed in ADR-0014 | Waits for the maintainer | UNVERIFIED |
+| PP-17 | — | Listed in ADR-0022 | Waits for the maintainer | UNVERIFIED |
+| PP-18 | — | Listed in ADR-0023 | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 

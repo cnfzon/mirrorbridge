@@ -1,6 +1,6 @@
 # Phase 1B-3, step S4: heartbeat and recovery of the metrics
 
-Status of 2026-12-28: implemented on the branch `feat/control-heartbeat`, authorized by Master Task 007.4. The rules are in [ADR-0016](adr/0016-heartbeat-schedule.md), [ADR-0017](adr/0017-metrics-after-lost-events.md) and [ADR-0018](adr/0018-evidence-of-an-unlock.md). This page says how the code does it, what proves it, and what is open. It replaces the readiness review that stood here.
+Status of 2026-12-28: implemented on the branch `feat/control-heartbeat`, authorized by Master Task 007.4 and hardened under Master Task 007.4.1. The rules are in [ADR-0016](adr/0016-heartbeat-schedule.md) to [ADR-0018](adr/0018-evidence-of-an-unlock.md), corrected by [ADR-0019](adr/0019-errors-of-the-metrics-call.md) to [ADR-0021](adr/0021-evidence-after-the-limit.md). This page says how the code does it, what proves it, and what is open. It replaces the readiness review that stood here.
 
 S4 checks the control connection while it is in use. Not part of it: connecting again (S5) and every way out of a doubt (S6). S4 only asks for one attempt through `needed_attempt()`.
 
@@ -18,6 +18,15 @@ S4 checks the control connection while it is in use. Not part of it: connecting 
 | D6 | Nothing ends a lock without evidence that is newer than the lock | ADR-0018 |
 | D7 | A successful command never resets the count | ADR-0016 |
 | D8 | A newer capability revision means the same as `CapabilitiesChanged` | ADR-0016 |
+
+Rulings of Master Task 007.4.1:
+
+| # | Ruling | Record |
+|---|---|---|
+| B1 | The kind of an error decides what it means, also from the metrics call. Open point 1 was rejected as it was built. | ADR-0019 |
+| B2 | A held gesture may hold a check back, but only its own movements and its end, and only as a limit of the phase with a mock | ADR-0020. Before a device: [ADR-0022](adr/0022-gesture-that-never-ends.md), proposed. |
+| B3 | The check that new abilities ask for may end a lock, under the conditions of ADR-0018 | ADR-0018 |
+| E | Bad news is never lost, and good news from after the limit lifts nothing | ADR-0021. Open: [ADR-0023](adr/0023-evidence-heard-late.md), proposed. |
 
 ## 2. Who does what
 
@@ -62,24 +71,27 @@ How long a loss can stay unnoticed if the backend reports nothing and fails righ
 |---|---|
 | Returns an error at once | 3,000 ms |
 | Never answers, and nobody uses input | 5,500 ms |
-| Never answers, and the user moves the mouse without a pause | 8,500 ms and some milliseconds, because each of the three checks first waits for its patience: 1,000 + 3 × 2,500. The calculation is in [section 5](#5-starvation). |
+| Never answers, and the user moves the mouse without a pause and holds nothing | 8,500 ms and some milliseconds, because each of the three checks first waits for its patience: 1,000 + 3 × 2,500. The calculation is in [section 5](#5-starvation). |
+| The same, and a gesture is held and moves without a pause | **No bound** (ADR-0020). The command that runs still shows a dead link. |
 | Reports `Disconnected` or closes its channel | At once |
+
+The 8,500 ms hold only if nothing is held, the commands themselves are quick, no release and no read of the barrier is in the way, the timers are on time, and the loss begins right after a good check. Each of these adds its part of the [table in ADR-0016](adr/0016-heartbeat-schedule.md#how-long-a-check-can-wait).
 
 ## 4. What each outcome means
 
 | Outcome | When | Failures in a row | What follows |
 |---|---|---|---|
-| Good | The health part is good, from this check, and not older than its start or later than now | 0 | Next check after the interval |
-| Failed | `Transient`, `Timeout`, `Cancelled`, `Internal`, an older capability revision, or a report from another time | +1 | The same. The third one ends the connection after one release. |
+| Good | The health part is good, and was made between the start of this check and its limit | 0 | Next check after the interval |
+| Failed | `Transient`, `Timeout`, `Cancelled`, `Internal`, an older capability revision, or a report from another time, also from after the limit | +1 | The same. The third one ends the connection after one release. |
 | Certain bad news | Not connected, not authorized, `TransportLost`, `StaleSession`, `PermissionDenied`, `HardwareUnsupported`, `ProtocolMismatch` | — | Input closes in the same transition, whoever waits for the check |
 | Locked | The report or the error `DeviceLocked` | Not changed by an error | Input closes. The connection stays, and the next check asks again. |
 | Interrupted | A command, a release or a stop needed the backend | Unchanged | It begins again, with the old due time |
 | Replaced | News made its good answer useless | +1 only if it fails | A new check. Its bad news counts. |
-| Failed as a proof | Any failure after a connection, lost events or new abilities, except "locked" | — | The connection ends with the first one |
+| Failed as a proof | Any failure after a connection, lost events or new abilities, except "locked" and `CapabilityChanged` | — | The connection ends with the first one |
 | "Locked" as the error of a proof | | Unchanged | The connection stays, and the next heartbeat has to prove it instead |
 | Wrong for a check | `InvalidArgument`, `InvalidSequence`, `StaleGeometry` | +1 | Reported as a defect of the backend |
 | New abilities | `CapabilityChanged`, `UnsupportedOperation` | — | Input closes, and a new check follows |
-| Metrics missing | An error, `None`, a senseless value or a timeout of the second part | Unchanged | [Section 6](#6-metrics) |
+| Metrics missing | `UnsupportedOperation`, an error that can pass, `None`, a senseless value, a timeout or an answer after the limit. Every other error counts like one of the health part. | Unchanged | [Section 6](#6-metrics) |
 
 A backend that answers with an old report in every check fails three times, and then the connection ends.
 
@@ -93,19 +105,27 @@ Option B says that an overdue check holds back "ordinary new commands and moveme
 2. The patience ends, and a check of 60 ms begins.
 3. The movements wait. After 50 ms the first one expires. A gesture that has lost a movement ends as a whole (S2), so the drag is cancelled.
 
-Condition 2 forbids to extend the 50 ms, and condition 3 forbids to cancel the gesture. So **movements of a gesture that is held go on**, and the check waits for its end. Without another rule, two short gestures that overlap would then hold it back for ever (CR-25). So no second gesture begins in that time.
+Condition 2 forbids to extend the 50 ms, and condition 3 forbids to cancel the gesture. So **movements of a gesture that is held go on**, and the check waits for its end. Without another rule, two short gestures that overlap would then hold it back for ever (CR-25). So no second gesture begins in that time. **And nothing else that is new goes with the gesture** (CR-34): what waits in front of its movements is refused as `CheckIsDue`, and the rest waits.
 
 ### The bound
 
 `due` moves only when a check ends (`Heartbeat::finished`). From there:
 
 1. Until `due + 1,000 ms` commands may interrupt every check.
-2. After that, `check_is_first` refuses to dispatch anything new while nothing is held. What runs already ends within its own limit.
+2. After that, `decide` dispatches nothing new while nothing is held. What runs already ends within its own limit.
 3. Only the end of a key can still interrupt. Each one makes the number of held keys smaller, and none can grow it.
 4. A release can interrupt. `begin_cleanup` then sets control to not ready if the check is overdue, so input cannot open and close again before the check. One more release can have begun before.
 5. Nothing else goes before a check in the executor. So it runs to its end, at most 1,500 ms.
 
-The table with all parts is in [ADR-0016](adr/0016-heartbeat-schedule.md#how-long-a-check-can-wait). The claim "at most one pause every 2,000 ms" is **not** true for a slow backend: with checks of 1,499 ms, a pause of 1,500 ms comes every 2,500 ms.
+The table with all parts is in [ADR-0016](adr/0016-heartbeat-schedule.md#how-long-a-check-can-wait). 
+Four numbers describe the pauses of continuous input, and none of them says anything about another one. `c` is the time of a check. It is longer than the gap between two commands, and nothing is held.
+
+| Number | Value |
+|---|---|
+| Length of one pause | `c`, at most 1,500 ms |
+| Time from one pause to the next, start to start | max(1,000 ms, `c`) + 1,000 ms: 2,000 ms for a quick backend and 2,500 ms for the slowest |
+| How often | 0.5 to 0.4 times per second. **A slow backend is asked less often.** |
+| Share of the time in which commands wait | `c` divided by that interval: 1% for 20 ms, 9% for 200 ms, 50% for 1,000 ms and 60% for 1,500 ms |
 
 ### Measured in virtual time
 
@@ -144,7 +164,7 @@ With checks of 1,000 ms or more, taps that arrive during a check expire after 20
 | New picture needed | — | Only if the metrics or the orientation changed | The same |
 | Reconnect or failure counted | Never | Never | Never |
 
-The metrics call can also say something about the connection or the phone. `TransportLost`, `AuthExpired`, `StaleSession` and `DeviceLocked` count as that, from a check and from a read of the barrier.
+The metrics call can also say something about the connection, the phone or the backend. The [table in ADR-0019](adr/0019-errors-of-the-metrics-call.md#decision) has every kind, for a check and for a read of the barrier.
 
 ## 7. The three contracts
 
@@ -155,6 +175,13 @@ The metrics call can also say something about the connection or the phone. `Tran
 | RT-05-31 | PASS | `actor_metrics.rs`: `rt_05_31_…` | Five kinds of failure in three modes, from a snapshot in use and from a barrier. Equal and different metrics return. |
 
 **P1B2-P08-02 stays `PARTIAL`.** `heartbeat.rs`: `p1b2_p08_02_…` loses a real heartbeat together with a failed release and a disconnect, in all six orders, in one batch and one by one, in three modes. There is exactly one request to connect again, `ReleasePending` stays, and the stream goes on. S5 adds the attempt itself.
+
+| Level of P1B2-P08-02 | What exists |
+|---|---|
+| Six orders as events of the reducer, in one batch and one by one, three modes | PASS. The loss comes from the real count of failures, and the events are injected. |
+| Six orders through the actor and the mock | **None.** The nearest test is `the_third_failure_and_a_disconnect_at_once_need_one_attempt` in `actor_heartbeat.rs`. |
+| Orders that the actor cannot produce | A release that has failed ends the connection at once, so the third failure of a heartbeat can hardly follow it on the same connection. By reading the code, not shown by a test. The reducer handles these orders all the same, because it must not rely on the actor. |
+| One start of a new connection and its budget | Missing, S5 |
 
 ## 8. CR-18: does a failure of the metrics hide other bad news?
 
@@ -212,7 +239,27 @@ Independent AI contexts read the code and tried to break it. **This is no human 
 | S5 design | P2 | "Healthy for 30 s" did not consider that a good connection can leave `Ready` for a moment | Question 7 there |
 | Three tests of the contracts | P3 | No chain of gestures, a release that was allowed and not required, no refused position while the metrics hang | Added |
 
-**When the reviews stop.** Every fix of a P0 or P1 was read again by a context that did not write it. The last two rounds found neither. More rounds were not started. What remains: all four reviewers are the same kind of AI model and can share a blind spot, the third round found a P2 in the fixes of the second one, and CR-32 itself was only tested and not reviewed again.
+**Reviews of Master Task 007.4.1.** The maintainer asked for CR-33 to CR-36. Seven more rounds by AI contexts that did not write the code followed, four on the first fixes and three on the fixes of those. **This is no human review.** Everything below was reproduced before it was fixed.
+
+| Finding | Kind | Severity | Before | Now |
+|---|---|---|---|---|
+| CR-33 | Confirmed defect | P1 | `HardwareUnsupported`, `ProtocolMismatch`, `PermissionDenied` and `CapabilityChanged` of the metrics meant "no metrics", and relative commands went on | ADR-0019 |
+| CR-34 | Confirmed defect | P1 | Every new command went before an overdue check while anything was held | ADR-0020 |
+| CR-35 | Confirmed defect | P1 | A good report that was made after the limit cleared the failures and could open input | ADR-0021 |
+| CR-36 | Performance risk, integration risk | — | A check begins again in every gap between commands | Unchanged, [section 13](#13-what-interrupted-checks-cost-a-backend), KI-30 |
+| CR-37 | Confirmed defect | P2 | The barrier went on reading the phone although only the user could go on | No read |
+| CR-38 | Confirmed defect | P2 | A pointer movement could pass a scroll or a press that was aimed before it | What was aimed ends |
+| CR-39 | Confirmed defect of the first fix | P1 | The end of a key in front of another press of the gesture was refused, and the key stayed pressed until a release | An end is never refused |
+| CR-40 | Confirmed defect of a fix | P1 | One late answer of the metrics kept input closed on a static screen | Compared and remembered like others |
+| CR-41 | Confirmed defect, older for keys and text | P2 | Whatever waited for a probe in front of a drag cancelled it | Movements pass it |
+| CR-42 | Confirmed defect, older for reads in time | P1 | A turn between the two reads of a barrier was not noticed if the first one had no metrics. Input, and in one variant a position, opened on the old picture. | Compared with what was known before |
+| CR-43 | Confirmed defect, older | P2 | Two answers of one barrier that contradict each other passed if a turn had been reported before | A turn |
+| CR-32 again | — | — | It had only been tested | Read by another context: right, also in 6,000 random cases |
+| E-3, F3 | Accepted limitation | P2 | Older than this task | KI-32, KI-31 |
+
+The last round found no P0 and no P1. It compared 47,450 combinations of turns, reports, pictures and reads with the version before. After the fix of its findings, no combination opens input on an old picture that did not before, and 318 no longer do.
+
+**When the reviews stopped for Master Task 007.4.** Every fix of a P0 or P1 was read again by a context that did not write it. The last two rounds found neither. More rounds were not started. What remains: all four reviewers are the same kind of AI model and can share a blind spot, the third round found a P2 in the fixes of the second one, and CR-32 itself was only tested and not reviewed again.
 
 ## 10. Bounds
 
@@ -253,15 +300,52 @@ No test was removed or ignored, no number of cases and no minimum went down.
 | `hardening_properties.rs`: H2 | Weight 6 for errors | Weight 7 | Heartbeats use some of the time. **The minimum did not change.** |
 | `scenarios.rs`, `actor_properties.rs`, `queue_properties.rs` | Old hashes | New hashes | New fields and new effects |
 
+Changed again under Master Task 007.4.1. All 971 tests are still there, and 53 are new.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `actor_properties.rs`: `an_hour_of_faults_…` | `0xF295_AEBA_301E_CE55` | `0x6770_37A4_128C_4680` | ADR-0019 to ADR-0021 change what is sent |
+| `queue_properties.rs`: `an_hour_replays_…` | `0x7C08_C8F1_041D_61E4` | `0x5DF7_633F_181B_7A35` | Movements pass what waits for a probe |
+| `scenarios.rs`: `a_recorded_trace_…` | `0xA9CB_0AEE_868F_4B8C` | `0x711F_ACC9_E7EC_2281` | One new field in the state. The text of the trace is the same without it. |
+| `support/pulse.rs`, the judge of the heartbeat properties | A report from this check is good | Only if it was made within the limit. One from after it that knows newer abilities asks for a proof. | ADR-0021 |
+| `mock_backend.rs`, `support/mod.rs` | A reading without the new fields | The new fields, "not late" | Interface of the reducer |
+
 ## 12. Open points for the maintainer
 
 | # | Question | As it is | Needed |
 |---|---|---|---|
-| 1 | Do `PermissionDenied`, `HardwareUnsupported` and `ProtocolMismatch` of the **metrics** call end the connection? D3 lists the kinds and does not say which call. | No, only the metrics are missing (ADR-0017) | With this review |
-| 2 | A gesture that the user never ends holds the check back without a limit | It follows from conditions 2 and 3 of D2. Its commands still show a lost link. | Confirm with this review |
-| 3 | May a check that new abilities asked for end a reported lock before the unlock is reported? | Yes, as since S3: it is explicit and newer (ADR-0018) | Confirm with this review |
-| 4 | KI-27, KI-28 and [KI-29](known-issues.md): what a backend has to say about a lock | Closed in every unclear case | Before P4 |
+| 1 | Final errors of the metrics call | Ruled: B1, ADR-0019 | Done |
+| 2 | A gesture that the user never ends | Ruled for the phase with a mock: B2, ADR-0020. For a device: [ADR-0022](adr/0022-gesture-that-never-ends.md), proposed. | Before the first test with a device |
+| 3 | A check for new abilities may end a lock | Ruled: B3, ADR-0018 | Done |
+| 4 | KI-27, KI-28 and [KI-29](known-issues.md): what a backend has to say about a lock | Within one session, closed in every unclear case. **A new session starts open if the backend can neither tell nor report a lock** (KI-28). | Before P4 |
 | 5 | Input stays open during the first two failures. A command into a dead link ends as `Unknown`. | As the specification says | M4 |
-| 6 | A real backend must survive that a check is dropped. If that closes its connection, every tap during a check costs a new one. | `[VERIFY_ON_DEVICE]` | P4B |
+| 6 | What an interrupted check leaves behind in a real backend (KI-30) | Unchanged | Measure in M4, E1 and P4, decide before the device phase |
+| 7 | Good evidence that is heard minutes later | [ADR-0023](adr/0023-evidence-heard-late.md), proposed | Before a real backend |
+| 8 | A drop without its modifier on a static screen (KI-32) | The end goes first | Before a backend with a mouse |
 
 What S5 needs is in its [design](phase-1b3-s5-design.md).
+
+## 13. What interrupted checks cost a backend
+
+CR-36. Analysis only: nothing in the product changed. Virtual time and the mock, 432 workloads of 60 s each: 60 to 1,000 Hz, checks of 2 to 1,499 ms, three modes, continuous and intermittent input, with and without a held gesture. **It says nothing about a real backend.**
+
+**As it is (A).** If a check is shorter than the gap between two commands, there is one per second. If it is longer, and input does not stop, it begins again in every gap from when it is due until its patience ends: 3,600 calls in 60 s at 120 Hz, up to 120 of them in one second. That is one new check for each command at most, and never two at a time. More than 120 Hz changes nothing, because the queue sends no faster. During a drag that moves without end there are 7,083 calls in 60 s, and none ends. The metrics are asked only after the health part has answered.
+
+| Strategy | Calls in 432 workloads | Checks that ended | Price |
+|---|---|---|---|
+| A. In every gap, as it is | 1,097,657 | 14,192 | Many calls that are dropped |
+| B5. Only after 5 ms without a command | 783,663 | 12,797 | Hardly better |
+| B20, B50. After 20 or 50 ms | 17,838 and 17,829 | 12,533 | A held gesture that moves never gets a check, also from a quick backend: none ended in 108 of 108 workloads (A: 93) |
+| C. Only when it is overdue, during a gesture once per second | 25,375 | 12,402 | Fewer checks for a user who pauses, and later ones |
+
+The time until a loss is found is the same in all of them: 5.5 s without input, 8.3 to 8.5 s with it. The longest time without an answer is about 4.0 s, if nothing is held.
+
+**What dropping can do to a backend.** The mock was changed for this in three ways:
+
+| The dropped work | A and B5 | B20, B50 and C |
+|---|---|---|
+| Goes on, one after the other | **A healthy phone is given up after 8.3 to 8.5 s** if a check needs 100 ms and input is continuous or has short pauses | Not given up |
+| Costs 30 ms to start again | No loss, up to 3,600 starts in 60 s | One per second |
+| Breaks the connection | Lost after 1 s | C after 2 s, B20 only with pauses |
+
+**Conclusion.** The behavior follows ADR-0016 and is bounded in the application. Whether it harms anything depends on facts about a backend that nobody has measured. So it stays, and KI-30 says what to measure: the time of a check, whether it can really be cancelled, and what is left of one that was dropped. If work goes on after a drop, C is the better choice, and it needs an ADR.

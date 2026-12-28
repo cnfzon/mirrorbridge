@@ -142,7 +142,7 @@ Merged with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10) on
 
 ### Step S4
 
-In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Authorized by Master Task 007.4.
+In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Authorized by Master Task 007.4, and hardened under Master Task 007.4.1.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -153,6 +153,7 @@ In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11)
 | Properties, boundary tests, ten minutes of input | PASS | [Tests](testing.md#tests-of-p1b-3-step-s4) |
 | Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s4) |
 | Review by other AI contexts | Done | It is no human review. It found one P0 and five kinds of P1 in the new code. All are [fixed](phase-1b3-s4-design.md#9-what-the-reviews-found). |
+| Hardening: errors of the metrics (CR-33), held gestures (CR-34), answers from after the limit (CR-35), cost of interrupted checks (CR-36), and seven findings of the reviews | Fixed. CR-36 is an analysis, KI-30. | [ADR-0019](adr/0019-errors-of-the-metrics-call.md) to [ADR-0021](adr/0021-evidence-after-the-limit.md), [findings](phase-1b3-s4-design.md#9-what-the-reviews-found) |
 | S5 | Design only, not authorized | [Design](phase-1b3-s5-design.md) |
 | S6 | Not authorized | |
 | Any behavior with a real backend or iPhone | UNVERIFIED | Needs E1, P4A or P4B |
@@ -162,5 +163,5 @@ In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11)
 1. Decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: before S5 [ADR-0014](adr/0014-first-reconnect-after-a-close.md) (KI-22), before S6 [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
 2. Before E1: approve its implementation.
 3. Before P2: evaluate ADR-0007 again.
-4. With the review of S4: its [open points](phase-1b3-s4-design.md#12-open-points-for-the-maintainer) 1 to 3. Before P4: KI-27, KI-28 and [KI-29](known-issues.md).
+4. Before the first test with a device: [ADR-0022](adr/0022-gesture-that-never-ends.md) (a gesture that never ends), KI-30 and KI-32. Before a real backend: [ADR-0023](adr/0023-evidence-heard-late.md), KI-27, KI-28 and [KI-29](known-issues.md).
 5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

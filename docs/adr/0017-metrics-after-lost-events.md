@@ -3,6 +3,8 @@
 - Status: Accepted
 - Accepted: 2026-12-28, by the maintainer in Master Task 007.4 (decisions D4 and D5). [The last section](#details-that-the-implementation-added) lists what the ruling did not say.
 - Date: 2026-12-28
+- Amended by: [ADR-0019](0019-errors-of-the-metrics-call.md) of 2026-12-28 (ruling B1). It replaces the row about `PermissionDenied`, `HardwareUnsupported` and `ProtocolMismatch` in the last section. The text below stays as it was accepted.
+- Not ruled: the row about the video frame in the last section
 - Amends: [ADR-0004](0004-control-contract-amendments.md), point 7
 - Clarifies: [ADR-0005](0005-geometry-sources.md), points 7 and 8
 - Classification: Contradiction between two accepted records

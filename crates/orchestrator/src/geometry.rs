@@ -69,8 +69,8 @@ pub struct GeometryReading {
     pub is_late: bool,
 }
 
-/// The backend said that the phone is locked, or that the link or the authorization is gone.
-/// Every other error of the read only means that the metrics are missing.
+/// The backend said something about the phone, the connection or itself. Errors that are only about
+/// the metrics are not here (ADR-0019).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadRefusal {
     /// What the backend said.

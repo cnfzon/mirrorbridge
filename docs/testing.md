@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 971 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 70 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,024 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 74 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -293,6 +293,26 @@ P14, the same result from the same input, is checked by the second run of every 
 - **Shrinking:** `proptest` makes a failing case smaller and writes its seed next to the test. The failures that were left after the first round of the review were errors of the judge: a check from before a pause, and three rare orders of a lock and an unlock. The product code was right.
 - **To run one again:** `PULSE_SEED=20261228 PULSE_CASES=100000 cargo test -p mirrorbridge-orchestrator --test heartbeat_properties p6 -- --nocapture`. It prints how often each situation occurred.
 
+### Hardening of step S4
+
+Master Task 007.4.1 added 53 test functions, all of them in virtual time.
+
+| Kind | Count | Where |
+|---|---|---|
+| Every error kind from every place that asks for metrics | 11 | `actor_metrics_errors.rs` |
+| Held gestures with other input, for 30 s, 60 s and ten minutes | 21 | `actor_gestures.rs` |
+| Answers around and after the limit, turns during the barrier | 17 | `actor_deadline.rs` |
+| Properties S1 to S4 | 4 test functions, 100,000 cases each | `safety_properties.rs` |
+
+| Property | Must occur in 100,000 cases, and occurred with the seed of CI |
+|---|---|
+| S1: an error that is about the phone stops input, whoever asked. One about the metrics does not. | 40,891 connections that ended, 58,941 missing metrics, 11,582 relative commands without metrics, 50,266 doubts that stayed |
+| S2: only a report from within the limit speaks for the connection, and every one can speak against it | 13,296 good reports from after the limit, 11,090 from within it and heard late, 26,054 late bad ones, 13,491 third failures |
+| S3: only the held gesture and what ends something go before an overdue check | 79,410 movements and 84,694 ends before the check, 27,061 refused commands, 42,620 ends with others in front |
+| S4: only a new check opens input after a lock, whatever an old connection says | 12,172 locks that ended, 79,544 answers of an old connection, 48,555 repeated locks |
+
+Each has a small model of its own and minimum counts. CI uses the seed 1296172865 (`0x4D420741`). The final code also passed with 20261229 and 7004104. To run one again: `SAFETY_SEED=7004104 SAFETY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test safety_properties s3 -- --nocapture`.
+
 The tests that had to change are listed in the [record of the step](phase-1b3-s4-design.md#11-tests-that-had-to-change).
 
 ## Mutation tests of the orchestrator
@@ -445,6 +465,33 @@ Each mutant ran against the unit and example tests, then the races, batches and 
 | A late lock asks for a check without authorization | The same. Without both guards, `a_late_lock_does_not_hide_a_lost_authorization` fails. |
 | A command of an old connection starts, with only one of its guards removed | As before |
 | The deadline of a command that has ended is still visited, both mutants of a confirmation, and the end of a call without an answer | As [in S3](#mutation-tests-of-p1b-3-step-s3) |
+
+## How CI can grow
+
+Analysis for Master Task 007.4.1. **The workflow and its limits did not change.** The numbers are from [run 52331654404](https://github.com/cnfzon/mirrorbridge/actions/runs/52331654404) of 2026-12-28 (`55081a6`), a slow runner on Linux: 63 min 42 s of 70, and 55 min 32 s of 110 on Windows. The run before took 41 min 12 s and 60 min 40 s for nearly the same code.
+
+| Part | Linux | Windows |
+|---|---|---|
+| The three test runs | 22.7, 20.4 and 20.2 min | 20.5, 16.6 and 17.2 min |
+| Compiling, all steps | 2.5 min, 4% | 4.2 min, 8% |
+| Tests that run | 60.9 min, 96% | 50.4 min, 91% |
+| Longest test programs, share of the test time | `actor_properties` 20%, `queue_properties` 14%, `heartbeat_properties` 12%, `actor_overflow` 12% | 20%, 13%, 14%, 14% |
+
+**The three test runs execute the same programs.** The development dependencies of `control` and `orchestrator` turn `test-fixtures` on, and Cargo unites the features. So `--no-default-features` and `--features test-fixtures` build nothing new: the second and the third step compile for 0.02 s, and the 72 test programs are the same files with the same content (checked on 2026-12-28). The product without the fixtures is checked by the Clippy step for the libraries, the release build and the isolation script, and by no test run. The specification asks for these runs, so only the maintainer can change them.
+
+| Option | Time until the result, Linux | Minutes of all runners | Remarks |
+|---|---|---|---|
+| A. One job, as it is | 41 to 64 min | 1 × | 6 min below the limit on a slow runner |
+| B. One job for each configuration | About 25 min on the slow runner | 1.1 ×: compiling and set-up three times | No test is lost. Three required checks instead of one, if checks are ever required. |
+| C. Long properties apart from everything else | About 45 min for the properties, a few minutes for the rest | 1.05 × | Quick news about ordinary mistakes. The long job stays long, because it runs three times too. |
+| B and C together | About 20 min | 1.2 × | Six jobs for each system |
+| D. A build cache | At most 2.5 min less on Linux and 4 min on Windows | 0.95 × | Compiling is not the problem. A cache is one more action to trust. Hits and misses: `UNVERIFIED`. |
+
+The values for B to D are calculated from the table above and not measured.
+
+- **Required checks:** `main` has no branch protection and no ruleset (asked on 2026-12-28), so new names of jobs break nothing today.
+- **Quota and price:** `UNVERIFIED`. The interface reports 0 billable minutes for the run. The [rules of GitHub](https://docs.github.com/en/billing/concepts/product-billing/github-actions) decide what a private repository pays.
+- **Recommendation:** B now, because it costs little and keeps every run. Later, the maintainer can decide whether three runs of the same programs are worth two thirds of the time, or whether the second and third should become a test of the libraries without the fixtures. Neither is done here.
 
 ## GPU benchmark plan for P2
 

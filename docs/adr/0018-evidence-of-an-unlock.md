@@ -3,6 +3,8 @@
 - Status: Accepted
 - Accepted: 2026-12-28, by the maintainer in Master Task 007.4 (decision D6 and ruling B3). [The last section](#details-that-the-implementation-added) lists what the ruling did not say.
 - Date: 2026-12-28
+- Ruled later, in Master Task 007.4.1 (B3): the core of this record, and the row about new abilities in the last section. A new revision never ends a lock itself. The check that it asks for may, under the conditions of point 4 and with everything else that opening input needs.
+- Not ruled: the other rows of the last section
 - Amends: [ADR-0003](0003-input-gate-and-release.md), the closing cause `DeviceLocked`
 - Classification: Gap in an accepted record
 

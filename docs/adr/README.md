@@ -20,6 +20,11 @@
 | [0016](0016-heartbeat-schedule.md) | When the control connection is checked, and who waits for whom | **Accepted** 2026-12-28 | P1B-3, step S4 |
 | [0017](0017-metrics-after-lost-events.md) | A failure of the metrics is not a failure of the connection | **Accepted** 2026-12-28 | P1B-3, step S4 |
 | [0018](0018-evidence-of-an-unlock.md) | What proves that the phone is unlocked | **Accepted** 2026-12-28 | P1B-3, step S4 |
+| [0019](0019-errors-of-the-metrics-call.md) | What an error of the metrics call means | **Accepted** 2026-12-28 | P1B-3, step S4 |
+| [0020](0020-what-goes-before-an-overdue-check.md) | What goes before an overdue check while a gesture is held | **Accepted** 2026-12-28 | P1B-3, step S4 |
+| [0021](0021-evidence-after-the-limit.md) | What an answer from after the limit of a check proves | **Accepted** 2026-12-28 | P1B-3, step S4 |
+| [0022](0022-gesture-that-never-ends.md) | A gesture that the user never ends | Proposed | First test with a device |
+| [0023](0023-evidence-heard-late.md) | Good evidence that was made in time and heard much later | Proposed | A real control backend |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

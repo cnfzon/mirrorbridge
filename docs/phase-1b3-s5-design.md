@@ -1,6 +1,6 @@
 # Phase 1B-3, step S5: readiness of retries and reconnects
 
-**Design only. Step S5 is not authorized, and nothing on this page is implemented.** Master Task 007.4 asked for it. It checks the plan of S5 against [ADR-0006](adr/0006-session-derivation.md), [ADR-0002](adr/0002-static-screen-liveness.md), [ADR-0004](adr/0004-control-contract-amendments.md) and the code after [step S4](phase-1b3-s4-design.md). Names are proposals. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`. Sums of times are calculated and not measured.
+**Design only. Step S5 is not authorized, and nothing on this page is implemented.** Master Task 007.4 asked for it, and Master Task 007.4.1 for [section 6](#6-refinement-after-the-hardening-of-s4). Where the two differ, section 6 is newer. It checks the plan of S5 against [ADR-0006](adr/0006-session-derivation.md), [ADR-0002](adr/0002-static-screen-liveness.md), [ADR-0004](adr/0004-control-contract-amendments.md) and the code after [step S4](phase-1b3-s4-design.md). Names are proposals. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`. Sums of times are calculated and not measured.
 
 **Result.** The state already asks for exactly one attempt for each side, `needed_attempt()`, and accepts its start, `AttemptDue`. S5 only has to decide **when** that start comes. The actor needs no new structure. Two questions should be answered first: [ADR-0014](adr/0014-first-reconnect-after-a-close.md), and what a locked phone costs ([question 2](#4-open-questions)).
 
@@ -96,3 +96,47 @@ More tests: one microsecond around every time; a stop, a change of the target, a
 4. RT-06-13 to -15 and the property.
 5. P1B2-P08-02 in six orders with the actor.
 6. Bounds, mutation tests, and an independent review.
+
+## 6. Refinement after the hardening of S4
+
+ADR-0008, ADR-0012, ADR-0013 and ADR-0014 are still `Proposed`. "Needs a ruling" means that an accepted record would have to change.
+
+| # | Question | Answer | Needs a ruling |
+|---|---|---|---|
+| 1 | Does ADR-0014, option B, fit KI-21 and the code of S4? | Yes. Its first delay is 0 for a close that the transport reported, so `max(requested, failed + 0)` is the request. It is about the stream only. Nothing of ADR-0019 to ADR-0021 touches the stream. | ADR-0014 |
+| 2 | What does a locked phone cost? | Only an attempt that **starts** costs something. Since S4 a lock on a connection that works starts none: the connection stays, and heartbeats ask. What is left is a backend that refuses `connect` or the first release because of the lock. | Yes, see 3 |
+| 3 | How does a long lock not end in endless attempts, or in `Failed`? | An attempt refused with `DeviceLocked` raises no attempt number, but goes into the window. The next one follows after 30 s. That is 2 per minute, never two at once, and the screen says "locked". It has no limit in number while the phone stays locked. If that is not wanted: stop after a time, and wait for the user. | Yes, ADR-0006 counts every start |
+| 4 | Backends with and without events | What matters is whether the **connection** still exists, and not only whether the backend has events. An unlock can only be reported on a connection that is open. So: open connection with events, wait. Open connection without events, heartbeats. No connection, point 3 for both kinds. | With 3 |
+| 5 | `retry_after_ms` | A wish to wait longer: `earliest = max(own delay, failed + retry_after)`. It never shortens a delay, and it never makes an error retryable that is not. More than 60 s counts as 60 s, so that no backend can stop the recovery. A senseless value cannot overflow, because the sum saturates. | Yes, the specification has no rule |
+| 6 | What exactly is healthy for 30 s? | The time since the **first good proof of this connection** until this connection ends, at least 30,000 ms. For the stream: since the first `Live` of this epoch. It is looked at when the next failure comes, so there is no timer. | Yes, it makes "`Live` or `Ready`" in ADR-0006 more precise |
+| 7 | Do missing metrics stop that time? | No. The connection works (ADR-0005, point 7), also in the mode `Absolute`, where control leaves `Ready` | With 6 |
+| 8 | Does leaving `Ready` for a moment start it again? | No. New abilities, an overdue check after a cleanup, a lock and lost events with a good proof all leave the connection as it is | With 6 |
+| 9 | `Unknown` and `ReleasePending` | They keep input closed and change nothing in the budget. With a doubt, control never becomes `Ready`. With the words of ADR-0006 the count of such a connection would never start again, and with point 6 it does. No attempt ends a doubt. | With 6 |
+| 10 | What does starvation change? | A loss can be found late (8.5 s) or never during an endless gesture (ADR-0022). The delay counts from when it is found, so no attempt starts early or twice. **But if a backend goes on with checks that were dropped, a healthy connection can be given up every 8.3 to 8.5 s (KI-30). It never gets healthy for 30 s, so the ten attempts are used up and control becomes `Failed` on a phone that works.** Decide KI-30 before such a backend is used with S5. | KI-30 |
+| 11 | Errors that must not be tried again (CR-33) | `AuthExpired`, `PermissionDenied`, `HardwareUnsupported` and `ProtocolMismatch` start nothing, and end a planned attempt and a running cooldown, whichever call found them. Only `RetryControl`, `Reauthorized` or another target goes on, with a fresh budget. `StaleSession` and `TransportLost` ask for one counted attempt. | No, ADR-0006 and ADR-0019 |
+| 12 | Does `AttemptDue` have to stay? | Not for the product: the state starts attempts at a deadline. Many tests of today use it. So S5 keeps it for tests only, behind the feature `test-fixtures`, and the same rules apply to it. | No |
+| 13 | The contracts of S5 | Below | |
+| 14 | P1B2-P08-02 | Below | |
+
+**Contracts and what each one needs first**
+
+| Contract | Needs | Decisive check |
+|---|---|---|
+| RT-02-02 | ADR-0014 or the ruling on KI-21 alone | The start is in the transition at 2,000 ms, and not a caller's |
+| RT-03-09 | — | Input never opens between the failed cleanup and the release of the new epoch |
+| RT-06-03 | — | Waiting for a first frame uses no budget |
+| RT-06-06 | — | No sixth start within an hour of virtual time |
+| RT-06-07 | Point 3 for a locked phone | Ten failures, the pause, `Failed`, stream untouched |
+| RT-06-13 | — | A judge of its own counts every window of 60 s |
+| RT-06-14 | Point 6 | 29,999 and 30,000 ms, also with a doubt and without metrics |
+| RT-06-15 | — | Same seed, same times |
+
+**P1B2-P08-02 is complete when all three levels pass.**
+
+| Level | Today | S5 adds |
+|---|---|---|
+| Reducer, six orders, three modes, batched and one by one | PASS | One start by the state, one use of the budget |
+| Actor and mock | One order that can happen (`the_third_failure_and_a_disconnect_at_once_need_one_attempt`) | Every order that the actor can produce, with a real heartbeat loss, up to `Ready` again: one connection, a release before `Ready`, no repeated command, stream untouched |
+| Orders that the actor cannot produce | Only an argument from reading the code | A property that shows that they do not occur, or their test |
+
+**Before S5 starts:** ADR-0014, and one new ADR for points 3, 5 and 6. Everything else follows from accepted records.

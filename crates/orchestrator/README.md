@@ -221,6 +221,10 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/batch.rs`, `tests/grace.rs`, `tests/bounds.rs` | Batches, limits and grace times without the actor, and the largest batches |
 | `tests/actor.rs`, `tests/actor_*.rs` | The actor. The [list](../../docs/testing.md#tests-of-p1b-3-step-s3) says what each file does. The rig is `support/rig.rs`, the judge `support/world.rs`. |
 | `tests/heartbeat.rs` | The heartbeat without the actor (S4). With it: `actor_heartbeat.rs`, `actor_metrics.rs`, `actor_lost_events.rs`, `actor_health.rs`. |
+| `tests/actor_metrics_errors.rs` | Every error of the metrics call, from every place that asks (ADR-0019) |
+| `tests/actor_gestures.rs` | What goes before an overdue check while something is held, up to ten minutes (ADR-0020) |
+| `tests/actor_deadline.rs` | Answers from around and after the limit, late metrics, turns during the barrier (ADR-0021) |
+| `tests/safety_properties.rs` | S1 to S4, the rules of these three records with random sequences |
 | `tests/heartbeat_properties.rs` | P1 to P16. The judge is `support/pulse.rs`. |
 | `benches/reducer.rs`, `benches/actor.rs` | CPU time |
 

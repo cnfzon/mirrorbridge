@@ -408,7 +408,7 @@ fn an_hour_replays_to_the_same_trace() {
     let (time, tally, trace) = first;
     println!("{} s, {tally:?}, {trace:#x?}", time / (1_000 * MS));
     assert!(time >= 3_600_000 * MS);
-    assert_eq!(trace, Some(0x7C08_C8F1_041D_61E4), "{trace:#x?}");
+    assert_eq!(trace, Some(0x5DF7_633F_181B_7A35), "{trace:#x?}");
 }
 
 fn leaves_doubt(step: Step) -> bool {

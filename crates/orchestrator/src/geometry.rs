@@ -196,6 +196,13 @@ fn class(width: f64, height: f64) -> Option<bool> {
     (width != height).then_some(width > height)
 }
 
+const fn is_landscape(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::LandscapeLeft | Orientation::LandscapeRight
+    )
+}
+
 /// Runs the checks. A failed check ranks above an open one.
 fn judge(
     picture: PixelSize,
@@ -214,12 +221,7 @@ fn judge(
     let (width, height) = (f64::from(picture.width_px), f64::from(picture.height_px));
     let picture_class = class(width, height);
     let window_class = class(metrics.width_pt, metrics.height_pt);
-    let interface_class = orientation.map(|orientation| {
-        matches!(
-            orientation,
-            Orientation::LandscapeLeft | Orientation::LandscapeRight
-        )
-    });
+    let interface_class = orientation.map(is_landscape);
     let differ = |a: Option<bool>, b: Option<bool>| a.zip(b).is_some_and(|(a, b)| a != b);
 
     // Check 3. The reported direction must fit both, too.
@@ -387,6 +389,9 @@ pub(crate) struct Geometry {
     known: PhoneGeometry,
     /// Fresh values of the running barrier.
     reading: PhoneGeometry,
+    /// Everything that the running barrier has heard, also too late. Two of its answers that
+    /// contradict each other mean a turn between them, whatever was reported before.
+    heard: PhoneGeometry,
 
     changed_us: u64,
     step: Step,
@@ -420,6 +425,10 @@ impl Geometry {
                 orientation: None,
             },
             reading: PhoneGeometry {
+                metrics: None,
+                orientation: None,
+            },
+            heard: PhoneGeometry {
                 metrics: None,
                 orientation: None,
             },
@@ -462,6 +471,7 @@ impl Geometry {
         self.layout = None;
         self.shown_frame = 0;
         self.reading = PhoneGeometry::default();
+        self.heard = PhoneGeometry::default();
         self.repeated_reads = 0;
         self.reported = false;
         self.frames = 0;
@@ -539,9 +549,7 @@ impl Geometry {
             metrics: metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: None,
         };
-        let is_changed = self.shows_a_turn(&late, around);
-        self.known = late.or(self.known);
-        is_changed
+        self.hear(late, around)
     }
 
     /// Another backend starts without metrics and readings.
@@ -754,9 +762,7 @@ impl Geometry {
             metrics: reading.metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: interface.and_then(usable),
         };
-        let turned = self.shows_a_turn(&fresh, around);
-        self.known = fresh.or(self.known);
-        if turned {
+        if self.hear(fresh, around) {
             return false;
         }
         if second {
@@ -773,23 +779,23 @@ impl Geometry {
         true
     }
 
-    /// Whether a reading shows a change that the picture may not show.
+    /// Remembers an answer. Returns whether it shows a change that the picture may not show.
     ///
-    /// The second read of a barrier is compared with the first one. What the first one could not
-    /// tell is compared with what was known before, like in the first read. Otherwise a turn
-    /// between them would become the known state, and nothing would ever notice it.
-    fn shows_a_turn(&self, fresh: &PhoneGeometry, around: &Surroundings) -> bool {
-        let first = if matches!(self.step, Step::SecondRead { .. }) {
-            self.reading
-        } else {
-            PhoneGeometry::default()
-        };
+    /// An answer is compared with the other one of the same barrier. What that one could not tell
+    /// is compared with what was known before. Otherwise a turn between them would become the
+    /// known state, and nothing would ever notice it.
+    fn hear(&mut self, fresh: PhoneGeometry, around: &Surroundings) -> bool {
         let untold = PhoneGeometry {
-            metrics: fresh.metrics.filter(|_| first.metrics.is_none()),
-            orientation: fresh.orientation.filter(|_| first.orientation.is_none()),
+            metrics: fresh.metrics.filter(|_| self.heard.metrics.is_none()),
+            orientation: fresh
+                .orientation
+                .filter(|_| self.heard.orientation.is_none()),
         };
-        fresh.differs_from(&first)
-            || (untold.differs_from(&self.known) && !self.is_explained(fresh, around))
+        let turned = fresh.differs_from(&self.heard)
+            || (untold.differs_from(&self.known) && !self.is_explained(&fresh, around));
+        self.heard = fresh.or(self.heard);
+        self.known = fresh.or(self.known);
+        turned
     }
 
     /// Whether the frame on the screen certainly shows the change that a reading
@@ -800,9 +806,16 @@ impl Geometry {
             let size = frame.crop.size;
             class(f64::from(size.width_px), f64::from(size.height_px))
         });
-        let (before, after) = (self.known.is_landscape(), fresh.is_landscape());
+        let turned_to_picture = |before: Option<bool>, after: Option<bool>| {
+            after.is_some() && picture == after && before.is_some() && before != after
+        };
+        // This barrier has already heard metrics that fit the picture. The orientation that comes
+        // with its next answer is the same turn then.
+        let follows = self.heard.is_landscape() == picture;
+        let direction = |phone: &PhoneGeometry| phone.orientation.map(is_landscape);
         self.phone_reported
-            || (after.is_some() && picture == after && before.is_some() && before != after)
+            || turned_to_picture(self.known.is_landscape(), fresh.is_landscape())
+            || (follows && turned_to_picture(direction(&self.known), direction(fresh)))
     }
 
     /// Commits the snapshot if everything holds at this moment. Returns whether

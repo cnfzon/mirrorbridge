@@ -11,11 +11,11 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, Orientation,
-    Rotation,
+    BackendEventKind, ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind,
+    HealthReport, Orientation, Rotation,
 };
-use mirrorbridge_control::mock::Fault;
-use mirrorbridge_orchestrator::{ClosingCause, ControlEvent, Subsystem, UiEvent};
+use mirrorbridge_control::{backend_events, mock::Fault};
+use mirrorbridge_orchestrator::{ClosingCause, ControlEvent, GeometryReading, Subsystem, UiEvent};
 use rig::{Mark, Method, Rig};
 use support::{dpi, motion, tap, Sim, MS};
 
@@ -752,6 +752,79 @@ fn a_turn_after_a_first_read_without_metrics_keeps_input_closed() {
                     assert!(sim.is_open(), "{context}: {:?}", sim.causes());
                 }
             }
+        }
+    }
+}
+
+/// Answers the read of the barrier that is waited for.
+fn answer(sim: &mut Sim, change: impl Fn(&mut GeometryReading)) {
+    let request_id = sim.geometry_request();
+    let mut reading = sim.geometry_reading();
+    change(&mut reading);
+    sim.control(ControlEvent::GeometryRead {
+        request_id,
+        reading,
+    });
+    sim.run(20 * MS);
+}
+
+/// The picture turned together with the phone, and nobody reported it. The metrics of the first
+/// read tell that, and the orientation only comes with the second one. That is the same turn.
+#[test]
+fn an_orientation_that_comes_later_is_no_second_turn() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        for is_late in [false, true] {
+            let mut sim = Sim::active(mode);
+            sim.auto.read_geometry = false;
+            sim.metrics = Some(support::landscape());
+            sim.orientation = Some(Orientation::LandscapeLeft);
+            sim.set_picture(support::LANDSCAPE_FRAME);
+            sim.frame();
+            sim.run(100 * MS);
+            answer(&mut sim, |reading| {
+                reading.is_late = is_late;
+                reading.orientations = [None, None];
+            });
+            sim.auto.read_geometry = true;
+            answer(&mut sim, |_| {});
+            sim.run(5_000 * MS); // No new picture.
+            assert!(sim.is_open(), "{mode:?} {is_late}: {:?}", sim.causes());
+        }
+    }
+}
+
+/// A turn was reported and the picture shows it. Then the phone turns once more without a report,
+/// between the two reads. The first answer came too late, but it still contradicts the second.
+#[test]
+fn two_answers_of_a_barrier_that_differ_mean_a_turn() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        for is_late in [false, true] {
+            let context = format!("{mode:?} {is_late}");
+            let mut sim = Sim::active(mode);
+            sim.auto.read_geometry = false;
+            sim.metrics = Some(support::landscape());
+            sim.orientation = Some(Orientation::LandscapeLeft);
+            let (events, mut receiver) = backend_events(sim.session, sim.control_epoch());
+            events.send(BackendEventKind::GeometryChanged, sim.now);
+            sim.observe(receiver.read());
+            sim.run(5 * MS);
+            sim.set_picture(support::LANDSCAPE_FRAME);
+            sim.frame();
+            sim.run(100 * MS);
+            answer(&mut sim, |reading| {
+                reading.is_late = true;
+                reading.orientations = [None, None];
+            });
+            sim.metrics = Some(support::portrait());
+            sim.orientation = Some(Orientation::Portrait);
+            sim.auto.read_geometry = true;
+            answer(&mut sim, |reading| reading.is_late = is_late);
+            sim.run(5_000 * MS); // No new picture.
+            assert!(!sim.is_open(), "{context}");
+            sim.set_picture(support::PORTRAIT_FRAME);
+            sim.frame();
+            sim.run(2_000 * MS);
+            assert!(sim.is_open(), "{context}: {:?}", sim.causes());
         }
     }
 }

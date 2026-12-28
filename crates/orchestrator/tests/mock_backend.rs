@@ -148,9 +148,14 @@ impl Rig {
                 request_id,
                 ..
             } => {
+                let began_us = self.clock.now_us();
                 let result = self.read_state().map(Box::new);
                 self.catch_up();
-                let event = ControlEvent::StateRead { request_id, result };
+                let event = ControlEvent::StateRead {
+                    request_id,
+                    began_us,
+                    result,
+                };
                 self.sim.send_control(control_epoch, event);
             }
             Effect::Disconnect { control_epoch, .. } => {
@@ -165,12 +170,16 @@ impl Rig {
                 let envelope = sent.find(|e| e.identity() == identity).cloned();
                 let envelope = envelope.expect("the command of the effect");
                 let result = self.clock.block_on(self.backend.execute(envelope));
-                let delivery = match result {
-                    Ok(answer) => answer.delivery,
-                    Err(error) => error.delivery,
+                let (delivery, error) = match result {
+                    Ok(answer) => (answer.delivery, None),
+                    Err(error) => (error.delivery, Some(error.kind)),
                 };
                 let sequence = identity.sequence;
-                let event = ControlEvent::CommandFinished { sequence, delivery };
+                let event = ControlEvent::CommandFinished {
+                    sequence,
+                    delivery,
+                    error,
+                };
                 self.catch_up();
                 self.sim.send_control(identity.control_epoch, event);
             }

@@ -156,6 +156,7 @@ fn rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator() {
             ControlEvent::CommandFinished {
                 sequence: envelope.sequence,
                 delivery: Delivery::Unknown,
+                error: None,
             },
             ControlEvent::ConnectFailed(ErrorKind::Transient),
         ] {

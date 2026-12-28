@@ -54,9 +54,65 @@ mirrorbridge-orchestrator = { path = "$root/crates/orchestrator" }
 TOML
 cp Cargo.lock "$work/Cargo.lock"
 cat >"$work/src/bin/product.rs" <<'RUST'
-use mirrorbridge_orchestrator::{next_deadline, reduce, Effect, Event, State};
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use mirrorbridge_contracts::{Clock, ErrorKind};
+use mirrorbridge_control::ControlBackend;
+use mirrorbridge_orchestrator::{
+    inbox, next_deadline, reduce, Actor, ControlTarget, Effect, Event, Ports, State, Timer,
+    UserEvent,
+};
+
+struct Zero;
+
+impl Clock for Zero {
+    fn now_us(&self) -> u64 {
+        0
+    }
+}
+
+impl Timer for Zero {
+    fn set(&mut self, _: Option<u64>, _: &Waker) {}
+}
+
+impl Ports for Zero {
+    fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
+        Err(ErrorKind::UnsupportedOperation)
+    }
+
+    fn device_ref(&mut self, _: &ControlTarget) -> String {
+        String::new()
+    }
+
+    fn perform(&mut self, _: Effect) {}
+}
+
+/// The actor starts a mirror-only session and ends when the last sender is gone.
+fn run_actor() {
+    let (sender, inbox) = inbox();
+    let mut actor = pin!(Actor::new(State::new(), inbox, Zero, Zero, Zero).run());
+    let mut cx = Context::from_waker(Waker::noop());
+    sender.send(Event::Start { session_id: 1, control: None }).expect("room");
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    sender.send(Event::User { session_id: 1, event: UserEvent::Stop }).expect("room");
+    sender
+        .send(Event::Stream {
+            session_id: 1,
+            stream_epoch: 1,
+            event: mirrorbridge_orchestrator::StreamEvent::Stopped,
+        })
+        .expect("room");
+    drop(sender);
+    let Poll::Ready(end) = actor.as_mut().poll(&mut cx) else {
+        panic!("the actor goes on");
+    };
+    assert!(end.snapshot().is_some());
+}
 
 fn main() {
+    run_actor();
     let start = Event::Start { session_id: 1, control: None };
     let started = reduce(&State::new(), start, 1);
     assert!(matches!(started.effects[..], [Effect::StartReceiver { .. }]));

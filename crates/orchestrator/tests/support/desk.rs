@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mirrorbridge_contracts::{
-    BackendEventKind, CommandEnvelope, Contact, ControlCommand, CoordinateMode, Delivery,
-    ErrorKind, NormalizedPoint, Phase, PointerButton, RelativeMotion,
+    BackendEventKind, CommandEnvelope, CommandIdentity, Contact, ControlCommand, CoordinateMode,
+    Delivery, ErrorKind, NormalizedPoint, Phase, PointerButton, RelativeMotion,
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
@@ -299,6 +299,10 @@ pub fn step(focus: Focus) -> impl Strategy<Value = Step> {
     ]
 }
 
+/// The grace time of ADR-0004, point 3, written down again on purpose. The rules around it
+/// are those of the ruling in ADR-0015.
+const GRACE_US: u64 = 500 * MS;
+
 // --- The books ----------------------------------------------------------------------
 
 /// Something that stays pressed: a button (`true` is the second one) or a finger of a
@@ -455,6 +459,22 @@ pub struct Tally {
     pub cleanups: u32,
     /// Commands that wait while the user holds a modifier whose press is lost.
     pub lost_modifiers: u32,
+    /// Running commands that were given up at their own limit, and after a grace time.
+    pub timeouts: u32,
+    pub grace_ends: u32,
+    /// Running commands that ended at once, because something lost its end.
+    pub urgent: u32,
+}
+
+/// Until when the running command may go on, by ADR-0004, points 1, 3 and 4.
+#[derive(Debug, Clone, Copy)]
+struct Limit {
+    identity: CommandIdentity,
+    own_us: u64,
+    /// Input closes somewhere between two transitions, so its end is only known as a range.
+    earliest_us: u64,
+    latest_us: u64,
+    is_dropped: bool,
 }
 
 /// The user, the window and the judge around one session.
@@ -492,8 +512,16 @@ pub struct Desk {
     epoch: Option<u64>,
     closures: u32,
     running: Option<u64>,
+    limit: Option<Limit>,
+    /// The time of the last judged transition.
+    judged_us: u64,
     /// Something in this transition makes a cleanup necessary.
     needs_cleanup: bool,
+    /// Something is pressed on the phone, and its end is lost in this transition. The first
+    /// is the reason that the reducer sees, because it knows gestures only as a whole. The
+    /// second one is certain.
+    may_lose_end: bool,
+    loses_end: bool,
     last_sequence: u64,
     /// Dispatches of the current connection at the current rate.
     times: Vec<u64>,
@@ -557,7 +585,11 @@ impl Desk {
             modifiers: BTreeSet::new(),
             closures: 0,
             running: None,
+            limit: None,
+            judged_us: 0,
             needs_cleanup: false,
+            may_lose_end: false,
+            loses_end: false,
             last_sequence: 0,
             times: Vec::new(),
             rate: rate.min(120),
@@ -630,7 +662,11 @@ impl Desk {
             Step::Backend(time) => self.sim().backend_us = time,
             Step::Finish(delivery) => {
                 if let Some((_, epoch, sequence)) = self.sim().answers_at.take() {
-                    let event = ControlEvent::CommandFinished { sequence, delivery };
+                    let event = ControlEvent::CommandFinished {
+                        sequence,
+                        delivery,
+                        error: None,
+                    };
                     self.sim().send_control(epoch, event);
                 }
             }
@@ -1005,6 +1041,10 @@ impl Desk {
                 *trace = (*trace ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
             }
         }
+        self.needs_cleanup = false;
+        (self.may_lose_end, self.loses_end) = (false, false);
+        let was_running = self.limit.is_some_and(|limit| !limit.is_dropped);
+        let is_early = self.judge_limit(moment)?;
         if moment.control_epoch != self.epoch {
             self.epoch = moment.control_epoch;
             self.held.clear();
@@ -1013,7 +1053,6 @@ impl Desk {
             self.last_sequence = 0;
             self.times.clear();
         }
-        self.needs_cleanup = false;
         if let Some(delivery) = moment.finished {
             self.judge_delivery(moment, delivery)?;
         }
@@ -1031,6 +1070,14 @@ impl Desk {
         if let Some(id) = submitted {
             self.note_modifier(id);
         }
+        // The user cannot let go any more, so the release does not wait (ADR-0015).
+        prop_assert!(!is_early || self.may_lose_end, "given up too early");
+        let still_runs = self.limit.is_some_and(|limit| !limit.is_dropped);
+        prop_assert!(
+            !(self.loses_end && was_running && still_runs && moment.outgoing.is_none()),
+            "a command delays the release"
+        );
+        self.tally.urgent += u32::from(is_early);
         if releases {
             self.held.clear();
         }
@@ -1132,6 +1179,7 @@ impl Desk {
         };
         // The reducer knows a gesture only as a whole, so this is reason enough.
         let of_held = gesture.is_some() && self.held.iter().any(|part| part.is_of(gesture));
+        self.may_lose_end |= of_held && !is_foreign(refusal);
         self.needs_cleanup |= of_held && !is_foreign(refusal);
         // An earlier end or a cancellation that still waits does its work.
         let ends = |part: Part| {
@@ -1155,6 +1203,7 @@ impl Desk {
         if loses && !is_foreign(refusal) {
             self.tally.ends_lost += 1;
             self.needs_cleanup = true;
+            (self.may_lose_end, self.loses_end) = (true, true);
             if refusal == Refusal::GestureEnded {
                 let lost = match acts(&input.envelope) {
                     Acts::Ends(part) => self.lost_move(id, part).is_some(),
@@ -1469,8 +1518,84 @@ impl Desk {
             .waiting
             .iter()
             .map(|id| acts(&self.input(*id).envelope));
-        self.needs_cleanup |=
-            held && waiting.any(|acts| matches!(acts, Acts::Ends(p) if p.track() == track));
+        let loses = held && waiting.any(|a| matches!(a, Acts::Ends(p) if p.track() == track));
+        self.needs_cleanup |= loses;
+        self.may_lose_end |= loses;
+    }
+
+    /// A command is given up at its limit: never before, never twice, and never when its
+    /// result is there. Returns whether it ended without a grace time, and without a reason
+    /// that is known here.
+    fn judge_limit(&mut self, moment: &Moment) -> Result<bool, TestCaseError> {
+        let now = moment.at_us;
+        let mut drops = moment.effects.iter().filter_map(|effect| match effect {
+            Effect::DropCommand(identity) => Some(*identity),
+            _ => None,
+        });
+        let dropped = drops.next();
+        prop_assert!(drops.next().is_none(), "given up twice");
+        let zero = [
+            ClosingCause::DeviceLocked,
+            ClosingCause::AuthorizationRequired,
+            ClosingCause::TargetUnconfirmed,
+        ];
+        let zero = zero.into_iter().any(|cause| moment.causes.contains(cause));
+        let mut is_early = false;
+        let ends = |e: &Effect| matches!(e, Effect::StopReceiver { .. });
+        let gone = moment.control_epoch != self.epoch || moment.effects.iter().any(ends);
+        let lost = moment.causes.contains(ClosingCause::ControlUnavailable);
+        if let Some(identity) = dropped {
+            let limit = self.limit.filter(|limit| !limit.is_dropped);
+            prop_assert_eq!(limit.map(|limit| limit.identity), Some(identity));
+            let limit = limit.expect("just compared");
+            prop_assert!(moment.finished.is_none(), "its result is there");
+            let earliest = if moment.is_open {
+                limit.earliest_us
+            } else {
+                limit.earliest_us.min(self.judged_us + GRACE_US)
+            };
+            is_early = !(zero || gone || lost || now >= earliest);
+            self.tally.timeouts += u32::from(now >= limit.own_us);
+            self.tally.grace_ends += u32::from(now < limit.own_us && now >= earliest);
+            self.needs_cleanup |= !is_early;
+        } else if let Some(limit) = self.limit.filter(|limit| !limit.is_dropped) {
+            let may_go_on = !zero && !gone && now < limit.latest_us;
+            prop_assert!(
+                moment.finished.is_some() || may_go_on,
+                "it goes on too long"
+            );
+        }
+        if moment.finished.is_some() || gone {
+            self.limit = None;
+        }
+        if let Some(limit) = &mut self.limit {
+            limit.is_dropped |= dropped.is_some();
+            if !moment.is_open {
+                limit.earliest_us = limit.earliest_us.min(self.judged_us + GRACE_US);
+                limit.latest_us = limit.latest_us.min(now + GRACE_US);
+            }
+        }
+        if let Some(sent) = &moment.outgoing {
+            let gesture_ms = match &sent.command {
+                ControlCommand::Swipe { duration_ms, .. }
+                | ControlCommand::LongPress { duration_ms, .. } => u64::from(*duration_ms),
+                ControlCommand::MultiTouch { contacts } => {
+                    let offsets = contacts.iter().map(|contact| contact.offset_ms);
+                    u64::from(offsets.max().unwrap_or(0))
+                }
+                _ => 0,
+            };
+            let own_us = now + (gesture_ms + 1_500) * MS;
+            self.limit = Some(Limit {
+                identity: sent.identity(),
+                own_us,
+                earliest_us: own_us,
+                latest_us: own_us,
+                is_dropped: false,
+            });
+        }
+        self.judged_us = now;
+        Ok(is_early)
     }
 
     /// The backend says what became of the running command.

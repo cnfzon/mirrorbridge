@@ -468,6 +468,40 @@ fn rt_05_12_both_is_limited_to_relative_commands_without_a_valid_transform() {
     }
 }
 
+/// KI-26, a record of today and no rule. The barrier completes without metrics, and nothing
+/// starts it again when the same metrics come back. Input at a position stays closed until
+/// another change. S4 has to start the barrier then (ADR-0005, point 7).
+#[test]
+fn ki_26_metrics_that_come_back_do_not_start_the_barrier_again() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        let mut sim = Sim::active(mode);
+        let known = sim.metrics;
+        let epoch = sim.control_epoch();
+        let (sender, mut receiver) = backend_events(sim.session, epoch);
+        let mut read_again = |sim: &mut Sim, kind| {
+            sender.send(kind, sim.now);
+            sim.observe(receiver.read());
+            sim.run(100 * MS);
+            sim.frame();
+            sim.run(2_000 * MS);
+        };
+        sim.metrics = None;
+        read_again(&mut sim, BackendEventKind::GeometryChanged);
+        let is_open = mode == CoordinateMode::Both;
+        assert_eq!((sim.validity(), sim.is_open()), (Some(Ambiguous), is_open));
+
+        sim.metrics = known;
+        sim.capabilities.capability_revision = 2;
+        let kind = BackendEventKind::CapabilitiesChanged {
+            capability_revision: 2,
+        };
+        read_again(&mut sim, kind);
+        assert_eq!(sim.view().control.state, ControlState::Ready);
+        assert_eq!((sim.validity(), sim.is_open()), (Some(Ambiguous), is_open));
+        assert!(sim.accepts(None, tap()).is_err(), "{mode:?}");
+    }
+}
+
 fn relative_commands() -> Vec<(Option<u64>, ControlCommand)> {
     vec![
         (None, motion()),

@@ -12,9 +12,10 @@ use crate::admission::admit_to;
 use crate::admission::Refusal;
 use crate::cleanup::{Call, Cleanup, ReleaseOwner, Returned};
 use crate::control::{Control, RunningCommand, Validation};
-use crate::effect::{Effect, PresentationRequest, Report, MAX_EFFECTS};
+use crate::effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 use crate::event::{
     ControlEvent, ControlTarget, Event, StateReading, StreamEvent, Subsystem, UiEvent, UserEvent,
+    MAX_BATCH_EVENTS,
 };
 use crate::gate::{ClosingCause, ClosingCauses};
 use crate::geometry::{Geometry, Request, Surroundings};
@@ -29,6 +30,9 @@ use crate::state::{
 pub const RELEASE_LIMIT_US: u64 = 1_000_000;
 /// The session ends at most this long after the first `UserStop` (spec T20).
 pub const STOP_LIMIT_US: u64 = 2_000_000;
+/// How long a running command may go on after input closed for a reason that is known to be
+/// harmless for it (ADR-0004, point 3). Every other reason ends it at once. `[ASSUMPTION]`
+pub const GRACE_US: u64 = 500_000;
 
 /// The result of one transition.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,38 +64,156 @@ impl Fit {
     }
 }
 
-/// Computes the next state.
+/// Computes the next state. The same as [`reduce_batch`] with one event.
 #[must_use]
 pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Effect> {
+    let transition = transition(state, &mut [Some(event)], now_us);
+    debug_assert!(
+        transition.effects.len() <= MAX_EFFECTS,
+        "{:?}",
+        transition.effects
+    );
+    transition
+}
+
+/// Computes the next state for everything that is ready at the same moment (ADR-0004,
+/// point 3). Without an event, only the time passes.
+///
+/// 1. If the running command ended, neither its time limit nor its grace time counts any
+///    more, however late the caller is. A command that finished never becomes `Unknown`.
+/// 2. Every deadline up to now is processed at its own time.
+/// 3. The events follow, all of them at `now_us` and in a fixed order: the end of the
+///    running command, `UserStop`, a new connection, what the backend reported, everything
+///    else that can close input, and then what can open it. Commands come last. So the order
+///    in which the caller found the events of different sources cannot change the result.
+///    The events of one source keep the order in which it sent them.
+/// 4. After the last event, another backend may take the place of the old one, and at most
+///    one command is dispatched. So everything in the batch is still about the old backend.
+///
+/// A confirmed target and "authorized again" are answers of the user to what the window
+/// showed. So they count only if they also fit the state before the batch.
+///
+/// If the next session starts in the batch, whatever ends the old one comes before the
+/// start.
+///
+/// If every event belongs to something that is gone, nothing happens, and not even the time
+/// passes (T21). A caller that also means the time adds [`Event::Tick`].
+///
+/// The caller limits the number of events to [`MAX_BATCH_EVENTS`]. The inbox and the channel
+/// of the backend hold no more, so only a debug build checks it. A larger batch gives a
+/// correct result, but no longer within [`MAX_BATCH_EFFECTS`].
+#[must_use]
+pub fn reduce_batch(
+    state: &State,
+    events: impl IntoIterator<Item = Event>,
+    now_us: u64,
+) -> Transition<State, Effect> {
+    let mut events: Vec<Option<Event>> = events.into_iter().map(Some).collect();
+    debug_assert!(events.len() <= MAX_BATCH_EVENTS, "{}", events.len());
+    // The next session can start only after everything of the one that ends.
+    let old = state.live_session();
+    let starts = |event: &Event| matches!(event, Event::Start { .. });
+    let old = old.filter(|_| events.iter().flatten().any(starts));
+    let is_old = |event: &Event| old.is_some() && event.session() == old && !starts(event);
+    // Stable, so that the events of one source keep their order.
+    events.sort_by_key(|event| event.as_ref().map(|event| (!is_old(event), event.rank())));
+    let transition = transition(state, &mut events, now_us);
+    debug_assert!(
+        transition.effects.len() <= MAX_BATCH_EFFECTS,
+        "{:?}",
+        transition.effects
+    );
+    transition
+}
+
+/// The only implementation of a transition. The events are in their final order.
+fn transition(
+    state: &State,
+    events: &mut [Option<Event>],
+    now_us: u64,
+) -> Transition<State, Effect> {
     let mut next = State {
         core: state.core.clone(),
         counters: state.counters,
         output: Output::default(),
     };
     let mut effects = Vec::new();
-    if fit(&next, &event) == Fit::Stale {
-        count_stale(&mut next, &event);
+    let is_stale = |event: &Option<Event>| {
+        let event = event.as_ref();
+        event.is_some_and(|event| fit(state, event) == Fit::Stale)
+    };
+    if !events.is_empty() && events.iter().all(is_stale) {
+        for event in events.iter().flatten() {
+            count_stale(&mut next, event);
+        }
         return Transition { next, effects };
     }
     let now_us = now_us.max(next.core.now_us);
-    while let Some(at_us) = next_deadline(&next).filter(|at_us| *at_us <= now_us) {
-        advance(&mut next, at_us, None, false, &mut effects);
+    let mut end = events.iter_mut().find(|event| ends_command(&next, event));
+    while let Some(at_us) = due_deadline(&next, end.is_some(), now_us) {
+        // The end of the session takes the command away, so its result comes before.
+        let session = next.core.session.as_ref();
+        let may_end = session.is_some_and(|session| session.teardown.is_some());
+        let result = if may_end { end.take() } else { None };
+        let result = result.and_then(Option::take);
+        let moment = Moment {
+            at_us,
+            is_last: false,
+            command_ended: end.is_some(),
+        };
+        advance(&mut next, moment, result, &mut effects);
     }
-    let event = match fit(&next, &event) {
-        Fit::Current => Some(event),
-        Fit::Stale => {
-            count_stale(&mut next, &event);
-            None
+    let last = events.iter().rposition(Option::is_some);
+    for (index, event) in events.iter_mut().enumerate() {
+        let Some(event) = event.take() else { continue };
+        let moment = Moment {
+            at_us: now_us,
+            is_last: Some(index) == last,
+            command_ended: false,
+        };
+        let mut fits = fit(&next, &event);
+        if fits == Fit::Current && event.answers_the_window() {
+            fits = fit(state, &event);
         }
-        Fit::Ignored => {
-            next.counters.ignored = next.counters.ignored.saturating_add(1);
-            None
+        let event = match fits {
+            Fit::Current => Some(event),
+            Fit::Stale => {
+                count_stale(&mut next, &event);
+                None
+            }
+            Fit::Ignored => {
+                next.counters.ignored = next.counters.ignored.saturating_add(1);
+                None
+            }
+        };
+        if event.is_some() || moment.is_last {
+            advance(&mut next, moment, event, &mut effects);
         }
-    };
-    advance(&mut next, now_us, event, true, &mut effects);
+    }
+    if last.is_none() {
+        let moment = Moment {
+            at_us: now_us,
+            is_last: true,
+            command_ended: false,
+        };
+        advance(&mut next, moment, None, &mut effects);
+    }
     effects.retain(|effect| is_of_use(&next.core, effect));
-    debug_assert!(effects.len() <= MAX_EFFECTS, "{effects:?}");
     Transition { next, effects }
+}
+
+/// The event says that the running command ended.
+fn ends_command(state: &State, event: &Option<Event>) -> bool {
+    event.as_ref().is_some_and(|event| {
+        let is_end = matches!(
+            event,
+            Event::Control {
+                event: ControlEvent::CommandFinished { .. },
+                ..
+            }
+        );
+        is_end && fit(state, event) == Fit::Current
+    })
 }
 
 /// Counts an event of another session, epoch or request.
@@ -152,6 +274,16 @@ fn is_of_use(core: &Core, effect: &Effect) -> bool {
 /// Always later than the last event. `None` if only an event can change it.
 #[must_use]
 pub fn next_deadline(state: &State) -> Option<u64> {
+    deadline(state, false)
+}
+
+/// The next deadline, if it is not later than now.
+fn due_deadline(state: &State, command_ended: bool, now_us: u64) -> Option<u64> {
+    deadline(state, command_ended).filter(|at_us| *at_us <= now_us)
+}
+
+/// Without the limit of the running command, if its end is already known.
+fn deadline(state: &State, command_ended: bool) -> Option<u64> {
     let session = state.core.session.as_ref()?;
     let teardown = session.teardown.iter().flat_map(|teardown| {
         let release = (!teardown.disconnect_requested).then_some(teardown.release_until_us);
@@ -163,7 +295,10 @@ pub fn next_deadline(state: &State) -> Option<u64> {
         .into_iter()
         .flat_map(Liveness::deadlines);
     let geometry = session.geometry.deadlines();
+    let command = session.control.running.as_ref();
+    let command = command.filter(|command| !command_ended && !command.is_dropped);
     teardown
+        .chain(command.map(RunningCommand::drop_at_us))
         .chain(stream)
         .chain(geometry)
         .chain(session.queue_deadlines())
@@ -186,7 +321,8 @@ fn fit(state: &State, event: &Event) -> Fit {
         | Event::Ui { session_id, .. }
         | Event::Stream { session_id, .. }
         | Event::Control { session_id, .. }
-        | Event::AttemptDue { session_id, .. } => *session_id,
+        | Event::AttemptDue { session_id, .. }
+        | Event::InputLost { session_id } => *session_id,
         Event::TargetConfirmed(confirmation) => confirmation.session_id,
         Event::Command { envelope, .. } => envelope.session_id,
     };
@@ -234,10 +370,13 @@ fn fit(state: &State, event: &Event) -> Fit {
                 return Fit::Stale;
             }
             let both_present = session.control.connected && session.stream.liveness().is_some();
-            Fit::when(both_present, Fit::Ignored)
+            // The user has chosen another target since, so this one is not meant any more.
+            let is_leaving = session.control.replacement.is_some();
+            Fit::when(both_present && !is_leaving, Fit::Ignored)
         }
         // A command with an old epoch is refused with a reason.
         Event::Command { .. }
+        | Event::InputLost { .. }
         | Event::Tick
         | Event::Start { .. }
         | Event::RecordsChanged(_)
@@ -256,17 +395,21 @@ fn fit_user(session: &Session, event: &UserEvent, exhausted: bool) -> Fit {
                 control.replacement.or(control.target) != Some(*target)
             }
             UserEvent::RetryControl => {
-                // One attempt at a time, and never without authorization.
+                // One attempt at a time. The result of a running command comes first. A check
+                // that waits for a failed release would wait for ever, so it counts for nothing.
                 let busy = control.connecting
-                    || control.validation != Validation::NotNeeded
+                    || control.running.is_some()
+                    || matches!(control.validation, Validation::Reading { .. })
                     || control.replacement.is_some()
                     || (control.connected && session.cleanup.is_calling());
-                control.epoch > 0
-                    && !busy
-                    && !matches!(
-                        control.state,
-                        ControlState::Ready | ControlState::Unauthorized
-                    )
+                // Never without authorization, and not without need. Nobody has to report that
+                // the phone was unlocked, so the user can have it checked.
+                let is_useful = match control.state {
+                    ControlState::Unauthorized => false,
+                    ControlState::Ready => control.locked,
+                    _ => true,
+                };
+                control.epoch > 0 && !busy && is_useful
             }
             UserEvent::Reauthorized => control.state == ControlState::Unauthorized,
         };
@@ -338,10 +481,10 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
         #[cfg(feature = "test-fixtures")]
         ControlEvent::CommandDispatched(_) => Fit::Current,
         ControlEvent::StateRead { request_id, .. } => {
-            let expected = Validation::Reading {
-                request_id: *request_id,
-            };
-            Fit::when(control.validation == expected, Fit::Stale)
+            // An answer that nobody waits for any more can still show a lock, and only a
+            // proof ends one (ADR-0003). A newer check may not be able to tell.
+            let is_awaited = control.awaits_state(*request_id);
+            Fit::when(is_awaited || event.shows_lock(), Fit::Stale)
         }
         ControlEvent::GeometryRead { request_id, .. } => {
             Fit::when(session.geometry.awaits_read(*request_id), Fit::Stale)
@@ -355,7 +498,8 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
                 cleanup_id: *cleanup_id,
                 attempt: *attempt,
             };
-            Fit::when(session.cleanup.awaits(call), Fit::Stale)
+            let is_late_lock = event.shows_lock() && session.cleanup.has_lost(call);
+            Fit::when(session.cleanup.awaits(call) || is_late_lock, Fit::Stale)
         }
         ControlEvent::CommandFinished { sequence, .. } => {
             let running = control.running.map(|running| running.identity.sequence);
@@ -370,18 +514,23 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
     }
 }
 
-/// One moment: an event or a deadline, and all its consequences. Only the last moment
-/// of a transition can dispatch a command, because the caller lives in that one.
-fn advance(
-    state: &mut State,
+/// One moment of a transition.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
     at_us: u64,
-    event: Option<Event>,
+    /// Only the last moment can dispatch a command, because the caller lives in that one.
+    /// Only this one replaces a connection, because the events before belong to the old one.
     is_last: bool,
-    effects: &mut Vec<Effect>,
-) {
+    /// The result of the running command waits in the same transition, so its limit does
+    /// not count any more.
+    command_ended: bool,
+}
+
+/// One moment: an event or a deadline, and all its consequences.
+fn advance(state: &mut State, moment: Moment, event: Option<Event>, effects: &mut Vec<Effect>) {
     // At the old time, because time alone can change what the user sees.
     let before = state.core.view();
-    state.core.now_us = at_us;
+    state.core.now_us = moment.at_us;
     let first = effects.len();
     let event = match event {
         Some(Event::Start {
@@ -409,12 +558,13 @@ fn advance(
             effects: &mut *effects,
             output: &mut state.output,
             needs_cleanup: false,
+            is_urgent: false,
             s: session,
         };
         if let Some(event) = event {
             step.apply(event);
         }
-        let ended = step.settle(was_open, is_last);
+        let ended = step.settle(was_open, moment);
         let session = step.s;
         if ended {
             state.core.last = Some(EndedSession {
@@ -479,6 +629,7 @@ enum Failed {
     Connect,
     Cleanup,
     Read,
+    Command,
 }
 
 struct Step<'a> {
@@ -489,6 +640,9 @@ struct Step<'a> {
     output: &'a mut Output,
     /// Something ended early while the gate was open (ADR-0003).
     needs_cleanup: bool,
+    /// The running command must not delay what this event asks for: a release that the user
+    /// can no longer do, or a check whether something worse happened (ADR-0015).
+    is_urgent: bool,
     s: Session,
 }
 
@@ -496,6 +650,7 @@ impl Step<'_> {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Tick | Event::Start { .. } => {}
+            Event::InputLost { .. } => self.input_lost(),
             Event::User { event, .. } => self.apply_user(event),
             Event::TargetConfirmed(_) => self.s.control.target_confirmed = true,
             Event::Ui { event, .. } => self.apply_ui(event),
@@ -583,9 +738,6 @@ impl Step<'_> {
         self.s.control.attempt = None;
         self.s.control.replacement = None;
         self.s.control.validation = Validation::NotNeeded;
-        if let Some(running) = self.s.control.running {
-            self.effects.push(Effect::DropCommand(running.identity));
-        }
         self.effects.push(Effect::StopReceiver {
             session_id: self.s.id,
             stream_epoch: self.s.stream.epoch,
@@ -611,6 +763,15 @@ impl Step<'_> {
         self.s.geometry.forget_phone();
         self.s.geometry.require_new_frame(self.core.now_us);
         self.restart_geometry();
+    }
+
+    /// Something that the phone must hear is lost, and the event does not say what
+    /// (ADR-0003, G3). A cleanup releases whatever is pressed. If something can be pressed,
+    /// this may have been the only way to let go of it, so the cleanup does not wait.
+    fn input_lost(&mut self) {
+        self.needs_cleanup = true;
+        let running = self.s.control.running.as_ref();
+        self.is_urgent |= running.is_some_and(|command| command.may_hold);
     }
 
     fn apply_ui(&mut self, event: UiEvent) {
@@ -753,21 +914,51 @@ impl Step<'_> {
                 control.connected = true;
                 control.capabilities = Some(*capabilities);
                 control.validator = Some(validator);
-                control.validation = Validation::Needed;
+                // Without authorization, only the user can go on.
+                if !control.needs_user() {
+                    control.validation = Validation::Needed;
+                }
                 // Something may still be pressed from before.
                 self.begin_cleanup();
                 self.restart_geometry();
             }
             ControlEvent::ConnectFailed(kind) => {
                 self.s.control.open = false;
+                if kind == ErrorKind::DeviceLocked {
+                    self.device_locked();
+                }
                 self.control_failed(kind, Failed::Connect);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
-            ControlEvent::StateRead { result, .. } => {
-                self.s.control.validation = Validation::NotNeeded;
+            ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result,
+            } => {
+                let control = &mut self.s.control;
+                if !control.awaits_state(request_id) {
+                    // Nothing else of this answer counts.
+                    self.device_locked();
+                    let control = &mut self.s.control;
+                    if control.was_unlocked_since(began_us) {
+                        // Perhaps an unlock was the newer one, and no other one follows. So
+                        // nobody waits for it, and a new check finds out.
+                        control.awaits_unlock = false;
+                        if !control.needs_user() {
+                            control.validation = Validation::Needed;
+                        }
+                    }
+                    return;
+                }
+                control.validation = Validation::NotNeeded;
                 match result {
-                    Ok(reading) => self.state_read(*reading),
-                    Err(kind) => self.control_failed(kind, Failed::Read),
+                    Ok(reading) => self.state_read(*reading, began_us),
+                    Err(kind) => {
+                        if kind == ErrorKind::DeviceLocked {
+                            self.device_locked();
+                        }
+                        self.control_failed(kind, Failed::Read);
+                    }
                 }
             }
             ControlEvent::GeometryRead { reading, .. } => {
@@ -782,7 +973,18 @@ impl Step<'_> {
                     self.restart_geometry();
                 }
             }
-            ControlEvent::CleanupFinished { result, .. } => self.cleanup_finished(result),
+            ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                began_us,
+                result,
+            } => {
+                let call = Call {
+                    cleanup_id,
+                    attempt,
+                };
+                self.cleanup_finished(call, began_us, result);
+            }
             #[cfg(feature = "test-fixtures")]
             ControlEvent::CommandDispatched(envelope) => {
                 if admit_to(&self.s, &envelope, self.core.now_us).is_ok() {
@@ -792,16 +994,84 @@ impl Step<'_> {
                     self.report(Report::InternalDefect);
                 }
             }
-            ControlEvent::CommandFinished { delivery, .. } => {
+            ControlEvent::CommandFinished {
+                delivery, error, ..
+            } => {
                 if let Some(command) = self.s.control.running.take() {
                     match delivery {
                         Delivery::Unknown => self.enter_doubt(command),
                         Delivery::NotSent => self.not_sent(command),
-                        Delivery::Submitted | Delivery::BackendAcknowledged => {}
+                        // It was handed over and failed. Nobody knows which part of it the
+                        // phone did, so everything is released.
+                        Delivery::Submitted | Delivery::BackendAcknowledged => {
+                            self.needs_cleanup |= error.is_some();
+                        }
+                    }
+                    if let Some(kind) = error {
+                        self.command_failed(kind);
                     }
                 }
             }
             ControlEvent::Disconnected => self.connection_ended(),
+        }
+    }
+
+    /// What the error of a command says about its connection (spec section 2.5, CR-16).
+    ///
+    /// The result of the command is settled before, and nothing here changes it. Whatever
+    /// forbids the next command closes input in this same moment. Nobody waits for an event
+    /// or a health check that says the same again: a backend without events sends none.
+    fn command_failed(&mut self, kind: ErrorKind) {
+        let is_leaving = self.s.control.replacement.is_some();
+        match kind {
+            ErrorKind::DeviceLocked => self.device_locked(),
+            ErrorKind::AuthExpired => self.authorization_lost(),
+            ErrorKind::TransportLost => self.connection_failed(),
+            // The backend works with another connection than the state.
+            ErrorKind::StaleSession => {
+                self.report(Report::InternalDefect);
+                self.connection_failed();
+            }
+            // The link still works, so what is pressed can be released.
+            ErrorKind::PermissionDenied if !is_leaving => self.needs_user(ControlState::Failed),
+            ErrorKind::HardwareUnsupported | ErrorKind::ProtocolMismatch if !is_leaving => {
+                self.needs_user(ControlState::Unsupported);
+            }
+            // Nobody knows when it changed, so the picture may be older than that, even if
+            // the next reading looks the same.
+            ErrorKind::StaleGeometry => self.phone_changed(),
+            // The abilities are not the ones that the command was made for.
+            ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
+            ErrorKind::Internal => {
+                self.report(Report::InternalDefect);
+                self.check_again();
+            }
+            // The backend disagrees about what is pressed.
+            ErrorKind::InvalidSequence => {
+                self.report(Report::InternalDefect);
+                self.needs_cleanup = true;
+            }
+            ErrorKind::InvalidArgument => self.report(Report::InternalDefect),
+            // These say nothing about the next command.
+            ErrorKind::Transient | ErrorKind::Timeout | ErrorKind::Cancelled => {}
+            // Another backend follows anyway.
+            ErrorKind::PermissionDenied
+            | ErrorKind::HardwareUnsupported
+            | ErrorKind::ProtocolMismatch => {}
+        }
+    }
+
+    /// The backend calls its own connection dead. Until the next one, nobody else can let go
+    /// of what is pressed, and the link may still work. So one release is tried first (spec
+    /// section 3.5, case A). [`advance_control`](Self::advance_control) ends the connection
+    /// after that, whatever the release says.
+    fn connection_failed(&mut self) {
+        self.needs_cleanup = true;
+        self.s.control.is_dying = true;
+        let is_leaving = self.s.control.replacement.is_some();
+        if !is_leaving && !self.s.control.needs_user() {
+            let reason = self.recovery_reason();
+            self.s.control.set(ControlState::Recovering, Some(reason));
         }
     }
 
@@ -812,15 +1082,24 @@ impl Step<'_> {
             validator.record_dispatch(envelope);
         }
         control.keys.record(&envelope.command);
+        let limit_us = u64::from(envelope.command.timeout_ms()).saturating_mul(1_000);
+        let limit_us = self.core.now_us.saturating_add(limit_us);
+        let is_pressed =
+            control.validator.as_ref().is_none_or(|v| !v.is_idle()) || !control.keys.is_empty();
+        let duration_ms = envelope.command.duration_ms();
         if let Some(target) = control.target {
             control.running = Some(RunningCommand {
                 identity: envelope.identity(),
-                duration_ms: envelope.command.duration_ms().unwrap_or(0),
+                duration_ms: duration_ms.unwrap_or(0),
                 backend: target.backend,
                 device: target.device,
                 holds: envelope.holds(),
+                may_hold: is_pressed || envelope.holds() || duration_ms.is_some(),
                 gesture_move: envelope.gesture_move(),
                 free_move: envelope.moves() && envelope.gesture_id.is_none(),
+                limit_us,
+                grace_until_us: None,
+                is_dropped: false,
             });
         }
     }
@@ -883,7 +1162,7 @@ impl Step<'_> {
     /// arrive.
     fn abandon_command(&mut self) {
         if let Some(command) = self.s.control.running.take() {
-            if self.is_running() {
+            if !command.is_dropped {
                 self.effects.push(Effect::DropCommand(command.identity));
             }
             self.enter_doubt(command);
@@ -903,7 +1182,8 @@ impl Step<'_> {
         }
     }
 
-    /// The table of P-08, also used for the other calls of a connection.
+    /// The table of P-08, also used for the other calls of a connection. The caller remembers
+    /// a lock, because only it knows since when.
     fn control_failed(&mut self, kind: ErrorKind, failed: Failed) {
         let next = match kind {
             ErrorKind::AuthExpired => ControlState::Unauthorized,
@@ -926,9 +1206,6 @@ impl Step<'_> {
                 ControlState::Recovering
             }
         };
-        if kind == ErrorKind::DeviceLocked {
-            self.device_locked(false);
-        }
         // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
         let in_doubt = failed == Failed::Cleanup && self.core.doubt.is_some();
         if in_doubt && next == ControlState::Recovering {
@@ -966,13 +1243,21 @@ impl Step<'_> {
         }
     }
 
-    fn device_locked(&mut self, unlocked_again: bool) {
+    /// An answer says now that the phone is locked. It is not exact about its time, so an
+    /// unlock from the same moment may be older.
+    fn device_locked(&mut self) {
+        self.locked_since(self.core.now_us.saturating_add(1));
+    }
+
+    /// The phone was locked at `at_us` or later. An unlock that was seen then or later ends it.
+    fn locked_since(&mut self, at_us: u64) {
         if !self.s.control.locked {
             self.report(Report::DeviceLocked);
         }
         let control = &mut self.s.control;
         control.locked = true;
-        control.awaits_unlock = !unlocked_again;
+        control.awaits_unlock = true;
+        control.unlock_from_us = control.unlock_from_us.max(Some(at_us));
         // A check that already runs may have seen the time before the lock.
         if matches!(control.validation, Validation::Reading { .. }) {
             control.validation = Validation::Needed;
@@ -999,7 +1284,8 @@ impl Step<'_> {
     /// of ADR-0004, point 3.
     fn observe(&mut self, snapshot: &EventSnapshot) {
         let doubt = self.core.doubt.map(|doubt| doubt.command());
-        let news = self.s.control.observe(snapshot, self.s.id, doubt);
+        let now_us = self.core.now_us;
+        let news = self.s.control.observe(snapshot, self.s.id, doubt, now_us);
         let counters = &mut *self.counters;
         counters.stale = counters.stale.saturating_add(news.stale);
         counters.lost = counters.lost.saturating_add(news.lost_events);
@@ -1007,19 +1293,28 @@ impl Step<'_> {
             .dropped_notices
             .saturating_add(news.dropped_notices);
 
+        // Nobody knows what is missing. It may have been a lock or a disconnect.
+        self.is_urgent |= news.lost_events > 0;
+
         if news.operation_ended {
             if let Some(doubt) = &mut self.core.doubt {
                 doubt.end_reported = true;
             }
             self.s.cleanup.repeat();
         }
-        if news.locked {
-            self.device_locked(news.unlocked);
+        // The channel keeps the order, so an unlock after a lock can have the same time.
+        if let Some(at_us) = news.locked_us {
+            self.locked_since(at_us);
+        }
+        if let Some(at_us) = news.unlocked_us {
+            self.device_unlocked(at_us);
         }
         if news.authorization_lost {
-            self.needs_user(ControlState::Unauthorized);
-            // Also from another state in which only the user can go on.
-            self.s.control.set(ControlState::Unauthorized, None);
+            self.authorization_lost();
+        }
+        // The next connection sees the same phone, so this counts also if the link ended.
+        if news.geometry || news.events_lost {
+            self.phone_changed();
         }
         if news.ended {
             // A repeated read of the same end changes nothing.
@@ -1027,9 +1322,6 @@ impl Step<'_> {
                 self.connection_ended();
             }
             return;
-        }
-        if news.unlocked {
-            self.device_unlocked();
         }
         if !self.s.control.connected || !self.is_running() {
             return;
@@ -1041,16 +1333,35 @@ impl Step<'_> {
         if news.events_lost || news.capabilities.is_some() {
             self.check_again();
         }
-        if news.geometry || news.events_lost {
+    }
+
+    /// The size or the orientation of the phone is not the known one any more. That is a fact
+    /// about the phone, so it does not end with the connection that reported it.
+    fn phone_changed(&mut self) {
+        if self.is_running() {
             self.s.geometry.phone_changed(self.core.now_us);
             self.restart_geometry();
         }
     }
 
-    fn device_unlocked(&mut self) {
+    /// Only the user can authorize again, and nothing tries it before. The next backend has
+    /// an authorization of its own.
+    fn authorization_lost(&mut self) {
+        if self.s.control.replacement.is_some() {
+            return;
+        }
+        self.needs_user(ControlState::Unauthorized);
+        // Also from another state in which only the user can go on.
+        self.s.control.set(ControlState::Unauthorized, None);
+    }
+
+    fn device_unlocked(&mut self, observed_us: u64) {
         let running = self.is_running();
         let control = &mut self.s.control;
+        control.end_older_lock(observed_us, self.core.now_us);
         control.awaits_unlock = false;
+        // A check that already runs may still answer with the lock from before.
+        let is_read = matches!(control.validation, Validation::Reading { .. });
         if !running {
             return;
         }
@@ -1058,15 +1369,16 @@ impl Step<'_> {
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
             self.need_attempt();
-        } else if control.locked && control.connected && !control.needs_user() {
+        } else if (control.locked || is_read) && control.connected && !control.needs_user() {
             control.validation = Validation::Needed;
         }
     }
 
     /// The connection works, but nobody knows its state any more.
     fn check_again(&mut self) {
+        let is_useless = !self.s.control.connected || !self.is_running();
         let control = &mut self.s.control;
-        if control.needs_user() || control.replacement.is_some() {
+        if is_useless || control.needs_user() || control.replacement.is_some() {
             return;
         }
         control.validation = Validation::Needed;
@@ -1075,8 +1387,12 @@ impl Step<'_> {
         }
     }
 
-    fn state_read(&mut self, reading: StateReading) {
+    fn state_read(&mut self, reading: StateReading, began_us: u64) {
         let health = reading.health;
+        // Whatever else is wrong with the connection, the phone is locked.
+        if health.device_locked == Some(true) {
+            self.device_locked();
+        }
         if !health.connected {
             return self.control_failed(ErrorKind::TransportLost, Failed::Read);
         }
@@ -1103,13 +1419,18 @@ impl Step<'_> {
         }
 
         match health.device_locked {
-            Some(true) => self.device_locked(false),
+            Some(true) => {} // Known already.
             Some(false) => {
                 self.s.control.locked = false;
                 self.s.control.awaits_unlock = false;
+                self.s.control.unlock_from_us = None;
+                self.s.control.unlocked_at(began_us);
             }
             // It cannot tell. Only a reported unlock counts then.
-            None => self.s.control.locked &= self.s.control.awaits_unlock,
+            None => {
+                let control = &mut self.s.control;
+                control.locked &= control.awaits_unlock || control.unlock_from_us.is_some();
+            }
         }
 
         let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
@@ -1158,7 +1479,21 @@ impl Step<'_> {
         });
     }
 
-    fn cleanup_finished(&mut self, result: Result<(), ErrorKind>) {
+    fn cleanup_finished(&mut self, call: Call, began_us: u64, result: Result<(), ErrorKind>) {
+        let mut result = result;
+        if result == Err(ErrorKind::DeviceLocked) {
+            // Also if only the next attempt counts, or if the link has ended.
+            self.device_locked();
+            // Perhaps an unlock was the newer one, and no other one follows. A dead link reports
+            // none either. So nobody waits for it, and the next connection finds out.
+            let control = &self.s.control;
+            if control.is_dying || control.was_unlocked_since(began_us) {
+                result = Err(ErrorKind::Transient);
+            }
+        }
+        if !self.s.cleanup.awaits(call) {
+            return self.s.cleanup.forget_lost();
+        }
         match self.s.cleanup.returned(result.is_ok()) {
             Returned::Released => {}
             Returned::Failed => {
@@ -1183,7 +1518,7 @@ impl Step<'_> {
 
     /// Brings all parts in line with each other. Returns whether the session
     /// ended.
-    fn settle(&mut self, was_open: bool, is_last: bool) -> bool {
+    fn settle(&mut self, was_open: bool, moment: Moment) -> bool {
         self.advance_stream();
         if self.is_running() {
             self.advance_geometry();
@@ -1191,23 +1526,61 @@ impl Step<'_> {
         self.stop_if_exhausted();
         self.assign_causes();
         self.expire_commands();
+        self.limit_command(moment);
         if was_open && (!self.s.is_open() || self.needs_cleanup) {
             self.begin_cleanup();
         }
         if self.is_running() {
-            self.advance_control();
+            self.advance_control(moment);
         }
         self.stop_if_exhausted();
         self.assign_causes();
         if !was_open && self.s.is_open() {
             self.s.opened_us = self.core.now_us;
         }
+        self.limit_command(moment); // Input could have closed after the first time.
         if !self.s.is_open() {
             self.empty_queue();
-        } else if is_last {
+        } else if moment.is_last {
             self.dispatch();
         }
         self.advance_teardown()
+    }
+
+    /// Decides until when the running command may go on, and gives up on it at that time
+    /// (ADR-0004, points 1, 3 and 4). A later reason only ever makes the time shorter.
+    fn limit_command(&mut self, moment: Moment) {
+        let now_us = self.core.now_us;
+        let is_open = self.s.is_open();
+        let grace_us = self.grace_us();
+        let Some(running) = &mut self.s.control.running else {
+            return;
+        };
+        if let Some(grace_us) = grace_us {
+            running.shorten(now_us.saturating_add(grace_us));
+        }
+        if running.is_dropped || moment.command_ended || now_us < running.drop_at_us() {
+            return;
+        }
+        running.is_dropped = true;
+        self.effects.push(Effect::DropCommand(running.identity));
+        // Its own time limit passed, so input closes now and not only with the result.
+        self.needs_cleanup |= is_open;
+    }
+
+    /// How long the running command may go on. `None` while input is open and nothing is
+    /// urgent. The shortest time of everything that is present counts.
+    fn grace_us(&self) -> Option<u64> {
+        let control = &self.s.control;
+        let is_over = self.s.teardown.is_some()
+            || !control.connected
+            || control.needs_user()
+            || control.replacement.is_some();
+        if is_over || self.is_urgent {
+            return Some(0);
+        }
+        let causes = self.s.causes.iter();
+        causes.map(ClosingCause::grace_us).min()
     }
 
     fn advance_stream(&mut self) {
@@ -1334,17 +1707,26 @@ impl Step<'_> {
     }
 
     /// Connects, replaces the backend or checks the connection, if it is time.
-    fn advance_control(&mut self) {
+    fn advance_control(&mut self, moment: Moment) {
         if self.core.exhausted {
             return;
         }
+        // The result of a running command belongs to this connection, and the actor always
+        // reports one. A new connection would turn it into a doubt that may be wrong.
+        let is_busy = self.s.cleanup.is_calling() || self.s.control.running.is_some();
         let control = &mut self.s.control;
-        if control.replacement.is_some() {
-            if !self.s.cleanup.is_calling() {
-                control.target = control.replacement.take();
-                // The new backend decides whether the phone is still locked.
-                control.awaits_unlock = false;
+        if let Some(next) = control.replacement {
+            // Whatever else is in the batch is about the old connection, and it can still show
+            // something that the next one has to know: a locked phone, or one that turned.
+            if !is_busy && moment.is_last {
+                control.change_target(next, self.core.now_us);
                 self.connect();
+            }
+            return;
+        }
+        if control.is_dying {
+            if !is_busy {
+                self.control_failed(ErrorKind::TransportLost, Failed::Command);
             }
             return;
         }
@@ -1429,7 +1811,9 @@ impl Step<'_> {
             }
         }
         self.s.teardown = Some(teardown);
-        let over = teardown.disconnected && teardown.stream_stopped;
+        // The actor always reports how a command ended that it gave up on.
+        let is_running = self.s.control.running.is_some();
+        let over = teardown.disconnected && teardown.stream_stopped && !is_running;
         if !over && now_us < teardown.deadline_us {
             return false;
         }

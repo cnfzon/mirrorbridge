@@ -109,6 +109,13 @@ pub enum Event {
         /// reducer also limits the time until the deadline.
         envelope: Box<CommandEnvelope>,
     },
+    /// Something that the user did was lost before it reached the reducer: the end of
+    /// something pressed, a movement, or a modifier. Nobody knows any more what the user
+    /// holds, so everything is released and whatever waits is refused (ADR-0003, G3).
+    InputLost {
+        /// The session that the input was for.
+        session_id: u128,
+    },
     /// The user confirmed the target.
     TargetConfirmed(TargetConfirmation),
     /// From the window.
@@ -152,6 +159,88 @@ pub enum Event {
     VersionsChanged(Option<Versions>),
 }
 
+/// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch). The actor
+/// can collect 85 at most, so 7 are a reserve.
+pub const MAX_BATCH_EVENTS: usize = 92;
+
+impl Event {
+    /// The session of an event. Records and versions belong to the process.
+    pub(crate) const fn session(&self) -> Option<u128> {
+        match self {
+            Self::Start { session_id, .. }
+            | Self::User { session_id, .. }
+            | Self::Ui { session_id, .. }
+            | Self::Stream { session_id, .. }
+            | Self::AttemptDue { session_id, .. }
+            | Self::InputLost { session_id }
+            | Self::Control { session_id, .. } => Some(*session_id),
+            Self::TargetConfirmed(confirmation) => Some(confirmation.session_id),
+            Self::Command { envelope, .. } => Some(envelope.session_id),
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) | Self::Tick => None,
+        }
+    }
+
+    /// The place of its source in a batch. See [`reduce_batch`](crate::reduce_batch).
+    pub(crate) const fn rank(&self) -> u8 {
+        match self {
+            // A session has to exist before anything of it counts.
+            Self::Start { .. } => 0,
+            Self::Control {
+                event: ControlEvent::CommandFinished { .. },
+                ..
+            } => 1,
+            Self::User {
+                event: UserEvent::Stop,
+                ..
+            } => 2,
+            // What the backend reported while it connected belongs to this connection. It
+            // opens nothing by itself.
+            Self::Control {
+                event:
+                    ControlEvent::Connected { .. }
+                    | ControlEvent::ConnectFailed(ErrorKind::DeviceLocked),
+                ..
+            } => 3,
+            Self::Control {
+                event: ControlEvent::Observed(_),
+                ..
+            } => 4,
+            // News about the phone too. If the user leaves it in the same batch, the lock comes
+            // first and is remembered.
+            Self::Control { event, .. } if event.shows_lock() => 5,
+            Self::InputLost { .. } => 6,
+            Self::RecordsChanged(_) | Self::VersionsChanged(_) => 7,
+            // What can open input comes after everything that closes it. Otherwise it
+            // would open and close again, with one more cleanup.
+            Self::Ui {
+                event: UiEvent::GeometryPresented { .. },
+                ..
+            } => 13,
+            Self::Ui { .. } => 8,
+            Self::User { .. } => 9,
+            Self::Stream { .. } => 10,
+            Self::AttemptDue { .. } => 11,
+            Self::Control { .. } => 12,
+            Self::TargetConfirmed(_) => 14,
+            Self::Tick => 15,
+            Self::Command { .. } => 16,
+        }
+    }
+
+    /// The user answers what the window showed before the batch. Whatever else is in the
+    /// batch cannot be meant: a loss that nobody has seen, or a phone that connects only now.
+    pub(crate) const fn answers_the_window(&self) -> bool {
+        matches!(
+            self,
+            Self::TargetConfirmed(_)
+                | Self::User {
+                    event: UserEvent::Reauthorized | UserEvent::RetryControl,
+                    ..
+                }
+        )
+    }
+}
+
 /// The two sides that connect and fail independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subsystem {
@@ -168,7 +257,8 @@ pub enum UserEvent {
     Stop,
     /// Use another backend or device, or add control to a mirror-only session.
     SelectControl(ControlTarget),
-    /// Connect control again now. Refused without authorization.
+    /// Connect control again now, or have a phone checked that was locked. Refused without
+    /// authorization.
     RetryControl,
     /// The control is authorized again.
     Reauthorized,
@@ -301,6 +391,8 @@ pub enum ControlEvent {
     StateRead {
         /// Copied from the request.
         request_id: u64,
+        /// When the backend was called. The answer says nothing about the time before.
+        began_us: u64,
         /// The state, or why it could not be read.
         result: Result<Box<StateReading>, ErrorKind>,
     },
@@ -317,6 +409,8 @@ pub enum ControlEvent {
         cleanup_id: u64,
         /// Copied from the request.
         attempt: u32,
+        /// When the backend was called. The answer says nothing about the time before.
+        began_us: u64,
         /// The result.
         result: Result<(), ErrorKind>,
     },
@@ -329,9 +423,32 @@ pub enum ControlEvent {
     CommandFinished {
         /// The command.
         sequence: u64,
-        /// How far it got.
+        /// How far it got. Nothing overrules it.
         delivery: Delivery,
+        /// Why it failed, if the backend said so. It tells something about the connection
+        /// and never about the command: whether it may be sent again is no question.
+        error: Option<ErrorKind>,
     },
     /// `disconnect` returned.
     Disconnected,
+}
+
+impl ControlEvent {
+    /// The answer to a health check or a release says that the phone is locked. It never opens
+    /// input.
+    pub(crate) const fn shows_lock(&self) -> bool {
+        match self {
+            Self::StateRead {
+                result: Ok(reading),
+                ..
+            } => matches!(reading.health.device_locked, Some(true)),
+            Self::StateRead {
+                result: Err(kind), ..
+            }
+            | Self::CleanupFinished {
+                result: Err(kind), ..
+            } => matches!(kind, ErrorKind::DeviceLocked),
+            _ => false,
+        }
+    }
 }

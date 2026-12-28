@@ -82,6 +82,15 @@ impl VirtualClock {
         self.sleep_until(self.now_us().saturating_add(duration_us))
     }
 
+    /// When the next timer is due, or `None` without a timer. A timer whose time has passed
+    /// is due now.
+    #[must_use]
+    pub fn next_timer_us(&self) -> Option<u64> {
+        let inner = lock(&self.inner);
+        let first = inner.timers.first_key_value();
+        first.map(|((at_us, _), _)| (*at_us).max(inner.now_us))
+    }
+
     /// Moves the time to `at_us` and runs every timer up to and including it.
     /// Never moves backwards. If a timer moves the time further, it stays there.
     pub fn advance_to(&self, at_us: u64) {

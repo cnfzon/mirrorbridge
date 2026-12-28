@@ -379,11 +379,35 @@ fn rt_03_05_an_expired_up_and_a_capability_change_cause_one_cleanup_each() {
     let up = sim.submit(DRAG, button(false));
     sim.wait(TAP_TTL_US - 1);
     assert_eq!((sim.outcome(up), sim.releases()), (None, 0));
+    sim.auto.release = false;
     sim.wait(1);
     assert_eq!(sim.refusal(up), Some(EXPIRED));
     assert_eq!(sim.releases(), 1);
-    sim.run(2_000 * MS);
+    let mut releases = sim.log.iter().filter_map(|(_, effect)| match *effect {
+        Effect::Release {
+            control_epoch,
+            cleanup_id,
+            attempt,
+            ..
+        } => Some((control_epoch, cleanup_id, attempt)),
+        _ => None,
+    });
+    let cleanup = releases.next_back().expect("just counted");
+    // The release waits for the command, and nobody else can let go of the button. So the
+    // command gets no grace time (ADR-0015).
+    let is_drop = |e: &Effect| matches!(e, Effect::DropCommand(_));
+    assert_eq!(sim.count(is_drop), 1);
+    sim.finish(sim.sequence, Delivery::Unknown); // What the actor says about it.
     assert_eq!(sim.releases(), 1);
+    sim.finish_cleanup(cleanup.0, cleanup.1, cleanup.2, Ok(()));
+    sim.run(2_000 * MS);
+    // The button is released, and the doubt stays.
+    assert_eq!(
+        sim.causes().iter().collect::<Vec<_>>(),
+        [ClosingCause::ControlUnavailable]
+    );
+    assert!(sim.state.doubt().is_some());
+    assert_eq!((sim.releases(), sim.count(is_drop)), (1, 1));
 
     let mut sim = open_sim(CoordinateMode::Both);
     sim.submit(DRAG, button(true));

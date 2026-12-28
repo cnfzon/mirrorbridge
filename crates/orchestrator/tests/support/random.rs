@@ -77,6 +77,11 @@ pub enum Step {
     Disconnected,
     Dispatch(u8),
     Finish(Delivery),
+    /// The running command ends with an error (CR-16). Not part of [`step`], because the
+    /// properties of S1 and S2 keep their cases. See [`any_step`].
+    Fail(Delivery, ErrorKind),
+    /// Also only in [`any_step`].
+    InputLost,
 
     Lock(Option<bool>),
     Mode(CoordinateMode),
@@ -233,6 +238,24 @@ pub fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// [`step`], and what S3 has added.
+#[allow(dead_code)] // Not every test binary uses it.
+pub fn any_step() -> impl Strategy<Value = Step> {
+    let delivery = select(vec![
+        Delivery::NotSent,
+        Delivery::Submitted,
+        Delivery::BackendAcknowledged,
+        Delivery::Unknown,
+    ]);
+    let kind = select(crate::support::ERROR_KINDS.to_vec());
+    prop_oneof![
+        30 => step(),
+        2 => (0..8_u8).prop_map(Step::Dispatch),
+        3 => (delivery, kind).prop_map(|(delivery, kind)| Step::Fail(delivery, kind)),
+        1 => Just(Step::InputLost),
+    ]
+}
+
 pub fn mode() -> impl Strategy<Value = CoordinateMode> {
     select(vec![
         CoordinateMode::Relative,
@@ -258,6 +281,13 @@ impl World {
             sim.start(Some(target()));
             sim
         };
+        sim.keep_history = HISTORY;
+        Self { sim, channel: None }
+    }
+
+    /// Goes on from any state.
+    #[allow(dead_code)] // Only for `bounds.rs`.
+    pub fn around(mut sim: Sim) -> Self {
         sim.keep_history = HISTORY;
         Self { sim, channel: None }
     }
@@ -420,7 +450,12 @@ impl World {
                     _ => None,
                 }) {
                     let result = result.map(|()| Box::new(self.sim.state_reading()));
-                    let event = ControlEvent::StateRead { request_id, result };
+                    let began_us = self.sim.state_request_us();
+                    let event = ControlEvent::StateRead {
+                        request_id,
+                        began_us,
+                        result,
+                    };
                     self.sim.control(event);
                 }
             }
@@ -449,6 +484,18 @@ impl World {
             Step::Finish(delivery) => {
                 let sequence = self.sim.sequence;
                 self.sim.finish(sequence, delivery);
+            }
+            Step::Fail(delivery, kind) => {
+                let sequence = self.sim.sequence;
+                self.sim.control(ControlEvent::CommandFinished {
+                    sequence,
+                    delivery,
+                    error: Some(kind),
+                });
+            }
+            Step::InputLost => {
+                let session_id = self.sim.session;
+                self.sim.send(Event::InputLost { session_id });
             }
             Step::Lock(locked) => self.sim.locked = locked,
             Step::Mode(mode) => {

@@ -10,8 +10,8 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, GeometryReading, PipelineHealth, StreamEvent,
-    Subsystem, TargetConfirmation, UiEvent, UserEvent,
+    reduce_batch, ClosingCause, ControlEvent, Effect, Event, GeometryReading, PipelineHealth,
+    StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
 };
 use support::{empty_snapshot, key, other_target, target, Sim, MS, SESSION};
 
@@ -250,10 +250,12 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::ConnectFailed(ErrorKind::Timeout),
         ControlEvent::StateRead {
             request_id: 1,
+            began_us: sim.now,
             result: Ok(Box::new(sim.state_reading())),
         },
         ControlEvent::StateRead {
             request_id: 1,
+            began_us: sim.now,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::GeometryRead {
@@ -263,17 +265,20 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::CleanupFinished {
             cleanup_id: 1,
             attempt: 1,
+            began_us: sim.now,
             result: Ok(()),
         },
         ControlEvent::CleanupFinished {
             cleanup_id: 1,
             attempt: 1,
+            began_us: sim.now,
             result: Err(ErrorKind::Timeout),
         },
         ControlEvent::CommandDispatched(Box::new(sim.envelope(None, key(true)))),
         ControlEvent::CommandFinished {
             sequence: 1,
             delivery: Delivery::Unknown,
+            error: None,
         },
         ControlEvent::Disconnected,
     ];
@@ -428,6 +433,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
     for event in [
         ControlEvent::StateRead {
             request_id: sim.state_request(),
+            began_us: sim.now,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::GeometryRead {
@@ -437,11 +443,13 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
         ControlEvent::CleanupFinished {
             cleanup_id: sim.release().1,
             attempt: 1,
+            began_us: sim.now,
             result: Err(ErrorKind::AuthExpired),
         },
         ControlEvent::CommandFinished {
             sequence: 1,
             delivery: Delivery::Unknown,
+            error: None,
         },
     ] {
         let before = sim.state.clone();
@@ -471,6 +479,7 @@ fn rt_06_12_a_second_ready_in_one_epoch_has_no_effect() {
     let request_id = sim.state_request();
     let ready = ControlEvent::StateRead {
         request_id,
+        began_us: sim.now,
         result: Ok(Box::new(sim.state_reading())),
     };
     sim.control(ready.clone());
@@ -667,7 +676,12 @@ fn changed_abilities_need_a_reading_that_is_new_enough() {
     old.capabilities.capability_revision = 4;
     let request_id = old.state_request();
     let result = Ok(Box::new(old.state_reading()));
-    old.control(ControlEvent::StateRead { request_id, result });
+    let began_us = old.now;
+    old.control(ControlEvent::StateRead {
+        request_id,
+        began_us,
+        result,
+    });
     assert_eq!(old.view().control.state, ControlState::Recovering);
     assert_eq!(
         old.view().control.recovery,
@@ -679,8 +693,101 @@ fn changed_abilities_need_a_reading_that_is_new_enough() {
     let before = sim.state.geometry_epoch();
     let request_id = sim.state_request();
     let result = Ok(Box::new(sim.state_reading()));
-    sim.control(ControlEvent::StateRead { request_id, result });
+    let began_us = sim.now;
+    sim.control(ControlEvent::StateRead {
+        request_id,
+        began_us,
+        result,
+    });
     assert_eq!(sim.state.capability_revision(), Some(5));
     assert!(sim.state.geometry_epoch() > before, "another mode");
     sim.run(200 * MS);
+}
+
+/// A snapshot that was processed before is no gap, however old it is.
+#[test]
+fn an_old_snapshot_that_comes_twice_closes_nothing() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    let (sender, mut receiver) = channel(&sim);
+    let notice = BackendEventKind::OperationEnded {
+        command_sequence: 99,
+    };
+    sender.send(notice, sim.now);
+    let snapshot = receiver.read();
+    sim.observe(snapshot.clone());
+    assert!(sim.is_open(), "{:?}", sim.state.closing_causes());
+    for _ in 0..15 {
+        sim.wait(100 * MS);
+        sim.frame();
+    }
+    sim.clear();
+    sim.observe(snapshot);
+    assert!(sim.is_open(), "{:?}", sim.state.closing_causes());
+    assert_eq!(sim.releases(), 0);
+}
+
+/// I-1: a check can say "locked" from before the unlock. Whichever of the two comes first,
+/// the unlock asks for a new check, or input would stay closed for ever.
+#[test]
+fn an_unlock_while_the_state_is_read_is_not_forgotten() {
+    for order in [
+        "read first",
+        "unlock first",
+        "one batch",
+        "one batch, turned around",
+    ] {
+        let mut sim = Sim::new(CoordinateMode::Relative);
+        sim.start(Some(target()));
+        sim.auto.read_state = false;
+        sim.go_live();
+        let (sender, mut receiver) = channel(&sim);
+        let request_id = sim.state_request();
+        let mut reading = sim.state_reading();
+        reading.health.device_locked = Some(true);
+        sender.send(BackendEventKind::DeviceUnlocked, sim.now);
+        let control = |event| Event::Control {
+            session_id: sim.session,
+            control_epoch: sim.control_epoch(),
+            event,
+        };
+        let result = Ok(Box::new(reading));
+        let began_us = sim.state_request_us();
+        let read = control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result,
+        });
+        let unlock = control(ControlEvent::Observed(Box::new(receiver.read())));
+        let batches = match order {
+            "read first" => vec![vec![read], vec![unlock]],
+            "unlock first" => vec![vec![unlock], vec![read]],
+            "one batch" => vec![vec![read, unlock]],
+            _ => vec![vec![unlock, read]],
+        };
+        let mut requests = Vec::new();
+        for batch in batches {
+            let transition = reduce_batch(&sim.state, batch, sim.now);
+            sim.state = transition.next;
+            requests.extend(transition.effects.into_iter().filter_map(|effect| {
+                let Effect::ReadState { request_id, .. } = effect else {
+                    return None;
+                };
+                Some(request_id)
+            }));
+        }
+        let request_id = *requests
+            .last()
+            .unwrap_or_else(|| panic!("no check: {order}"));
+        let result = Ok(Box::new(sim.state_reading()));
+        let began_us = sim.state_request_us();
+        sim.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result,
+        });
+        sim.confirm();
+        sim.frame();
+        sim.wait(100 * MS);
+        assert!(sim.is_open(), "{order}: {:?}", sim.state.closing_causes());
+    }
 }

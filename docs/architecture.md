@@ -29,7 +29,7 @@ flowchart LR
 | `contracts` | Shared types, errors, clock, commands, capabilities, backend events | Depend on another project crate | Yes, extended by later phases | P0, P1 |
 | `coord` | Pure coordinate and rotation functions | Do I/O; use `windows`, `tokio` or `reqwest` | Yes | P1 |
 | `control` | `ControlBackend`, commands, capabilities, mock | Depend on `stream` or a renderer | Yes, with the mock as the only backend | P1 |
-| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry, admission, the schedule of probes, and the command queue with its dispatch policy, see the [crate README](../crates/orchestrator/README.md). Everything that performs an effect is missing, and so is the recovery. | P1, P3 |
+| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry, admission, the schedule of probes, the command queue with its dispatch policy, and the actor that performs the effects, see the [crate README](../crates/orchestrator/README.md). The heartbeat, reconnects and the recovery are missing. | P1, P3 |
 | `diag` | Diagnostic codes, reports, redaction | Reconnect or change settings | No | P1 |
 | `stream` | Jitter buffer, clocks, frame queue | Depend on `control` or the UI | No | P2 |
 | `adapters/*` | Receiver, decoder, BLE and WDA integrations | Hold session policy | No | P2, P4 |
@@ -56,11 +56,12 @@ CI checks these rules for the existing core crates with `scripts/check-dependenc
 - The command queue is part of the reducer's state, with at most 64 entries. A command that is not sent has a result with the reason. The reducer records a dispatch before the executor may start the I/O.
 - Each subsystem has its own retry budget and at most one reconnect task (ADR-0006).
 - The stream's input eligibility comes from one table. A visible picture does not mean that input is allowed (ADR-0002).
-- A command that starts a new effect needs recent evidence from the iPhone at dispatch (ADR-0002).
+- A command that starts a new effect needs recent evidence from the iPhone at dispatch (ADR-0002), and again directly before the call of the backend.
 - The actor reacts to events while a command runs. A command with an unknown result is never sent again, and closes input until its end is confirmed (ADR-0004).
 - Only the orchestrator changes the geometry epoch. Absolute input needs an orientation that was tested on a device (ADR-0005).
 - The validation mode is separate from normal input and never opens it (ADR-0005).
-- One actor owns each control backend. Only one backend may send input in a session.
+- Everything that is ready at the same time goes into one transition. The end of the running command comes first, and at most one command is sent after all of it.
+- One actor owns each control backend. It is a plain future: the shell gives it a clock, a timer and ports, and no backend call may block its thread. Only one backend may send input in a session.
 - Stream, control and geometry have separate epochs. The dispatch guard rejects a command from any older one.
 - Side effects are dispatched at most once.
 - The doubt after an unknown command belongs to the process and not to the session. Stopping or restarting a session does not end it ([design record](phase-1b2-design.md#d4-doubt-across-sessions)).

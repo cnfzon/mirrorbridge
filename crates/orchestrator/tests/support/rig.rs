@@ -1,0 +1,1491 @@
+//! The real actor in virtual time, with the mock backend and simulated ports.
+//!
+//! Nothing here is evidence about a phone, a network or the scheduler of an operating
+//! system. The rig writes down every call of the backend, every input of the reducer and
+//! every effect, and checks what must hold in every run.
+#![allow(dead_code)] // Each test binary uses only a part.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
+
+use async_trait::async_trait;
+use mirrorbridge_contracts::{
+    BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext,
+    ControlCommand, ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport,
+    InputGate, OperationIsolation, Orientation, Phase, Reliability, SessionLifecycle,
+};
+use mirrorbridge_control::mock::{
+    Fault, MockBackend, MockHandle, MockScript, Sleep, TraceStep, VirtualClock,
+};
+use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
+use mirrorbridge_orchestrator::{
+    inbox, reduce_batch, Actor, ClosingCause, CommandOutcome, CommandResult, ControlEvent,
+    ControlTarget, Crop, Effect, Event, EvidenceSupport, Frame, InboxSender, InputIdentity,
+    OrientationReading, OrientationRecords, OrientationSource, PipelineHealth, Ports, Refusal,
+    Report, SenderAppearance, State, StreamEvent, TargetConfirmation, Timer, Transition, Turn,
+    UiEvent, UserEvent,
+};
+
+use crate::support::{
+    acknowledgement, area, capabilities, check_invariants, dpi, target, ALL_VERIFIED,
+    E1_ON_REQUEST, MS, PORTRAIT_FRAME, SESSION, VERSIONS,
+};
+
+/// A method of the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    Connect,
+    Health,
+    Metrics,
+    Execute(CommandIdentity),
+    Release,
+    Disconnect,
+}
+
+/// What happened to a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// The method was called.
+    Called,
+    /// Its future returned.
+    Returned,
+    /// Its future was dropped before.
+    Dropped,
+}
+
+/// Everything that happened, in one order. A judge needs nothing else.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Note {
+    Call(Method, Mark),
+    /// A command reached the backend. Its own time limit in microseconds, and whether the
+    /// phone may hold something while it runs, by the word of the mock.
+    Began(CommandIdentity, u64, bool),
+    /// What the backend said about a command, and the kind of its error.
+    Answer(CommandIdentity, Delivery, Option<ErrorKind>),
+    /// The call that returns now has no result, only an error.
+    Failed(Method),
+    /// What a health check said about the lock.
+    Locked(Option<bool>),
+    /// Input opened or closed.
+    Gate(bool),
+    Ended(u128),
+    /// What the reducer heard about the end of a command.
+    Heard(CommandIdentity, Delivery, Option<ErrorKind>),
+    /// The reducer heard that a command in doubt ended after all.
+    OperationEnded,
+    /// The reducer heard that input was lost.
+    InputLost,
+    /// The end of something was not sent, and not because input closed. Or a movement was not
+    /// sent, and the end of its gesture waits behind it.
+    LostEnd,
+    /// A cleanup request and its attempt ended.
+    Cleaned(u64, u32, bool),
+    /// The one result of an input. `None`: it was not sent, or another
+    /// command does its work.
+    Result(InputIdentity, Option<CommandIdentity>),
+    /// A test made something happen.
+    Test(Deed),
+}
+
+/// What a test did, for its judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deed {
+    /// The inbox took a command.
+    Submitted(InputIdentity),
+    /// Something that closes input. `at_once`: a running command has no grace time.
+    Closing { at_once: bool, in_the_gap: bool },
+    /// The user stopped a live session.
+    Stop(u128),
+    /// The backend is done with the running command, and the actor is not polled right now.
+    Ready,
+    /// The link to the phone is gone.
+    Gone,
+}
+
+/// What a backend does that ignores its own time limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stuck {
+    pub connect: bool,
+    pub health: bool,
+    pub metrics: bool,
+    pub execute: bool,
+    pub release: bool,
+    pub disconnect: bool,
+}
+
+/// A command reached the backend, or its error reached the reducer. The first two numbers
+/// say how long the journal was and how many batches there were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub index: usize,
+    pub batches: usize,
+    pub at: u64,
+    pub identity: CommandIdentity,
+    /// D4 applies to it.
+    pub is_new_effect: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub index: usize,
+    /// How many events the batch had.
+    pub events: usize,
+    pub at: u64,
+    pub identity: CommandIdentity,
+    pub delivery: Delivery,
+    pub kind: ErrorKind,
+}
+
+/// Everything that the test, the ports and the backend share.
+#[derive(Default)]
+pub struct Stage {
+    pub journal: Vec<(u64, Note)>,
+    pub starts: Vec<Start>,
+    pub failures: Vec<Failure>,
+    /// The number of batches up to the one that dispatched the command.
+    pub dispatches: Vec<(usize, CommandIdentity)>,
+    /// The same for the look that ended in a refusal.
+    pub refusals: Vec<(usize, CommandIdentity, Refusal)>,
+    pub calls: Vec<(u64, Method, Mark)>,
+    /// How often the actor polled the future of a call.
+    pub call_polls: usize,
+    active: Option<Method>,
+    pub overlaps: u32,
+    /// The time of the last turn.
+    turned_us: u64,
+    /// When the last health check and the last release began: not before the last turn, and not
+    /// after the mock was called. The test may move the clock in between.
+    began_us: [(u64, u64); 2],
+
+    /// The input of every transition.
+    pub batches: Vec<(u64, Vec<Event>)>,
+    pub turns: Vec<Turn>,
+    /// Only the effects that reached a port.
+    pub performed: Vec<(u64, Effect)>,
+    pub results: Vec<(u64, CommandResult)>,
+    pub clipboard: Vec<String>,
+    /// Dispatched commands that the actor did not hand over, with the reason.
+    pub withheld: Vec<(u64, CommandIdentity, Refusal)>,
+    pub state: State,
+    /// When input opened and closed.
+    pub gates: Vec<(u64, bool)>,
+    was_open: bool,
+    /// When a session ended. The snapshot of an ended session says `Stopped`.
+    pub ends: Vec<(u64, u128)>,
+    pub keeps_batches: bool,
+    /// Notes nothing about the turns, so that a benchmark times only the actor.
+    pub is_quiet: bool,
+
+    pub stuck: Stuck,
+    /// How long a call of `disconnect` takes at least.
+    pub disconnect_us: u64,
+    /// How long these calls take before the mock answers.
+    pub health_us: u64,
+    pub metrics_us: u64,
+    /// The backend knows the lock only from its events.
+    pub hides_lock: bool,
+    /// The receiver confirms its end.
+    pub receiver_stops: bool,
+    pub shows_geometry: bool,
+    /// `None`: no probe is answered.
+    pub probe_latency: Option<u64>,
+    pub orientation: Option<Orientation>,
+    pub scripts: VecDeque<MockScript>,
+    pub phones: Vec<MockHandle>,
+    /// Submitted ends that have no result yet, with their gestures.
+    ends_of: HashMap<InputIdentity, Option<u64>>,
+    /// The gestures of the submitted movements.
+    moves_of: HashMap<InputIdentity, u64>,
+    /// The next backends cannot be created.
+    pub no_backend: Option<ErrorKind>,
+    /// Runs whenever the actor reaches a [`Point`], without any lock of the rig.
+    pub hook: Option<Hook>,
+    /// Commands end only after `finish` was set. Otherwise the mock decides.
+    pub is_manual: bool,
+    /// The next acknowledgement names another command.
+    pub wrong_ack: bool,
+    /// The next commands fail with these errors. If one says `NotSent`, the phone never
+    /// hears of its command.
+    pub errors: VecDeque<ControlError>,
+    /// The running command fails with this error when it ends.
+    pub fails_with: Option<ControlError>,
+    finish: bool,
+    finish_waker: Option<Waker>,
+    pub outbox: Option<InboxSender>,
+}
+
+pub type Shared = Arc<Mutex<Stage>>;
+
+/// A place in the code of the actor at which something else can happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Point {
+    /// A call of the backend is about to begin.
+    Called(Method),
+    /// The future of a command was polled and is still pending. No waker of the inbox or the
+    /// channel is registered for this poll yet.
+    Polled,
+    /// The clock is read: after the cutoff, after the registration of the wakers, or right
+    /// before a command starts.
+    Clock,
+    /// The timer is set. The actor looked at everything and is about to sleep.
+    Timer,
+    /// The cutoff is over, and the reducer is about to run.
+    Reducing,
+    /// The reducer decided, and nothing was performed yet.
+    Transitioned,
+    /// A port performs an effect.
+    Performing,
+}
+
+pub type Hook = Box<dyn FnMut(Point, &Shared) + Send>;
+
+fn reach(shared: &Shared, point: Point) {
+    let hook = enter(shared).hook.take();
+    if let Some(mut hook) = hook {
+        hook(point, shared); // Points within it do not count.
+        enter(shared).hook.get_or_insert(hook);
+    }
+}
+
+/// Lets the running command end.
+pub fn finish(shared: &Shared) {
+    let waker = {
+        let mut stage = enter(shared);
+        stage.finish = true;
+        stage.finish_waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// Pending until [`finish`].
+async fn finished(shared: &Shared) {
+    poll_fn(|cx| {
+        {
+            let mut stage = enter(shared);
+            if std::mem::take(&mut stage.finish) {
+                return Poll::Ready(());
+            }
+            stage.finish_waker = Some(cx.waker().clone());
+        }
+        reach(shared, Point::Polled);
+        Poll::Pending
+    })
+    .await;
+}
+
+/// The clock of the actor.
+pub struct Watch {
+    clock: VirtualClock,
+    shared: Shared,
+}
+
+impl Clock for Watch {
+    fn now_us(&self) -> u64 {
+        reach(&self.shared, Point::Clock);
+        self.clock.now_us()
+    }
+}
+
+fn enter(shared: &Shared) -> MutexGuard<'_, Stage> {
+    // After a failed assertion, the calls still end.
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// --- The backend --------------------------------------------------------------------
+
+/// Watches every call of the mock from outside.
+struct Watched {
+    inner: MockBackend,
+    clock: VirtualClock,
+    shared: Shared,
+}
+
+/// Notes the end of a call, also if its future is dropped.
+struct Visit {
+    clock: VirtualClock,
+    shared: Shared,
+    method: Method,
+    returned: bool,
+}
+
+impl Visit {
+    fn begin(watched: &Watched, method: Method) -> Self {
+        {
+            let mut stage = enter(&watched.shared);
+            let now = watched.clock.now_us();
+            stage.calls.push((now, method, Mark::Called));
+            stage.journal.push((now, Note::Call(method, Mark::Called)));
+            stage.overlaps += u32::from(stage.active.replace(method).is_some());
+            let began_us = (stage.turned_us, now);
+            match method {
+                Method::Health => stage.began_us[0] = began_us,
+                Method::Release => stage.began_us[1] = began_us,
+                _ => {}
+            }
+        }
+        reach(&watched.shared, Point::Called(method));
+        Self {
+            clock: watched.clock.clone(),
+            shared: Arc::clone(&watched.shared),
+            method,
+            returned: false,
+        }
+    }
+
+    fn end<T>(mut self, result: Result<T, ControlError>) -> Result<T, ControlError> {
+        self.returned = true;
+        if result.is_err() {
+            let now = self.clock.now_us();
+            let note = Note::Failed(self.method);
+            enter(&self.shared).journal.push((now, note));
+        }
+        result
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        let mark = if self.returned {
+            Mark::Returned
+        } else {
+            Mark::Dropped
+        };
+        let mut stage = enter(&self.shared);
+        let now = self.clock.now_us();
+        stage.calls.push((now, self.method, mark));
+        stage.journal.push((now, Note::Call(self.method, mark)));
+        stage.active = None;
+    }
+}
+
+impl Watched {
+    fn is_stuck(&self, which: fn(&Stuck) -> bool) -> bool {
+        which(&enter(&self.shared).stuck)
+    }
+
+    async fn wait(&self, duration: fn(&Stage) -> u64) {
+        let duration = duration(&enter(&self.shared));
+        if duration > 0 {
+            self.clock.sleep(duration).await;
+        }
+    }
+
+    fn note(&self, note: Note) {
+        let now = self.clock.now_us();
+        enter(&self.shared).journal.push((now, note));
+    }
+}
+
+/// Counts how often the actor polls a call.
+async fn counted<F: Future>(shared: Shared, call: F) -> F::Output {
+    let mut call = pin!(call);
+    poll_fn(|cx| {
+        enter(&shared).call_polls += 1;
+        call.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Runs a call of the mock. A stuck one does nothing at all and never returns.
+macro_rules! visit {
+    ($self:ident, $method:expr, $stuck:expr, $call:expr) => {{
+        counted(Arc::clone(&$self.shared), async {
+            let visit = Visit::begin($self, $method);
+            let is_stuck = $self.is_stuck($stuck);
+            if is_stuck {
+                std::future::pending::<()>().await;
+            }
+            let result = $call.await;
+            visit.end(result)
+        })
+        .await
+    }};
+}
+
+#[async_trait]
+impl ControlBackend for Watched {
+    fn kind(&self) -> BackendKind {
+        self.inner.kind()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {
+        visit!(
+            self,
+            Method::Connect,
+            |s| s.connect,
+            self.inner.connect(context)
+        )
+    }
+
+    async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
+        visit!(self, Method::Health, |s| s.health, async {
+            let hides_lock = enter(&self.shared).hides_lock;
+            self.wait(|stage| stage.health_us).await;
+            let report = self.inner.health_check().await?;
+            let device_locked = report.device_locked.filter(|_| !hides_lock);
+            self.note(Note::Locked(device_locked));
+            Ok(HealthReport {
+                device_locked,
+                ..report
+            })
+        })
+    }
+
+    async fn device_metrics(&mut self) -> Result<Option<DeviceMetrics>, ControlError> {
+        visit!(self, Method::Metrics, |s| s.metrics, async {
+            self.wait(|stage| stage.metrics_us).await;
+            self.inner.device_metrics().await
+        })
+    }
+
+    async fn execute(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
+        counted(Arc::clone(&self.shared), self.carry_out(command)).await
+    }
+
+    async fn release_all(&mut self) -> Result<(), ControlError> {
+        visit!(
+            self,
+            Method::Release,
+            |s| s.release,
+            self.inner.release_all()
+        )
+    }
+
+    async fn disconnect(&mut self) -> Result<(), ControlError> {
+        visit!(self, Method::Disconnect, |s| s.disconnect, async {
+            let duration = enter(&self.shared).disconnect_us;
+            self.clock.sleep(duration).await;
+            self.inner.disconnect().await
+        })
+    }
+
+    fn take_events(&mut self) -> Option<BackendEventReceiver> {
+        self.inner.take_events()
+    }
+
+    fn operation_isolation(&self) -> OperationIsolation {
+        self.inner.operation_isolation()
+    }
+}
+
+/// Whether the phone holds something during the command, or its end is all about that.
+fn touches(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::Tap { .. }
+        | ControlCommand::Scroll { .. }
+        | ControlCommand::MoveRelative { .. }
+        | ControlCommand::Text { .. }
+        | ControlCommand::ClipboardRead
+        | ControlCommand::ClipboardWrite { .. } => false,
+        ControlCommand::Swipe { .. }
+        | ControlCommand::LongPress { .. }
+        | ControlCommand::MultiTouch { .. }
+        | ControlCommand::Touch { .. }
+        | ControlCommand::PointerButton { .. }
+        | ControlCommand::Key { .. }
+        | ControlCommand::CancelGesture { .. }
+        | ControlCommand::ReleaseAll => true,
+    }
+}
+
+/// The commands to which D4 applies (ADR-0002, point 6).
+fn is_new_effect(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::Tap { .. }
+        | ControlCommand::Text { .. }
+        | ControlCommand::Swipe { .. }
+        | ControlCommand::LongPress { .. }
+        | ControlCommand::MultiTouch { .. }
+        | ControlCommand::Scroll { .. }
+        | ControlCommand::ClipboardRead
+        | ControlCommand::ClipboardWrite { .. } => true,
+        ControlCommand::PointerButton { pressed, .. } | ControlCommand::Key { pressed, .. } => {
+            *pressed
+        }
+        ControlCommand::Touch { contact, .. } => contact.phase == Phase::Down,
+        ControlCommand::MoveRelative { .. }
+        | ControlCommand::CancelGesture { .. }
+        | ControlCommand::ReleaseAll => false,
+    }
+}
+
+fn is_movement(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::MoveRelative { .. } => true,
+        ControlCommand::Touch { contact, .. } => contact.phase == Phase::Move,
+        _ => false,
+    }
+}
+
+/// Whether the phone keeps something that is wrong if it never hears of the command.
+fn matters_when_lost(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::PointerButton { pressed, .. } | ControlCommand::Key { pressed, .. } => {
+            !pressed
+        }
+        ControlCommand::Touch { contact, .. } => {
+            matches!(contact.phase, Phase::Up | Phase::Cancel)
+        }
+        ControlCommand::CancelGesture { .. } => true,
+        _ => false,
+    }
+}
+
+impl Watched {
+    async fn carry_out(&mut self, command: CommandEnvelope) -> Result<CommandAck, ControlError> {
+        let identity = command.identity();
+        {
+            let mut stage = enter(&self.shared);
+            let start = Start {
+                index: stage.journal.len(),
+                batches: stage.batches.len(),
+                at: self.clock.now_us(),
+                identity,
+                is_new_effect: is_new_effect(&command.command),
+            };
+            stage.starts.push(start);
+            stage.finish_waker = None;
+        }
+        let visit = Visit::begin(self, Method::Execute(identity));
+        let own_us = u64::from(command.command.timeout_ms()) * MS;
+        let pressed = enter(&self.shared).phones.last().map(MockHandle::pressed);
+        let may_hold = pressed.is_some_and(|count| count > 0) || touches(&command.command);
+        self.note(Note::Began(identity, own_us, may_hold));
+        let (is_stuck, is_manual, error) = {
+            let mut stage = enter(&self.shared);
+            (
+                stage.stuck.execute,
+                stage.is_manual,
+                stage.errors.pop_front(),
+            )
+        };
+        let mut result = match error {
+            Some(error) if error.delivery == Delivery::NotSent => {
+                self.clock.sleep(MS).await;
+                Err(error)
+            }
+            Some(error) => self.inner.execute(command).await.and(Err(error)),
+            None => self.inner.execute(command).await,
+        };
+        if let (true, Ok(ack)) = (enter(&self.shared).wrong_ack, &mut result) {
+            ack.sequence += 1;
+        }
+        if is_stuck {
+            std::future::pending::<()>().await;
+        }
+        if is_manual {
+            finished(&self.shared).await;
+        }
+        if let Some(error) = enter(&self.shared).fails_with.take() {
+            result = Err(error);
+        }
+        let (delivery, kind) = match &result {
+            Ok(ack) => (ack.delivery, None),
+            Err(error) => (error.delivery, Some(error.kind)),
+        };
+        self.note(Note::Answer(identity, delivery, kind));
+        visit.end(result)
+    }
+}
+
+// --- The ports ----------------------------------------------------------------------
+
+pub struct Alarm {
+    clock: VirtualClock,
+    sleep: Option<Sleep>,
+    shared: Shared,
+    /// The timer fires this much too late.
+    pub late_us: Arc<Mutex<u64>>,
+}
+
+impl Timer for Alarm {
+    fn set(&mut self, at_us: Option<u64>, waker: &Waker) {
+        let late = *self.late_us.lock().expect("no panic");
+        self.sleep = at_us.map(|at| self.clock.sleep_until(at.saturating_add(late)));
+        if let Some(sleep) = &mut self.sleep {
+            let mut cx = Context::from_waker(waker);
+            if Pin::new(sleep).poll(&mut cx).is_ready() {
+                waker.wake_by_ref();
+            }
+        }
+        reach(&self.shared, Point::Timer);
+    }
+}
+
+pub struct Desk {
+    clock: VirtualClock,
+    shared: Shared,
+    mode: CoordinateMode,
+}
+
+impl Desk {
+    fn send(&self, event: Event) {
+        send(&self.shared, event);
+    }
+}
+
+/// Sends without holding the lock of the rig, because the inbox wakes the actor.
+fn send(shared: &Shared, event: Event) {
+    let outbox = enter(shared).outbox.clone();
+    if let Some(outbox) = outbox {
+        let _ = outbox.send(event);
+    }
+}
+
+impl Ports for Desk {
+    fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
+        let mut stage = enter(&self.shared);
+        if let Some(kind) = stage.no_backend {
+            return Err(kind);
+        }
+        let script = stage.scripts.pop_front().unwrap_or(MockScript {
+            capabilities: capabilities(self.mode),
+            ..MockScript::default()
+        });
+        let (inner, phone) = MockBackend::new(script, &self.clock);
+        stage.phones.push(phone);
+        drop(stage);
+        Ok(Box::new(Watched {
+            inner,
+            clock: self.clock.clone(),
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    fn device_ref(&mut self, _: &ControlTarget) -> String {
+        "synthetic-device".into()
+    }
+
+    fn orientations(&mut self) -> [Option<OrientationReading>; 2] {
+        let orientation = enter(&self.shared).orientation;
+        let observed_us = self.clock.now_us();
+        let reading = orientation.map(|orientation| OrientationReading {
+            source: OrientationSource::Interface,
+            orientation,
+            reliability: Reliability::Reported,
+            observed_us,
+        });
+        [None, reading]
+    }
+
+    fn perform(&mut self, effect: Effect) {
+        reach(&self.shared, Point::Performing);
+        let now = self.clock.now_us();
+        let (stops, shows, latency) = {
+            let mut stage = enter(&self.shared);
+            stage.performed.push((now, effect));
+            (
+                stage.receiver_stops,
+                stage.shows_geometry,
+                stage.probe_latency,
+            )
+        };
+        match effect {
+            Effect::StopReceiver {
+                session_id,
+                stream_epoch,
+            } if stops => self.send(Event::Stream {
+                session_id,
+                stream_epoch,
+                event: StreamEvent::Stopped,
+            }),
+            Effect::PresentGeometry(request) if shows => self.send(acknowledgement(&request)),
+            Effect::SendProbe {
+                session_id,
+                stream_epoch,
+                probe_id,
+            } => {
+                let event = |event| Event::Stream {
+                    session_id,
+                    stream_epoch,
+                    event,
+                };
+                self.send(event(StreamEvent::ProbeSent {
+                    probe_id,
+                    sent_us: now,
+                }));
+                if let Some(latency) = latency {
+                    let shared = Arc::clone(&self.shared);
+                    let answer = event(StreamEvent::ProbeAnswered { probe_id });
+                    self.clock
+                        .schedule(now + latency, move |_| send(&shared, answer));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clipboard(&mut self, _: CommandIdentity, text: String) {
+        enter(&self.shared).clipboard.push(text);
+    }
+
+    fn withheld(&mut self, command: CommandIdentity, refusal: Refusal) {
+        let now = self.clock.now_us();
+        let mut stage = enter(&self.shared);
+        let batches = stage.batches.len();
+        stage.refusals.push((batches, command, refusal));
+        stage.withheld.push((now, command, refusal));
+    }
+
+    fn reducing(&mut self, events: &[Event], now_us: u64) {
+        {
+            let mut stage = enter(&self.shared);
+            if stage.is_quiet {
+                return;
+            }
+            stage.turned_us = now_us;
+            for event in events {
+                if let Some((call, began_us)) = answers_a_call(event) {
+                    let (first, last) = stage.began_us[call];
+                    let is_right = first <= began_us && began_us <= last;
+                    assert!(is_right, "{event:?} began in {first}..={last}");
+                }
+                if let Some(failure) = failure(&stage, events.len(), event, now_us) {
+                    stage.failures.push(failure);
+                }
+                stage
+                    .journal
+                    .extend(heard(event).map(|note| (now_us, note)));
+            }
+            if stage.keeps_batches {
+                stage.batches.push((now_us, events.to_vec()));
+            }
+        }
+        reach(&self.shared, Point::Reducing);
+    }
+
+    fn transitioned(&mut self, state: &State, turn: &Turn) {
+        if enter(&self.shared).is_quiet {
+            return;
+        }
+        if let Err(broken) = check_invariants(state) {
+            panic!("{broken}: {state:#?}");
+        }
+        let mut stage = enter(&self.shared);
+        stage.turns.push(*turn);
+        let results = state.results().iter().map(|result| (turn.now_us, *result));
+        stage.results.extend(results);
+        for result in state.results() {
+            let sent = match result.outcome {
+                CommandOutcome::Dispatched(identity) => Some(identity),
+                CommandOutcome::NotSent(_) | CommandOutcome::MergedInto(_) => None,
+            };
+            let batches = stage.batches.len();
+            stage.dispatches.extend(sent.map(|sent| (batches, sent)));
+            let note = Note::Result(result.input, sent);
+            stage.journal.push((turn.now_us, note));
+            let is_loss = match result.outcome {
+                CommandOutcome::NotSent(refusal) => !matches!(refusal, Refusal::GateClosed(_)),
+                _ => false,
+            };
+            let is_end = stage.ends_of.contains_key(&result.input);
+            let gesture = stage.moves_of.remove(&result.input);
+            let has_end = gesture.is_some() && stage.ends_of.values().any(|g| *g == gesture);
+            if is_loss && (is_end || has_end) {
+                stage.journal.push((turn.now_us, Note::LostEnd));
+            }
+        }
+        for result in state.results() {
+            stage.ends_of.remove(&result.input);
+        }
+        let open = is_open(state);
+        if std::mem::replace(&mut stage.was_open, open) != open {
+            stage.gates.push((turn.now_us, open));
+            stage.journal.push((turn.now_us, Note::Gate(open)));
+        }
+        let ended = |state: &State| {
+            let view = state.snapshot()?;
+            (view.lifecycle == SessionLifecycle::Stopped).then_some(view.session_id)
+        };
+        if let Some(session) = ended(state).filter(|_| ended(&stage.state) != ended(state)) {
+            stage.ends.push((turn.now_us, session));
+            stage.journal.push((turn.now_us, Note::Ended(session)));
+        }
+        stage.state = state.clone();
+        drop(stage);
+        reach(&self.shared, Point::Transitioned);
+    }
+}
+
+fn heard(event: &Event) -> Option<Note> {
+    if let Event::InputLost { .. } = event {
+        return Some(Note::InputLost);
+    }
+    let Event::Control {
+        session_id,
+        control_epoch,
+        event,
+    } = event
+    else {
+        return None;
+    };
+    match event {
+        ControlEvent::CommandFinished {
+            sequence,
+            delivery,
+            error,
+        } => {
+            let identity = CommandIdentity {
+                session_id: *session_id,
+                control_epoch: *control_epoch,
+                sequence: *sequence,
+            };
+            Some(Note::Heard(identity, *delivery, *error))
+        }
+        ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
+            Some(Note::OperationEnded)
+        }
+        ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            result,
+            ..
+        } => Some(Note::Cleaned(*cleanup_id, *attempt, result.is_ok())),
+        _ => None,
+    }
+}
+
+fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failure> {
+    let Event::Control {
+        session_id,
+        control_epoch,
+        event:
+            ControlEvent::CommandFinished {
+                sequence,
+                delivery,
+                error,
+            },
+    } = event
+    else {
+        return None;
+    };
+    Some(Failure {
+        index: stage.journal.len(),
+        events,
+        at,
+        identity: CommandIdentity {
+            session_id: *session_id,
+            control_epoch: *control_epoch,
+            sequence: *sequence,
+        },
+        delivery: *delivery,
+        kind: (*error)?,
+    })
+}
+
+fn is_open(state: &State) -> bool {
+    let view = state.snapshot();
+    view.is_some_and(|view| view.control.gate == InputGate::Open)
+}
+
+// --- The rig ------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Wakes(AtomicU32);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub struct Rig {
+    pub clock: VirtualClock,
+    pub shared: Shared,
+    pub outbox: InboxSender,
+    pub late_us: Arc<Mutex<u64>>,
+    actor: Pin<Box<dyn Future<Output = State> + Send>>,
+    /// Size of the future of the actor in bytes. The calls of the mock have their own.
+    pub future_size: usize,
+    wakes: Arc<Wakes>,
+    pub polls: u64,
+    /// The most turns in one poll.
+    pub most_turns: usize,
+    /// Looks for lost wakeups whenever the actor sleeps.
+    pub is_strict: bool,
+    pub ended: Option<State>,
+    pub session: u128,
+    pub input_id: u64,
+    pub frame_id: u64,
+    pub support: EvidenceSupport,
+    pub orientation: Option<Orientation>,
+}
+
+/// The backend itself answered a health check (0) or a release (1), which began then. The
+/// actor speaks for a backend that does not answer, but it never says "locked".
+fn answers_a_call(event: &Event) -> Option<(usize, u64)> {
+    let Event::Control { event, .. } = event else {
+        return None;
+    };
+    match event {
+        ControlEvent::StateRead {
+            began_us,
+            result: Ok(_) | Err(ErrorKind::DeviceLocked),
+            ..
+        } => Some((0, *began_us)),
+        ControlEvent::CleanupFinished {
+            began_us,
+            result: Ok(()) | Err(ErrorKind::DeviceLocked),
+            ..
+        } => Some((1, *began_us)),
+        _ => None,
+    }
+}
+
+impl Rig {
+    pub fn new(mode: CoordinateMode, change: impl FnOnce(&mut MockScript)) -> Self {
+        Self::resume(State::new(), 1_000_000, mode, change)
+    }
+
+    pub fn resume(
+        state: State,
+        start_us: u64,
+        mode: CoordinateMode,
+        change: impl FnOnce(&mut MockScript),
+    ) -> Self {
+        let mut script = MockScript {
+            capabilities: capabilities(mode),
+            ..MockScript::default()
+        };
+        change(&mut script);
+        let clock = VirtualClock::new();
+        clock.advance_to(start_us);
+        let (outbox, inbox) = inbox();
+        let shared: Shared = Arc::new(Mutex::new(Stage {
+            hides_lock: false,
+            receiver_stops: true,
+            shows_geometry: true,
+            keeps_batches: true,
+            probe_latency: Some(20 * MS),
+            orientation: Some(Orientation::Portrait),
+            scripts: VecDeque::from([script]),
+            outbox: Some(outbox.clone()),
+            ..Stage::default()
+        }));
+        let late_us = Arc::new(Mutex::new(0));
+        let timer = Alarm {
+            clock: clock.clone(),
+            shared: Arc::clone(&shared),
+            sleep: None,
+            late_us: Arc::clone(&late_us),
+        };
+        let ports = Desk {
+            clock: clock.clone(),
+            shared: Arc::clone(&shared),
+            mode,
+        };
+        let watch = Watch {
+            clock: clock.clone(),
+            shared: Arc::clone(&shared),
+        };
+        let actor = Actor::new(state, inbox, watch, timer, ports).run();
+        Self {
+            clock,
+            shared,
+            outbox,
+            late_us,
+            future_size: size_of_val(&actor),
+            actor: Box::pin(actor),
+            wakes: Arc::default(),
+            polls: 0,
+            most_turns: 0,
+            is_strict: false,
+            ended: None,
+            session: SESSION,
+            input_id: 0,
+            frame_id: 0,
+            support: E1_ON_REQUEST,
+            orientation: Some(Orientation::Portrait),
+        }
+    }
+
+    /// A session in which everything works and input is open.
+    pub fn active(mode: CoordinateMode, change: impl FnOnce(&mut MockScript)) -> Self {
+        let mut rig = Self::new(mode, change);
+        rig.open();
+        rig
+    }
+
+    pub fn open(&mut self) {
+        self.send(Event::VersionsChanged(Some(VERSIONS)));
+        let records = OrientationRecords::for_test(VERSIONS, ALL_VERIFIED);
+        self.send(Event::RecordsChanged(Some(records)));
+        self.start();
+        self.go_live();
+        self.run(1_000 * MS);
+        self.confirm();
+        self.run(MS);
+        assert!(
+            self.is_open(),
+            "{:?}\n{}",
+            self.state().closing_causes(),
+            self.story()
+        );
+    }
+
+    /// The last inputs and effects, for a failure. It contains only synthetic data.
+    pub fn story(&self) -> String {
+        let stage = self.stage();
+        let skipped = stage.batches.len().saturating_sub(12);
+        let batches = stage.batches.iter().skip(skipped);
+        let batches = batches.map(|(at, events)| format!("{at}: {events:?}\n"));
+        let skipped = stage.calls.len().saturating_sub(12);
+        let calls = stage.calls.iter().skip(skipped);
+        let calls = calls.map(|(at, method, mark)| format!("{at}: {method:?} {mark:?}\n"));
+        let skipped = stage.performed.len().saturating_sub(12);
+        let effects = stage.performed.iter().skip(skipped);
+        let effects = effects.map(|(at, effect)| format!("{at}: {effect:?}\n"));
+        batches.chain(calls).chain(effects).collect()
+    }
+
+    pub fn start(&mut self) {
+        let session_id = self.session;
+        self.send(Event::Start {
+            session_id,
+            control: Some(target()),
+        });
+        self.ui(UiEvent::AreaChanged(Some(area(800.0, 1200.0))));
+        self.ui(UiEvent::DpiChanged(dpi(96)));
+        self.settle();
+    }
+
+    pub fn go_live(&mut self) {
+        self.run(MS); // The picture is younger than every change before.
+        self.stream(StreamEvent::SenderConnected {
+            support: self.support,
+            same_device: None,
+            appearance: SenderAppearance::default(),
+        });
+        self.stream(StreamEvent::PipelineChanged(PipelineHealth::Healthy));
+        self.frame();
+        self.settle();
+    }
+
+    pub fn next_frame(&mut self) -> Frame {
+        self.frame_id += 1;
+        Frame {
+            frame_id: self.frame_id,
+            received_us: self.now(),
+            geometry_revision: 1,
+            size: PORTRAIT_FRAME,
+            crop: Crop {
+                left_px: 0,
+                top_px: 0,
+                size: PORTRAIT_FRAME,
+            },
+            random_access: true,
+        }
+    }
+
+    pub fn frame(&mut self) {
+        let frame = self.next_frame();
+        self.stream(StreamEvent::FramePresented(frame));
+    }
+
+    // --- Time ---------------------------------------------------------------
+
+    pub fn now(&self) -> u64 {
+        self.clock.now_us()
+    }
+
+    /// One poll, whether or not somebody woke the actor.
+    pub fn poll_once(&mut self) {
+        if self.ended.is_some() {
+            return;
+        }
+        self.polls += 1;
+        let turns = self.stage().turns.len();
+        let waker = Waker::from(Arc::clone(&self.wakes));
+        let mut cx = Context::from_waker(&waker);
+        if let Poll::Ready(state) = self.actor.as_mut().poll(&mut cx) {
+            self.ended = Some(state);
+        }
+        let turns = self.stage().turns.len() - turns;
+        self.most_turns = self.most_turns.max(turns);
+    }
+
+    /// How often the actor was woken since the last call.
+    pub fn take_wakes(&self) -> u32 {
+        self.wakes.0.swap(0, Ordering::SeqCst)
+    }
+
+    /// Polls as long as somebody wakes the actor. The time stays.
+    pub fn settle(&mut self) {
+        if self.polls == 0 {
+            self.poll_once();
+        }
+        let mut rounds = 0;
+        while self.take_wakes() > 0 {
+            self.poll_once();
+            rounds += 1;
+            assert!(rounds < 10_000, "the actor runs hot");
+        }
+        let late_us = *self.late_us.lock().expect("no panic");
+        if self.is_strict && late_us == 0 {
+            // Whoever finds something to do without a wakeup has lost one.
+            let hook = self.stage().hook.take();
+            let turns = self.stage().turns.len();
+            self.poll_once();
+            self.stage().hook = hook;
+            let found = self.stage().turns.len() - turns;
+            assert_eq!(found, 0, "a lost wakeup\n{}", self.story());
+            assert_eq!(self.take_wakes(), 0, "an idle actor wakes itself");
+        }
+    }
+
+    /// Lets the time pass. The actor is polled only when somebody wakes it.
+    pub fn run(&mut self, duration: u64) {
+        let end = self.now() + duration;
+        self.run_until(end);
+    }
+
+    pub fn run_until(&mut self, end: u64) {
+        self.settle();
+        while let Some(at) = self.next_timer(end) {
+            self.clock.advance_to(at);
+            self.settle();
+        }
+        self.clock.advance_to(end);
+        self.settle();
+    }
+
+    /// The time of the next timer of anybody, found without running it.
+    fn next_timer(&self, end: u64) -> Option<u64> {
+        self.clock.next_timer_us().filter(|at| *at <= end)
+    }
+
+    /// The process sleeps. The world goes on, and nobody polls the actor.
+    pub fn stall(&mut self, duration: u64) {
+        self.clock.advance_by(duration);
+        self.settle();
+    }
+
+    // --- Events -------------------------------------------------------------
+
+    pub fn send(&self, event: Event) {
+        self.outbox.send(event).expect("the inbox takes it");
+    }
+
+    pub fn user(&self, event: UserEvent) {
+        self.send(Event::User {
+            session_id: self.session,
+            event,
+        });
+    }
+
+    pub fn ui(&self, event: UiEvent) {
+        self.send(Event::Ui {
+            session_id: self.session,
+            event,
+        });
+    }
+
+    pub fn stream(&self, event: StreamEvent) {
+        self.send(Event::Stream {
+            session_id: self.session,
+            stream_epoch: self.state().stream_epoch().unwrap_or(1),
+            event,
+        });
+    }
+
+    pub fn confirm(&self) {
+        let state = self.state();
+        self.send(Event::TargetConfirmed(TargetConfirmation::for_test(
+            self.session,
+            state.stream_epoch().expect("a stream"),
+            state.control_epoch().expect("a connection"),
+        )));
+    }
+
+    pub fn fault(&self, fault: Fault) {
+        self.phone().inject(fault);
+    }
+
+    // --- Commands -----------------------------------------------------------
+
+    pub fn envelope(&self, gesture_id: Option<u64>, command: ControlCommand) -> CommandEnvelope {
+        let state = self.state();
+        CommandEnvelope {
+            session_id: self.session,
+            control_epoch: state.control_epoch().unwrap_or(1),
+            geometry_epoch: state.geometry_epoch().unwrap_or(1),
+            capability_revision: state.capability_revision().unwrap_or(1),
+            sequence: 0,
+            gesture_id,
+            created_us: self.now(),
+            deadline_us: u64::MAX,
+            command,
+        }
+    }
+
+    /// The window submits a command that it just created. The actor is not polled.
+    pub fn submit(
+        &mut self,
+        gesture_id: Option<u64>,
+        command: ControlCommand,
+    ) -> Result<u64, Refusal> {
+        self.input_id += 1;
+        let input = InputIdentity {
+            session_id: self.session,
+            input_id: self.input_id,
+        };
+        if matters_when_lost(&command) {
+            self.stage().ends_of.insert(input, gesture_id);
+        } else if let Some(gesture) = gesture_id.filter(|_| is_movement(&command)) {
+            self.stage().moves_of.insert(input, gesture);
+        }
+        let envelope = Box::new(self.envelope(gesture_id, command));
+        let event = Event::Command {
+            stream_epoch: self.state().stream_epoch().unwrap_or(1),
+            input_id: self.input_id,
+            envelope,
+        };
+        self.outbox.send(event).map(|()| self.input_id)
+    }
+
+    /// Submits a command and lets the actor take it.
+    pub fn give(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
+        self.run(1); // Not in the moment in which input opened.
+        let id = self.submit(gesture_id, command).expect("there is room");
+        self.settle();
+        id
+    }
+
+    /// Submits a command and waits until it runs. It may need a fresh picture first.
+    pub fn begin(&mut self, gesture_id: Option<u64>, command: ControlCommand) -> u64 {
+        let id = self.give(gesture_id, command);
+        for _ in 0..60 {
+            if self.outcome(id).is_some() {
+                break;
+            }
+            self.run(MS);
+        }
+        assert!(self.identity(id).is_some(), "{:?}", self.outcome(id));
+        id
+    }
+
+    // --- Results ------------------------------------------------------------
+
+    pub fn stage(&self) -> MutexGuard<'_, Stage> {
+        enter(&self.shared)
+    }
+
+    pub fn state(&self) -> State {
+        self.stage().state.clone()
+    }
+
+    /// The phone behind the newest backend.
+    pub fn phone(&self) -> MockHandle {
+        self.stage().phones.last().expect("a backend").clone()
+    }
+
+    pub fn is_open(&self) -> bool {
+        is_open(&self.stage().state)
+    }
+
+    pub fn is_live(&self) -> bool {
+        let view = self.stage().state.snapshot();
+        view.is_some_and(|view| view.lifecycle != SessionLifecycle::Stopped)
+    }
+
+    pub fn has(&self, cause: ClosingCause) -> bool {
+        self.stage().state.is_closed_by(cause)
+    }
+
+    pub fn outcome(&self, input_id: u64) -> Option<CommandOutcome> {
+        let input = InputIdentity {
+            session_id: self.session,
+            input_id,
+        };
+        let stage = self.stage();
+        let mut own = stage.results.iter().filter(|(_, r)| r.input == input);
+        let outcome = own.next().map(|(_, result)| result.outcome);
+        assert!(own.next().is_none(), "one result for each command");
+        outcome
+    }
+
+    /// Why the actor did not hand over a command that was dispatched.
+    pub fn withheld(&self, input_id: u64) -> Option<Refusal> {
+        let identity = self.identity(input_id)?;
+        let stage = self.stage();
+        let mut own = stage.withheld.iter().filter(|(_, id, _)| *id == identity);
+        let refusal = own.next().map(|(.., refusal)| *refusal);
+        assert!(own.next().is_none(), "one reason for each command");
+        refusal
+    }
+
+    pub fn refusal(&self, input_id: u64) -> Option<Refusal> {
+        match self.outcome(input_id) {
+            Some(CommandOutcome::NotSent(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    pub fn identity(&self, input_id: u64) -> Option<CommandIdentity> {
+        match self.outcome(input_id) {
+            Some(CommandOutcome::Dispatched(identity)) => Some(identity),
+            _ => None,
+        }
+    }
+
+    /// What the reducer heard about the end of a dispatched command.
+    pub fn delivery(&self, input_id: u64) -> Option<Delivery> {
+        let identity = self.identity(input_id)?;
+        let mut all = self.stage().deliveries().remove(&identity)?;
+        assert_eq!(all.len(), 1, "one end for each command");
+        all.pop()
+    }
+
+    /// The times of the calls of a method, after `clear`.
+    pub fn times(&self, matches: impl Fn(Method) -> bool, mark: Mark) -> Vec<u64> {
+        let stage = self.stage();
+        let calls = stage.calls.iter();
+        let own = calls.filter(|(_, method, m)| matches(*method) && *m == mark);
+        own.map(|(at, ..)| *at).collect()
+    }
+
+    pub fn calls(&self, method: Method) -> usize {
+        self.times(|m| m == method, Mark::Called).len()
+    }
+
+    /// The cleanup IDs and attempts whose end the reducer heard of since `start`.
+    pub fn cleanups(&self, start: u64) -> Vec<(u64, u32)> {
+        let stage = self.stage();
+        let batches = stage.batches.iter().filter(|(at, _)| *at >= start);
+        let events = batches.flat_map(|(_, events)| events);
+        let ends = events.filter_map(|event| match event {
+            Event::Control {
+                event:
+                    ControlEvent::CleanupFinished {
+                        cleanup_id,
+                        attempt,
+                        ..
+                    },
+                ..
+            } => Some((*cleanup_id, *attempt)),
+            _ => None,
+        });
+        ends.collect()
+    }
+
+    pub fn executions(&self) -> usize {
+        self.times(|m| matches!(m, Method::Execute(_)), Mark::Called)
+            .len()
+    }
+
+    pub fn reports(&self, report: Report) -> usize {
+        let stage = self.stage();
+        let own = stage.performed.iter();
+        own.filter(|(_, e)| *e == Effect::Report(report)).count()
+    }
+
+    pub fn steps(&self) -> Vec<TraceStep> {
+        let trace = self.phone().trace();
+        trace.iter().map(|entry| entry.step).collect()
+    }
+
+    /// Forgets the calls and effects so far, but not the input of the reducer.
+    pub fn clear(&self) {
+        let mut stage = self.stage();
+        stage.calls.clear();
+        stage.performed.clear();
+        stage.gates.clear();
+        stage.turns.clear();
+    }
+
+    pub fn note(&self, deed: Deed) {
+        let now = self.now();
+        self.stage().journal.push((now, Note::Test(deed)));
+    }
+
+    /// What must hold at the end of every run.
+    pub fn check(&self) {
+        let stage = self.stage();
+        assert_eq!(stage.overlaps, 0, "two calls at the same time");
+        for phone in &stage.phones {
+            let counters = phone.counters();
+            assert_eq!(counters.duplicate_dispatches, 0);
+            assert_eq!(counters.expired_dispatches, 0);
+        }
+        let mut executed = HashMap::new();
+        for (_, method, mark) in &stage.calls {
+            if let (Method::Execute(identity), Mark::Called) = (method, mark) {
+                let count = executed.entry(*identity).or_insert(0);
+                *count += 1;
+                assert_eq!(*count, 1, "sent twice");
+            }
+        }
+        let deliveries = stage.deliveries();
+        for deliveries in deliveries.values() {
+            assert_eq!(deliveries.len(), 1, "one end for each command");
+        }
+        for (_, identity, refusal) in &stage.withheld {
+            assert!(!executed.contains_key(identity), "withheld: {refusal:?}");
+            let delivery = deliveries.get(identity);
+            assert!(delivery.is_some_and(|d| d[..] == [Delivery::NotSent]));
+        }
+        for turn in &stage.turns {
+            assert!(turn.events <= mirrorbridge_orchestrator::MAX_BATCH_EVENTS);
+            assert!(turn.effects <= mirrorbridge_orchestrator::MAX_BATCH_EFFECTS);
+        }
+    }
+
+    /// The same inputs at the same times give the same state, without the actor.
+    pub fn check_replay(&self) {
+        let stage = self.stage();
+        let mut state = State::new();
+        for (now_us, events) in &stage.batches {
+            let Transition { next, effects } = reduce_batch(&state, events.clone(), *now_us);
+            let dispatches = effects.iter().filter(|e| matches!(e, Effect::Dispatch(_)));
+            assert!(dispatches.count() <= 1);
+            state = next;
+        }
+        let _ = state.take_outgoing();
+        assert!(state.same_core(&stage.state), "the replay ends elsewhere");
+        assert_eq!(state.results(), stage.state.results());
+    }
+}
+
+impl Stage {
+    pub fn is_calling(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// The running command waits only for [`finish`].
+    pub fn awaits_finish(&self) -> bool {
+        matches!(self.active, Some(Method::Execute(_))) && self.finish_waker.is_some()
+    }
+
+    pub fn deliveries(&self) -> HashMap<CommandIdentity, Vec<Delivery>> {
+        let mut all: HashMap<CommandIdentity, Vec<Delivery>> = HashMap::new();
+        for event in self.batches.iter().flat_map(|(_, events)| events) {
+            if let Event::Control {
+                session_id,
+                control_epoch,
+                event:
+                    ControlEvent::CommandFinished {
+                        sequence, delivery, ..
+                    },
+            } = event
+            {
+                let identity = CommandIdentity {
+                    session_id: *session_id,
+                    control_epoch: *control_epoch,
+                    sequence: *sequence,
+                };
+                all.entry(identity).or_default().push(*delivery);
+            }
+        }
+        all
+    }
+}

@@ -233,7 +233,7 @@ A transition can have several deadlines at once. Processing them costs time that
 
 ## 12. S3 integration contract
 
-What the actor and the executor of S3 must do. None of it exists yet.
+What the actor and the executor of S3 must do. Step S3 does it, see its [record](phase-1b3-s3-design.md).
 
 | Requirement | Reason |
 |---|---|

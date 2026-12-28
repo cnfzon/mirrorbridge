@@ -5,10 +5,11 @@ use std::fmt;
 
 use mirrorbridge_contracts::{
     BackendKind, CommandEnvelope, CommandIdentity, ControlState, ControlStatus, Counter,
-    DisplayAvailability, InputGate, PresentationStatus, SessionLifecycle, SessionSnapshot,
-    StreamEligibility, StreamState,
+    DisplayAvailability, ErrorKind, InputGate, PresentationStatus, SessionLifecycle,
+    SessionSnapshot, StreamEligibility, StreamState,
 };
 
+use crate::admission::{admit_again, Refusal};
 use crate::cleanup::{Cleanup, ReleaseOwner};
 use crate::control::{Control, RunningCommand};
 use crate::event::{DeviceHandle, Subsystem};
@@ -404,6 +405,36 @@ impl State {
     #[must_use]
     pub fn outgoing(&self) -> Option<&CommandEnvelope> {
         self.output.outgoing.as_deref()
+    }
+
+    /// Moves the command of the last transition out, to hand it to the backend. A second
+    /// call returns `None`, so nobody can hand it over twice.
+    ///
+    /// It is no input of [`reduce`](crate::reduce), so taking it changes no replay.
+    #[must_use = "the state counts the command as sent"]
+    pub fn take_outgoing(&mut self) -> Option<Box<CommandEnvelope>> {
+        self.output.outgoing.take()
+    }
+
+    /// The session that exists, also while it ends.
+    pub(crate) fn live_session(&self) -> Option<u128> {
+        self.core.session.as_ref().map(|session| session.id)
+    }
+
+    /// The connection with these numbers can still be used. After its end, a release or a
+    /// read could not reach the phone, and only `disconnect` is left.
+    pub(crate) fn has_link(&self, session_id: u128, control_epoch: u64) -> bool {
+        let session = self.core.session.as_ref();
+        let session = session.filter(|session| session.id == session_id);
+        session.is_some_and(|s| s.control.connected && s.control.epoch == control_epoch)
+    }
+
+    /// Whether a dispatched command may still be handed to the backend. Between the
+    /// dispatch and this moment, time can have passed and input can have closed.
+    pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal> {
+        let closed = Refusal::Rejected(ErrorKind::StaleSession);
+        let session = self.core.session.as_ref().ok_or(closed)?;
+        admit_again(session, envelope, now_us.max(self.core.now_us))
     }
 
     /// The commands that wait, in their order.

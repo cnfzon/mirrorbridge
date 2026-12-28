@@ -101,6 +101,7 @@ dependencies = [
 name = "mirrorbridge-orchestrator"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "mirrorbridge-contracts",
  "mirrorbridge-control",
  "mirrorbridge-coord",

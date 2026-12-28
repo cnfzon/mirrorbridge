@@ -1192,7 +1192,11 @@ fn a_result_without_a_command_changes_nothing() {
     let delivery = Delivery::BackendAcknowledged;
     sim.finish(sequence, delivery);
     let before = sim.state.clone();
-    sim.control(ControlEvent::CommandFinished { sequence, delivery });
+    sim.control(ControlEvent::CommandFinished {
+        sequence,
+        delivery,
+        error: None,
+    });
     assert!(sim.state.same_core(&before));
 }
 

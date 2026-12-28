@@ -8,7 +8,7 @@ use mirrorbridge_contracts::{CommandEnvelope, ControlCommand, ErrorKind};
 use mirrorbridge_control::CommandValidator;
 
 use super::Step;
-use crate::admission::{admit_to, Refusal};
+use crate::admission::{admit_to, lacks_evidence, Refusal};
 use crate::coalesce::{merge, Merge};
 use crate::control::RunningCommand;
 use crate::effect::Effect;
@@ -398,6 +398,8 @@ impl Step<'_> {
         match held {
             _ if self.is_held(held) && self.waiting_press(held, from).is_none() => {
                 self.needs_cleanup = true;
+                // The user cannot let go of it any more.
+                self.is_urgent = true;
             }
             Held::Gesture(id) => self.remove_gesture(id),
             Held::Key(_) => {
@@ -534,7 +536,7 @@ impl Step<'_> {
         }
         // Every round except the last one removes an entry.
         loop {
-            match self.decide(recent) {
+            match self.decide() {
                 Decision::Idle => return,
                 Decision::Dispatch(index) => return self.send(index),
                 Decision::Wait => return self.wait_for_evidence(),
@@ -548,7 +550,7 @@ impl Step<'_> {
         }
     }
 
-    fn decide(&mut self, recent: bool) -> Decision {
+    fn decide(&mut self) -> Decision {
         let now_us = self.core.now_us;
         let control = &self.s.control;
         if self.s.queue.is_empty() || control.running.is_some() {
@@ -566,18 +568,14 @@ impl Step<'_> {
         let Some(first) = self.s.queue.get(0) else {
             return Decision::Idle;
         };
-        let on_request = self.liveness().is_some_and(Liveness::takes_requests);
-        if !first.envelope().starts_effect() || !on_request {
-            // Without requests, D3 has asked for everything that can be known.
-            return Decision::Dispatch(0);
-        }
+        let lacks = lacks_evidence(&self.s, first.envelope(), now_us);
         let waiting = self.s.queue.waiting;
         let waiting = waiting.filter(|waiting| waiting.input_id == first.input_id);
-        let over = waiting.is_some_and(|w| now_us >= w.until_us && !(w.satisfied && recent));
+        let over = waiting.is_some_and(|w| now_us >= w.until_us && (lacks || !w.satisfied));
         if over {
             return Decision::Reject(0, Refusal::NoRecentEvidence);
         }
-        if recent {
+        if !lacks {
             return Decision::Dispatch(0);
         }
         match self.overtaking() {

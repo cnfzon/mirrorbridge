@@ -12,6 +12,11 @@ use crate::event::ControlTarget;
 /// Upper limit for the effects of one transition.
 pub const MAX_EFFECTS: usize = 16;
 
+/// Upper limit for the effects of one call of [`reduce_batch`](crate::reduce_batch).
+/// The limit has a reserve: `docs/phase-1b3-s3-design.md` derives at most 39 for what an
+/// actor can collect, and `tests/bounds.rs` looks for more of every kind.
+pub const MAX_BATCH_EFFECTS: usize = 96;
+
 /// An output of [`reduce`](crate::reduce). The executor performs it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Effect {

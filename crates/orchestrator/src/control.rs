@@ -10,6 +10,10 @@ use crate::event::{ControlTarget, DeviceHandle};
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
 
+/// An event that nobody read for so long counts as lost (ADR-0004, point 7).
+/// `[ASSUMPTION]`
+const UNREAD_LIMIT_US: u64 = 1_000_000;
+
 /// Whether the state of the connection has to be read before control is `Ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Validation {
@@ -27,10 +31,35 @@ pub(crate) struct RunningCommand {
     pub device: Option<DeviceHandle>,
     /// It changes what is pressed.
     pub holds: bool,
+    /// Something may be pressed on the phone while it runs: by itself, or since before. No
+    /// other command starts in the meantime, so this cannot change.
+    pub may_hold: bool,
     /// It is a movement within a gesture.
     pub gesture_move: Option<GestureMove>,
     /// It is a movement of the pointer outside of a gesture.
     pub free_move: bool,
+    /// Its own time limit, counted from its dispatch. It never changes.
+    pub limit_us: u64,
+    /// The end of its grace time, since something closed input. It only becomes earlier.
+    pub grace_until_us: Option<u64>,
+    /// The actor was told to give up on it. Its result is still to come.
+    pub is_dropped: bool,
+}
+
+impl RunningCommand {
+    /// When the actor gives up on it.
+    pub fn drop_at_us(&self) -> u64 {
+        self.grace_until_us
+            .map_or(self.limit_us, |until_us| until_us.min(self.limit_us))
+    }
+
+    /// Something closed input. A later reason never extends an earlier grace time.
+    pub fn shorten(&mut self, until_us: u64) {
+        let earlier = self
+            .grace_until_us
+            .map_or(until_us, |old| old.min(until_us));
+        self.grace_until_us = Some(earlier);
+    }
 }
 
 /// How much of the event channel was already processed. The counters of one
@@ -53,10 +82,10 @@ struct Seen {
 pub(crate) struct News {
     pub ended: bool,
     pub authorization_lost: bool,
-    /// The phone was locked, even if it is unlocked again.
-    pub locked: bool,
-    /// The last word is that the phone is unlocked.
-    pub unlocked: bool,
+    /// The phone was locked at this time or, if it is unlocked again, before it.
+    pub locked_us: Option<u64>,
+    /// The last word is that the phone is unlocked, since this time.
+    pub unlocked_us: Option<u64>,
     pub capabilities: Option<u64>,
     pub geometry: bool,
     pub events_lost: bool,
@@ -86,6 +115,8 @@ pub(crate) struct Control {
     pub connecting: bool,
     /// The connection can be used.
     pub connected: bool,
+    /// A command said that the connection is gone. Only a last release may still use it.
+    pub is_dying: bool,
     pub capabilities: Option<Capabilities>,
     /// Oldest capability revision that a read may report.
     pub min_revision: u64,
@@ -100,6 +131,16 @@ pub(crate) struct Control {
     pub locked: bool,
     /// No unlock was reported yet, so a health check would be useless.
     pub awaits_unlock: bool,
+    /// Only an unlock that was seen at this time or later ends the lock. A backend may report
+    /// an older one, for example from another connection.
+    pub unlock_from_us: Option<u64>,
+    /// The phone was unlocked at this time, by its own report or by a health check that began
+    /// then. A call that began earlier and says "locked" is perhaps older, so a new check finds
+    /// out. This time alone never ends a lock.
+    pub unlocked_us: Option<u64>,
+    /// The user left a locked phone, so every later target of this session has to prove that
+    /// its phone is not locked.
+    left_locked: bool,
     pub target_confirmed: bool,
 
     pub last_sequence: u64,
@@ -125,6 +166,7 @@ impl Control {
             open: false,
             connecting: false,
             connected: false,
+            is_dying: false,
             capabilities: None,
             min_revision: 0,
             validator: None,
@@ -143,12 +185,61 @@ impl Control {
             },
             locked: false,
             awaits_unlock: false,
+            unlock_from_us: None,
+            unlocked_us: None,
+            left_locked: false,
             target_confirmed: false,
             last_sequence: 0,
             running: None,
             attempt: None,
             automatic_starts: Counter::new(),
         }
+    }
+
+    /// The replacement takes the place of the old target, which has cleaned up.
+    ///
+    /// Only an unlock and a health check after it end a lock (ADR-0003). Nobody hears of an
+    /// unlock of a phone that was left, and a target need not name its phone. So once a locked
+    /// phone was left, a health check that cannot tell is not enough for any target. Neither
+    /// is an unlock from before the change, which may have been another phone.
+    pub fn change_target(&mut self, next: ControlTarget, now_us: u64) {
+        self.left_locked |= self.locked;
+        self.locked = self.left_locked;
+        self.awaits_unlock = self.left_locked;
+        self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
+        self.target = Some(next);
+        self.replacement = None;
+        self.target_confirmed = false;
+    }
+
+    /// This is the answer to the last health check, and nothing happened since that makes it
+    /// useless.
+    pub fn awaits_state(&self, answer: u64) -> bool {
+        matches!(self.validation, Validation::Reading { request_id } if request_id == answer)
+    }
+
+    /// An unlock was reported. It ends every lock that was seen before.
+    ///
+    /// The backend and the actor use the same clock. If the unlock is from the future, they do
+    /// not, and nobody can compare its time with the time of a lock. Then only a health check
+    /// proves that the phone is not locked, and it is worth to ask for one.
+    pub fn end_older_lock(&mut self, observed_us: u64, now_us: u64) {
+        self.unlocked_at(observed_us.min(now_us));
+        if observed_us <= now_us {
+            self.unlock_from_us
+                .take_if(|from_us| observed_us >= *from_us);
+        }
+    }
+
+    /// Whether an answer "locked" to a call that began at this time can be older than the last
+    /// unlock. The call does not say when it saw the lock.
+    pub fn was_unlocked_since(&self, began_us: u64) -> bool {
+        self.unlocked_us.is_some_and(|at_us| at_us >= began_us)
+    }
+
+    /// The phone was unlocked at this time.
+    pub fn unlocked_at(&mut self, at_us: u64) {
+        self.unlocked_us = self.unlocked_us.max(Some(at_us));
     }
 
     /// Starts a connection that is not open yet. Everything of the old one ends.
@@ -168,6 +259,7 @@ impl Control {
     pub fn end_connection(&mut self) {
         self.connecting = false;
         self.connected = false;
+        self.is_dying = false;
         self.capabilities = None;
         self.validator = None;
         self.keys.clear();
@@ -203,6 +295,7 @@ impl Control {
         snapshot: &EventSnapshot,
         session_id: u128,
         doubt: Option<CommandIdentity>,
+        now_us: u64,
     ) -> News {
         let epoch = self.epoch;
         let mut stale = 0;
@@ -236,10 +329,14 @@ impl Control {
         };
         let locks = fresh(&snapshot.lock, &mut seen.lock);
         if locks > 0 {
-            let kind = snapshot.lock.latest.map(|event| event.kind);
-            news.unlocked = kind == Some(BackendEventKind::DeviceUnlocked);
-            // An overwritten event may have been a lock.
-            news.locked = locks > 1 || !news.unlocked;
+            let latest = snapshot.lock.latest;
+            let unlock = latest.filter(|event| event.kind == BackendEventKind::DeviceUnlocked);
+            news.unlocked_us = unlock.map(|event| event.observed_us);
+            // An overwritten event may have been a lock. The later one of the two known times
+            // counts, whatever the order of the reports is.
+            let is_locked = locks > 1 || unlock.is_none();
+            let latest_us = latest.filter(|_| is_locked).map(|event| event.observed_us);
+            news.locked_us = latest_us.max(snapshot.lock.first_unread_us.filter(|_| is_locked));
         }
         if fresh(&snapshot.capabilities, &mut seen.capabilities) > 0 {
             if let Some(BackendEventKind::CapabilitiesChanged {
@@ -257,7 +354,19 @@ impl Control {
             news.lost_events = snapshot.lost_events;
             news.dropped_notices = snapshot.dropped_notices;
         }
-        news.events_lost = news.lost_events > 0;
+        let slots = [
+            &snapshot.connection,
+            &snapshot.lock,
+            &snapshot.authorization,
+            &snapshot.capabilities,
+            &snapshot.geometry,
+            &snapshot.operation,
+        ];
+        let is_old = |slot: &SlotReading| {
+            let first_us = slot.first_unread_us.filter(|_| slot.new_events > 0);
+            first_us.is_some_and(|at_us| now_us >= at_us.saturating_add(UNREAD_LIMIT_US))
+        };
+        news.events_lost = news.lost_events > 0 || (newer && slots.into_iter().any(is_old));
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
         // that reports it still exists.

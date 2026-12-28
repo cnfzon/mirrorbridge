@@ -198,7 +198,12 @@ fn duplicate_readiness_notifications() {
     for _ in 0..3 {
         sim.connected();
         let result = Ok(Box::new(sim.state_reading()));
-        sim.control(ControlEvent::StateRead { request_id, result });
+        let began_us = sim.now;
+        sim.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result,
+        });
         assert!(sim.state.same_core(&before));
     }
 }
@@ -428,7 +433,7 @@ fn a_recorded_trace_is_the_same_on_every_platform() {
     });
     assert_eq!(
         hash,
-        0xB72E_4942_2B2E_BF2F,
+        0x0883_29E4_10B9_AA1D,
         "{hash:#x}, {} effects",
         sim.log.len()
     );

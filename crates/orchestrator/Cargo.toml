@@ -21,15 +21,21 @@ mirrorbridge-control = { path = "../control" }
 mirrorbridge-coord = { path = "../coord" }
 
 [dev-dependencies]
+# For a test backend that watches the calls of the mock.
+async-trait = "0.1.92"
 mirrorbridge-control = { path = "../control", features = ["test-fixtures"] }
 # Turns the fixtures on for this crate's own tests without a command-line flag.
 mirrorbridge-orchestrator = { path = ".", features = ["test-fixtures"] }
 # Default features add process forking and timeouts, which these tests do not use.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
-# Prints the CPU time of the reducer. `cargo bench -p mirrorbridge-orchestrator`
+# Print the CPU time of the reducer and the actor. `cargo bench -p mirrorbridge-orchestrator`
 [[bench]]
 name = "reducer"
+harness = false
+
+[[bench]]
+name = "actor"
 harness = false
 
 [lints]

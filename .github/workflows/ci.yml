@@ -36,8 +36,9 @@ jobs:
   portable-core:
     name: Portable core (Linux)
     runs-on: ubuntu-latest
-    # The property tests run three times, with 100,000 cases for each property.
-    timeout-minutes: 40
+    # The property tests run three times, with 100,000 cases for each property. This takes
+    # 28 minutes, and up to 1.9 times as long on a slow hosted runner. See docs/testing.md.
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -53,7 +54,8 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-latest
-    timeout-minutes: 75
+    # 57 minutes, with the same allowance for a slow runner as on Linux.
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

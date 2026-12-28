@@ -4,6 +4,8 @@ use std::fmt;
 
 use mirrorbridge_contracts::{InputGate, SessionLifecycle};
 
+use crate::reducer::GRACE_US;
+
 /// Why input is closed, in display priority.
 ///
 /// Each cause has one owner in the reducer, and only the owner removes it.
@@ -43,6 +45,25 @@ impl ClosingCause {
 
     const fn bit(self) -> u8 {
         1 << self as u8
+    }
+
+    /// How long a running command may go on while this cause keeps input closed.
+    ///
+    /// Only what is known to be harmless for it gives it time: the picture, the geometry, a
+    /// check of the connection, and a cleanup that nothing makes urgent. ADR-0004 lists the
+    /// first ones. The ruling behind ADR-0015 adds the unconfirmed target to the others. A
+    /// new cause has to be put on one of the two sides.
+    pub(crate) const fn grace_us(self) -> u64 {
+        match self {
+            Self::StreamStale
+            | Self::GeometryPending
+            | Self::ControlUnavailable
+            | Self::ReleasePending => GRACE_US,
+            Self::DeviceLocked
+            | Self::AuthorizationRequired
+            | Self::TargetUnconfirmed
+            | Self::ValidationActive => 0,
+        }
     }
 
     const fn shown_as(self) -> InputGate {

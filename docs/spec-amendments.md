@@ -19,6 +19,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Clarified by | [ADR-0009](adr/0009-event-sender-guarantee.md), accepted 2026-12-26. It settles the wording of ADR-0004, point 7, and changes no behavior, so the baseline keeps its number. |
 | Amended by | [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md), accepted 2026-12-26. It settles a conflict between ADR-0004, point 9, and ADR-0005, point 8, about the position of a `Scroll`. The existing code already agrees, so the baseline keeps its number. |
 | Clarified by | [ADR-0011](adr/0011-late-probe-answers.md), accepted 2026-12-27, option 1. It says what ADR-0002, point 7, means for a late probe answer. The existing code already agrees, so the baseline keeps its number. |
+| Amended by | [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), accepted 2026-12-28. It gives a grace time to the closing causes that ADR-0004, point 3, does not list. No value of ADR-0004 changes and the code already agrees, so the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -113,8 +114,9 @@ Each situation has exactly one result.
 | AM-14 | ADR-0004, point 7 | CR-07 | 0009 | "A sender never waits" can be read as a promise about any wait | A sender never waits for capacity or for the receiver. It may wait for the mutex, without a guaranteed upper limit. The critical section is restricted. |
 | AM-15 | 2.3, 2.6, ADR-0004, point 9, ADR-0005, point 8 | — | 0010 | The two records disagree about a `Scroll` with a position on a relative backend | `Scroll` is an explicit exception: a relative backend ignores the position. `Absolute` and `Both` need a `Valid` snapshot for it and never fall back to a relative scroll. |
 | AM-16 | 3.5, 3.6, ADR-0002, point 7 | CR-11 | 0011 | ADR-0002, points 2 and 7 can be read differently for a late probe answer | Point 7 speaks only about the reopening. As evidence, a late answer counts from the sending of its probe. |
+| AM-17 | 3.5, ADR-0004, points 3 and 7 | — | 0015 | ADR-0004 names the grace time of eight causes and says nothing about others | 0 ms for a cause that can hide something worse and for every cause that no row names. At most 500 ms for lost input that holds nothing, and for an event that was only read late. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, and AM-16 was PP-12.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, and AM-17 was PP-16.
 
 ## Pending proposals
 
@@ -125,7 +127,6 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
 | PP-15 | 3.6 | [0014](adr/0014-first-reconnect-after-a-close.md) | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for the first attempt of the stream | Undecided. Nothing starts a reconnect yet. |
-| PP-16 | 3.5, ADR-0004, points 1 and 3 | [0015](adr/0015-grace-time-of-unlisted-causes.md) | ADR-0004 names the grace time of eight causes and says nothing about others | 0 ms for a cause that can hide something worse, at most 500 ms for the two that cannot | As proposed, by the ruling of the maintainer in Master Task 007.3.1. The record itself is not accepted. |
 
 ## Decisions on open points of P1B-1
 
@@ -157,7 +158,7 @@ The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies 
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) is proposed too. It records a ruling that step S3 follows already. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
@@ -177,12 +178,12 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-14 | — | None. RT-04-10, -13 and -28 and the reentrancy tests cover it. | Done | PASS with the event channel and the mock |
 | AM-15 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Done in P1B-2 | PASS with the mock. Real scrolling needs B5 and the W tests. |
 | AM-16 | IT-03 | Listed in ADR-0011 (`cr_11_…`) | Done before the decision | PASS in virtual time |
+| AM-17 | — | A15-01 to A15-09 of ADR-0015: `grace_causes.rs`, `grace.rs` | Done in P1B-3 S3 | PASS, simulated |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
 | PP-15 | — | Listed in ADR-0014 | Waits for the maintainer | UNVERIFIED |
-| PP-16 | — | Listed in ADR-0015: `grace_causes.rs`, `grace.rs` | Rules implemented in P1B-3 S3 by a ruling. The record waits for the maintainer. | PASS, simulated |
 
 ## Traceability of findings
 

@@ -145,12 +145,11 @@ S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconne
 
 ## Needed from the maintainer
 
-Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`). In Master Task 007.3.1 the maintainer also ruled on the grace time, the limits of the calls, `InputLost` and four deferrals, see the [record of S3](phase-1b3-s3-design.md#1-decisions-of-the-maintainer).
+S4 is authorized since 2026-12-28 (Master Task 007.4), and [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) is accepted. Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`). In Master Task 007.3.1 the maintainer also ruled on the grace time, the limits of the calls, `InputLost` and four deferrals, see the [record of S3](phase-1b3-s3-design.md#1-decisions-of-the-maintainer).
 
 | Decision | Before | Without it |
 |---|---|---|
-| Accept [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), the wording of the ruling on grace times | With S3 | The code follows the ruling, and the record stays a proposal |
-| Authorize S4 to S6, one after the other | Each step | No start |
+| Authorize S5 and S6, one after the other | Each step | No start |
 | [Eight decisions](phase-1b3-s4-design.md#6-decisions-needed) about the heartbeat | S4 | Two accepted records contradict each other about the metrics, and a busy user could hold back every check |
 | [ADR-0014](adr/0014-first-reconnect-after-a-close.md): no delay for the first attempt after a reported close (KI-22) | S5 | ADR-0002 and ADR-0006 contradict each other |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |

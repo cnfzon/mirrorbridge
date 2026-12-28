@@ -16,7 +16,7 @@ S3 adds the part that performs effects: batches of events, time limits and grace
 
 | Topic | Ruling in Master Task 007.3.1 | Where |
 |---|---|---|
-| Grace time of causes that ADR-0004 does not list | 0 ms if the cause can hide something worse, at most 500 ms if not. Missing information never leads to the more generous rule. | [Section 8](#8-limits-and-grace-time), [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), proposed |
+| Grace time of causes that ADR-0004 does not list | 0 ms if the cause can hide something worse, at most 500 ms if not. Missing information never leads to the more generous rule. | [Section 8](#8-limits-and-grace-time), [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), accepted 2026-12-28 |
 | Limits of the calls | 5,000 ms for `connect`, 1,500 ms for a whole `ReadState` (health and metrics together), 1,000 ms for a release, 800 ms for a disconnect, 2,000 ms for a stop. Accepted for now, all `[ASSUMPTION]` until P4 measures them. | [Section 10](#10-calls-of-the-backend) |
 | `InputLost` | Accepted for a lost `Up`, key-up, end of a touch, modifier, movement, last movement of a drag and necessary `CancelGesture`. No emergency queue. | [Section 4](#4-bounded-inbox) |
 | `NotSent` after 4 deferrals | Accepted. Neither the actor nor the window sends such a command again. | [Section 9](#9-cancellation-and-proof-of-delivery) |
@@ -170,7 +170,7 @@ A running command has one time at which it is given up. It is set at the dispatc
 | Input was lost while nothing can be pressed. An event was read late, but none is missing. | At most 500 ms |
 | A cause that no row names | 0 |
 
-The rows without a source are the ruling of Master Task 007.3.1. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) proposes the wording and waits for its acceptance. All times are `[ASSUMPTION]`.
+The rows without a source are [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), accepted on 2026-12-28. All times are `[ASSUMPTION]`.
 
 Six times are kept apart, and none of them changes another one:
 
@@ -408,7 +408,17 @@ The mock and virtual time give this evidence. No device was involved.
 
 ## 17. Open points for the maintainer
 
-The maintainer answered the first five points of this list on 2026-12-27, see [section 1](#1-decisions-of-the-maintainer). These are left:
+The maintainer answered the first five points of an earlier list on 2026-12-27, see [section 1](#1-decisions-of-the-maintainer). Master Task 007.4 of 2026-12-28 answered points 1 to 4 and 6 of this one:
+
+| # | Ruling |
+|---|---|
+| 1 | Accepted |
+| 2 | 0 ms stays, and so does the deadline of 50 ms for a movement. Without a proof of its delivery the command is `Unknown`. Nothing is sent again. M4 measures how often it happens. |
+| 3 | Input stays closed in this session. The name of the phone, a successful reconnect, a new choice of the target and an ordinary heartbeat are no proof of an unlock. KI-27 and KI-28 need a decision before P4, and until then no backend that can neither tell nor report a lock is offered for control. |
+| 4 | Kept. An old picture that is presented again, the same metrics, the same geometry revision and a working connection are no proof of a new picture. |
+| 6 | All eight are decided, see the [record of S4](phase-1b3-s4-design.md) |
+
+The whole list:
 
 | # | Question | Recommendation | Needed |
 |---|---|---|---|

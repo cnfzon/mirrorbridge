@@ -16,7 +16,7 @@
 | [0012](0012-release-ownership.md) | A pending release belongs to the backend that caused it | Proposed. Direction approved. | A second real backend |
 | [0013](0013-user-confirmed-recovery.md) | Recovery confirmed by the user, also in a later session | Proposed. Design accepted with constraints. | P1B-3, path C |
 | [0014](0014-first-reconnect-after-a-close.md) | The first reconnect after a reported close | Proposed. Direction agreed. | P1B-3, step S5 |
-| [0015](0015-grace-time-of-unlisted-causes.md) | Grace time of closing causes that ADR-0004 does not list | Proposed. The rules follow a ruling of the maintainer, the record waits for acceptance. | P1B-3, step S3 |
+| [0015](0015-grace-time-of-unlisted-causes.md) | Grace time of closing causes that ADR-0004 does not list | **Accepted** 2026-12-28 | P1B-3, step S3 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

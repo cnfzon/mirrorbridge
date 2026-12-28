@@ -17,6 +17,9 @@
 | [0013](0013-user-confirmed-recovery.md) | Recovery confirmed by the user, also in a later session | Proposed. Design accepted with constraints. | P1B-3, path C |
 | [0014](0014-first-reconnect-after-a-close.md) | The first reconnect after a reported close | Proposed. Direction agreed. | P1B-3, step S5 |
 | [0015](0015-grace-time-of-unlisted-causes.md) | Grace time of closing causes that ADR-0004 does not list | **Accepted** 2026-12-28 | P1B-3, step S3 |
+| [0016](0016-heartbeat-schedule.md) | When the control connection is checked, and who waits for whom | **Accepted** 2026-12-28 | P1B-3, step S4 |
+| [0017](0017-metrics-after-lost-events.md) | A failure of the metrics is not a failure of the connection | **Accepted** 2026-12-28 | P1B-3, step S4 |
+| [0018](0018-evidence-of-an-unlock.md) | What proves that the phone is unlocked | **Accepted** 2026-12-28 | P1B-3, step S4 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

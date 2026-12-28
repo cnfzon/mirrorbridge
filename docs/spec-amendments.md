@@ -20,6 +20,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Amended by | [ADR-0010](adr/0010-scroll-position-by-coordinate-mode.md), accepted 2026-12-26. It settles a conflict between ADR-0004, point 9, and ADR-0005, point 8, about the position of a `Scroll`. The existing code already agrees, so the baseline keeps its number. |
 | Clarified by | [ADR-0011](adr/0011-late-probe-answers.md), accepted 2026-12-27, option 1. It says what ADR-0002, point 7, means for a late probe answer. The existing code already agrees, so the baseline keeps its number. |
 | Amended by | [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), accepted 2026-12-28. It gives a grace time to the closing causes that ADR-0004, point 3, does not list. No value of ADR-0004 changes and the code already agrees, so the baseline keeps its number. |
+| Amended by | [ADR-0016](adr/0016-heartbeat-schedule.md), [ADR-0017](adr/0017-metrics-after-lost-events.md) and [ADR-0018](adr/0018-evidence-of-an-unlock.md), accepted 2026-12-28 with step S4. They fill gaps and settle one contradiction between ADR-0004 and ADR-0005. No frozen interface changes. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -76,7 +77,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0018. |
 
 ## Rules across several records
 
@@ -115,8 +116,11 @@ Each situation has exactly one result.
 | AM-15 | 2.3, 2.6, ADR-0004, point 9, ADR-0005, point 8 | — | 0010 | The two records disagree about a `Scroll` with a position on a relative backend | `Scroll` is an explicit exception: a relative backend ignores the position. `Absolute` and `Both` need a `Valid` snapshot for it and never fall back to a relative scroll. |
 | AM-16 | 3.5, 3.6, ADR-0002, point 7 | CR-11 | 0011 | ADR-0002, points 2 and 7 can be read differently for a late probe answer | Point 7 speaks only about the reopening. As evidence, a late answer counts from the sending of its probe. |
 | AM-17 | 3.5, ADR-0004, points 3 and 7 | — | 0015 | ADR-0004 names the grace time of eight causes and says nothing about others | 0 ms for a cause that can hide something worse and for every cause that no row names. At most 500 ms for lost input that holds nothing, and for an event that was only read late. |
+| AM-18 | 3.6, ADR-0004, point 1 | SR-14 | 0016 | The limit of a heartbeat is longer than its interval, and commands can hold it back for ever | From start to start, never twice at once, nothing caught up. After 1,000 ms, a check goes before new commands if nothing is pressed. |
+| AM-19 | ADR-0004, point 7, ADR-0005, points 7 and 8 | SR-07 | 0017 | Two records disagree about metrics that fail after lost events | ADR-0005 decides about the metrics. The health part counts by itself and at once. |
+| AM-20 | ADR-0003 | SR-14 | 0018 | Nobody says what ends a lock if the backend cannot tell | Nothing without evidence that is newer than the lock |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, and AM-17 was PP-16.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, and AM-17 was PP-16. AM-18 to AM-20 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) directly.
 
 ## Pending proposals
 
@@ -170,7 +174,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
 | AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2. Reconnects are open, S5. | RT-02-01, -03, -04 and -06 to -23 PASS, simulated. RT-02-02 is PARTIAL, and RT-X-09 is UNVERIFIED. The times also need M4. |
 | AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
-| AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor is done in P1B-3 S3. The heartbeat and the recovery are not started. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
+| AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor is done in P1B-3 S3 and the heartbeat in S4. The recovery is not started. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
 | AM-11 | CT-05 | RT-04-15, -16 | Done | PASS with the mock |
 | AM-12 | UT-C09, UT-C12, CT-08, IT-07 | RT-05-01 to -10, -13 to -32, -34, RT-X-08 | Snapshot, barrier and validity done in P1B-2. The validation mode is open, P4B. | The [contracts of P1B-2](testing-matrix.md#implemented-contracts-of-p1b-2) PASS, simulated. The rest is UNVERIFIED, also needs W4. |
@@ -179,6 +183,9 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-15 | — | RT-05-11, -12, -33 with `Scroll` added, P1B2-P14-01 | Done in P1B-2 | PASS with the mock. Real scrolling needs B5 and the W tests. |
 | AM-16 | IT-03 | Listed in ADR-0011 (`cr_11_…`) | Done before the decision | PASS in virtual time |
 | AM-17 | — | A15-01 to A15-09 of ADR-0015: `grace_causes.rs`, `grace.rs` | Done in P1B-3 S3 | PASS, simulated |
+| AM-18 | — | RT-04-01, `actor_heartbeat.rs`, `heartbeat.rs` | Done in P1B-3 S4 | PASS, simulated |
+| AM-19 | — | RT-04-26, RT-05-31, CR-18: `actor_lost_events.rs`, `actor_metrics.rs`, `actor_health.rs` | Done in P1B-3 S4 | PASS, simulated |
+| AM-20 | — | `heartbeat.rs`, `actor_errors.rs` | Done in P1B-3 S4 | PASS, simulated. The real backends are UNVERIFIED (KI-27, KI-28). |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
@@ -206,7 +213,7 @@ Status: **Accepted** means that the contract is settled but not implemented. **P
 | SR-11 | Latency target impossible at 60 Hz | S2 | Target for each dispatch rate | `orchestrator` | P4A, P6 | None yet | Input benchmark | Planned |
 | SR-12 | No receiver or decoder contract | S3 | Define it at the start of P2 | `stream` | P2 | 0002, 0007 | IT-01, IT-02, IT-08 | Planned, waits for ADR-0007 |
 | SR-13 | Mirrored and controlled phone may differ | S5 | Confirmation by the user | `orchestrator`, desktop | P3 | New ADR in P3 | IT-17 | Planned |
-| SR-14 | Backend cannot report events or be interrupted | S5 | Busy rule, events, three recovery paths | `control`, `orchestrator` | P1B | 0004 | RT-04-01 to -13, -17 to -29 | Partly done |
+| SR-14 | Backend cannot report events or be interrupted | S5 | Busy rule, events, three recovery paths | `control`, `orchestrator` | P1B | 0004, 0016, 0018 | RT-04-01 to -13, -17 to -29 | Partly done |
 | SR-15 | Missing transitions | S3 | Total function | `orchestrator` | P1B | 0006 | RT-06-01, -03, -05 | Partly done |
 | SR-16 | Source of `rotation` undefined | S5 | Orientation sources and validity | `orchestrator`, adapters | P1B logic, P2, P4B | 0005 | RT-05-01 to -10, -15, -17 to -26, M3, W4 | Partly done |
 | SR-17 | Six error kinds without a strategy | S2 | Documented defaults; the command is never resent | `contracts`, `orchestrator` | P1B | None needed | One reducer test for each kind | Planned |

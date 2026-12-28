@@ -921,3 +921,57 @@ fn an_unlock_during_a_check_that_says_locked_asks_for_another_one() {
         assert!(sim.is_open(), "{has_parts}: {:?}", sim.causes());
     }
 }
+
+/// CR-30: such a backend never reports the unlock, so nobody may wait for that. After a refused
+/// release the connection has to be replaced, and then the checks go on asking.
+#[test]
+fn a_lock_without_events_never_waits_for_a_report() {
+    for reports_events in [false, true] {
+        let mut sim = active(reports_events);
+        sim.auto.read_state = false;
+        let id = next_check(&mut sim);
+        sim.auto.release = false;
+        answer(&mut sim, id, |health| health.device_locked = Some(true));
+        sim.run(5 * MS);
+        let (_, cleanup_id, attempt) = sim.release();
+        let began_us = sim.now;
+        sim.control(ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            began_us,
+            result: Err(ErrorKind::DeviceLocked),
+        });
+        assert!(sim.has(ClosingCause::DeviceLocked), "{reports_events}");
+        assert_eq!(needs_attempt(&sim), !reports_events, "{reports_events}");
+    }
+}
+
+/// CR-31: the first run of a check was useless, and the second one has no part of its own for
+/// the health, because the abilities need no metrics any more. Only the second one counts.
+#[test]
+fn a_check_that_begins_again_is_judged_by_its_last_answer() {
+    let (mut sim, id) = with_a_proof_of_revision(7);
+    half_answer(&mut sim, id, |_| {});
+    sim.run(5 * MS);
+    sim.capabilities.capability_revision = 7;
+    sim.capabilities.coordinate_mode = CoordinateMode::Relative;
+    answer(&mut sim, id, |_| {});
+    assert!(!needs_attempt(&sim));
+    assert_eq!(control(&sim), ControlState::Ready);
+}
+
+fn with_a_proof_of_revision(capability_revision: u64) -> (Sim, u64) {
+    let mut sim = active(true);
+    sim.auto.read_state = false;
+    let (sender, mut channel) = backend_events(sim.session, sim.control_epoch());
+    sender.send(
+        BackendEventKind::CapabilitiesChanged {
+            capability_revision,
+        },
+        sim.now,
+    );
+    sim.observe(channel.read());
+    sim.run(50 * MS);
+    let id = checks(&sim).last().expect("a proof").1;
+    (sim, id)
+}

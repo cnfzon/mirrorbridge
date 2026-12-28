@@ -650,15 +650,19 @@ struct Judge {
     needs_proof: bool,
     /// The process slept for so long that an event could count as lost (ADR-0004, point 7).
     /// The judge does not see the events of the backend, so both kinds of check are right.
-    is_vague: bool,
+    vague_since: Option<u64>,
     /// Input may only open after a good health check that began at this time or later.
     proof_from: Option<u64>,
     last_good: Option<u64>,
     is_locked: bool,
     /// The backend still has to report the end of this lock.
     owes_unlock: bool,
+    /// An unlock was reported since the last lock and the last change of the phone. The next one
+    /// is only a repetition.
+    knows_unlock: bool,
     /// Nobody knows whether the last lock or the last unlock was first.
     is_unclear: bool,
+    unclear_at: Option<u64>,
     unlocked_at: Option<u64>,
     is_unusable: bool,
     /// The last answer about the metrics, if there is one.
@@ -700,7 +704,7 @@ impl Judge {
         self.new_abilities |= check.has_new_abilities;
         self.tally.failed += 1;
         self.failures += 1;
-        if check.is_proof || self.is_vague {
+        if check.is_proof || self.vague_since.is_some() {
             self.tally.failed_proofs += 1;
             self.may_end = true;
         } else if self.failures >= 3 {
@@ -727,7 +731,8 @@ impl Judge {
         self.tally.good_in_doubt += u64::from(self.view.in_doubt);
         self.failures = 0;
         self.last_good = Some(check.began);
-        self.is_vague = false;
+        // A check from before the pause proves nothing about it.
+        self.vague_since.take_if(|since| check.began >= *since);
         if check.is_proof {
             self.tally.proofs += 1;
             self.needs_proof = std::mem::take(&mut self.is_unclear);
@@ -805,7 +810,9 @@ impl Judge {
                 );
                 // P2: only something new to prove makes one before its time.
                 rule!(
-                    self.needs_proof || self.is_vague || self.due.is_some_and(|due| at >= due),
+                    self.needs_proof
+                        || self.vague_since.is_some()
+                        || self.due.is_some_and(|due| at >= due),
                     "P2: a check at {at}, due at {:?}",
                     self.due
                 );
@@ -1019,9 +1026,11 @@ impl Judge {
     fn lock(&mut self, at: u64, since: Option<u64>) {
         self.is_locked = true;
         self.owes_unlock = true;
+        self.knows_unlock = false;
         if since.is_some_and(|since| self.unlocked_at.is_some_and(|unlock| unlock >= since)) {
             self.owes_unlock = false;
             self.is_unclear = true;
+            self.unclear_at = Some(at);
             self.proof_from = Some(at);
             self.needs_proof = true;
         }
@@ -1044,6 +1053,8 @@ impl Judge {
     }
 
     fn test(&mut self, at: u64, act: Act) {
+        let proves = |check: Check| check.is_proof && !check.is_useless;
+        let is_proving = self.check.is_some_and(proves);
         let mut spoil = || {
             if let Some(check) = &mut self.check {
                 check.is_useless = true;
@@ -1054,12 +1065,21 @@ impl Judge {
                 spoil();
                 self.is_locked = true;
                 self.owes_unlock = true;
+                self.knows_unlock = false;
                 self.proof_from = Some(at);
                 self.needs_proof = true;
             }
             Act::Unlock => {
-                // It says something new only if a lock was known or something is to be proven.
-                if self.is_locked || self.view.is_locked || self.needs_proof {
+                // It says something new only if a lock was known. A proof that began after that
+                // lock does not begin again for a repetition, or if the application has not heard
+                // of the lock, for example because it changed the target then.
+                // An unlock from the same moment as an answer "locked" is not the newer one.
+                let is_same_time = self.unclear_at == Some(at);
+                let repeats =
+                    is_proving && (self.knows_unlock || !self.view.is_locked || is_same_time);
+                let is_news = (self.is_locked || self.view.is_locked) && !repeats;
+                self.knows_unlock |= !is_same_time;
+                if is_news {
                     spoil();
                 } else if let Some(check) = &mut self.check {
                     check.saw_unlock = true;
@@ -1067,7 +1087,7 @@ impl Judge {
                 self.unlocked_at = Some(at);
                 // The user can leave a phone before the application has heard of its unlock. It then
                 // still shows the lock, and the next unlock is worth a check too.
-                if std::mem::take(&mut self.is_locked) || self.view.is_locked {
+                if (std::mem::take(&mut self.is_locked) || self.view.is_locked) && is_news {
                     self.proof_from = Some(at);
                     self.needs_proof = true;
                 }
@@ -1082,7 +1102,10 @@ impl Judge {
                 self.may_end = true;
             }
             Act::NewAbilities => self.new_abilities = true,
-            Act::Leave | Act::Stop => self.may_end = true,
+            Act::Leave | Act::Stop => {
+                self.may_end = true;
+                self.knows_unlock = false;
+            }
             Act::Hold(true) => self.held_since = Some(at),
             Act::Hold(false) => {
                 self.ends = 2;
@@ -1092,7 +1115,9 @@ impl Judge {
             }
             Act::Late(time) => {
                 self.late_us += 3 * time;
-                self.is_vague |= self.reports_events && time >= UNREAD_LIMIT;
+                if self.reports_events && time >= UNREAD_LIMIT {
+                    self.vague_since = Some(at + time);
+                }
             }
         }
     }

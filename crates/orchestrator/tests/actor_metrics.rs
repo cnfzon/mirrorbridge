@@ -429,20 +429,31 @@ fn a_replaced_read_of_the_barrier_still_shows_what_ends_input() {
     }
 }
 
-/// The metrics call of a proof says "locked", and the health part worked. So the connection
-/// stays, and a backend without events is asked until the phone is unlocked.
+/// One call of a proof says "locked", so the connection works. It stays, and a backend without
+/// events is asked until the phone is unlocked.
 #[test]
-fn a_lock_that_only_the_metrics_of_a_proof_have_seen_can_end() {
-    let mut rig = Rig::active(CoordinateMode::Both, |script| script.reports_events = false);
-    rig.run(20 * MS);
-    let mut new = support::capabilities(CoordinateMode::Both);
-    new.capability_revision += 1;
-    rig.stage().metrics_fail = Some(Err(ErrorKind::DeviceLocked));
-    rig.fault(Fault::CapabilitiesChanged(Box::new(new)));
-    live(&mut rig, 1_500 * MS);
-    assert!(rig.has(ClosingCause::DeviceLocked));
-    assert_eq!(rig.state().needed_attempt(Subsystem::Control), None);
-    rig.stage().metrics_fail = None;
-    live(&mut rig, 2_500 * MS);
-    assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+fn a_lock_that_a_proof_has_seen_as_an_error_can_end() {
+    for is_health in [false, true] {
+        let mut rig = Rig::active(CoordinateMode::Both, |script| script.reports_events = false);
+        rig.run(20 * MS);
+        let mut new = support::capabilities(CoordinateMode::Both);
+        new.capability_revision += 1;
+        rig.stage().health_us = 100 * MS;
+        rig.fault(Fault::CapabilitiesChanged(Box::new(new)));
+        while !rig.has(ClosingCause::ControlUnavailable) {
+            rig.run(MS);
+        }
+        if is_health {
+            rig.stage().health_fails = Some(ErrorKind::DeviceLocked);
+        } else {
+            rig.stage().metrics_fail = Some(Err(ErrorKind::DeviceLocked));
+        }
+        live(&mut rig, 1_500 * MS);
+        assert!(rig.has(ClosingCause::DeviceLocked), "{is_health}");
+        assert_eq!(rig.state().needed_attempt(Subsystem::Control), None);
+        rig.stage().health_fails = None;
+        rig.stage().metrics_fail = None;
+        live(&mut rig, 2_500 * MS);
+        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+    }
 }

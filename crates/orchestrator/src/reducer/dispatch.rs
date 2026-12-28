@@ -624,9 +624,8 @@ impl Step<'_> {
         let validator = control.validator.as_ref();
         control.is_overdue(self.core.now_us)
             && envelope.starts_effect()
-            && envelope.gesture_id.is_some_and(|gesture_id| {
-                validator.is_some_and(|v| !v.is_idle() && !v.is_active(gesture_id))
-            })
+            && envelope.gesture_id.is_some()
+            && validator.is_some_and(|v| !v.is_idle() && !v.continues_gesture(envelope))
     }
 
     /// The command that must not wait behind the first one: the end of something that

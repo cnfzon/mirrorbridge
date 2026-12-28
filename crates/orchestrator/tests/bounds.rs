@@ -217,6 +217,8 @@ const LIMITS: [Limit; 18] = [
     }),
     ("SendProbe", 3, |e| matches!(e, Effect::SendProbe { .. })),
     ("Connect", 2, |e| matches!(e, Effect::Connect { .. })),
+    // One that is due or the first request of a turn, one after each of the two answers of a
+    // check, and one after the snapshot of the channel.
     ("ReadState", 4, |e| matches!(e, Effect::ReadState { .. })),
     ("ReadGeometry or PresentGeometry", 4, |e| {
         matches!(e, Effect::ReadGeometry { .. } | Effect::PresentGeometry(_))

@@ -13,7 +13,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, Event, Refusal, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Rig};
-use support::{area, button, key, motion, tap, CENTER, MS};
+use support::{area, button, capabilities, key, motion, tap, CENTER, MS};
 
 const S: u64 = 1_000 * MS;
 /// The mock needs this long for the two parts of a check together.
@@ -936,8 +936,8 @@ fn full_queues_do_not_hold_a_check_back() {
     rig.check_replay();
 }
 
-/// A frozen test of the hook: the running command ends at the very moment at which a check has
-/// waited for 1,000 ms, and one microsecond before and after it.
+/// The running command ends at the very moment at which a check has waited for 1,000 ms, and one
+/// microsecond before and after it.
 #[test]
 fn the_patience_ends_at_its_microsecond() {
     for (offset, goes) in [(-1_i64, true), (0, false), (1, false)] {
@@ -1013,8 +1013,7 @@ fn an_unlock_without_a_lock_does_not_hold_commands_back() {
 
 /// CR-25: a finger and a button in turn, and one of them is always down. Without a rule for the
 /// next press, no check would ever end.
-#[test]
-fn short_gestures_that_overlap_do_not_hold_a_check_back() {
+fn overlapping_gestures(is_shared: bool) {
     let mut rig = after_a_check(CoordinateMode::Both);
     rig.stage().health_us = 100 * MS;
     let touch = |gesture_id, phase| ControlCommand::Touch {
@@ -1034,7 +1033,13 @@ fn short_gestures_that_overlap_do_not_hold_a_check_back() {
             Some((mouse, button(true))),
             Some((finger, touch(finger, Phase::Up))),
         ];
+        // CR-28: a finger and a button may have the same ID, and are still two gestures.
         for (gesture_id, command) in steps.into_iter().flatten() {
+            let gesture_id = if is_shared { 7 } else { gesture_id };
+            let command = match command {
+                ControlCommand::Touch { contact, .. } => touch(gesture_id, contact.phase),
+                other => other,
+            };
             // One whose press was refused has no end either.
             let _ = rig.submit(Some(gesture_id), command);
             rig.run(30 * MS);
@@ -1042,9 +1047,74 @@ fn short_gestures_that_overlap_do_not_hold_a_check_back() {
     }
     let checks = checks(&rig);
     let answered = checks.iter().filter(|check| check.end == End::Answered);
-    assert!(answered.count() >= 8, "{}", checks.len());
+    assert!(answered.count() >= 8, "{is_shared}: {}", checks.len());
     assert_eq!(rig.calls(Method::Release), 0, "nothing was cancelled");
     rig.check();
+}
+
+#[test]
+fn short_gestures_that_overlap_do_not_hold_a_check_back() {
+    overlapping_gestures(false);
+}
+
+#[test]
+fn short_gestures_with_the_same_id_do_not_hold_a_check_back() {
+    overlapping_gestures(true);
+}
+
+/// CR-29: a backend repeats that the phone is unlocked, and each check takes longer than that.
+/// The check that opens input again must still come to its end, after new abilities and after a
+/// real lock.
+#[test]
+fn an_unlock_that_is_repeated_does_not_hold_a_proof_back() {
+    for is_locked in [false, true] {
+        let mut rig = after_a_check(CoordinateMode::Both);
+        rig.stage().health_us = 700 * MS;
+        if is_locked {
+            rig.fault(Fault::DeviceLocked);
+        } else {
+            let mut newer = capabilities(CoordinateMode::Both);
+            newer.capability_revision += 1;
+            rig.fault(Fault::CapabilitiesChanged(Box::new(newer)));
+        }
+        rig.run(10 * MS);
+        assert!(!rig.is_open(), "{is_locked}");
+        for _ in 0..10 {
+            rig.fault(Fault::DeviceUnlocked);
+            for _ in 0..50 {
+                rig.frame();
+                rig.run(10 * MS);
+            }
+        }
+        assert!(rig.is_open(), "{is_locked}");
+    }
+}
+
+/// The patience ends while a read of the barrier hangs. The check follows at the moment when that
+/// read is given up, before another one of the barrier.
+#[test]
+fn an_overdue_check_follows_a_read_of_the_barrier_that_hangs() {
+    let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+    let health = |rig: &Rig| rig.times(|method| method == Method::Health, Mark::Called);
+    let calls = health(&rig).len();
+    while health(&rig).len() == calls {
+        rig.run(MS);
+    }
+    let last = *health(&rig).last().expect("a heartbeat");
+    rig.run_until(last + 900 * MS);
+    rig.stage().stuck.metrics = true;
+    rig.fault(Fault::GeometryChanged(None));
+    for _ in 0..9 {
+        rig.frame();
+        rig.run(10 * MS);
+    }
+    let reads = rig.times(|method| method == Method::Metrics, Mark::Called);
+    let read = *reads.last().expect("the barrier reads");
+    assert!((900 * MS..1_000 * MS).contains(&(read - last)), "{read}");
+    rig.run_until(read + 1_499 * MS);
+    assert_eq!(health(&rig).last(), Some(&last), "one call at a time");
+    rig.run_until(read + 1_500 * MS);
+    assert_eq!(health(&rig).last(), Some(&(read + 1_500 * MS)));
 }
 
 /// CR-26: a release interrupts every check, and input opens and closes again all the time.

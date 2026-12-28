@@ -301,12 +301,9 @@ fn deadline(state: &State, command_ended: bool) -> Option<u64> {
     let control = Some(&session.control).filter(|control| {
         session.teardown.is_none() && !control.is_checking() && !control.needs_user()
     });
-    // A check that waits for the reading of the barrier waits no longer than for the user.
-    let heartbeat = control.into_iter().flat_map(|control| {
-        let is_reading = session.geometry.is_reading();
-        let overdue_us = control.heartbeat.overdue_us().filter(|_| is_reading);
-        control.heartbeat.due_us().into_iter().chain(overdue_us)
-    });
+    // No time for a check that waits for a read of the barrier: it runs already, and its end
+    // brings the next transition.
+    let heartbeat = control.and_then(|control| control.heartbeat.due_us());
     teardown
         .chain(heartbeat)
         .chain(command.map(RunningCommand::drop_at_us))
@@ -997,7 +994,12 @@ impl Step<'_> {
                     control.validation,
                     Validation::Reading { is_proof: true, .. }
                 );
-                let is_useless = control.is_useless();
+                // Without absolute positions, a check has one part, so this answer brings its own
+                // report. What an interrupted run said before does not matter.
+                let has_parts = result
+                    .as_ref()
+                    .is_ok_and(|reading| reading.capabilities.coordinate_mode.accepts_absolute());
+                let is_useless = has_parts && control.is_useless();
                 let saw_unlock = control.saw_unlock();
                 control.validation = Validation::NotNeeded;
                 control.heartbeat.finished(began_us, self.core.now_us);
@@ -1011,10 +1013,10 @@ impl Step<'_> {
                         self.state_read(*reading, began_us, is_proof, is_good);
                     }
                     Err(kind) => {
-                        if kind == ErrorKind::DeviceLocked
-                            && self.locked_by_answer(began_us, saw_unlock)
-                        {
-                            return; // The next check finds out.
+                        if kind == ErrorKind::DeviceLocked {
+                            // The connection works, and the next check finds out.
+                            self.locked_by_answer(began_us, saw_unlock);
+                            return;
                         }
                         self.check_failed(kind, is_proof);
                     }
@@ -1288,7 +1290,9 @@ impl Step<'_> {
         if next != ControlState::Recovering {
             self.needs_user(next);
         } else if !self.s.control.needs_user() {
-            let waits = kind == ErrorKind::DeviceLocked && self.s.control.open;
+            // Without events nobody would ever hear of the unlock. A new connection asks.
+            let control = &self.s.control;
+            let waits = kind == ErrorKind::DeviceLocked && control.open && control.reports_events;
             let reason = if waits {
                 RecoveryReason::WaitingForUnlock
             } else {
@@ -1427,18 +1431,21 @@ impl Step<'_> {
     fn device_unlocked(&mut self, observed_us: u64) {
         let running = self.is_running();
         let control = &mut self.s.control;
+        let old = (control.awaits_unlock, control.unlock_from_us);
         control.end_older_lock(observed_us, self.core.now_us);
         control.awaits_unlock = false;
-        // A check that already runs may still answer with the lock from before. A heartbeat goes
-        // on if no lock is known, or a backend that reports every unlock twice could hold it
-        // back for ever. Should it say "locked", its time decides.
+        // A check that already runs may still answer with the lock from before. But it goes on if
+        // no lock is known, and a proof also if this unlock was known. Otherwise a backend that
+        // repeats its report could hold it back for ever. Should it say "locked", its time
+        // decides.
+        let is_known = old == (control.awaits_unlock, control.unlock_from_us);
         let is_locked = control.locked;
         match &mut control.validation {
             Validation::Reading {
-                is_proof: false,
+                is_proof,
                 saw_unlock,
                 ..
-            } if !is_locked => *saw_unlock = true,
+            } if !is_locked || (*is_proof && is_known) => *saw_unlock = true,
             _ => control.void_check(),
         }
         if !running {
@@ -1448,7 +1455,11 @@ impl Step<'_> {
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
             self.need_attempt();
-        } else if control.locked && control.connected && !control.needs_user() {
+        } else if control.locked
+            && control.connected
+            && !control.needs_user()
+            && !control.is_checking()
+        {
             control.need_proof();
         }
     }
@@ -1571,8 +1582,8 @@ impl Step<'_> {
             ErrorKind::InvalidArgument | ErrorKind::InvalidSequence | ErrorKind::StaleGeometry => {
                 self.report(Report::InternalDefect)
             }
-            ErrorKind::DeviceLocked => return, // Known already.
-            ErrorKind::AuthExpired
+            ErrorKind::DeviceLocked
+            | ErrorKind::AuthExpired
             | ErrorKind::TransportLost
             | ErrorKind::StaleSession
             | ErrorKind::PermissionDenied

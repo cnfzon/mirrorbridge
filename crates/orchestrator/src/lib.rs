@@ -39,9 +39,10 @@
 //! # Health checks
 //!
 //! A connection is checked every second, from start to start, and never twice at once. New
-//! commands and movements go first until a check has waited for a second, and the end of
-//! something pressed always does. Three failures in a row end the connection. What a check
-//! finds out for certain, such as a locked phone, counts at once.
+//! commands and movements go first until a check has waited for a second. The end of something
+//! pressed always goes first, and so do the movements of a gesture that is held: they live too
+//! short to wait. Three failures in a row end the connection. What a check finds out for
+//! certain, such as a locked phone, counts at once (ADR-0016).
 //!
 //! # Limits
 //!

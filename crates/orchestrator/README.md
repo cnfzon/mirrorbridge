@@ -1,6 +1,6 @@
 # mirrorbridge-orchestrator
 
-The deterministic core of a session and the actor that runs it, of phases P1B-2 and P1B-3 (steps S1 to S3). The core decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md), [S2](../../docs/phase-1b3-s2-design.md) and [S3](../../docs/phase-1b3-s3-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
+The deterministic core of a session and the actor that runs it, of phases P1B-2 and P1B-3 (steps S1 to S4). The core decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md), [S2](../../docs/phase-1b3-s2-design.md), [S3](../../docs/phase-1b3-s3-design.md) and [S4](../../docs/phase-1b3-s4-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
 
 It is a library without a runtime, a window or a real backend. Everything was tested in virtual time with the mock, and nothing with an iPhone, a receiver or a real control backend.
 
@@ -26,6 +26,7 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | `cleanup` | Release requests and attempts |
 | `geometry` | Barrier, snapshot, validity of the transform |
 | `control` | The connection, and what one read of the event channel newly shows |
+| `heartbeat` | When the next check of the connection is due, since when it waits, and the failures in a row |
 | `admission` | The check directly before a command is sent |
 | `queue`, `coalesce`, `pace` | The waiting commands, which of them become one, and the rate |
 | `reducer/dispatch` | Submission, the consequences of a command that is not sent, and the decision to send one |
@@ -70,11 +71,11 @@ Nobody. Each part decides about its own causes, and the gate follows from the se
 | Closing cause | Owner | Set by | Removed by |
 |---|---|---|---|
 | `ReleasePending` | `cleanup` | The gate closes, or a connection opens | Success of the newest attempt in the newest epoch |
-| `DeviceLocked` | `control` | Lock event, health check, error | A health check that passes after the unlock |
+| `DeviceLocked` | `control` | Lock event, health check, error, also a late one | Evidence that is newer than the lock, see [ADR-0018](../../docs/adr/0018-evidence-of-an-unlock.md) |
 | `AuthorizationRequired` | `control` | Lost authorization | The user authorizes again |
 | `StreamStale` | `liveness` | Eligibility `Closed`, or a new stream epoch | All reopening conditions of ADR-0002, point 7 |
 | `GeometryPending` | `geometry` | Every change of picture, window, phone or connection | A committed snapshot. In `Absolute` mode it must be `Valid`. |
-| `ControlUnavailable` | `control` | Any state other than `Ready` | Cleanup and state reading succeed, and there is no doubt |
+| `ControlUnavailable` | `control` | Any state other than `Ready`, for example after three failed checks | Cleanup and state reading succeed, and there is no doubt |
 | `TargetUnconfirmed` | `control` | New session, other target, sender without proof | Confirmation for the current session and epochs |
 | `ValidationActive` | P4B | Nothing in this phase | — |
 
@@ -153,6 +154,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Grace time | 0 for a stop, a lost link, a lost authorization, a lock, and everything that can hide something worse. At most 500 ms for a change of the abilities, of the geometry or of the stream, and for lost input while nothing can be pressed. A later cause can only shorten it. |
 | Last look | Directly before `execute`, the state checks the command again with the time of this moment, also the evidence of D4. News before that wait for the next turn, four times at most. Then the command is `NotSent`. |
 | Errors of a command | The delivery decides about the command, and the kind about the connection, in one transition. No error ends a doubt. See the [matrix](../../docs/phase-1b3-s3-design.md#errors-of-a-command). |
+| Heartbeat | One check each second, 1,500 ms for its two parts. A command interrupts it, but not for ever: after 1,000 ms it goes before new commands if nothing is held. See [ADR-0016](../../docs/adr/0016-heartbeat-schedule.md). |
 | One poll | 8 turns at most, with 16 calls that are begun or polled |
 | `UserStop` | Ends after 2,000 ms at the latest, also if the backend never answers. **Not if the backend blocks the thread.** |
 | Effects of an old epoch | Not performed, unless they release or stop something |
@@ -184,11 +186,11 @@ The CPU times are in the [performance baseline](../../docs/performance-baseline.
 
 ## Not in this phase
 
-- Periodic health checks (S4), delays and budgets of reconnects (S5), and every way out of a doubt (S6). What S4 has to know is in its [readiness review](../../docs/phase-1b3-s4-design.md).
+- Delays and budgets of reconnects (S5), and every way out of a doubt (S6). After a loss, the state asks for one attempt, and nobody starts it. S5 exists only as a [design](../../docs/phase-1b3-s5-design.md).
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
 - A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 
-An `Absolute` backend whose first state reading has no metrics stays not `Ready`, until the health checks of P1B-3 read them again.
+An `Absolute` backend whose first state reading has no metrics stays not `Ready` until a heartbeat reads them.
 
 ## Tests
 

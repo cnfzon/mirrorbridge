@@ -474,8 +474,8 @@ impl ControlEvent {
     }
 
     /// The answer to a question says that its connection is over: the link is gone or the
-    /// authorization, or the backend cannot or may not work with this phone. That is final for the connection, so it counts also if nobody waits for
-    /// the answer any more.
+    /// authorization, or the backend cannot or may not work with this phone. That is final for
+    /// the connection, so it counts also if nobody waits for the answer any more.
     pub(crate) const fn ends_link(&self) -> Option<ErrorKind> {
         let health = match self {
             Self::HealthChecked { health, .. } => health,

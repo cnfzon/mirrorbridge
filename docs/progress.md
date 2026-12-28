@@ -151,7 +151,7 @@ In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11)
 | P1B2-P08-02 | PARTIAL | The loss of a real heartbeat is tested. The one reconnect belongs to S5. |
 | CR-18, KI-25, KI-26 | Fixed | [Section 8](phase-1b3-s4-design.md#8-cr-18-does-a-failure-of-the-metrics-hide-other-bad-news) |
 | Properties, boundary tests, ten minutes of input | PASS | [Tests](testing.md#tests-of-p1b-3-step-s4) |
-| Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s4) |
+| Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s4), and [of the hardening](testing.md#mutation-tests-of-the-hardening-of-s4) |
 | Review by other AI contexts | Done | It is no human review. It found one P0 and five kinds of P1 in the new code. All are [fixed](phase-1b3-s4-design.md#9-what-the-reviews-found). |
 | Hardening: errors of the metrics (CR-33), held gestures (CR-34), answers from after the limit (CR-35), cost of interrupted checks (CR-36), and seven findings of the reviews | Fixed. CR-36 is an analysis, KI-30. | [ADR-0019](adr/0019-errors-of-the-metrics-call.md) to [ADR-0021](adr/0021-evidence-after-the-limit.md), [findings](phase-1b3-s4-design.md#9-what-the-reviews-found) |
 | S5 | Design only, not authorized | [Design](phase-1b3-s5-design.md) |

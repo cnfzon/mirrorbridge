@@ -281,7 +281,7 @@ One turn has at most one deadline more than in S3. It never repeats within a tra
 | Everything at once: running text, full queue, full inbox, full batch | 312,992 bytes above an idle actor | 314,080 |
 | Turns and calls in one poll | 8 and 16 | 8 and 16 |
 
-Both columns come from the same program on the same day. A whole check allocates 18 times in its three polls and needs at most 832 bytes at once. The CPU times are in the [performance baseline](performance-baseline.md#the-actor-before-and-after-step-s4).
+The hardening of Master Task 007.4.1 added 48 bytes to `State` (2,128) and 96 to the future of the actor (6,144). It changed no other bound. Both columns come from the same program on the same day. A whole check allocates 18 times in its three polls and needs at most 832 bytes at once. The CPU times are in the [performance baseline](performance-baseline.md#the-actor-before-and-after-step-s4).
 
 ## 11. Tests that had to change
 

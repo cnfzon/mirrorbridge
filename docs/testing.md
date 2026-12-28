@@ -466,6 +466,26 @@ Each mutant ran against the unit and example tests, then the races, batches and 
 | A command of an old connection starts, with only one of its guards removed | As before |
 | The deadline of a command that has ended is still visited, both mutants of a confirmation, and the end of a call without an answer | As [in S3](#mutation-tests-of-p1b-3-step-s3) |
 
+### Mutation tests of the hardening of S4
+
+Run on 2026-12-28 in copies outside the repository. Each mutant ran against the unit and example tests, then the races, batches and sequences, and then, if it survived, all properties, with 20,000 cases for S1 to S4, the heartbeat and the hardening, and 6,000 for the others. The code without a mutation passed with the same settings.
+
+| Group | Mutants | Killed | Equivalent |
+|---|---|---|---|
+| New, for ADR-0019 to ADR-0021 and the findings of the reviews | 51 | 48 | 3 |
+| The 68 of S4, carried over to the lines that have the rules now | 68 | 68 | 0 |
+| Older ones in a function that this task changed (29), and all that need more than one replacement (23) | 52 | 51 | 1 |
+
+- **Eleven mutants survived at first and showed gaps in the tests, and no defect in the code.** The new tests kill all of them: an error of the link after a disconnect, other abilities in a proof of an unlock, three about what may pass a command that waits for the picture, two about late metrics while a barrier runs or for a relative backend, two about a turn that only one answer of the barrier shows, and two about the press of another gesture while a check is overdue. The last two are mutants of S4: the new order in front of an overdue check hid them from the older test.
+- The tests were added while the mutants ran. A mutant that was killed before that did not run again. The product code changed once in between: a filter in `Geometry::hear` was redundant, as two of the equivalent mutants had shown, and it is gone. The seven mutants of that place ran again.
+- **The other 164 older mutants did not run again.** Their rules, their lines and the functions around them are the same as in the run of S4, and no test was removed or made weaker. The [result of S4](#mutation-tests-of-p1b-3-step-s4) stays valid for them.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| An error of the link is news during a teardown | `late_news` asks again whether the session still runs. Only the counter of ignored events differs. |
+| Two about values that the barrier has already heard | What it has heard is also what it knows, so the first comparison finds every difference. The line is gone. |
+| A connection without authorization is checked | As [in S4](#mutation-tests-of-p1b-3-step-s4) |
+
 ## How CI can grow
 
 Analysis for Master Task 007.4.1. **The workflow and its limits did not change.** The numbers are from [run 52331654404](https://github.com/cnfzon/mirrorbridge/actions/runs/52331654404) of 2026-12-28 (`55081a6`), a slow runner on Linux: 63 min 42 s of 70, and 55 min 32 s of 110 on Windows. The run before took 41 min 12 s and 60 min 40 s for nearly the same code.

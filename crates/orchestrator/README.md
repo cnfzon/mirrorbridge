@@ -171,7 +171,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 
 | Item | Limit |
 |---|---|
-| `State` | 2,080 bytes on x86-64 Linux |
+| `State` | 2,128 bytes on x86-64 Linux |
 | Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
 | Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |

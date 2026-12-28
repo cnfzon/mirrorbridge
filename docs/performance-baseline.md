@@ -257,3 +257,27 @@ Step S3 (`c28b475`) and step S4 (`fdb9d76`), measured on 2026-12-28 on a cloud m
 | A tap interrupts the check and starts | 13 | 3,648 |
 
 `State` has 2,080 bytes (2,048 before), the future of the actor 6,048 (6,016) and `Event` 128 (112). The allocations were counted with a throwaway allocator outside the repository, together with those of the test rig. No test checks them.
+
+## The hardening of step S4
+
+Before it (`55081a6`) and after it (`9d881f8`), measured on 2026-12-28 on the same kind of machine. Both versions ran alternately, ten times each, five times with the old one first and five times with the new one first. Nothing else ran. Each value is the median of the ten runs. **It is no latency on Windows and none of an iPhone.**
+
+| Operation | Before, median ns | After, median ns | Before, P99 ns | After, P99 ns |
+|---|---|---|---|---|
+| Batch with one event | 1,028 | 1,045 | 1,446 | 1,698 |
+| Batch with 6 events | 2,036 | 2,034 | 3,484 | 3,652 |
+| Batch with many closing reasons | 6,155 | 6,268 | 15,018 | 18,268 |
+| Send a command and start it | 2,690 | 2,726 | 4,674 | 5,826 |
+| The command ends, and the reducer hears it | 1,380 | 1,414 | 2,224 | 2,508 |
+| Send UserStop during a command: start the release | 3,276 | 3,358 | 6,336 | 9,568 |
+| A tap that needs a new probe | 2,490 | 2,532 | 4,614 | 5,364 |
+| Heartbeat: a whole good one, 3 polls | 5,427 | 5,542 | 12,404 | 13,838 |
+| Heartbeat: the time limit | 4,606 | 4,608 | 10,247 | 11,398 |
+| Heartbeat: the metrics fail, 3 polls | 8,526 | 8,739 | 31,144 | 31,225 |
+| Heartbeat: a tap interrupts it | 2,512 | 2,560 | 5,086 | 4,982 |
+| Heartbeat: a tap has to wait for it | 1,656 | 1,690 | 2,322 | 2,558 |
+| Full inbox and full queue: one poll | 20,574 | 20,610 | 37,336 | 38,380 |
+
+- **The actor is about 2% slower in the median and 11% in the P99**, over all 28 rows (median: 0.98 to 1.08 times the old value, P99: 0.94 to 1.51). It is higher in 20 and 23 of the rows and in both orders of the runs, so it is probably not only noise. In absolute terms it is at most 0.3 µs in the median and mostly less than 2 µs in the P99.
+- The likely reason is the larger state, which each transition copies `[ASSUMPTION]`: `State` has 2,128 bytes (2,080 before), because the barrier remembers what it has heard. The future of the actor has 6,144 (6,048), and `Event` still has 128.
+- The 16 rows of the reducer, five runs: 1.00 times the old value, between 0.79 and 1.04.

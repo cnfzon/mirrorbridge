@@ -705,6 +705,17 @@ fn metrics_that_fail_are_no_failed_check() {
         assert!(!needs_attempt(&sim), "{mode:?}");
         let is_open = mode != CoordinateMode::Absolute;
         assert_eq!(sim.is_open(), is_open, "{mode:?}: {:?}", sim.causes());
+        // A backend that only knows positions cannot be used without them (ADR-0005, point 8).
+        let expected = if is_open {
+            ControlState::Ready
+        } else {
+            ControlState::Recovering
+        };
+        assert_eq!(control(&sim), expected, "{mode:?}");
+        sim.metrics = Sim::active(mode).metrics;
+        sim.run(2 * S);
+        assert_eq!(control(&sim), ControlState::Ready, "{mode:?}");
+        assert!(sim.is_open(), "{mode:?}: {:?}", sim.causes());
     }
 }
 

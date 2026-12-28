@@ -438,6 +438,31 @@ fn a_replaced_read_of_the_barrier_still_shows_what_ends_input() {
     }
 }
 
+/// An unlock is reported while the barrier reads the metrics, and then the read says "locked".
+/// Nobody knows which was first, and no other report has to follow. So a new check finds out.
+#[test]
+fn an_unlock_during_a_read_of_the_barrier_may_be_the_newer_news() {
+    for unlocks in [false, true] {
+        let mut rig = ready(CoordinateMode::Both);
+        rig.stage().metrics_us = 40 * MS;
+        rig.stage().metrics_fail = Some(Err(ErrorKind::DeviceLocked));
+        rig.ui(UiEvent::DpiChanged(dpi(144)));
+        while rig.calls(Method::Metrics) == 0 {
+            rig.frame();
+            rig.run(5 * MS);
+        }
+        assert_eq!(rig.calls(Method::Health), 0, "the barrier asks");
+        if unlocks {
+            rig.fault(Fault::DeviceUnlocked);
+        }
+        rig.run(50 * MS);
+        assert!(rig.has(ClosingCause::DeviceLocked));
+        rig.stage().metrics_fail = None;
+        live(&mut rig, 3 * S);
+        assert_eq!(rig.is_open(), unlocks, "{:?}", rig.state().closing_causes());
+    }
+}
+
 /// One call of a proof says "locked", so the connection works. It stays, and a backend without
 /// events is asked until the phone is unlocked.
 #[test]

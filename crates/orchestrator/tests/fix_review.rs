@@ -1642,7 +1642,14 @@ fn a_failed_release_in_doubt_leaves_a_way_out() {
         ErrorKind::UnsupportedOperation,
         ErrorKind::Timeout,
     ] {
-        for news in [None, Some(Fault::EventsLost(1))] {
+        // The proof still waits for the release at first, and a heartbeat takes its place later.
+        // The user does not have to wait for that.
+        for (news, pause) in [
+            (None, 100 * MS),
+            (None, 1_000 * MS),
+            (Some(Fault::EventsLost(1)), 100 * MS),
+            (Some(Fault::EventsLost(1)), 1_000 * MS),
+        ] {
             let mut rig = ready(|script| {
                 script.cleanups = [Outcome::Succeed, Outcome::Fail(ErrorKind::Transient)].into();
             });
@@ -1650,10 +1657,10 @@ fn a_failed_release_in_doubt_leaves_a_way_out() {
             rig.give(Some(7), button(true));
             rig.run(10 * MS);
             end_with(&mut rig, kind, Delivery::Unknown);
-            rig.run(1_000 * MS);
+            rig.run(pause);
             if let Some(news) = news {
                 rig.fault(news);
-                rig.run(1_000 * MS);
+                rig.run(pause);
             }
             rig.user(UserEvent::RetryControl);
             rig.run(1_000 * MS);

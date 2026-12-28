@@ -714,6 +714,47 @@ fn a_lock_that_is_heard_while_the_user_leaves_is_remembered() {
     }
 }
 
+/// The last release of a connection without authorization says "locked", and the user authorizes
+/// again in the same turn. That begins another connection, which must know of the lock.
+#[test]
+fn a_locked_release_counts_before_the_user_authorizes_again() {
+    for is_first in [false, true] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let mut channel = Channel::of(&sim);
+        sim.auto.release = false;
+        let now = sim.now;
+        channel.report(&mut sim, &[(BackendEventKind::AuthorizationLost, now)]);
+        let (_, cleanup_id, attempt) = sim.release();
+        let began_us = sim.now;
+        let result = Err(ErrorKind::DeviceLocked);
+        let release = ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            began_us,
+            result,
+        };
+        let release = control_event(&sim, release);
+        let authorized = Event::User {
+            session_id: sim.session,
+            event: UserEvent::Reauthorized,
+        };
+        let mut events = vec![authorized, release];
+        if is_first {
+            events.reverse();
+        }
+        sim.auto = Auto::ALL;
+        sim.locked = None;
+        sim.send_batch(events);
+        wait_and_confirm(&mut sim);
+        assert!(sim.has(ClosingCause::DeviceLocked), "{is_first}");
+        assert!(!sim.is_open(), "{is_first}");
+        let now = sim.now;
+        report(&mut sim, &[(UNLOCKED, now)]);
+        wait_and_confirm(&mut sim);
+        assert!(sim.is_open(), "{is_first}: {:?}", sim.causes());
+    }
+}
+
 /// A connection or a release that fails because the phone is locked. The end of the link and
 /// the choice of the user are found in the same turn.
 #[test]
@@ -1106,6 +1147,37 @@ fn only_an_unlock_since_the_check_asks_for_another_one() {
     }
 }
 
+/// An unlock from before the check hides nothing that the check has seen, also if the turn
+/// finds both together. Only a new check or a new unlock ends the lock.
+#[test]
+fn an_unlock_never_hides_the_answer_of_a_check() {
+    for in_one_batch in [false, true] {
+        for early_us in [0, 1] {
+            for says in [Ok(Some(true)), Err(ErrorKind::DeviceLocked)] {
+                let mut sim = Sim::active(CoordinateMode::Both);
+                sim.auto.read_state = false;
+                let mut channel = Channel::of(&sim);
+                check_again(&mut sim, &mut channel);
+                let requested_us = sim.now;
+                sim.wait(10 * MS);
+                let answer = answer(&sim, says);
+                let unlocked = channel.read(&sim, &[(UNLOCKED, requested_us - early_us)]);
+                sim.auto = Auto::ALL;
+                sim.locked = None;
+                arrive(&mut sim, in_one_batch, vec![unlocked, answer]);
+                let context = format!("{in_one_batch} {early_us} {says:?}");
+                assert!(sim.has(ClosingCause::DeviceLocked), "{context}");
+                wait_and_confirm(&mut sim);
+                assert!(!sim.is_open(), "{context}: nobody can tell");
+                let now = sim.now;
+                channel.report(&mut sim, &[(UNLOCKED, now)]);
+                wait_and_confirm(&mut sim);
+                assert!(sim.is_open(), "{context}: unlocked once more");
+            }
+        }
+    }
+}
+
 /// The phone is locked and unlocked again while a check runs, which then says "locked". Nobody
 /// knows which was first, so the lock counts, whoever waits for the check. A new check ends it.
 /// If the backend cannot tell, the phone has to be unlocked once more.
@@ -1174,6 +1246,7 @@ fn a_slow_check_does_not_lock_the_phone_for_ever() {
         confirm_and_wait(&mut rig);
         let causes = rig.state().closing_causes();
         assert_eq!(rig.is_open(), can_tell, "{causes:?}");
+        assert_eq!(rig.calls(Method::Health), 2);
         rig.fault(Fault::DeviceLocked);
         rig.fault(Fault::DeviceUnlocked);
         confirm_and_wait(&mut rig);
@@ -1200,24 +1273,168 @@ fn an_unlock_from_the_future_does_not_hide_a_later_lock() {
     assert!(sim.has(ClosingCause::DeviceLocked));
 }
 
+/// The time of the unlock is from the future, and the running call says "locked" afterwards.
+/// The backend can tell that the phone is unlocked, so somebody has to ask it.
+#[test]
+fn a_backend_with_a_wrong_clock_is_asked_again() {
+    for ahead_us in [0, 1, 3_600_000 * MS] {
+        for tells in [None, Some(false)] {
+            // A release that runs while the unlock is reported.
+            let mut sim = Sim::active(CoordinateMode::Both);
+            let mut channel = Channel::of(&sim);
+            sim.auto.release = false;
+            let now = sim.now;
+            channel.report(&mut sim, &[(LOCKED, now + ahead_us)]);
+            let (_, cleanup_id, attempt) = sim.release();
+            let began_us = sim.now;
+            sim.wait(5 * MS);
+            let now = sim.now;
+            channel.report(&mut sim, &[(UNLOCKED, now + ahead_us)]);
+            sim.auto = Auto::ALL;
+            sim.locked = tells;
+            sim.control(ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                began_us,
+                result: Err(ErrorKind::DeviceLocked),
+            });
+            let attempt = sim.state.needed_attempt(Subsystem::Control);
+            assert!(attempt.is_some(), "{ahead_us} {tells:?}");
+            sim.attempt(Subsystem::Control);
+            wait_and_confirm(&mut sim);
+            assert_eq!(sim.is_open(), tells.is_some(), "{ahead_us} {tells:?}");
+
+            // A health check that was replaced.
+            let mut sim = Sim::active(CoordinateMode::Both);
+            let mut channel = Channel::of(&sim);
+            sim.auto.read_state = false;
+            check_again(&mut sim, &mut channel);
+            let old = answer(&sim, Err(ErrorKind::DeviceLocked));
+            sim.wait(5 * MS);
+            let at_us = sim.now + ahead_us;
+            channel.report(&mut sim, &[(LOCKED, at_us), (UNLOCKED, at_us)]);
+            sim.auto = Auto::ALL;
+            sim.locked = tells;
+            sim.send(old);
+            wait_and_confirm(&mut sim);
+            assert_eq!(sim.is_open(), tells.is_some(), "{ahead_us} {tells:?}");
+        }
+    }
+}
+
+/// A wrong time from the future counts only for the calls that run now. Later, the phone is
+/// locked again, and everybody waits for the next unlock, as with a right clock.
+#[test]
+fn an_unlock_from_the_future_does_not_repeat_connections() {
+    for ahead_us in [0, 3_600_000 * MS] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let mut channel = Channel::of(&sim);
+        let now = sim.now;
+        channel.report(&mut sim, &[(LOCKED, now)]);
+        channel.report(&mut sim, &[(UNLOCKED, now + ahead_us)]);
+        wait_and_confirm(&mut sim);
+        assert!(sim.is_open(), "{ahead_us}");
+        sim.auto.release = false;
+        let now = sim.now;
+        channel.report(&mut sim, &[(LOCKED, now)]);
+        let (_, cleanup_id, attempt) = sim.release();
+        let began_us = sim.now;
+        sim.control(ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            began_us,
+            result: Err(ErrorKind::DeviceLocked),
+        });
+        assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
+    }
+}
+
+/// Two checks run one after the other. The first one says "locked" after the second one was
+/// asked for, and it counts whenever the phone was unlocked. The next check ends the lock if
+/// the backend can tell. Otherwise only another unlock does.
+#[test]
+fn an_answer_of_a_replaced_check_counts() {
+    for offset_us in [-1, 0, 1] {
+        for tells in [None, Some(false)] {
+            let mut sim = Sim::active(CoordinateMode::Both);
+            let mut channel = Channel::of(&sim);
+            sim.auto.read_state = false;
+            sim.wait(5 * MS);
+            check_again(&mut sim, &mut channel);
+            let first = answer(&sim, Err(ErrorKind::DeviceLocked));
+            let unlocked_us = sim.now.saturating_add_signed(offset_us);
+            sim.wait(5 * MS);
+            check_again(&mut sim, &mut channel);
+            channel.report(&mut sim, &[(UNLOCKED, unlocked_us)]);
+            sim.auto = Auto::ALL;
+            sim.locked = tells;
+            sim.send(first);
+            wait_and_confirm(&mut sim);
+            assert_eq!(sim.is_open(), tells.is_some(), "{offset_us} {tells:?}");
+            let now = sim.now;
+            channel.report(&mut sim, &[(UNLOCKED, now)]);
+            wait_and_confirm(&mut sim);
+            assert!(sim.is_open(), "{offset_us} {tells:?}: unlocked once more");
+        }
+    }
+}
+
+/// Without authorization nobody checks the phone. So an old answer "locked" asks for nothing,
+/// and it never hides that the user has to act.
+#[test]
+fn a_late_lock_does_not_hide_a_lost_authorization() {
+    for tells in [None, Some(false)] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        let mut channel = Channel::of(&sim);
+        sim.auto.read_state = false;
+        check_again(&mut sim, &mut channel);
+        let old = answer(&sim, Err(ErrorKind::DeviceLocked));
+        sim.wait(5 * MS);
+        for kind in [BackendEventKind::AuthorizationLost, UNLOCKED] {
+            let now = sim.now;
+            channel.report(&mut sim, &[(kind, now)]);
+        }
+        sim.clear();
+        sim.auto = Auto::ALL;
+        sim.locked = tells;
+        sim.send(old);
+        wait_and_confirm(&mut sim);
+        assert_eq!(checks(&sim), 0, "nobody may ask");
+        assert!(sim.has(ClosingCause::AuthorizationRequired));
+        assert!(!sim.is_open());
+        sim.user(UserEvent::Reauthorized);
+        wait_and_confirm(&mut sim);
+        assert_eq!(sim.is_open(), tells.is_some(), "{:?}", sim.causes());
+    }
+}
+
 /// A later check found the phone unlocked, and then an older one says "locked". The actor makes
 /// one call after another, so only the reducer can meet this. A new check ends it.
 #[test]
 fn an_answer_from_before_a_proof_is_checked_again() {
     for (says, asks) in [(Some(false), 1), (None, 0)] {
-        let mut sim = Sim::active(CoordinateMode::Both);
-        let mut channel = Channel::of(&sim);
-        sim.auto.read_state = false;
-        check_again(&mut sim, &mut channel);
-        let first = answer(&sim, Err(ErrorKind::DeviceLocked));
-        sim.wait(5 * MS);
-        check_again(&mut sim, &mut channel);
-        let second = answer(&sim, Ok(says));
-        sim.send(second);
-        sim.clear();
-        sim.send(first);
-        assert!(sim.has(ClosingCause::DeviceLocked), "{says:?}");
-        assert_eq!(checks(&sim), asks, "{says:?}");
+        for hears_old_unlock in [false, true] {
+            let mut sim = Sim::active(CoordinateMode::Both);
+            let mut channel = Channel::of(&sim);
+            sim.auto.read_state = false;
+            let start_us = sim.now;
+            sim.wait(5 * MS);
+            check_again(&mut sim, &mut channel);
+            let first = answer(&sim, Err(ErrorKind::DeviceLocked));
+            sim.wait(5 * MS);
+            check_again(&mut sim, &mut channel);
+            let second = answer(&sim, Ok(says));
+            sim.send(second);
+            if hears_old_unlock {
+                // It takes nothing away from the newer proof.
+                channel.report(&mut sim, &[(UNLOCKED, start_us)]);
+            }
+            sim.clear();
+            sim.send(first);
+            let context = format!("{says:?} {hears_old_unlock}");
+            assert!(sim.has(ClosingCause::DeviceLocked), "{context}");
+            assert_eq!(checks(&sim), asks, "{context}");
+        }
     }
 }
 

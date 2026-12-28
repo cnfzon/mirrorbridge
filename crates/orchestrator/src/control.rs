@@ -135,7 +135,8 @@ pub(crate) struct Control {
     /// an older one, for example from another connection.
     pub unlock_from_us: Option<u64>,
     /// The phone was unlocked at this time, by its own report or by a health check that began
-    /// then. A check that began earlier says nothing about a lock any more.
+    /// then. A call that began earlier and says "locked" is perhaps older, so a new check finds
+    /// out. This time alone never ends a lock.
     pub unlocked_us: Option<u64>,
     /// The user left a locked phone, so every later target of this session has to prove that
     /// its phone is not locked.
@@ -221,14 +222,13 @@ impl Control {
     ///
     /// The backend and the actor use the same clock. If the unlock is from the future, they do
     /// not, and nobody can compare its time with the time of a lock. Then only a health check
-    /// proves that the phone is not locked.
+    /// proves that the phone is not locked, and it is worth to ask for one.
     pub fn end_older_lock(&mut self, observed_us: u64, now_us: u64) {
-        if observed_us > now_us {
-            return;
+        self.unlocked_at(observed_us.min(now_us));
+        if observed_us <= now_us {
+            self.unlock_from_us
+                .take_if(|from_us| observed_us >= *from_us);
         }
-        self.unlock_from_us
-            .take_if(|from_us| observed_us >= *from_us);
-        self.unlocked_at(observed_us);
     }
 
     /// Whether an answer "locked" to a call that began at this time can be older than the last

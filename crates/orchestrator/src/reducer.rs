@@ -944,7 +944,7 @@ impl Step<'_> {
                         // Perhaps an unlock was the newer one, and no other one follows. So
                         // nobody waits for it, and a new check finds out.
                         control.awaits_unlock = false;
-                        if control.connected && !control.needs_user() {
+                        if !control.needs_user() {
                             control.validation = Validation::Needed;
                         }
                     }

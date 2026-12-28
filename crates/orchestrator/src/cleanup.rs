@@ -90,7 +90,6 @@ impl Cleanup {
     /// next control epoch has to clean up.
     pub fn begin(&mut self, owner: ReleaseOwner, cleanup_id: Option<u64>) -> Option<Call> {
         self.owner.get_or_insert(owner);
-        self.lost = None;
         let Some(id) = cleanup_id else {
             self.step = Step::WaitsForEpoch;
             return None;

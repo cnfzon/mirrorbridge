@@ -13,6 +13,8 @@ cargo build --workspace --release --locked
 
 CI runs all six on Linux. The scripts need `bash` and `jq`. On Windows it runs Clippy, the tests, the release build, the isolation check and a smoke test of the probe script.
 
+**Time limits of CI.** The limits are 70 minutes for Linux and 110 for Windows. They were 40 and 75 until 2026-12-28, when a run on Linux was cancelled after 40 minutes without a failed test. The same tests had taken 28 minutes for the same product code earlier that day. A comparison of both logs shows that every long suite took 1.3 to 1.9 times as long, also those that had not changed since step S1, so the hosted runner was slower. Nothing hung. The limits now allow for about twice the usual time: 28 minutes on Linux and 57 on Windows. No test, case or assertion was removed.
+
 The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux and Windows. The feature `test-fixtures` contains the mock backend in `mirrorbridge-control`, and the constructors of test evidence in `mirrorbridge-orchestrator`. The tests of each crate turn it on by themselves. A further Clippy run checks the libraries without it, as a product uses them.
 
 ## Levels

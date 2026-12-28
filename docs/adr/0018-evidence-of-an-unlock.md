@@ -54,4 +54,6 @@ No frozen interface changes. A backend that can neither report nor answer keeps 
 |---|---|
 | If a backend reports events and has not reported the unlock yet, "unlocked" in a heartbeat alone does not end the lock | Its own report has to follow, or it is lost, and then the third row applies. **A backend that has a channel but never reports an unlock stays closed until `RetryControl`.** |
 | A lock and an unlock were both reported while a call ran, and the call says "locked" | Nobody knows which was first. The lock counts, and a new check finds out. If that check cannot tell, the phone has to be locked and unlocked once more (KI-29). |
-| An unlock is reported and no lock is known | It means nothing, and a running heartbeat goes on |
+| An unlock is reported and no lock is known, or the same unlock again | It means nothing, and a running check goes on. Otherwise a backend that repeats its report could hold every check back. |
+| The health check answers with the error `DeviceLocked` | The same as a report that says "locked". The connection works and stays, and the next check asks again. |
+| A backend without events refuses a release or a connection because the phone is locked | The connection ends and asks for a new one. Nobody waits for a report that cannot come. S5 decides how often it tries. |

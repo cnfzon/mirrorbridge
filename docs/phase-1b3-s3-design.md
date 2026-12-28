@@ -2,7 +2,7 @@
 
 Record of what step S3 implements, authorized by Master Task 007.3 on 2026-12-27 and hardened on the same day after an external review (Master Task 007.3.1). It replaces the plan that stood here before. Everything on this page was tested in virtual time with the mock only. **No result says anything about Windows, a receiver or an iPhone.** All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 
-S3 adds the part that performs effects: batches of events, time limits and grace times, one owner of the state and the backend, a bounded inbox, and a stop with a limit. Not part of it: the heartbeat (S4, see its [readiness review](phase-1b3-s4-design.md)), starting reconnects (S5), and every way out of a doubt (S6).
+S3 adds the part that performs effects: batches of events, time limits and grace times, one owner of the state and the backend, a bounded inbox, and a stop with a limit. Not part of it: the heartbeat (S4, see its [record](phase-1b3-s4-design.md)), starting reconnects (S5), and every way out of a doubt (S6).
 
 ## 1. Decisions of the maintainer
 
@@ -427,7 +427,7 @@ The whole list:
 | 3 | **After a locked phone was left, a target whose backend cannot tell the lock stays closed** until an unlock is reported or a new session starts | Keep it. The alternative is to trust the name of the phone, which a target need not have. | With this review |
 | 4 | `StaleGeometry` also needs a new picture if the phone shows the right one already, because nobody can tell | Keep it. On a still screen the user has to move something. | With this review |
 | 5 | A target without a name proves that it is not locked. Its link is lost, and the next connection of the same target cannot tell. The proof still counts. | Keep it for the same target. Whether it is still the same phone is the question of KI-07. | P3 |
-| 6 | The [eight decisions](phase-1b3-s4-design.md#6-decisions-needed) for the heartbeat | In that document | Before S4 |
+| 6 | The [eight decisions](phase-1b3-s4-design.md#1-decisions-of-the-maintainer) for the heartbeat | In that document | Decided |
 | 7 | [ADR-0014](adr/0014-first-reconnect-after-a-close.md) | Accept option B | Before S5 |
 | 8 | A proof from the backend that a dropped command was never sent (KI-14) | An ADR of its own, with the first real backend | P4 |
 | 9 | **A new session forgets a known lock.** The first check of the new connection decides, and a backend that cannot tell starts open. The phone itself refuses input while it is locked, but nobody has verified that for a real backend. | Keep it, and offer no backend that can neither tell nor report a lock (ADR-0003). `[VERIFY_ON_DEVICE]` | Before P4 |
@@ -520,4 +520,4 @@ One thing was tried and taken back: the first version of the judge said that a c
 
 ## 19. What S4 has to do
 
-The [readiness review of S4](phase-1b3-s4-design.md) replaces the list that stood here. It is a design only, and S4 is not authorized. Two points need a test there: a check that a command interrupts has to begin again, and the bounds of [section 15](#15-resource-bounds) have to be derived again.
+Done, see the [record of S4](phase-1b3-s4-design.md). It also found two defects of S3: CR-18 (a lock or a lost link was dropped if the metrics failed too) and CR-27 (an end that was reported again and again repeated the release). Both are fixed there. The sizes and numbers of this page are those of S3.

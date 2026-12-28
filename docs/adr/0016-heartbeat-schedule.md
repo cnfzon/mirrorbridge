@@ -39,19 +39,21 @@ From the moment when it is due until it has an answer or has timed out:
 | Part | At most |
 |---|---|
 | Patience | 1,000 ms |
-| The command that runs, or the gesture that is held | Its rest. **No limit exists for a gesture that the user never ends.** |
-| Ends of keys that are held | One command each, and nothing new is pressed |
-| Releases | Two, of 1,000 ms each. The first can have begun before the patience ended, and input can open once more after it. After the second, input stays closed until the check. |
-| A read of the geometry barrier that has begun | 1,500 ms |
+| The command that runs then, or the gesture that is held | Its rest. **No limit exists for a gesture that the user never ends.** |
+| A read of the geometry barrier that has begun | 1,500 ms. While it runs nothing else does, so this and the first part overlap. |
+| The end of a key that is held, for each of at most 32 keys | The command, **and the part of the check that it interrupts, up to 1,500 ms** |
+| Releases, at most two | 1,000 ms each, and the same lost part of a check. The first can have begun before the patience ended, and input can open once more after it. After the second, input stays closed until the check. |
 | The check itself | 1,500 ms |
 
-Every timer adds its lateness. In ordinary use, with nothing held and no release, that is 2,500 ms.
+Every timer adds its lateness. With nothing held and no release, the sum is the patience, the rest of one call and the check. With commands of some milliseconds that is about 2,500 ms.
+
+The sum is large if the user holds many keys and lets go of each one just before the check would have an answer: 16.3 s with ten keys and checks of 1.4 s, in virtual time. It is finite, because nothing new can be pressed meanwhile. A backend that hangs is found that much later.
 
 News that make a running check useless, such as lost events, start another one. Each of the replaced ones still counts if it fails, so a backend that hangs is found after three of them. A backend that loses events all the time and answers slowly never proves anything, and input stays closed.
 
 ## Compatibility impact
 
-No frozen interface changes. While a slow check runs, commands wait. A backend that needs 1,500 ms for each check costs up to 1,500 ms in every 3,500 ms, and movements in that time expire. A backend that answers within some milliseconds costs nothing that can be noticed.
+No frozen interface changes. While a slow check runs after its patience has ended, commands wait. A backend that needs 1,499 ms for each check costs up to 1,500 ms in every 2,500 ms, and movements in that time expire. A backend that answers within some milliseconds costs nothing that can be noticed.
 
 ## Alternatives considered
 
@@ -75,5 +77,6 @@ The maintainer has not ruled about these. Each is the safer or the simpler side,
 | A good health part resets the count at once, also if its metrics are interrupted later | The question about the connection has been answered |
 | A failure of a replaced check counts, a success of it does not | Otherwise news could hide a backend that hangs |
 | A check that is due waits for a running read of the barrier, but not after its patience | A backend that needs a second for a check would leave no time for the barrier |
-| The refusal `CheckIsDue` for a second gesture | Found by the independent review: a finger and a button in turn held every check back |
+| The refusal `CheckIsDue` for a second gesture | Found by the independent review: a finger and a button in turn held every check back. Both can have the same ID and are still two gestures. A key, a tap or a text during a gesture is not refused, because it has an end of its own. |
+| The event `CapabilitiesChanged` always closes input, also if a check has adopted that revision already | The event wins over the number. It costs one more check. |
 | Checks go on while a result is unknown or a release has failed | Otherwise nobody would notice that the connection is gone |

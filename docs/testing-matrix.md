@@ -4,14 +4,14 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 83 | The complete contract is tested |
-| Partly implemented | 6 | One part is tested: the backend's, for RT-02-02 the reducer's, or for RT-04-06 everything but the recovery. The part of a later phase is missing, so the contract counts as **not** implemented. |
-| Not implemented | 33 | No test exists |
+| Implemented | 86 | The complete contract is tested |
+| Partly implemented | 5 | One part is tested: the backend's, for RT-02-02 the reducer's, or for RT-04-06 everything but the recovery. The part of a later phase is missing, so the contract counts as **not** implemented. |
+| Not implemented | 31 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) are on the branch `feat/orchestrator-actor`.
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) are on the branch `feat/control-heartbeat`.
 
 ## Implemented contracts of P1B-1
 
@@ -152,6 +152,16 @@ All tests run the real actor or `reduce_batch()` with the mock, in virtual time.
 | RT-04-22 | PASS | `batch.rs`: `rt_04_22_…` (2); `actor_simultaneous.rs`: `rt_04_22_…` | All 1,957 ordered subsets of the six events, and all of nine. The expected result comes from the test's own table. |
 | RT-04-23 | PASS | `actor_grace.rs`, `grace.rs`: `rt_04_23_…` (4) | A later cause only shortens the time |
 
+## Contracts of P1B-3, step S4
+
+File names are in `crates/orchestrator/tests/`. The [record of the step](phase-1b3-s4-design.md#7-the-three-contracts) says what each one shows.
+
+| Contract | Tests |
+|---|---|
+| RT-04-01 | `actor_heartbeat.rs`: `rt_04_01_…` |
+| RT-04-26 | `actor_lost_events.rs`: `rt_04_26_…`, and the backend's part in `crates/control/tests/events.rs`: `rt_04_26_…` |
+| RT-05-31 | `actor_metrics.rs`: `rt_05_31_…` |
+
 ## Partly implemented contracts
 
 | Contract | Tests of the part that exists, in `crates/control/tests/` if no crate is named | Missing |
@@ -159,7 +169,6 @@ All tests run the real actor or `reduce_batch()` with the mock, in virtual time.
 | RT-04-06 | Orchestrator: `actor_grace.rs`, `grace.rs`: `rt_04_06_…` | The recovery, S6 |
 | RT-04-17 | `mock.rs`: `a_late_answer_…` (3), `events.rs`: `an_end_counts_only_…`, `a_stale_end_…`, `properties.rs`: `only_the_latest_new_end_is_evidence` | Ending the doubt |
 | RT-04-18 | `mock.rs`: `an_old_operation_never_reports_to_the_new_connection` | Paths B and C |
-| RT-04-26 | `events.rs`: `rt_04_26_…` | Closing the gate, reading the state again |
 | RT-04-30 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | Real adapters, diagnostics and logs |
 
 ## ADR-0002: stream liveness and dispatch
@@ -216,7 +225,7 @@ Situations and expected results: [source](adr/0004-control-contract-amendments.m
 
 | Test | Responsible | Phase | Needs | Implemented | Execution | Device check |
 |---|---|---|---|---|---|---|
-| RT-04-01 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
+| RT-04-01 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-02 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-03 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-04 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
@@ -241,7 +250,7 @@ Situations and expected results: [source](adr/0004-control-contract-amendments.m
 | RT-04-23 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-24 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
 | RT-04-25 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
-| RT-04-26 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | No |
+| RT-04-26 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-27 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
 | RT-04-28 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-29 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
@@ -283,7 +292,7 @@ Situations and expected results: [source](adr/0005-geometry-sources.md#required-
 | RT-05-28 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 | RT-05-29 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 | RT-05-30 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
-| RT-05-31 | orchestrator | P1B-3 | Heartbeat | No | UNVERIFIED | No |
+| RT-05-31 | orchestrator | P1B-3 | Heartbeat | Yes | PASS | No |
 | RT-05-32 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 | RT-05-33 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |
 | RT-05-34 | orchestrator | P1B-2 | Geometry snapshot | Yes | PASS | No |

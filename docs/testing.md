@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 858 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 65 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 971 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 70 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -267,7 +267,7 @@ The same rig, clock and mock as in step S3. **Virtual time proves the logic. It 
 | Regression contracts | 3 PASS: RT-04-01, RT-04-26, RT-05-31 | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s4) |
 | Schedule, limits, order, starvation, continuous input, drags, slow and hanging backends | 40 test functions | `actor_heartbeat.rs` |
 | The rules without the actor, and P1B2-P08-02 in six orders | 34 | `heartbeat.rs` |
-| Metrics that fail and return | 10 | `actor_metrics.rs` |
+| Metrics that fail and return | 11 | `actor_metrics.rs` |
 | Lost events | 10 | `actor_lost_events.rs` |
 | CR-18, twelve cases | 8 | `actor_health.rs` |
 | The numbers of the schedule | 5 unit tests | `src/heartbeat.rs` |
@@ -417,6 +417,34 @@ Each mutant ran against the unit and example tests, then the races, batches and 
 |---|---|
 | A command of an old connection starts, with only one of its guards removed | `State::may_start()` checks the same. The mutant without both guards is killed. |
 | The five of the section above | As before |
+
+### Mutation tests of P1B-3, step S4
+
+Run on 2026-12-28 in copies outside the repository, on the final code of the step (`fdb9d76`). 68 mutants are new. The other 216 are those of the hardening. Where S4 had moved or replaced a line, the mutant was carried over to the line that has the rule now. The copy without a mutation passed with the same settings.
+
+Each mutant ran against the unit and example tests, then the races, batches and sequences, and then, if it survived, all properties, with 20,000 cases for the heartbeat and the hardening and 6,000 for the others.
+
+| Result | In the run | At the end |
+|---|---|---|
+| Killed | 274 | 277 |
+| Survived | 10 | 0 |
+| Equivalent | | 7 |
+| Timeout, invalid, not executed | 0 | 0 |
+| **Mutants** | **284** | **284** |
+
+- The new ones cover the interval, the patience, the count and what resets it, the order of a check and a command, a release, the barrier and the end of a key, second gestures, both parts of a check, metrics that fail and return, revisions, evidence of a lock and an unlock, replaced checks, proofs, and answers of old connections.
+- **Three survivors showed gaps in the tests, and no defect in the code.** The new tests kill all three:
+  - A refused read of the barrier used the time of its answer and not the time of its call, so an unlock in between was taken for an older one. `an_unlock_during_a_read_of_the_barrier_may_be_the_newer_news` covers it.
+  - An `Absolute` backend without metrics stayed `Ready`. Input was closed all the same. `metrics_that_fail_are_no_failed_check` now looks at the state too.
+  - The user could not retry in the first second after a failed release. The test for it waited so long that a heartbeat had already changed the situation. `a_failed_release_in_doubt_leaves_a_way_out` now also tries early.
+- **"A read that was interrupted for a command is forgotten" is killed now.** It was equivalent in S3, because nothing could interrupt a read. `rt_05_31_metrics_that_hang_leave_room_for_relative_input` failed first, and `a_check_that_a_command_interrupted_begins_again` covers the rule itself.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| A connection without authorization is checked | New in S4: the place that starts a check asks for the authorization again. Without both guards, three tests fail. |
+| A late lock asks for a check without authorization | The same. Without both guards, `a_late_lock_does_not_hide_a_lost_authorization` fails. |
+| A command of an old connection starts, with only one of its guards removed | As before |
+| The deadline of a command that has ended is still visited, both mutants of a confirmation, and the end of a call without an answer | As [in S3](#mutation-tests-of-p1b-3-step-s3) |
 
 ## GPU benchmark plan for P2
 

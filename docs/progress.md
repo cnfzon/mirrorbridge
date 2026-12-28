@@ -9,7 +9,7 @@ Last updated: 2026-12-28
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
 | P1B-2 | Done, with one accepted exception | Deterministic session logic, [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Tested with virtual time and the mock only. P1B2-P08-02 is `PARTIAL` until P1B-3. Two findings of the review after the merge, CR-10 and CR-11, are [fixed](#phase-1b-2). |
-| P1B-3 | Steps S1 to S3 done, step S4 in review | [Probes and stream deadlines](#step-s1), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). [Command queue and dispatch policy](#step-s2), [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). [Actor and executor](#step-s3), [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). [Heartbeat and recovery of the metrics](#step-s4). S5 and S6 are not authorized. See the [plan](phase-1b3-plan.md). |
+| P1B-3 | Steps S1 to S3 done, step S4 in review | [Probes and stream deadlines](#step-s1), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). [Command queue and dispatch policy](#step-s2), [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). [Actor and executor](#step-s3), [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). [Heartbeat and recovery of the metrics](#step-s4), [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). S5 and S6 are not authorized. See the [plan](phase-1b3-plan.md). |
 | P1B-4 | Not started | Integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
@@ -142,7 +142,7 @@ Merged with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10) on
 
 ### Step S4
 
-In review, branch `feat/control-heartbeat`. Authorized by Master Task 007.4.
+In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Authorized by Master Task 007.4.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -162,5 +162,5 @@ In review, branch `feat/control-heartbeat`. Authorized by Master Task 007.4.
 1. Decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: before S5 [ADR-0014](adr/0014-first-reconnect-after-a-close.md) (KI-22), before S6 [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
 2. Before E1: approve its implementation.
 3. Before P2: evaluate ADR-0007 again.
-4. With the review of S4: its [open points](phase-1b3-s4-design.md#12-open-points-for-the-maintainer) 1 and 2. Before P4: KI-27, KI-28 and [KI-29](known-issues.md).
+4. With the review of S4: its [open points](phase-1b3-s4-design.md#12-open-points-for-the-maintainer) 1 to 3. Before P4: KI-27, KI-28 and [KI-29](known-issues.md).
 5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

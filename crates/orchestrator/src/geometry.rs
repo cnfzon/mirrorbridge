@@ -539,11 +539,7 @@ impl Geometry {
             metrics: metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: None,
         };
-        let is_changed = if matches!(self.step, Step::SecondRead { .. }) {
-            late.differs_from(&self.reading)
-        } else {
-            late.differs_from(&self.known) && !self.is_explained(&late, around)
-        };
+        let is_changed = self.shows_a_turn(&late, around);
         self.known = late.or(self.known);
         is_changed
     }
@@ -758,11 +754,7 @@ impl Geometry {
             metrics: reading.metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: interface.and_then(usable),
         };
-        let turned = if second {
-            fresh.differs_from(&self.reading)
-        } else {
-            fresh.differs_from(&self.known) && !self.is_explained(&fresh, around)
-        };
+        let turned = self.shows_a_turn(&fresh, around);
         self.known = fresh.or(self.known);
         if turned {
             return false;
@@ -779,6 +771,25 @@ impl Geometry {
             self.step = Step::PresentDue;
         }
         true
+    }
+
+    /// Whether a reading shows a change that the picture may not show.
+    ///
+    /// The second read of a barrier is compared with the first one. What the first one could not
+    /// tell is compared with what was known before, like in the first read. Otherwise a turn
+    /// between them would become the known state, and nothing would ever notice it.
+    fn shows_a_turn(&self, fresh: &PhoneGeometry, around: &Surroundings) -> bool {
+        let first = if matches!(self.step, Step::SecondRead { .. }) {
+            self.reading
+        } else {
+            PhoneGeometry::default()
+        };
+        let untold = PhoneGeometry {
+            metrics: fresh.metrics.filter(|_| first.metrics.is_none()),
+            orientation: fresh.orientation.filter(|_| first.orientation.is_none()),
+        };
+        fresh.differs_from(&first)
+            || (untold.differs_from(&self.known) && !self.is_explained(fresh, around))
     }
 
     /// Whether the frame on the screen certainly shows the change that a reading

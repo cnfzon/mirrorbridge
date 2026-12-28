@@ -601,7 +601,7 @@ impl Step<'_> {
         if let Some(index) = self.overtaking() {
             return self.decide_about(index);
         }
-        let Some(index) = self.passing_a_modifier() else {
+        let Some(index) = self.passing_movement() else {
             return Decision::Wait;
         };
         // A movement can come for every slot, so nobody else would ask for the evidence.
@@ -676,15 +676,18 @@ impl Step<'_> {
         })
     }
 
-    /// A modifier that is pressed during a gesture waits for evidence, like everything that
-    /// starts an effect. The movements of the gesture need none and live only for 50 ms, so they
-    /// do not wait behind it. A press of the gesture keeps its place, and what follows it too.
-    fn passing_a_modifier(&self) -> Option<usize> {
+    /// What starts an effect waits for evidence, also during a gesture. The movements of a held
+    /// gesture need none and live only for 50 ms, so they do not wait behind it. Within one
+    /// gesture the order stays: a movement does not pass a press of its own gesture.
+    fn passing_movement(&self) -> Option<usize> {
         let validator = self.s.control.validator.as_ref()?;
-        let mut queue = self.s.queue.iter().map(Entry::envelope).enumerate();
-        queue.next().and_then(|(_, first)| first.modifier())?;
-        let (index, next) = queue.find(|(_, envelope)| validator.continues_gesture(envelope))?;
-        next.moves().then_some(index)
+        let queue = self.s.queue.iter().map(Entry::envelope);
+        queue.clone().enumerate().position(|(index, envelope)| {
+            let mut before = queue.clone().take(index);
+            envelope.moves()
+                && validator.continues_gesture(envelope)
+                && before.all(|earlier| earlier.gesture_id != envelope.gesture_id)
+        })
     }
 
     /// The whole check of ADR-0002, point 6 except D4, with the sequence that the

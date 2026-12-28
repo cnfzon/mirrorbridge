@@ -11,7 +11,8 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    ControlError, CoordinateMode, Delivery, ErrorKind, HealthReport, Orientation,
+    ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, Orientation,
+    Rotation,
 };
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{ClosingCause, ControlEvent, Subsystem, UiEvent};
@@ -604,7 +605,7 @@ fn late_metrics_never_hold_a_barrier_back_for_ever() {
                 reading,
             };
             sim.control(event);
-            sim.run(5 * S); // Only probes and heartbeats, no picture.
+            sim.run(5_000 * MS); // Only probes and heartbeats, no picture.
             assert!(sim.is_open(), "{context}: {:?}", sim.causes());
             assert!(sim.state.geometry().is_some_and(|g| g.metrics().is_some()));
         }
@@ -672,7 +673,7 @@ fn late_metrics_of_a_check_that_differ_close_input_until_a_new_picture() {
             result: Ok(Box::new(reading)),
         });
         assert!(!sim.is_open(), "{context}");
-        sim.run(5 * S);
+        sim.run(5_000 * MS);
         assert_eq!(sim.is_open(), !differ, "{context}: {:?}", sim.causes());
         sim.set_picture(if differ {
             support::LANDSCAPE_FRAME
@@ -680,8 +681,78 @@ fn late_metrics_of_a_check_that_differ_close_input_until_a_new_picture() {
             support::PORTRAIT_FRAME
         });
         sim.frame();
-        sim.run(2 * S);
+        sim.run(2_000 * MS);
         assert!(sim.is_open(), "{context}: {:?}", sim.causes());
+    }
+}
+
+/// The first read of the barrier gives no metrics, in time or too late, and the phone turns
+/// silently before the second one. Both reads together have to notice that, also if the second
+/// one is late: the picture on the screen is from before the turn.
+#[test]
+fn a_turn_after_a_first_read_without_metrics_keeps_input_closed() {
+    let half_turn = DeviceMetrics {
+        rotation: Rotation::R180,
+        ..support::portrait()
+    };
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        for turned in [support::landscape(), half_turn] {
+            for first_is_late in [false, true] {
+                for second_is_late in [false, true] {
+                    let context = format!("{mode:?} {turned:?} {first_is_late} {second_is_late}");
+                    let mut sim = Sim::active(mode);
+                    if turned == half_turn {
+                        let (up, down) = (Some(Rotation::R0), Some(Rotation::R180));
+                        sim.verify([up, down, None, None]);
+                        sim.run(100 * MS);
+                        sim.frame();
+                    }
+                    sim.run(2_000 * MS);
+                    assert!(sim.is_open(), "{context}: {:?}", sim.causes());
+                    sim.auto.read_geometry = false;
+                    sim.ui(UiEvent::DpiChanged(dpi(144)));
+                    sim.run(100 * MS);
+                    let first = sim.geometry_request();
+                    let mut reading = sim.geometry_reading();
+                    reading.is_late = first_is_late;
+                    reading.orientations = [None, None];
+                    if !first_is_late {
+                        reading.metrics = None;
+                    }
+                    sim.control(ControlEvent::GeometryRead {
+                        request_id: first,
+                        reading,
+                    });
+                    sim.run(20 * MS);
+                    let second = sim.geometry_request();
+                    assert!(second > first, "{context}");
+                    sim.metrics = Some(turned);
+                    sim.orientation = Some(if turned == half_turn {
+                        Orientation::PortraitUpsideDown
+                    } else {
+                        Orientation::LandscapeLeft
+                    });
+                    let mut reading = sim.geometry_reading();
+                    reading.is_late = second_is_late;
+                    sim.auto.read_geometry = true;
+                    sim.control(ControlEvent::GeometryRead {
+                        request_id: second,
+                        reading,
+                    });
+                    assert!(!sim.is_open(), "{context}");
+                    sim.run(5_000 * MS); // No new picture.
+                    assert!(!sim.is_open(), "{context}");
+                    if turned == half_turn {
+                        sim.frame();
+                    } else {
+                        sim.set_picture(support::LANDSCAPE_FRAME);
+                        sim.frame();
+                    }
+                    sim.run(2_000 * MS);
+                    assert!(sim.is_open(), "{context}: {:?}", sim.causes());
+                }
+            }
+        }
     }
 }
 

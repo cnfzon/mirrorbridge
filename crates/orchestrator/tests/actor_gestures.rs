@@ -921,3 +921,61 @@ fn a_modifier_that_waits_for_the_picture_does_not_hold_the_gesture_back() {
         }
     }
 }
+
+/// The same for everything else that waits for the picture. It is sent after the movements that
+/// passed it, or not at all if it was aimed with the pointer.
+#[test]
+fn nothing_that_waits_for_the_picture_holds_the_gesture_back() {
+    for is_finger in [false, true] {
+        for latency in [20 * MS, 80 * MS, 200 * MS] {
+            for front in 0..4 {
+                let context = format!("finger: {is_finger}, probe: {latency}, front: {front}");
+                let (mut rig, _) = start(CoordinateMode::Both, true, OWN);
+                rig.stage().probe_latency = Some(latency);
+                let press = if is_finger {
+                    touch(7, 0, Phase::Down)
+                } else {
+                    button(true)
+                };
+                rig.begin(Some(7), press);
+                while rig.state().has_recent_evidence(rig.now()) {
+                    rig.submit(Some(7), own_move(is_finger)).expect("room");
+                    rig.run(8 * MS);
+                }
+                let inputs = match front {
+                    0 => vec![key(true)],
+                    1 => vec![text()],
+                    2 => vec![scroll(None)],
+                    _ => vec![key(true), hold_key(0xE1, true)],
+                };
+                let others: Vec<_> = inputs
+                    .into_iter()
+                    .map(|input| rig.submit(None, input).expect("room"))
+                    .collect();
+                let from = rig.now();
+                let mut own = Vec::new();
+                for _ in 0..40 {
+                    own.push(rig.submit(Some(7), own_move(is_finger)).expect("room"));
+                    rig.run(8 * MS);
+                }
+                own.push(rig.submit(Some(7), own_end(is_finger)).expect("room"));
+                rig.run(300 * MS);
+                for id in &own {
+                    assert_eq!(rig.refusal(*id), None, "{context}");
+                }
+                assert_eq!(rig.calls(Method::Release), 0, "{context}");
+                assert!(sent(&rig, from, &own).len() >= 30, "{context}");
+                let is_aimed = front == 2 && !is_finger && latency > 20 * MS;
+                for id in others {
+                    let is_sent = rig.identity(id).is_some();
+                    let found = rig.outcome(id);
+                    // A key lives for 200 ms, so the slowest probe comes too late for it.
+                    let may_expire = front == 2 || (latency == 200 * MS && front != 1);
+                    assert!(is_sent || may_expire, "{context}: {found:?}");
+                    assert!(!is_sent || !is_aimed, "{context}: {found:?}");
+                }
+                rig.check();
+            }
+        }
+    }
+}

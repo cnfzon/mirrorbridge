@@ -979,3 +979,60 @@ fn nothing_that_waits_for_the_picture_holds_the_gesture_back() {
         }
     }
 }
+
+/// While the screen is static, another button of the held gesture waits for the picture like
+/// every press. The movements behind it wait too, because they would mean something else without
+/// it. Neither goes past the key in front.
+#[test]
+fn a_press_of_the_gesture_waits_for_the_picture_and_keeps_its_movements() {
+    for has_key in [false, true] {
+        let (mut rig, _) = start(CoordinateMode::Both, true, OWN);
+        rig.stage().probe_latency = Some(80 * MS);
+        rig.begin(Some(7), button(true));
+        while rig.state().has_recent_evidence(rig.now()) {
+            rig.submit(Some(7), own_move(false)).expect("room");
+            rig.run(8 * MS);
+        }
+        let from = rig.now();
+        if has_key {
+            rig.submit(None, key(true)).expect("room");
+        }
+        let press = ControlCommand::PointerButton {
+            button: PointerButton::Secondary,
+            pressed: true,
+        };
+        let press = rig.submit(Some(7), press).expect("room");
+        let movement = rig.submit(Some(7), own_move(false)).expect("room");
+        rig.run(40 * MS);
+        assert_eq!(sent(&rig, from, &[press, movement]), [], "key: {has_key}");
+        rig.check();
+    }
+}
+
+/// Nothing is held. Only the movements of a held gesture may pass what waits for the picture, so
+/// a free movement of the pointer keeps its place.
+#[test]
+fn a_free_movement_never_passes_a_press_that_waits_for_the_picture() {
+    for latency in [80 * MS, 120 * MS, 160 * MS] {
+        let (mut rig, _) = start(CoordinateMode::Both, true, OWN);
+        rig.stage().probe_latency = Some(latency);
+        while rig.state().has_recent_evidence(rig.now()) {
+            rig.run(MS);
+        }
+        let from = rig.now();
+        let press = rig.submit(Some(9), touch(9, 0, Phase::Down)).expect("room");
+        let mut all = vec![press];
+        for _ in 0..25 {
+            all.push(rig.submit(None, motion()).expect("room"));
+            rig.run(8 * MS);
+        }
+        let order = sent(&rig, from, &all);
+        assert_eq!(
+            order.first(),
+            Some(&press),
+            "{latency}: {:?}",
+            rig.outcome(press)
+        );
+        rig.check();
+    }
+}

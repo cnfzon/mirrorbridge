@@ -22,7 +22,7 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,024 test functions. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,028 test functions. |
 | L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 74 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
@@ -295,12 +295,12 @@ P14, the same result from the same input, is checked by the second run of every 
 
 ### Hardening of step S4
 
-Master Task 007.4.1 added 53 test functions, all of them in virtual time.
+Master Task 007.4.1 added 57 test functions, all of them in virtual time.
 
 | Kind | Count | Where |
 |---|---|---|
-| Every error kind from every place that asks for metrics | 11 | `actor_metrics_errors.rs` |
-| Held gestures with other input, for 30 s, 60 s and ten minutes | 21 | `actor_gestures.rs` |
+| Every error kind from every place that asks for metrics | 13 | `actor_metrics_errors.rs` |
+| Held gestures with other input, for 30 s, 60 s and ten minutes | 23 | `actor_gestures.rs` |
 | Answers around and after the limit, turns during the barrier | 17 | `actor_deadline.rs` |
 | Properties S1 to S4 | 4 test functions, 100,000 cases each | `safety_properties.rs` |
 

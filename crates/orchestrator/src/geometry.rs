@@ -531,14 +531,21 @@ impl Geometry {
         }
     }
 
-    /// Whether these metrics, which came too late, differ from what is known. If they do not,
-    /// they say nothing.
-    pub fn is_contradicted_by(&self, metrics: Option<DeviceMetrics>) -> bool {
+    /// Metrics that came too late open nothing, because nobody knows when they were read. Returns
+    /// whether they show a change that nothing else has shown yet, neither a report nor the
+    /// picture. It is remembered, so the same value does not ask for a new picture twice.
+    pub fn read_too_late(&mut self, metrics: Option<DeviceMetrics>, around: &Surroundings) -> bool {
         let late = PhoneGeometry {
             metrics: metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: None,
         };
-        late.differs_from(&self.known) || late.differs_from(&self.reading)
+        let is_changed = if matches!(self.step, Step::SecondRead { .. }) {
+            late.differs_from(&self.reading)
+        } else {
+            late.differs_from(&self.known) && !self.is_explained(&late, around)
+        };
+        self.known = late.or(self.known);
+        is_changed
     }
 
     /// Another backend starts without metrics and readings.

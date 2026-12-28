@@ -879,3 +879,45 @@ fn the_end_of_a_modifier_stays_behind_an_earlier_movement() {
         rig.check();
     }
 }
+
+/// The screen is static, so a modifier has to wait for the answer to a probe. The movements of
+/// the held gesture live only for 50 ms and do not wait behind it.
+#[test]
+fn a_modifier_that_waits_for_the_picture_does_not_hold_the_gesture_back() {
+    for is_finger in [false, true] {
+        for is_overdue in [false, true] {
+            for latency in [20 * MS, 80 * MS, 200 * MS] {
+                let context = format!("{is_finger}, overdue: {is_overdue}, probe: {latency}");
+                let check_us = if is_overdue { 100 * MS } else { OWN };
+                let (mut rig, _) = start(CoordinateMode::Both, true, check_us);
+                rig.stage().probe_latency = Some(latency);
+                let press = if is_finger {
+                    touch(7, 0, Phase::Down)
+                } else {
+                    button(true)
+                };
+                rig.begin(Some(7), press);
+                let end = rig.now() + 3 * S;
+                while rig.now() < end || rig.state().has_recent_evidence(rig.now()) {
+                    rig.submit(Some(7), own_move(is_finger)).expect("room");
+                    rig.run(8 * MS);
+                }
+                let modifier = rig.submit(None, hold_key(0xE2, true)).expect("room");
+                let mut own = Vec::new();
+                for _ in 0..40 {
+                    own.push(rig.submit(Some(7), own_move(is_finger)).expect("room"));
+                    rig.run(8 * MS);
+                }
+                own.push(rig.submit(Some(7), own_end(is_finger)).expect("room"));
+                rig.run(300 * MS);
+                for id in own {
+                    assert_eq!(rig.refusal(id), None, "{context}");
+                }
+                assert_eq!(rig.calls(Method::Release), 0, "{context}");
+                let is_sent = rig.identity(modifier).is_some();
+                assert!(is_sent, "{context}: {:?}", rig.outcome(modifier));
+                rig.check();
+            }
+        }
+    }
+}

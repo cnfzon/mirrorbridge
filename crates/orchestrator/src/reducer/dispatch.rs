@@ -598,10 +598,15 @@ impl Step<'_> {
         if !lacks {
             return Decision::Dispatch(0);
         }
-        match self.overtaking() {
-            Some(index) => self.decide_about(index),
-            None => Decision::Wait,
+        if let Some(index) = self.overtaking() {
+            return self.decide_about(index);
         }
+        let Some(index) = self.passing_a_modifier() else {
+            return Decision::Wait;
+        };
+        // A movement can come for every slot, so nobody else would ask for the evidence.
+        self.wait_for_evidence();
+        self.decide_about(index)
     }
 
     fn decide_about(&mut self, index: usize) -> Decision {
@@ -669,6 +674,17 @@ impl Step<'_> {
             let same = envelope.gesture_id == Some(gesture_id) && !envelope.starts_effect();
             same && fits(envelope)
         })
+    }
+
+    /// A modifier that is pressed during a gesture waits for evidence, like everything that
+    /// starts an effect. The movements of the gesture need none and live only for 50 ms, so they
+    /// do not wait behind it. A press of the gesture keeps its place, and what follows it too.
+    fn passing_a_modifier(&self) -> Option<usize> {
+        let validator = self.s.control.validator.as_ref()?;
+        let mut queue = self.s.queue.iter().map(Entry::envelope).enumerate();
+        queue.next().and_then(|(_, first)| first.modifier())?;
+        let (index, next) = queue.find(|(_, envelope)| validator.continues_gesture(envelope))?;
+        next.moves().then_some(index)
     }
 
     /// The whole check of ADR-0002, point 6 except D4, with the sequence that the

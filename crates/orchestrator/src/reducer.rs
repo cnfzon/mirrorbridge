@@ -1509,12 +1509,12 @@ impl Step<'_> {
     /// The answer to a read of the barrier. If it came after its limit, it can only show that the
     /// phone is not the known one any more. Otherwise it counts like missing metrics.
     fn barrier_read(&mut self, mut reading: GeometryReading) {
-        let is_changed = reading.is_late && self.s.geometry.is_contradicted_by(reading.metrics);
-        if reading.is_late {
-            reading.metrics = None;
-        }
         let around = surroundings(self.core, &self.s.stream, &self.s.control);
         let geometry = &mut self.s.geometry;
+        let mut is_changed = false;
+        if reading.is_late {
+            is_changed = geometry.read_too_late(reading.metrics.take(), &around);
+        }
         if is_changed || !geometry.read_finished(&reading, &around, self.core.now_us) {
             // The picture may be older than the change.
             geometry.phone_changed(self.core.now_us);
@@ -1659,10 +1659,14 @@ impl Step<'_> {
         let mode = capabilities.coordinate_mode;
         let mut metrics = reading.metrics.and_then(|metrics| metrics.validate().ok());
         if reading.are_metrics_late {
-            if mode.accepts_absolute() && self.s.geometry.is_contradicted_by(metrics) {
+            // While a barrier runs, it finds out by itself, like with metrics in time.
+            let late = metrics.take();
+            let around = surroundings(self.core, &self.s.stream, &self.s.control);
+            let geometry = &mut self.s.geometry;
+            let is_used = mode.accepts_absolute() && geometry.snapshot().is_some();
+            if is_used && geometry.read_too_late(late, &around) {
                 self.phone_changed();
             }
-            metrics = None;
         }
         if !is_good || capabilities.capability_revision < known {
             // The report is not from this check, or the abilities are old. The metrics are

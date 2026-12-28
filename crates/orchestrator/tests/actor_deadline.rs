@@ -10,7 +10,9 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{ControlError, CoordinateMode, Delivery, ErrorKind, HealthReport};
+use mirrorbridge_contracts::{
+    ControlError, CoordinateMode, Delivery, ErrorKind, HealthReport, Orientation,
+};
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{ClosingCause, ControlEvent, Subsystem, UiEvent};
 use rig::{Mark, Method, Rig};
@@ -511,6 +513,175 @@ fn a_late_report_of_new_abilities_counts() {
             assert!(sim.is_open(), "{mode:?} {late}: {:?}", sim.causes());
             assert_eq!(sim.state.capability_revision(), Some(revision));
         }
+    }
+}
+
+/// The phone turns, reports that, and sends the last picture before the screen stands still. The
+/// first read of the barrier is heard too late. It only confirms what is known already, so it is
+/// like a missing one, and input opens without another picture.
+#[test]
+fn a_late_read_that_confirms_a_reported_turn_does_not_ask_for_another_picture() {
+    for late in [0, 1, MS, 400 * MS] {
+        let mut rig = ready(CoordinateMode::Both);
+        while rig.calls(Method::Metrics) == 0 {
+            rig.frame();
+            rig.run(5 * MS);
+        }
+        rig.run(MS);
+        rig.stage().metrics_us = LIMIT - 2 * MS;
+        rig.clear();
+        rig.fault(Fault::GeometryChanged(Some(support::landscape())));
+        rig.run(5 * MS);
+        rig.frame(); // The last one.
+        while rig.calls(Method::Metrics) == 0 {
+            rig.run(MS / 4);
+        }
+        let began = rig.times(|m| m == Method::Metrics, Mark::Called)[0];
+        rig.run_until(began + LIMIT - 10 * MS);
+        rig.clock.advance_to(began + LIMIT + late);
+        rig.stage().metrics_us = 0;
+        rig.poll_once();
+        rig.run(5 * S);
+        let causes = rig.state().closing_causes();
+        assert!(rig.is_open(), "{late}: {causes:?}");
+        let id = rig.begin(None, motion());
+        rig.run(50 * MS);
+        assert_eq!(rig.delivery(id), Some(Delivery::BackendAcknowledged));
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// A position needs an orientation. Without one, only the metrics can show the turn.
+fn turned(mode: CoordinateMode) -> Option<Orientation> {
+    (mode == CoordinateMode::Absolute).then_some(Orientation::LandscapeLeft)
+}
+
+/// The phone turns silently and the picture shows it. A barrier runs, and the metrics of a
+/// check or of the barrier itself come too late. Neither keeps input closed for ever, also on a
+/// static screen, and also if every read is late.
+#[test]
+fn late_metrics_never_hold_a_barrier_back_for_ever() {
+    for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
+        for from_check in [false, true] {
+            if mode == CoordinateMode::Absolute && !from_check {
+                continue; // The orientation is in time and shows the turn by itself (KI-31).
+            }
+            let context = format!("{mode:?}, from a check: {from_check}");
+            let mut sim = Sim::active(mode);
+            sim.auto.read_state = false;
+            sim.auto.read_geometry = false;
+            sim.run(S);
+            let (request_id, began_us) = (sim.state_request(), sim.state_request_us());
+            sim.metrics = Some(support::landscape());
+            sim.orientation = turned(mode);
+            sim.set_picture(support::LANDSCAPE_FRAME);
+            sim.frame();
+            sim.run(100 * MS);
+            if from_check {
+                let mut reading = sim.state_reading();
+                reading.are_metrics_late = true;
+                sim.control(ControlEvent::StateRead {
+                    request_id,
+                    began_us,
+                    result: Ok(Box::new(reading)),
+                });
+            }
+            let request_id = sim.geometry_request();
+            let mut reading = sim.geometry_reading();
+            reading.is_late = !from_check;
+            sim.auto = support::Auto::ALL;
+            if !from_check {
+                let result = Ok(Box::new(sim.state_reading()));
+                sim.control(ControlEvent::StateRead {
+                    request_id: sim.state_request(),
+                    began_us: sim.now,
+                    result,
+                });
+            }
+            let event = ControlEvent::GeometryRead {
+                request_id,
+                reading,
+            };
+            sim.control(event);
+            sim.run(5 * S); // Only probes and heartbeats, no picture.
+            assert!(sim.is_open(), "{context}: {:?}", sim.causes());
+            assert!(sim.state.geometry().is_some_and(|g| g.metrics().is_some()));
+        }
+    }
+}
+
+/// Every read of the barrier is too late, while the picture goes on. Without metrics, relative
+/// input works, and only positions wait for a read in time.
+#[test]
+fn reads_that_are_always_late_only_mean_missing_metrics() {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    sim.auto.read_geometry = false;
+    sim.metrics = Some(support::landscape());
+    sim.orientation = None;
+    sim.set_picture(support::LANDSCAPE_FRAME);
+    sim.frame();
+    let (mut last, mut open) = (0, 0);
+    for _ in 0..300 {
+        sim.run(100 * MS);
+        sim.frame();
+        let request_id = sim.geometry_request();
+        if request_id != last {
+            last = request_id;
+            let mut reading = sim.geometry_reading();
+            reading.is_late = true;
+            let event = ControlEvent::GeometryRead {
+                request_id,
+                reading,
+            };
+            sim.control(event);
+        }
+        open += u32::from(sim.is_open());
+        let metrics = sim.state.geometry().and_then(|g| g.metrics());
+        assert!(!sim.is_open() || metrics.is_none());
+    }
+    assert!(open >= 200, "open in {open} of 300 steps");
+}
+
+/// The metrics of a good check are late and different, and nothing else has shown a change. So
+/// the picture on the screen may be from before, and all input waits for a new one.
+#[test]
+fn late_metrics_of_a_check_that_differ_close_input_until_a_new_picture() {
+    for (mode, are_late, differ) in [
+        (CoordinateMode::Both, true, true),
+        (CoordinateMode::Both, true, false),
+        (CoordinateMode::Both, false, true),
+        (CoordinateMode::Absolute, true, true),
+        (CoordinateMode::Absolute, true, false),
+    ] {
+        let context = format!("{mode:?}, late: {are_late}, differ: {differ}");
+        let mut sim = Sim::active(mode);
+        sim.auto.read_state = false;
+        sim.run(S);
+        assert!(sim.is_open());
+        if differ {
+            sim.metrics = Some(support::landscape());
+            sim.orientation = turned(mode);
+        }
+        let mut reading = sim.state_reading();
+        reading.are_metrics_late = are_late;
+        sim.auto.read_state = true;
+        sim.control(ControlEvent::StateRead {
+            request_id: sim.state_request(),
+            began_us: sim.state_request_us(),
+            result: Ok(Box::new(reading)),
+        });
+        assert!(!sim.is_open(), "{context}");
+        sim.run(5 * S);
+        assert_eq!(sim.is_open(), !differ, "{context}: {:?}", sim.causes());
+        sim.set_picture(if differ {
+            support::LANDSCAPE_FRAME
+        } else {
+            support::PORTRAIT_FRAME
+        });
+        sim.frame();
+        sim.run(2 * S);
+        assert!(sim.is_open(), "{context}: {:?}", sim.causes());
     }
 }
 

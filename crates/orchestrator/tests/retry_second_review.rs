@@ -219,6 +219,26 @@ fn in_doubt_a_final_error_of_the_release_keeps_the_link() {
     }
 }
 
+/// The link stays, but only the user can go on. The good answer of a check that ran before does not
+/// change that.
+#[test]
+fn in_doubt_an_old_check_does_not_undo_a_final_error_of_the_release() {
+    for mode in MODES {
+        let mut sim = Sim::active(mode);
+        let request_id = until_check(&mut sim);
+        sim.auto.release = false;
+        sim.lose_a_command();
+        let (epoch, id, attempt) = sim.release();
+        let answer = ErrorKind::PermissionDenied;
+        sim.finish_cleanup(epoch, id, attempt, Err(answer));
+        assert_eq!(sim.view().control.state, ControlState::Failed, "{mode:?}");
+        check_works(&mut sim, request_id);
+        assert_eq!(sim.view().control.state, ControlState::Failed, "{mode:?}");
+        sim.run(5 * S);
+        assert_eq!(sim.view().control.state, ControlState::Failed, "{mode:?}");
+    }
+}
+
 /// A backend without events can never report the end of the operation, so nothing keeps its link.
 #[test]
 fn a_doubt_does_not_keep_the_link_of_a_backend_without_events() {

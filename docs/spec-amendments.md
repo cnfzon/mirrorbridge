@@ -21,6 +21,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Clarified by | [ADR-0011](adr/0011-late-probe-answers.md), accepted 2026-12-27, option 1. It says what ADR-0002, point 7, means for a late probe answer. The existing code already agrees, so the baseline keeps its number. |
 | Amended by | [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), accepted 2026-12-28. It gives a grace time to the closing causes that ADR-0004, point 3, does not list. No value of ADR-0004 changes and the code already agrees, so the baseline keeps its number. |
 | Amended by | [ADR-0016](adr/0016-heartbeat-schedule.md), [ADR-0017](adr/0017-metrics-after-lost-events.md) and [ADR-0018](adr/0018-evidence-of-an-unlock.md), accepted 2026-12-28 with step S4. They fill gaps and settle one contradiction between ADR-0004 and ADR-0005. No frozen interface changes. |
+| Amended by | [ADR-0014](adr/0014-first-reconnect-after-a-close.md), accepted 2026-12-29, option B with twelve limits. It settles a contradiction between ADR-0002 and ADR-0006. Nothing starts a reconnect before step S5, so no code changes and the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -32,7 +33,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Dispatch | A new effect needs evidence less than 250 ms old, or periodic evidence where a probe on request is not possible. Waiting never extends a deadline. |
 | Input gate | A set of closing causes, open only when it is empty. One cleanup request for each invalidation. |
 | Session state | Always computed by the table in ADR-0006 |
-| Retries | 5 attempts for the stream, two cycles of 5 for control, at most 5 starts in any 60 s for each |
+| Retries | 5 attempts for the stream, two cycles of 5 for control, at most 5 starts in any 60 s for each. The first automatic attempt of the stream after a reported close has no delay (ADR-0014). |
 | Control contract | Events with identity and fixed memory. A deterministic order for simultaneous events. Redacted `Debug`. |
 | Unknown operations | Never sent again. Input reopens only after a confirmed end, a rebuild with verified isolation, or the user's confirmation, each followed by cleanup and validation. |
 | Geometry | One writer of the epoch. Absolute input needs a `Valid` transform. An orientation counts only if W4 tested it. |
@@ -77,7 +78,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0018. |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0021, and on 2026-12-29 by ADR-0014. |
 
 ## Rules across several records
 
@@ -122,8 +123,9 @@ Each situation has exactly one result.
 | AM-21 | 2.5, ADR-0005, point 7, ADR-0017 | SR-17 | 0019 | Every error of the metrics call that is not about the link was read as "no metrics" | The kind decides, whichever call finds it. Only `UnsupportedOperation` and errors that can pass mean missing metrics. |
 | AM-22 | ADR-0016, point 7 | SR-14 | 0020 | While something is held, every new command went before an overdue check | Only the held gesture and what ends something |
 | AM-23 | ADR-0004, point 3, ADR-0016 | — | 0021 | Nobody says what a good report proves that was made after the limit | Nothing. Bad news always count. The results of commands keep the rule of ADR-0004. |
+| AM-24 | 3.6, ADR-0002, ADR-0006 | — | 0014 | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for attempt 1 of the stream after `TransportClosed`. It counts as before. Control and every other loss are unchanged. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, and AM-17 was PP-16. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, AM-17 was PP-16, and AM-24 was PP-15. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
 
 ## Pending proposals
 
@@ -133,9 +135,11 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
 | PP-13 | 3.5 | [0012](adr/0012-release-ownership.md) | Any cleanup of a newer control epoch ends a pending release (ADR-0003) | Only its origin or the user ends it | ADR-0003 |
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
-| PP-15 | 3.6 | [0014](adr/0014-first-reconnect-after-a-close.md) | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for the first attempt of the stream | Undecided. Nothing starts a reconnect yet. |
 | PP-17 | 3.6 | [0022](adr/0022-gesture-that-never-ends.md) | A held gesture that moves holds a check back without a bound (ADR-0020) | Four options, decided with measurements | ADR-0020 |
 | PP-18 | 3.6 | [0023](adr/0023-evidence-heard-late.md) | A report from within the limit counts however late it is heard (ADR-0021) | Three options | ADR-0021 |
+| PP-19 | 3.6, ADR-0006 | [0024](adr/0024-retries-while-the-phone-is-locked.md) | A refusal by a locked phone counts as a failure | A pace of 30 s without a charge, a pause after 5 minutes | ADR-0006. Nothing retries yet. |
+| PP-20 | ADR-0006 | [0025](adr/0025-healthy-for-thirty-seconds.md) | "Healthy for 30 s" is not defined | A span between proofs | Undecided. Nothing retries yet. |
+| PP-21 | 2.6, ADR-0006 | [0026](adr/0026-retry-hint-of-a-backend.md) | `retry_after_ms` has no meaning for a reconnect | A lower limit up to 5 minutes, above it the user | The hint has no effect |
 
 ## Decisions on open points of P1B-1
 
@@ -167,7 +171,7 @@ The decisions for phase P1B-2 (D1 to D4, the cleanup identity, and the policies 
 
 ## Tests and status of each amendment
 
-P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
+P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implements the session logic. [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md) are proposed and change nothing yet. The [test matrix](testing-matrix.md) has the state of each test. "RT" tests are defined in the ADRs, and "RT-X" tests above. [testing.md](testing.md#regression-test-contracts) counts them.
 
 | ID | Affected tests of the specification | New tests | Implementation | Verification |
 |---|---|---|---|---|
@@ -194,13 +198,14 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-21 | — | `actor_metrics_errors.rs`, S1 in `safety_properties.rs` | Done with S4 | PASS, simulated |
 | AM-22 | — | `actor_gestures.rs`, S3 | Done with S4 | PASS, simulated |
 | AM-23 | — | `actor_deadline.rs`, S2 | Done with S4 | PASS, simulated |
+| AM-24 | IT-10 | Listed in ADR-0014, and RT-06-06 | Not started, S5 | UNVERIFIED |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
-| PP-15 | — | Listed in ADR-0014 | Waits for the maintainer | UNVERIFIED |
 | PP-17 | — | Listed in ADR-0022 | Waits for the maintainer | UNVERIFIED |
 | PP-18 | — | Listed in ADR-0023 | Waits for the maintainer | UNVERIFIED |
+| PP-19 to PP-21 | IT-10 | Listed in ADR-0024 to ADR-0026 | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 

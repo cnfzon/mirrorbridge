@@ -1,142 +1,244 @@
-# Phase 1B-3, step S5: readiness of retries and reconnects
+# Phase 1B-3, step S5: design of retries and reconnects
 
-**Design only. Step S5 is not authorized, and nothing on this page is implemented.** Master Task 007.4 asked for it, and Master Task 007.4.1 for [section 6](#6-refinement-after-the-hardening-of-s4). Where the two differ, section 6 is newer. It checks the plan of S5 against [ADR-0006](adr/0006-session-derivation.md), [ADR-0002](adr/0002-static-screen-liveness.md), [ADR-0004](adr/0004-control-contract-amendments.md) and the code after [step S4](phase-1b3-s4-design.md). Names are proposals. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`. Sums of times are calculated and not measured.
+**Design only. Step S5 is not authorized, and nothing on this page is implemented.** Rewritten on 2026-12-29 for Master Task 007.4.2, against the code of `main` after step S4 (`805c468`). It replaces the text of Master Tasks 007.4 and 007.4.1. Names are proposals. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 
-**Result.** The state already asks for exactly one attempt for each side, `needed_attempt()`, and accepts its start, `AttemptDue`. S5 only has to decide **when** that start comes. The actor needs no new structure. Two questions should be answered first: [ADR-0014](adr/0014-first-reconnect-after-a-close.md), and what a locked phone costs ([question 2](#4-open-questions)).
+The nine contracts, each with its events, times and tests, are on a page of their own: [contracts of S5](phase-1b3-s5-contracts.md).
 
-ADR-0008, ADR-0012, ADR-0013 and ADR-0014 stay `Proposed`. S5 contains no recovery from `Unknown`, no path C and no state on disk. Those are S6 or need rulings of their own.
+**Result.** The state already asks for at most one attempt for each side, `needed_attempt()`. S5 decides when it starts, what it costs and when to give up. The structure of the actor, the frozen trait and the dependencies stay. [ADR-0014](adr/0014-first-reconnect-after-a-close.md) is accepted. Three proposals wait for the maintainer: [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md) (locked phone), [ADR-0025](adr/0025-healthy-for-thirty-seconds.md) (healthy for 30 s) and [ADR-0026](adr/0026-retry-hint-of-a-backend.md) (hint of a backend).
 
-## 1. What exists after S4
+## 1. Words
 
-| Part | State | Missing for S5 |
-|---|---|---|
-| `State::needed_attempt()` | At most one for each side, with an ID | Nobody starts it |
-| `StreamReconnect` | `requested_us` and `failed_us` | Whether the transport reported the end |
-| Control attempt | Only its ID | The time of the failure |
-| `Event::AttemptDue` | Starts the attempt if the ID is still the needed one. Today a caller sends it. | The state starts it by itself |
-| `automatic_starts` | Counts the starts | Number, cycle and window |
-| `UserEvent::RetryControl` | Starts at once | Gives a fresh budget |
-
-## 2. The topics
-
-| # | Topic | Proposal | Source |
-|---|---|---|---|
-| 1 | Owner of the budget | The reducer. One `Retry` for each side in the session: attempt number, cycle, the last five start times, since when the side is healthy. Fixed size, about 80 bytes each. The actor only waits for `next_deadline()`, so a replay shows every start. | ADR-0006; plan, section 7 |
-| 2 | Stream and control are independent | Two values of the same type that never read each other. A failure, a start and a reset of one side never change the other. A control attempt may run while the stream reconnects. | ADR-0006, "Separate budgets"; RT-06-04 |
-| 3 | First delay | 500 ms × factor, 400 to 600 ms, counted from the failure. Exception for the stream: topic 5. | ADR-0006 |
-| 4 | KI-21, option A | `earliest = max(requested, failed + delay)`. The times are never added together. After an evidence timeout the first attempt starts at the request, 2,000 ms after the newest evidence. | Ruling of 2026-12-27 |
-| 5 | KI-22 and ADR-0014 | Option B of ADR-0014: a close that the transport reported starts attempt 1 at once. **Needs its acceptance.** Without it, S5 would have to choose between two accepted records. | ADR-0014, proposed |
-| 6 | Reported close or evidence timeout | `StreamReconnect` gets `is_reported`. `TransportClosed` sets it, `Dead` and a failed pipeline do not. A report that follows a timeout removes the rest of the delay of attempt 1 and starts nothing twice. | ADR-0014, cases |
-| 7 | Backoff and jitter | The delay is a pure function of `(seed, side, number of this start in the session)`. The caller gives the seed with the session. No generator lives in the state, and two parts cannot take each other's numbers. Integer arithmetic: base × (800 + n mod 401) / 1,000. | ADR-0006; RT-06-15 |
-| 8 | Merging of requests | The existing rule stays: a second failure while an attempt is needed or runs asks for nothing. It also moves no time, or failures that repeat could delay the start for ever. | ADR-0006, "One task" |
-| 9 | Heartbeat loss and transport loss | Both end in the same place, `need_attempt()`. They differ before it: a lost link ends at once, a silent one after three checks. Control has no exception for a reported close, because ADR-0014 is about the stream only. The delay counts from the moment when control was given up. | ADR-0016; ADR-0006 |
-| 10 | Cleanup that fails | It ends the connection and asks for one attempt, as today. The new connection cleans up before it is `Ready`. If that fails too, it is the next failure of the same cycle. | ADR-0003, point 5; P1B2-P08-03 |
-| 11 | `ReleasePending` | Survives the loss, the waiting and the attempt. Only a release of the newest epoch removes it. RT-03-09 tests that input never opens in between. | ADR-0003 |
-| 12 | `Unknown` | A doubt stays through every reconnect and every reset of the budget. A connection that works again never ends it, and no command is sent again. While a doubt exists, a failed cleanup asks for the rebuild of ADR-0004, point 5, which counts once like any other start. | ADR-0004; P1B2-P08-04 |
-| 13 | `UserStop` | Ends every needed attempt in the same transition. A start and a stop in one batch: the stop comes first (ADR-0004, point 3). | ADR-0006, case 9 |
-| 14 | Session and epoch | An attempt has an ID of the process. `AttemptDue` with an old ID or session is stale. If the state starts attempts by itself, this event is needed only by tests. A new session has a new budget and an empty window. | ADR-0006, case 10 |
-| 15 | After the attempt was planned, before it starts | Before each start the state looks again: the side still needs it, no user action replaced it, the window has room. **The budget is used at the start and not at the planning.** An attempt that is cancelled costs nothing. `RetryControl` replaces a planned one and is refused while one runs. | ADR-0006; ruling on KI-21 |
-| 16 | Budget exhausted | Stream: `Failed` after the fifth failure, session `Faulted`. Control: 30 s, one more cycle, then `Failed`, and the picture stays. The start of the second cycle is the later of the cooldown and the window. With quick failures that is 60 s after the first start and not 30 s after the last failure. | ADR-0006 |
-| 17 | P1B2-P08-02 | The test of S4 goes on: after each of the six orders there is exactly one start, one use of the budget, a release of the new epoch before `Ready`, no repeated command, and an untouched stream. Then it is `PASS`. | Exit criterion 2 |
-| 18 | RT-02-02 | The stand-in in `stream_model.rs` goes away. The state must start the reconnect in the transition at 2,000 ms after the newest evidence, with ideal scheduling, also with the largest factor (600 ms after a failure at 1,000 ms). Then it is `PASS`. | KI-21 |
-| 19 | Contracts, tests, limits | [Section 3](#3-contracts-and-tests) | |
-| 20 | Open questions | [Section 4](#4-open-questions) | |
-
-**Healthy for 30 s** needs no timer. The state remembers since when a side is `Live` or `Ready`, and looks at the next failure whether 30 s have passed. So 29,999 ms continue the count, and 30,000 ms start again at 1 (RT-06-14). Since S4, a connection that works can leave `Ready` for a moment, see [question 7](#4-open-questions).
-
-**One start in the state:**
-
-1. A side fails. If no attempt is needed or running, it notes `failed_us` and `requested_us`, and calculates `earliest`.
-2. `next_deadline()` contains the later of `earliest`, the end of the cooldown, and the moment when the window has room.
-3. At that time the state writes the start into the window, raises the number, and returns `Connect` or the restart of the receiver. The new epoch follows the rules of today.
-4. The attempt ends with `Ready` or `Live`, or with a failure. A failure goes back to 1.
-
-## 3. Contracts and tests
-
-| Contract | Test |
+| Word | Meaning |
 |---|---|
-| RT-03-09 | A failed cleanup, the real delay, the new epoch, and a release before `Ready`. Also if the first release of the new epoch fails. |
-| RT-06-03 | No first frame for 5 s, ten times: `Discovering`, and the budget of the stream is untouched |
-| RT-06-06 | Five failures of the stream, `Faulted`, and no sixth start within an hour |
-| RT-06-07 | Ten failures of control, the pause, then `Failed`. The stream sees nothing. |
-| RT-06-13 | A failure every 100 ms for ten minutes, for each side and for both together: never more than five starts in 60 s |
-| RT-06-14 | 29,999 and 30,000 ms, for both sides |
-| RT-06-15 | The same seed twice, and two seeds that differ |
-| Completed as well | RT-02-02 and P1B2-P08-02. Apart from the 122: P1B2-P08-03, P1B2-P08-04, and the tests of ADR-0014 if it is accepted. |
+| Side | The stream or control. Each has a budget of its own, and they never read each other's. |
+| Request | "A new connection is needed", with an ID that is unique in the process. At most one for each side. |
+| Attempt | A request that has started. Its identity is the new `stream_epoch` or `control_epoch`. At most one for each side. |
+| Charge | The attempt counts as one of the five of its cycle. Exactly once, when it ends. |
+| Window | The times of the last five automatic starts |
+| Failure 0 | The loss that began everything. **It is not one of the five.** ADR-0006 says "after the fifth failure" and "no sixth start", so the five failures are those of the five attempts. |
 
-If all pass, the matrix has 94 contracts `PASS`, 4 `PARTIAL` and 24 not implemented: 7 new ones and RT-02-02.
+## 2. The parts
 
-More tests: one microsecond around every time; a stop, a change of the target, a lost authorization and `RetryControl` at each step of an attempt, also in one batch; a sleep of ten minutes, after which one start follows and not several; a `Connect` that never answers (5,000 ms); an actor that waits for an attempt and has no other timer; a property with 100,000 cases and a judge that counts starts in every window of 60 s by itself; mutants for every limit.
+| # | Topic | Design | Source |
+|---|---|---|---|
+| 1 | Owner of the budget | The reducer. One `Retry` for each side in the session. The actor only waits for `next_deadline()`, so a replay shows every start. | ADR-0006 |
+| 2 | Separate budgets | Two values of one type. A failure, a start or a reset of one side never changes the other. | ADR-0006 |
+| 3 | Identity of an attempt | The new epoch. Its answers are matched as today, so an answer of an older attempt is stale. | ADR-0004 |
+| 4 | Identity of a request | `attempt_id` of today, from the counter of the process. A second reason keeps the first request with its ID and its time. Only a later hint can move it (ADR-0026, point 6). | ADR-0006 |
+| 5 | Session and epoch | A new session has a new `Retry` and an empty window. Nothing of the old one is carried over. | ADR-0006 |
+| 6 | Automatic starts | The window gets its entry at the start. The charge follows when the attempt ends (ADR-0024). For everything but a lock, that is the same as "each automatic start counts". | ADR-0006 |
+| 7 | Retry by the user | Starts at once, with a new `Retry` and an empty window. It is no automatic start. Refused while an attempt runs. If it fails, the count begins at attempt 1. | ADR-0006 |
+| 8 | Jitter | A pure function of the seed of the session, the side, and the number of this start in the session. The caller gives the seed with `Event::Start`, so a replay has it. No generator lives in the state. | RT-06-15 |
+| 9 | Backoff | `base * (800 + n mod 401) / 1000` with integers. Bases 500, 1,000, 2,000, 4,000, 8,000 ms. Attempt 1 of the stream after a reported close: 0. | ADR-0006, ADR-0014 |
+| 10 | Window | A start at `t` needs fewer than five starts in `(t - 60 s, t]`. An entry that is exactly 60 s old does not count. | RT-06-13 |
+| 11 | Cooldown | Control only: 30 s after the end of attempt 5. Attempt 6 waits for the cooldown and the window, and for the delay of 500 ms after the failure, which is over by then. | ADR-0006 |
+| 12 | Healthy for 30 s | A span between proofs, [section 5](#5-healthy-for-30-s) | ADR-0025, proposed |
+| 13 | Locked phone | A pace of 30 s, not charged, a pause after 5 minutes | ADR-0024, proposed |
+| 14 | `retry_after_ms` | A lower limit up to 5 minutes, above it the user | ADR-0026, proposed |
+| 15, 16 | Kinds of errors | [Section 6](#6-which-errors-are-tried-again) | ADR-0006, ADR-0019 |
+| 17 | First-frame timeout | 5,000 ms after `SenderConnected` without a picture, the state goes back to `Discovering`. It takes a **new** `stream_epoch` and asks for a receiver, so that a late picture of the old sender cannot count. No charge and no entry in the window. The pace is limited by the 5 s themselves. | ADR-0006, point 3; the epoch is new here |
+| 18 | Several failures | While a request or an attempt exists, another failure of the same epoch asks for nothing | ADR-0006 |
+| 19 | Failed cleanup | Ends the connection and asks for one attempt, as today. In doubt it does not (ADR-0004, point 5, belongs to S6). | ADR-0003 |
+| 20 | Lost heartbeat | Three failures in a row, one last release, then one request | ADR-0016 |
+| 21 | `TransportClosed` | Marks the request of the stream as reported. Attempt 1 then has no delay. | ADR-0014 |
+| 22 | The receiver ended | `Fatal`: `Failed`, no attempt. A process that ended is reported as `TransportClosed`. The adapter of P2 decides which one it is. | ADR-0014 |
+| 23 | `UserStop` | Ends requests and attempts. [Section 3](#3-one-start) says why a deadline must not start anything. | ADR-0004 |
+| 24 | `RetryControl` | Replaces a waiting request, its hint and the wait of a lock. If it comes together with a start that is due, there is one connection, and it is the user's. | ADR-0006 |
+| 25 | Another target | Ends the request, the attempt and the whole `Retry` of control. The first connection to the new target is no automatic start. A lock that was left stays (ADR-0018). | ADR-0006, ADR-0018 |
+| 26 | `Unknown` | Stays through every attempt, reset and pause. No command is sent again. | ADR-0004 |
+| 27 | `ReleasePending` | Only a release of the newest epoch that succeeds removes it. An attempt, a reset or a pause never does. | ADR-0003 |
+| 28 | Suspend and resume | One transition after waking, with one start for each side at most, however many times have passed. If the clock stands still during the sleep, every wait only becomes longer. | [Pre-device plan](pre-device-safety.md#1-suspend-and-resume-adr-0023) |
+| 29 | End of the clock | Sums saturate. A time of `u64::MAX` is never due, and the actor does not set its timer to it. So a wait that would end there becomes `Failed` at once, or control would wait for ever without a word. | S4 |
+| 30 | Bounds | [Section 8](#8-bounds) | |
+| 31 | `AttemptDue` | Only with the feature `test-fixtures`, like `CommandDispatched`. 16 lines of the tests use it. A product cannot start an attempt from outside, and the isolation script gets a forbidden line for it. | P1B2 |
+| 32 | Actor | No new call, port or timer. `ConnectFailed` and four other events carry the hint. | [Section 4](#4-errors-on-their-way-to-the-state) |
+| 33 | KI-30 | If a backend goes on with checks that were dropped, a phone that works is given up every 8.3 to 8.5 s. It is never healthy for 30 s, so the budget ends and control becomes `Failed`. S5 cannot tell this from a bad link. **Measure KI-30 before such a backend is used with S5.** | KI-30 |
 
-| Limit | Value |
+## 3. One start
+
+1. A side fails. If no request exists, the state notes the time of the failure, the time of the request, whether the transport reported it, and the hint.
+2. `earliest = max(request, failure + delay, hint, window, cooldown, wait of a lock)`. `next_deadline()` contains it.
+3. **At the end of the transition, after every event,** the state starts the attempt if `earliest <= now`, the side still needs it, no command and no release runs, and no other target waits. It writes `now` into the window and returns `Connect` or `StartReceiver`.
+4. The attempt ends once: it works, it fails, it was refused by the lock, or it was ended. Then it is charged or not, and 1 follows if necessary.
+
+**Why "at the end".** `transition()` processes every deadline that has passed at its own time, and only then the events. That is right for limits. A start would be wrong there: if the actor wakes 5 ms after `earliest`, and a `UserStop` is in the same batch, the deadline comes first. `Connect` would go out, and the stop only after it. The same holds for a lost authorization, another target and a lock. The older text of this page said "the stop comes first", and with a start at the deadline that would have been false. Replacing a target and dispatching a command already wait for the last moment of a transition (`Moment::is_last`), and a start has to do the same. It also gives one start after a sleep, and not one for each deadline.
+
+**A start that is due but blocked.** `next_deadline()` leaves out times that are not later than now. So a blocked start has no deadline any more, and an event has to bring the next look. Each reason has one, and a test has to show it: a running command ends with `CommandFinished`, a release with `CleanupFinished` after 1,000 ms at most, and another target replaces the request.
+
+**The old link.** Today the state asks for `Disconnect` only together with the next `Connect`. Without S5 nobody sees a difference. With S5, a wait can take 5 minutes, or for ever in `Failed`, and the backend keeps its link for all this time ([KI-34](known-issues.md)). S5 should ask for `Disconnect` when the wait begins, except while control waits for an unlock on that link, or while a doubt may still end on it.
+
+## 4. Errors on their way to the state
+
+CR-44, confirmed. `ControlError` has `kind`, `delivery`, `diagnostic_code` and `retry_after_ms`. **No path brings `retry_after_ms` or `diagnostic_code` to the reducer.** For `connect`, `release_all`, `health_check` and `device_metrics` they are lost in `perform()` of `executor.rs`, for `execute` in `executed()` of `actor.rs`, and for `disconnect` the whole error is dropped.
+
+| # | Source | Original type | In the executor | In the actor | Event of the reducer | Kept | Lost | Matters for a retry | Matters for a delivery | Checked against | S5 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `connect()` | `ControlError` | `Err(kind)` | `connect_failed` | `ConnectFailed(kind)` | Kind | Hint, code, delivery | Yes, the main case | No | Session, epoch, and that it connects | Add the hint |
+| 2 | `execute()` | `ControlError` | Whole error | `executed` | `CommandFinished { delivery, error }` | Kind, delivery | Hint, code | Only if the kind ends the link | **Yes** | Session, epoch, sequence | Add the hint. Keep it from `is_dying` to the end of the last release, where today only `TransportLost` arrives. |
+| 3 | `release_all()` | `ControlError` | `Err(kind)` | `released` | `CleanupFinished { result }` | Kind, start of the call | Hint, code, delivery | Yes. It ends the connection. | No | Session, epoch, cleanup ID, attempt | Add the hint. **Classify a lock before the kind becomes `Transient`** ([below](#a-lock-that-loses-its-name)). |
+| 4 | `health_check()` | `ControlError` | `Err(kind)` | `check_failed` | `StateRead { Err(kind) }` | Kind, start of the call | Hint, code | If it ends the link, or is the third failure | No | Session, epoch, request ID; bad news also for a replaced check | Add the hint |
+| 5a | `device_metrics()` of a check, about the phone (ADR-0019) | `ControlError` | `Err(kind)` | `check_failed` | `StateRead { Err(kind) }` | Kind | Hint, code | As 4 | No | As 4 | Add the hint |
+| 5b | The same, `DeviceLocked` | `ControlError` | `Err(kind)` | A report that says "locked" | `StateRead { Ok }` | The lock | Hint, code | No, the connection stays | No | As 4 | None |
+| 5c | The same, every other kind | `ControlError` | `Err(kind)` | Missing metrics | `StateRead { Ok, metrics: None }` | That they are missing | Kind, hint, code | No, no attempt follows (ADR-0017) | No | As 4 | None |
+| 5d | `device_metrics()` of the barrier | `ControlError` | `Err(kind)` | `ReadRefusal` if it is about the phone | `GeometryRead { refusal }` | Kind of a refusal | Hint, code. The kind of every other error. | If it ends the link | No | Session, epoch, request ID | Add the hint to `ReadRefusal` |
+| 6 | `disconnect()` | `ControlError` | Dropped | `disconnected` | `Disconnected`, or nothing after a given-up attempt | That it is over | Everything | No. The link is not used again, and nothing may wait for a hint of it. | No | Session, epoch, teardown | None |
+| 7 | Event channel | `BackendEvent` in an `EventSnapshot` | — | `read_channel` | `Observed(snapshot)` | Everything | — | `Disconnected`, `AuthorizationLost`, lock and unlock | `OperationEnded` | Session and epoch in the channel and in the reducer, counters | None. An event has no hint. |
+| 8 | Time limits of the actor | None, the actor makes the kind | — | `gives_up` | `ConnectFailed`, `CleanupFinished` or `StateRead` with `Timeout`. Metrics of a check: missing. A disconnect counts as done. A read of the barrier: an empty reading. | Kind `Timeout` | Nothing. There is no answer of the backend. | Yes | No. Without an answer nothing is known, so a command is never judged here. | As the call | No hint, `None` |
+| 9 | The actor gives a call up | None | — | `gives_up`, `end` | A command: `Unknown` if it had started, else `NotSent`. A release for a disconnect: `Cancelled`. A connect for a newer one: nothing. | Delivery | Whatever the backend would have said later | No. Whoever gave it up has decided already. | **Yes** (KI-14) | As the call | None |
+| 10 | Replaced in its place, or no longer awaited | None | — | `Places::put`, `next_call` | Nothing | — | The request, which nobody waits for | No | A command is never replaced | IDs only grow, and an old answer is stale | None |
+| 11 | `Ports::backend()` | `ErrorKind` | — | `connect_failed` | `ConnectFailed(kind)` | Kind | Nothing | Yes | No | As 1 | No hint |
+
+**Verified, not only read.** A program outside the workspace, without the feature `test-fixtures`, with a backend of its own: five places (`connect`, release, first check, later check, metrics), four kinds, and the hints `None`, 0, 1, 500, 30,000 and `u64::MAX` ms. In all 20 groups the inputs of the reducer, the calls and the final state were identical for every hint. `execute` and the barrier were only read.
+
+### Which type carries it
+
+| | A. Whole `ControlError` | **B. A small type of the orchestrator (recommended)** | C. One more field `retry_after_ms` | D. The actor turns the hint into a time |
+|---|---|---|---|---|
+| Form | Events carry the error of the backend | `Failure { kind, retry_after_ms }` in place of `ErrorKind` | `ConnectFailed(kind, hint)` and so on | `not_before_us` in the event |
+| Frozen contract | Unchanged | Unchanged | Unchanged | Unchanged |
+| Public API | Five events change | Five events change, once | Five events change, each in its own way | Five events change |
+| Size (measured: `ControlError` 40 bytes, kind and hint 24, `Event` 128, `Effect` 112) | 40 for each | 24 for each. `Event` must not grow by more than 16. | The same | 24 |
+| Effects | Unchanged | Unchanged | Unchanged | Unchanged |
+| Memory | Fixed | Fixed | Fixed | Fixed |
+| Replay | The code is a static text, equal in each replay | Two numbers | Two numbers | Depends on when the actor read the clock, so the event no longer shows what the backend said |
+| Stale events | The identity of the event | The same | The same | The same |
+| Privacy | A code chosen by an adapter reaches the log of the inputs | Nothing but numbers and a kind | The same | The same |
+| Meaning | `delivery` of a `connect` means nothing and invites a wrong use | Only what the state needs | Easy to forget at one place | Two owners of the time |
+| Tests | More values to compare | One constructor for tests | Each place by itself | Clock in every test |
+
+B, because the compiler then finds every place that must decide about the hint. `diagnostic_code` stays out: no rule needs it, and diagnostics belong to P5.
+
+### A lock that loses its name
+
+`cleanup_finished()` turns `DeviceLocked` into `Transient` in two cases: if the link is already dying, and if an unlock was reported during the release. The lock itself is remembered, so this is right today. For the budget it would be wrong in the second case: the refusal would be charged as a failure of the transport. In the first case it is right, because the link failed first. S5 has to decide about the budget from the original kind.
+
+## 5. Healthy for 30 s
+
+CR-45, [ADR-0025](adr/0025-healthy-for-thirty-seconds.md), proposed. Four definitions on the same timelines of control. A script outside the product calculated them. "Reset" means that the next failure begins at attempt 1.
+
+- **A:** from the first proof to the end of the connection. The older text of this page.
+- **B:** `Ready` without a break.
+- **C:** a predicate about the connection, evaluated at its end.
+- **D:** a span between proofs that are at most 5 s apart, with named ends. The reset happens at the proof that completes 30 s.
+
+| # | Timeline | A | B | D |
+|---|---|---|---|---|
+| 1 | Last proof 29,999 ms after the first, lost 500 ms later | Reset | Reset | Goes on |
+| 2 | Last proof 30,000 ms after the first | Reset | Reset | Reset |
+| 3 | One failed check at 20 s, lost at 45 s | Reset | Goes on | Goes on |
+| 4 | A failed check every 20 s for 10 minutes | Reset | Goes on | Goes on |
+| 5 | New abilities every 20 s, all checks good | Reset | **Goes on** | Reset |
+| 6 | Metrics missing for 60 s, mode `Absolute` | Reset | **Goes on** | Reset |
+| 7 | Locked for 60 s, checks answer | Reset | **Goes on** | Reset |
+| 8 | Doubt for 60 s, release succeeded | Reset | **Goes on** | Reset |
+| 9 | Doubt for 60 s, every release failed | **Reset** | Goes on | Goes on |
+| 10 | Hangs after the first proof for 60 s | **Reset** | **Reset** | Goes on |
+| 11 | Sleeps for 10 minutes after 5 s, lost 3 s after waking | **Reset** | **Reset** | Goes on |
+| 12 | Gesture without end from 10 s to 70 s, then lost | **Reset** | **Reset** | Goes on |
+| 13 | The same, then 30 s of checks | Reset | Reset | Reset |
+| 14 | Lost after 29 s, again and again | Goes on | Goes on | Goes on |
+| 15 | Healthy for 60 s, then silent, three failed checks | Reset | Goes on | Reset |
+
+Bold results are the counterexamples. Row 15 is one against C, and against a first version of D: if the time is evaluated at the end, the failed checks that show the loss also erase the health before it. So D resets at the proof. Row 10 cannot last for 60 s with the heartbeat of S4, unless a gesture never ends, which is row 12.
+
+The truth table with 19 situations is in the ADR.
+
+## 6. Which errors are tried again
+
+| Kind | From `connect`, the first release or a proof | From a command, or a heartbeat of a working connection |
+|---|---|---|
+| `Transient`, `Timeout`, `Cancelled` | Charged, next attempt | No attempt. In a heartbeat: one of three failures. |
+| `TransportLost` | Charged, next attempt | One release, then a request |
+| `StaleSession` | Charged, next attempt, defect reported | The same, defect reported |
+| `Internal` | Charged, next attempt | Checked again. In a heartbeat: one of three failures. |
+| `InvalidArgument`, `InvalidSequence`, `StaleGeometry` | Charged, next attempt, defect reported | No attempt. In a heartbeat: one of three failures. |
+| `CapabilityChanged` | `connect` and release: charged, defect reported. Proof: checked again. | Checked again |
+| `DeviceLocked` | [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md) | The connection stays |
+| `UnsupportedOperation` | **Never**, `Unsupported` | Checked again |
+| `HardwareUnsupported`, `ProtocolMismatch` | **Never**, `Unsupported` | **Never** |
+| `PermissionDenied` | **Never**, `Failed` | **Never** |
+| `AuthExpired` | **Never**, `Unauthorized` | **Never** |
+| Stream: `TransportClosed`, evidence timeout, failed rebuild | — | Request |
+| Stream: `Fatal` | — | **Never**, `Failed` |
+
+This is what the code does since S4, with the charge added. "Never" also ends a request that waits, a cooldown and the wait of a lock. An error with a hint stays in its row.
+
+## 7. Three failures at once
+
+Cleanup failure, heartbeat loss and `Disconnected`. Whatever the order: one request, one start, one charge at most, no command again, `ReleasePending` until a release of the new epoch succeeds, and an untouched stream.
+
+**The actor cannot produce every order.** It makes one call at a time, a waiting release goes before a check, and the channel is read once in each turn before the answers. Read from the code, to be shown by a test in S5:
+
+| Order | Can a real actor produce it? | How |
+|---|---|---|
+| Heartbeat, cleanup, `Disconnected` | Yes | The third check fails, the last release fails, then the event |
+| Heartbeat, `Disconnected`, cleanup | Yes | The event arrives while the last release runs. Its answer is stale then. |
+| `Disconnected` first, then the others | Only as stale answers | The link ends, and its calls end with it |
+| Heartbeat and `Disconnected` in one turn | Yes | `the_third_failure_and_a_disconnect_at_once_need_one_attempt` exists |
+| Cleanup and `Disconnected` in one turn | Yes | The event is ranked before the answer |
+| Cleanup first, then the heartbeat | Only in doubt | Without a doubt a failed release ends the connection. In doubt it stays, and the next checks can still fail. |
+| Cleanup and heartbeat in one turn | No | Two answers of two calls that never run together |
+
+So the test of S5 has three levels, and none replaces another:
+
+1. **Reducer:** all six orders, in one batch and one by one, in three modes, injected. It shows that the rules hold, and nothing about the actor. The part without the start exists: `p1b2_p08_02_…`.
+2. **Actor and mock:** each order marked "Yes" or "Only in doubt", from the real heartbeat loss up to `Ready` again.
+3. **Property with the actor:** it writes down which orders occur in 100,000 random runs. An order marked "No" that occurs is a mistake of this table. An order that never occurs is reported as "not produced" and never as passed.
+
+## 8. Bounds
+
+| | Limit |
 |---|---|
-| Needed or running attempts | 1 for each side |
-| Automatic starts | 5 in any 60 s for each side. Stream 5 in a row, control 10. |
-| Deadlines | One more for each side. A start moves it or removes it, so it cannot repeat within a transition. |
-| Effects | The same as today for a start by a caller. The bounds of a batch have to be searched again, because two sides can start in one transition. |
-| Memory | About 200 bytes more in `State` |
+| Requests and attempts | One of both together for each side |
+| Automatic starts | At most 5 in any 60 s for each side. Without a reset: 5 for the stream, 10 charged ones and at most 131 in total for control (ADR-0024). |
+| Longest wait without a word to the user | 5 minutes |
+| Deadlines | One more for each side |
+| Starts in one transition | One for each side |
+| Effects | A start of control gives `Disconnect` and `Connect`, one of the stream `StartReceiver`, as today with `AttemptDue`. New: both sides in one transition, and a `Disconnect` at the beginning of a wait. The search for the largest batch (13 found, 37 by the rules, 96 allowed) has to run again. |
+| State | For each side: five times, two counters, a request with four times, a span with two. About 130 bytes, so about 260 more than the 2,128 of today. To be measured. |
+| Loops | None. A transition starts nothing twice, because a start removes its request. |
 
-## 4. Open questions
+## 9. Order of the work, if it is authorized
 
-| # | Question | Recommendation | Without it |
-|---|---|---|---|
-| 1 | Accept [ADR-0014](adr/0014-first-reconnect-after-a-close.md), option B? | Yes | S5 cannot fulfil both records |
-| 2 | **What does a locked phone cost?** A backend that refuses the connection or the first release while the phone is locked fails each time. With the rules of today, ten attempts are used after about 80 s if each one is refused at once, and control is `Failed` although nothing is broken. This happens whenever a phone stays locked for longer than that. | A lock ends the counting: with events, wait for the unlock without an attempt (as today). Without events, one attempt every 30 s that does not use the budget, but stays within the window. **This needs an ADR**, because ADR-0006 counts every automatic start. | The user has to press "retry" after each longer lock |
-| 3 | Does `retry_after_ms` of an error have an effect? The specification has the field and no rule. | The later of it and the own delay, with an upper limit of 60 s, so that a backend cannot stop the recovery | It stays without effect |
-| 4 | Is `AttemptDue` still an event of the public interface? | No. The state starts attempts, and tests use virtual time. | Two ways to start |
-| 5 | Is a connection that authorizes and then fails its first health check a failed attempt or a new failure? | A failed attempt: only `Ready` for 30 s resets, so the result is the same | — |
-| 6 | Which part starts the receiver again after its process has ended? | The state asks as today, and the adapter of P2 does it | P2 |
-| 7 | Does the 30 s of a healthy side start again when it leaves `Ready` for a moment? Since S4 this happens on a connection that works: a cleanup while a check is overdue, new abilities, or metrics that are missing in the mode `Absolute`. | No. The time runs from the first `Ready` of a connection until that connection ends, so only a real failure starts it again. ADR-0006 says "`Live` or `Ready`" and does not consider this case. | A good connection could use up its budget over a day, because its count never starts again |
+1. `Failure` in place of `ErrorKind` in five events. No other behavior changes, and every recorded trace is compared.
+2. `Retry` with its pure functions, unit tests and a judge of its own.
+3. The stream: RT-02-02, RT-06-03, RT-06-06, ADR-0014.
+4. Control: RT-06-07, RT-03-09, P1B2-P08-03 and -04.
+5. The accepted ones of ADR-0024 to ADR-0026.
+6. RT-06-13 to -15 and the properties.
+7. P1B2-P08-02 on its three levels.
+8. `AttemptDue` behind the feature, bounds, mutation tests, independent review.
 
-## 5. Order of the work, if it is authorized
+## 10. What was checked
 
-1. `Retry` with its pure functions and its unit tests.
-2. The stream: RT-02-02, RT-06-03, RT-06-06.
-3. Control: RT-06-07, RT-03-09, P1B2-P08-03 and -04.
-4. RT-06-13 to -15 and the property.
-5. P1B2-P08-02 in six orders with the actor.
-6. Bounds, mutation tests, and an independent review.
-
-## 6. Refinement after the hardening of S4
-
-ADR-0008, ADR-0012, ADR-0013 and ADR-0014 are still `Proposed`. "Needs a ruling" means that an accepted record would have to change.
-
-| # | Question | Answer | Needs a ruling |
-|---|---|---|---|
-| 1 | Does ADR-0014, option B, fit KI-21 and the code of S4? | Yes. Its first delay is 0 for a close that the transport reported, so `max(requested, failed + 0)` is the request. It is about the stream only. Nothing of ADR-0019 to ADR-0021 touches the stream. | ADR-0014 |
-| 2 | What does a locked phone cost? | Only an attempt that **starts** costs something. Since S4 a lock on a connection that works starts none: the connection stays, and heartbeats ask. What is left is a backend that refuses `connect` or the first release because of the lock. | Yes, see 3 |
-| 3 | How does a long lock not end in endless attempts, or in `Failed`? | An attempt refused with `DeviceLocked` raises no attempt number, but goes into the window. The next one follows after 30 s. That is 2 per minute, never two at once, and the screen says "locked". It has no limit in number while the phone stays locked. If that is not wanted: stop after a time, and wait for the user. | Yes, ADR-0006 counts every start |
-| 4 | Backends with and without events | What matters is whether the **connection** still exists, and not only whether the backend has events. An unlock can only be reported on a connection that is open. So: open connection with events, wait. Open connection without events, heartbeats. No connection, point 3 for both kinds. | With 3 |
-| 5 | `retry_after_ms` | A wish to wait longer: `earliest = max(own delay, failed + retry_after)`. It never shortens a delay, and it never makes an error retryable that is not. More than 60 s counts as 60 s, so that no backend can stop the recovery. A senseless value cannot overflow, because the sum saturates. | Yes, the specification has no rule |
-| 6 | What exactly is healthy for 30 s? | The time since the **first good proof of this connection** until this connection ends, at least 30,000 ms. For the stream: since the first `Live` of this epoch. It is looked at when the next failure comes, so there is no timer. | Yes, it makes "`Live` or `Ready`" in ADR-0006 more precise |
-| 7 | Do missing metrics stop that time? | No. The connection works (ADR-0005, point 7), also in the mode `Absolute`, where control leaves `Ready` | With 6 |
-| 8 | Does leaving `Ready` for a moment start it again? | No. New abilities, an overdue check after a cleanup, a lock and lost events with a good proof all leave the connection as it is | With 6 |
-| 9 | `Unknown` and `ReleasePending` | They keep input closed and change nothing in the budget. With a doubt, control never becomes `Ready`. With the words of ADR-0006 the count of such a connection would never start again, and with point 6 it does. No attempt ends a doubt. | With 6 |
-| 10 | What does starvation change? | A loss can be found late (8.5 s) or never during an endless gesture (ADR-0022). The delay counts from when it is found, so no attempt starts early or twice. **But if a backend goes on with checks that were dropped, a healthy connection can be given up every 8.3 to 8.5 s (KI-30). It never gets healthy for 30 s, so the ten attempts are used up and control becomes `Failed` on a phone that works.** Decide KI-30 before such a backend is used with S5. | KI-30 |
-| 11 | Errors that must not be tried again (CR-33) | `AuthExpired`, `PermissionDenied`, `HardwareUnsupported` and `ProtocolMismatch` start nothing, and end a planned attempt and a running cooldown, whichever call found them. Only `RetryControl`, `Reauthorized` or another target goes on, with a fresh budget. `StaleSession` and `TransportLost` ask for one counted attempt. | No, ADR-0006 and ADR-0019 |
-| 12 | Does `AttemptDue` have to stay? | Not for the product: the state starts attempts at a deadline. Many tests of today use it. So S5 keeps it for tests only, behind the feature `test-fixtures`, and the same rules apply to it. | No |
-| 13 | The contracts of S5 | Below | |
-| 14 | P1B2-P08-02 | Below | |
-
-**Contracts and what each one needs first**
-
-| Contract | Needs | Decisive check |
+| Claim | How | Kind of evidence |
 |---|---|---|
-| RT-02-02 | ADR-0014 or the ruling on KI-21 alone | The start is in the transition at 2,000 ms, and not a caller's |
-| RT-03-09 | — | Input never opens between the failed cleanup and the release of the new epoch |
-| RT-06-03 | — | Waiting for a first frame uses no budget |
-| RT-06-06 | — | No sixth start within an hour of virtual time |
-| RT-06-07 | Point 3 for a locked phone | Ten failures, the pause, `Failed`, stream untouched |
-| RT-06-13 | — | A judge of its own counts every window of 60 s |
-| RT-06-14 | Point 6 | 29,999 and 30,000 ms, also with a doubt and without metrics |
-| RT-06-15 | — | Same seed, same times |
+| No hint reaches the reducer | Program with a backend of its own, 20 groups of 6 hints | Executed, code of `main` |
+| Times of the starts, the window, the hints, the 131 | Model of the rules in Python, 100,000 random runs and regular patterns | Executed, **a model and no product code** |
+| Table in section 5 | Script, 15 timelines | Executed, a model |
+| Deadlines come before events, the order of failures, the old link | Read. The old link was also seen in the program: ten seconds after the failure, no `disconnect`. | Code of `main` |
+| Any behavior of a real backend or phone | — | `UNVERIFIED` |
 
-**P1B2-P08-02 is complete when all three levels pass.**
+Times of the model with a factor of 1.0, attempts that fail at once, in ms after the loss:
 
-| Level | Today | S5 adds |
-|---|---|---|
-| Reducer, six orders, three modes, batched and one by one | PASS | One start by the state, one use of the budget |
-| Actor and mock | One order that can happen (`the_third_failure_and_a_disconnect_at_once_need_one_attempt`) | Every order that the actor can produce, with a real heartbeat loss, up to `Ready` again: one connection, a release before `Ready`, no repeated command, stream untouched |
-| Orders that the actor cannot produce | Only an argument from reading the code | A property that shows that they do not occur, or their test |
+| Case | Starts |
+|---|---|
+| Stream, silent loss (delay from the failure) | 500, 1,500, 3,500, 7,500, 15,500, then `Failed` |
+| Stream, reported close | 0, 1,000, 3,000, 7,000, 15,000, then `Failed` |
+| Control | 500, 1,500, 3,500, 7,500, 15,500, then 60,500, 61,500, 63,500, 67,500, 75,500, then `Failed` |
+| Control, locked | 30,000, 60,000, … 270,000 after the first refusal, then the pause at 300,000 |
 
-**Before S5 starts:** ADR-0014, and one new ADR for points 3, 5 and 6. Everything else follows from accepted records.
+The second cycle of control begins at 60,500 and not at 45,500, because the window is full until then.
+
+## 11. Before S5 can start
+
+| # | Needed | From | Recommendation |
+|---|---|---|---|
+| 1 | Authorization of S5 | Maintainer | After this page is accepted |
+| 2 | ADR-0024, locked phone | Maintainer | Accept. Without it, a lock of 75 s makes control `Failed`. |
+| 3 | ADR-0025, healthy for 30 s | Maintainer | Accept option D. RT-06-14 needs an answer. |
+| 4 | ADR-0026, hint | Maintainer | Accept option D with 5 minutes. Without it, the hint stays without effect. |
+| 5 | **An attempt of the stream that nobody answers.** A receiver cannot call the iPhone back. After `StartReceiver`, the state is `Recovering` until a sender connects, and no record gives that an end. | Maintainer | After 5,000 ms without a sender: `Discovering`, and the attempt is charged. Then the user has to start mirroring again, and no further attempt runs. |
+| 6 | The disconnect at the beginning of a wait (KI-34) | Maintainer | As in [section 3](#3-one-start) |
+
+Not needed for the phase with a mock, but before a real backend: KI-30, KI-27 to KI-29, ADR-0022, ADR-0023. ADR-0008, ADR-0012 and ADR-0013 belong to S6 or later.

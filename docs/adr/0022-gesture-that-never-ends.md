@@ -32,6 +32,8 @@ None yet. The maintainer decides before the device phase.
 
 **Recommendation:** measure the time of a check in M4 and P4 first. Then D as a condition for the capability, and C for the rest.
 
+**Direction of the maintainer, 2026-12-29 (Master Task 007.4.2). The status stays `Proposed`.** Option D is evaluated first. A backend that cannot report events in a way that can be trusted has to show in another way that a held gesture is safe, and only then option C is considered. Until the timing of a real backend is measured, nobody may claim that a held gesture has a reliable upper limit. The schedule of the heartbeat does not change.
+
 ## Compatibility impact
 
 None while it is proposed. B changes what the user sees. D changes which capabilities an adapter may declare, not the frozen trait.

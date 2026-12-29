@@ -335,6 +335,37 @@ fn rt_06_07_control_tries_two_cycles_and_the_stream_stays() {
     }
 }
 
+/// P08-03. The release of a held button fails on every connection. Ten starts, and then only the
+/// user can go on. The connection after that releases the button.
+#[test]
+fn p1b2_p08_03_no_release_ever_works() {
+    let mut rig = open();
+    rig.begin(Some(1), button(true));
+    rig.run(20 * MS);
+    let sent = rig.stage().starts.len();
+    let error = hinted(ErrorKind::Transient, None);
+    plan(&rig, Method::Release, 11, &error);
+    rig.ui(UiEvent::DpiChanged(dpi(144)));
+    rig.run(HOUR);
+    let starts = connects(&rig);
+    assert_eq!(starts.len(), 10);
+    assert!(starts.windows(6).all(|six| six[5] >= six[0] + 60 * S));
+    assert_eq!(status(&rig, Subsystem::Control).automatic_starts, 10);
+    assert_eq!(control(&rig), ControlState::Failed);
+    assert!(rig.has(ClosingCause::ReleasePending));
+    assert_eq!(rig.phone().pressed(), 1, "a connection is no release");
+    assert_eq!(rig.stage().starts.len(), sent, "nothing was sent again");
+    assert_eq!(receivers(&rig), []);
+    assert_eq!(stream(&rig), StreamState::Live);
+    rig.user(UserEvent::RetryControl);
+    rig.run(S);
+    assert_eq!(connects(&rig).len(), 11);
+    assert_eq!(rig.phone().pressed(), 0);
+    assert_eq!(control(&rig), ControlState::Ready);
+    assert!(!rig.has(ClosingCause::ReleasePending));
+    finish(&rig);
+}
+
 // --- RT-06-13 to RT-06-15 ------------------------------------------------------------------
 
 /// Both sides break off again and again for ten minutes.
@@ -368,7 +399,7 @@ fn rt_06_13_no_window_of_60_s_has_a_sixth_start() {
 }
 
 /// An hour of heartbeats pays the budget back, and a silent link after it begins with the first
-/// delay. A minute less than 30 s does not.
+/// delay. A connection of 25 s does not.
 #[test]
 fn rt_06_14_a_healthy_hour_renews_the_budget() {
     for (healthy, next) in [(HOUR, 1), (25 * S, 3)] {

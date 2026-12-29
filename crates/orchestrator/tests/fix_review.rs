@@ -1628,7 +1628,6 @@ fn a_lost_connection_still_tries_to_release() {
                     assert_eq!(rig.phone().pressed(), 0, "{context}");
                 }
                 // The connection is rebuilt in any case, after its delay.
-                println!("{context} {}", connects[0] - start);
                 assert!(connects[0] >= start + 400 * MS, "{context}");
                 assert_eq!(rig.calls(Method::Health), 0, "{context}");
                 assert!(!rig.is_open(), "{context}");

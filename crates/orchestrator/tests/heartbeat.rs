@@ -284,7 +284,7 @@ fn three_failures_in_a_row_end_the_connection_and_two_do_not() {
             assert!(needs_attempt(&sim), "{mode:?} {kind:?}");
             sim.run(10 * S);
             assert_eq!(sim.releases(), released + 1);
-            // The first connection and two that nobody answers for 5 s.
+            // The first connection, and one more that nobody answers for 5 s.
             assert_eq!(sim.connects(), 2, "{mode:?} {kind:?}");
             assert_eq!(sim.state.automatic_starts(Subsystem::Control), 1);
             assert_eq!(checks(&sim).len(), asked, "nothing without a connection");

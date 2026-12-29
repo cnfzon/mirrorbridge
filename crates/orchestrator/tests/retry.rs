@@ -514,6 +514,37 @@ fn rt_06_07_ten_failures_end_control_and_not_the_stream() {
     }
 }
 
+/// P08-03. Every new connection works, and its first release fails. Each start is one failure,
+/// and no connection counts as a release.
+#[test]
+fn p1b2_p08_03_a_first_release_that_always_fails() {
+    for kind in [ErrorKind::Timeout, ErrorKind::Transient] {
+        let mut tries = vec![Try::lasts(S)];
+        tries.extend(
+            [Try::Works {
+                release: Err(kind.into()),
+                is_locked: false,
+                lasts_us: 0,
+                end: End::Never,
+            }; 20],
+        );
+        let mut line = line(tries, vec![Look::GOOD]);
+        let expected = ten_starts(S + 2 * MS + 2 * MS + S, 2 * MS);
+        for (index, at) in expected.iter().enumerate() {
+            line.run_until(at - 1).expect("agreed");
+            assert_eq!(control(&line).automatic_starts, index as u64, "{kind:?}");
+            assert_eq!(control_state(&line), ControlState::Recovering);
+            assert!(has(&line, ClosingCause::ReleasePending) || index == 0);
+        }
+        run(&mut line, 3_600 * S);
+        assert_eq!(connects(&line), expected, "{kind:?}");
+        assert_eq!(control_state(&line), ControlState::Failed);
+        assert!(has(&line, ClosingCause::ReleasePending));
+        assert_eq!(stream_state(&line), StreamState::Live);
+        assert_eq!(stream(&line).automatic_starts, 0);
+    }
+}
+
 #[test]
 fn rt_06_07_the_user_or_a_final_error_ends_the_schedule() {
     // `RetryControl` in the cooldown starts at once, with a fresh budget and an empty window.

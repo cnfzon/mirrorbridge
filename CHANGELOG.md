@@ -36,14 +36,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Orchestrator: `ControlEvent::HealthChecked`, `Refusal::CheckIsDue`, and `ReadRefusal` for what a read of the geometry says about the connection.
 - Control: `CommandValidator::continues_gesture`.
 - ADR-0015 to ADR-0018, accepted: the grace time of each closing cause, the schedule of the heartbeat, metrics after lost events, and what proves that the phone is unlocked.
-- ADR-0014, accepted: the first automatic attempt of the stream has no delay after a reported close. Not implemented yet.
-- Design of the automatic reconnects (step S5, not implemented), with a plan for each of its contracts, and proposed ADR-0024 to ADR-0026 about a locked phone, "healthy for 30 s" and the retry hint of a backend.
+- Orchestrator: automatic reconnects (step S5). The stream and control each have a budget of five attempts, delays with a random part that follows from a seed, and at most five automatic starts in 60 s. Control has a second cycle after a pause of 30 s. 30 s of proven health fill the budget again. A phone that refuses because it is locked is asked every 30 s and costs no attempt, for at most 5 minutes. `retry_after_ms` of a backend is never cut short. A reconnect sends no command again and ends no doubt.
+- Orchestrator: `Event::Start` has a `retry_seed`, `State::retry_status` shows the schedule of one side, and `Failure` carries the kind of an error with its hint.
+- ADR-0014, accepted: the first automatic attempt of the stream has no delay after a reported close.
+- ADR-0024 to ADR-0027, accepted: a locked phone, "healthy for 30 s", the retry hint of a backend, and a stream attempt without a sender or a picture.
 - Designs for suspend and resume, a safe cancellation of a gesture, and turns that nobody reports. Not implemented.
 - The isolation check now runs a whole connection with a backend outside the workspace and without the test feature. No test had run the product configuration before. It also checks every package of the workspace, refuses code that exists only without the feature, and checks the forbidden lines in the release profile.
-- KI-36 is recorded: an unlock that is lost while control waits for it leaves control waiting for the user.
 
 ### Changed
 
+- Orchestrator: every event that reports a failed call has a `Failure` in the place of an `ErrorKind`. `Event::AttemptDue` exists only for tests.
+- Orchestrator: a link that failed is closed at once and not with the next connection, and so is one that works when only the user can go on (KI-34).
+- Orchestrator: a receiver whose sender shows no picture for 5,000 ms begins again.
 - CI runs the three test configurations on Linux in jobs of their own. No command, test or case was removed. Windows is unchanged.
 - Orchestrator: a result names its command by session and number (`InputIdentity`). A command of a session that nobody knows gets no result.
 - Orchestrator: `ProbeSent` and `PeriodicMessage` carry the time at which it happened. A time in the future is refused.
@@ -51,6 +55,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 
 ### Fixed
 
+- Orchestrator: an unlock that is lost with other events, during or after a refused release, no longer leaves control waiting for ever (KI-36).
+- Orchestrator: `retry_after_ms` of a failed call reaches the state (CR-44).
 - Orchestrator: a failure of the metrics no longer hides a lock, a lost link or a lost authorization that the same check has seen, and the read of the geometry no longer drops them (CR-18).
 - Orchestrator: a failed read of the metrics no longer ends the connection (KI-25), and metrics that return are used again (KI-26).
 - Orchestrator: an end that is reported again and again no longer repeats the release (CR-27).

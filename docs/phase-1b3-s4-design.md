@@ -174,7 +174,7 @@ The metrics call can also say something about the connection, the phone or the b
 | RT-04-26 | PASS | `actor_lost_events.rs`: `rt_04_26_…`, and the backend's part in `crates/control/tests/events.rs` | Idle, during a command and during a check. Input closes, the command ends, one release, one proof. A failed proof ends the connection, failed metrics do not. |
 | RT-05-31 | PASS | `actor_metrics.rs`: `rt_05_31_…` | Five kinds of failure in three modes, from a snapshot in use and from a barrier. Equal and different metrics return. |
 
-**P1B2-P08-02 stays `PARTIAL`.** `heartbeat.rs`: `p1b2_p08_02_…` loses a real heartbeat together with a failed release and a disconnect, in all six orders, in one batch and one by one, in three modes. There is exactly one request to connect again, `ReleasePending` stays, and the stream goes on. S5 adds the attempt itself.
+**P1B2-P08-02 stays `PARTIAL` in this step.** [S5 completes it](phase-1b3-s5-design.md#7-three-failures-at-once). `heartbeat.rs`: `p1b2_p08_02_…` loses a real heartbeat together with a failed release and a disconnect, in all six orders, in one batch and one by one, in three modes. There is exactly one request to connect again, `ReleasePending` stays, and the stream goes on. S5 adds the attempt itself.
 
 | Level of P1B2-P08-02 | What exists |
 |---|---|

@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,031 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 74 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,199 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 80 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once), 100,000 cases each. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -48,17 +48,17 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
-| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 10 | 10 | 10 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 23 | 23 | 23 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 11 | 11 | 11 | 0 |
 | RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 21 (4 partly) | 21 | 21 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 24 | 24 | 24 | 0 |
-| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
+| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 15 | 15 | 15 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **86** (5 partly) | **86** | **86** | **0** |
+| **Total** | | | | **122** | **94** (4 partly) | **94** | **94** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
-The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. Of the 38 that belong to P1B-2, 37 pass and one is partly implemented. D3-13 of P1B-3 passes since step S2.
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. The 38 that belong to P1B-2 pass, P08-02 since step S5 of P1B-3. Of the four of P1B-3, D3-13 passes since step S2 and P08-03 since step S5.
 
 ## Tests of P1B-3, step S1
 
@@ -244,9 +244,9 @@ The invariants of the [crate](../crates/orchestrator/README.md#invariants) are c
 | P7, P11, geometry and late evidence | P9 with old layouts, answers and pictures | — |
 | P8, doubts | P3 | The end of a doubt, S6 |
 | P9, order of closing causes | `actor_together.rs`, P10 | — |
-| P10, repeated events | Partly: P9 and the inbox | Repeated reconnects, S5 |
+| P10, repeated events | P9 and the inbox, and `three_failures.rs` for repeated reconnects since S5 | — |
 | RT-06-09, a stop | P15 | — |
-| Long traces | The long sequences | Reconnects after a backoff, S5. Heartbeats run in all of them since S4. |
+| Long traces | The long sequences. Heartbeats run in all of them since S4, and reconnects after a delay since S5. | — |
 
 ### Older tests that changed in step S3
 
@@ -314,6 +314,75 @@ Master Task 007.4.1 added 60 test functions, all of them in virtual time.
 Each has a small model of its own and minimum counts. CI uses the seed 1296172865 (`0x4D420741`). The final code also passed with 20261229 and 7004104. To run one again: `SAFETY_SEED=7004104 SAFETY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test safety_properties s3 -- --nocapture`.
 
 The tests that had to change are listed in the [record of the step](phase-1b3-s4-design.md#11-tests-that-had-to-change).
+
+## Tests of P1B-3, step S5
+
+The clock is virtual, the phone and the receiver are models, and the backend is the mock. **Nothing here is a measurement of a real reconnect.**
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 8 PASS, and P1B2-P08-02 and P08-03 | [Page of the contracts](phase-1b3-s5-contracts.md) |
+| The arithmetic: vectors of the delay, budget, window, cooldown, hints, lock, span | 12 unit tests | `src/retry.rs` |
+| The schedules of both sides with the reducer, ADR-0014, ADR-0025, ADR-0027 | 34 test functions | `retry.rs` |
+| The locked phone and the hints, ADR-0024 and ADR-0026, the bound of 110 starts | 32 | `retry_locks.rs` |
+| KI-36, before and after | 4 | `ki_36.rs` |
+| Three failures at once, levels 1 to 3 | 2 and 3 | `three_failures.rs`, `actor_three_failures.rs` |
+| The same with the actor, the executor and the mock; CR-44, KI-34 | 25 | `actor_retry.rs` |
+| Findings of the reviews | 21 and 24 | `retry_review.rs`, `retry_second_review.rs` |
+| Properties P1 to P20 | 5 test functions, below | `retry_properties.rs` |
+| Long replays | 6 test functions | `retry_properties.rs` |
+
+### Properties of the retries
+
+**Generator** (`support/line.rs`). A case is a whole session with a plan for each connection and each receiver: how it begins, how long it lasts and how it ends. Errors have any kind and any hint. In between, the phone locks and unlocks, events are lost, the user retries, authorizes, selects another target or stops, commands get lost, and the computer sleeps. A quarter of the cases has an actor that wakes up late and finds several events in one batch.
+
+**Judge** (`support/judge.rs`). It knows the inputs and the effects, and no number of the product. In every transition it calculates again when the next start of each side is allowed, from the text of the records. It also checks that a user action is refused exactly when a record says so. The properties are a second look, each at one rule.
+
+| Test function | Must occur at least, in 100,000 cases |
+|---|---|
+| `p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget` | 1,000 tenth attempts, 5,000 starts that the window held back, 10,000 cooldowns that ended with a start, 5,000 final errors, 3,000 stops, 15,000 hints that decided a time, 3,000 above the limit, 20,000 renewed budgets, 50,000 that a lock held back, 10,000 free refusals, 1,000 eleventh ones, 10,000 commands with a reconnect, 5,000 reconnects in doubt, 50,000 after a release |
+| `p1_p3_p7_p8_p10_p13_p18_the_stream_keeps_its_budget` | 1,000 fifth attempts, 1,000 starts that the window held back, 20,000 renewed budgets, 4,000 long stalls |
+| `p5_p6_the_jitter_is_deterministic_and_belongs_to_one_side` | 200,000 delays, 5,000 of them near each end, 30,000 cases in which both sides failed |
+| `p9_what_is_old_starts_nothing` | 50,000 old events that met a plan, 1,000 that met an attempt |
+| `p19_p20_the_sides_are_independent_and_a_replay_is_exact` | 30,000 cases in which both sides reconnected, 50,000 replays with a reconnect |
+
+| Property | Rule |
+|---|---|
+| P1, P2 | The stream never has a sixth charged start and control never an eleventh one without proven health |
+| P3 | Never more than five automatic starts in 60 s for one side |
+| P4 | Cycle 2 begins 30 s after the last failure of cycle 1 at the earliest |
+| P5, P6 | The delay follows from seed, side and number alone, between 0.8 and 1.2 of its base |
+| P7, P8 | One failure has one request, and one request has one start |
+| P9 | Nothing of an older connection moves or starts anything |
+| P10, P11 | No start after a final error or a stop |
+| P12 | No start before a hint, and none after one above the limit |
+| P13 | Only proofs fill the budget again |
+| P14 | A refusal by the lock is not charged, and the retries end |
+| P15, P16, P17 | A reconnect sends no command again, ends no doubt and forgets no release |
+| P18 | After every transition the next deadline is in the future |
+| P19, P20 | The sides do not touch each other, and the same input gives the same result |
+
+- **Long replays, each twice and compared:** an hour of mixed faults with a fixed hash, eight hours of a phone that locks again and again, a day, four hours in which every connection fails, twelve hours with sleep, and 16 hostile sequences with 20,000 transitions each.
+- **Seeds:** CI uses `0x4D420B35`. The runs with two other seeds are not finished.
+- **Shrinking:** `proptest` makes a failing case smaller and writes its seed into `retry_properties.regressions`. The one that is there is an error of the judge (O-1), and it runs first.
+- **To run one again:** `RETRY_SEED=20261229 RETRY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test retry_properties p19 -- --nocapture`. It prints how often each situation occurred.
+
+### Older tests that changed in step S5
+
+Until S5, nothing connected again by itself. A test that waited for a request now waits for the start, and checks its time. The 1,031 tests of `main` are all still there.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `probes.rs`, `heartbeat.rs`, `events.rs`, `lifecycle.rs`, `cleanup.rs`, `actor_deadline.rs`, `actor_errors.rs`, `actor_lost_events.rs`, `actor_metrics_errors.rs`, `actor_review.rs`, `fix_review.rs` | "A reconnect is needed" | One start, at its exact time or not before 400 ms, and no second one | The scheduler exists |
+| `stream_model.rs`: `rt_02_02_…` | A stand-in started the reconnect | The reducer does, and the stand-in is gone | RT-02-02 is complete |
+| `probes.rs`: `a_recovered_picture_cancels_the_reconnect` | Any time before the stand-in | In the microsecond in which the start is due, and while a longer delay runs | A start at 2,000 ms no longer waits |
+| `properties.rs`: P4, late deadlines | The whole trace is the same | The same up to the first start. A late actor starts late. | A start happens when somebody looks |
+| `properties.rs`: P11, old pictures | Went on after a reconnect | Ends with the first new receiver | After it, everything is of an older epoch |
+| `safety_properties.rs`: S1 | No `connect` after an error that ends the link | None before 400 ms, never one after a final error, and at least 5,000 cases with one | Stricter |
+| `cleanup.rs`, `heartbeat.rs`, `scenarios.rs`: no effect after a loss | An empty log | One `Disconnect` if the old link was still open, and nothing else | KI-34 |
+| `probe_properties.rs`: the long replay | A stand-in with a fixed delay | The real one. After five failures the user begins a new session. | The budget ends |
+| Hashes in `scenarios.rs`, `queue_properties.rs`, `actor_properties.rs` | — | New | New fields in the state, and the old link closes at once |
+| Many lines | `Err(kind)` | `Err(kind.into())` | CR-44 |
 
 ## Mutation tests of the orchestrator
 
@@ -485,6 +554,10 @@ Run on 2026-12-28 in copies outside the repository. Each mutant ran against the 
 | An error of the link is news during a teardown | `late_news` asks again whether the session still runs. Only the counter of ignored events differs. |
 | Two about values that the barrier has already heard | What it has heard is also what it knows, so the first comparison finds every difference. The line is gone. |
 | A connection without authorization is checked | As [in S4](#mutation-tests-of-p1b-3-step-s4) |
+
+### Mutation tests of step S5
+
+The run is not finished. Its results come here before the pull request is ready.
 
 ## Structure of CI
 

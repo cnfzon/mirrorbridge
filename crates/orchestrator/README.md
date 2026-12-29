@@ -93,7 +93,7 @@ stateDiagram-v2
     Clean --> Pending: new epoch connected / Release
 ```
 
-`ReleasePending` is set in every state except `Clean`. A result counts only with the right session, control epoch, cleanup ID and attempt. A failure asks for one reconnect, if its kind allows one, and uses no attempt of the retry budget.
+`ReleasePending` is set in every state except `Clean`. A result counts only with the right session, control epoch, cleanup ID and attempt. A failure asks for one reconnect, if its kind allows one.
 
 ## Geometry barrier
 
@@ -129,14 +129,33 @@ Any further change starts at the top with a new epoch. An acknowledgement is no 
 |---|---|---|---|
 | `Stopped` | `Start` with a new ID | `Running` | Start the receiver |
 | `Running` | First picture, control wanted | `Running`, control `Pairing` | Connect |
-| `Running` | Stream lost | `Running`, `Reconnecting` | None. The state asks for one attempt. |
-| `Running` | Control lost | `Running`, `Degraded` | None. The state asks for one attempt. The stream is untouched. |
+| `Running` | Stream lost | `Running`, `Reconnecting` | One `StartReceiver` at its time, see [retries](#retries) |
+| `Running` | Control lost | `Running`, `Degraded` | `Disconnect` if the link is still open, and one `Connect` at its time. The stream is untouched. |
 | `Running` | First `UserStop` | `Stopping` | Drop the command, release if input was open, stop the receiver |
 | `Stopping` | `Start`, another `UserStop` | `Stopping` | None |
 | `Stopping` | Release returned, or 1,000 ms passed | `Stopping` | Disconnect |
 | `Stopping` | Everything ended, or 2,000 ms passed | `Stopped` | `CTL-002`, if a release was never confirmed |
 
 The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../docs/adr/0006-session-derivation.md#decision).
+
+## Retries
+
+`retry.rs` holds one budget and one schedule for each side. The [record of step S5](../../docs/phase-1b3-s5-design.md) has the reasons, the formula of the random delay and the order of events in one batch.
+
+| Topic | Rule |
+|---|---|
+| Delays | 500, 1,000, 2,000, 4,000 and 8,000 ms, times 0.8 to 1.2. The factor follows from the seed in `Event::Start`, the side and the number of the start. After a reported close, the first reconnect of the stream has no delay. |
+| Attempts | Five for the stream. Two cycles of five for control, with 30 s between them. Then only the user goes on. |
+| Window | At most five automatic starts in any 60 s for each side |
+| Charge | Once for each attempt, with its first result |
+| Full again | After 30 s between two proofs of health, never by time alone |
+| Locked phone | A refusal costs no attempt. The next start is 30 s after the last one. After 5 minutes or 11 refusals, only the user goes on. |
+| Hint of the backend | No start before `retry_after_ms`. Above 5 minutes, only the user goes on. |
+| First picture | 5,000 ms. Then the stream waits in `Discovering` for the iPhone. |
+| The user | `RetryControl` starts at once with a full budget, unless an attempt still runs |
+| What a reconnect never does | End a doubt, an owed release or a lock, or send a command again |
+
+`State::retry_status()` shows both schedules. Nothing outside the reducer can change them.
 
 ## The actor
 
@@ -186,7 +205,7 @@ The CPU times are in the [performance baseline](../../docs/performance-baseline.
 
 ## Not in this phase
 
-- Delays and budgets of reconnects (S5), and every way out of a doubt (S6). After a loss, the state asks for one attempt, and nobody starts it. S5 exists only as a [design](../../docs/phase-1b3-s5-design.md).
+- Every way out of a doubt (S6). A connection in doubt still reconnects, but input stays closed until the user starts a new process.
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
 - A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 
@@ -226,6 +245,11 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/actor_deadline.rs` | Answers from around and after the limit, late metrics, turns during the barrier (ADR-0021) |
 | `tests/safety_properties.rs` | S1 to S4, the rules of these three records with random sequences |
 | `tests/heartbeat_properties.rs` | P1 to P16. The judge is `support/pulse.rs`. |
-| `benches/reducer.rs`, `benches/actor.rs` | CPU time |
+| `tests/retry.rs`, `tests/retry_locks.rs` | The contracts of S5, ADR-0014 and ADR-0024 to ADR-0027 |
+| `tests/actor_retry.rs` | The same with the actor and the mock |
+| `tests/three_failures.rs`, `tests/actor_three_failures.rs` | P1B2-P08-02: a lost heartbeat, a failed release and a disconnect at once |
+| `tests/retry_review.rs`, `tests/retry_second_review.rs`, `tests/ki_36.rs` | What the reviews of S5 found, and KI-36 |
+| `tests/retry_properties.rs` | P1 to P20 and long replays. The judge is `support/judge.rs`, the random world `support/line.rs`. |
+| `benches/reducer.rs`, `benches/actor.rs`, `benches/retry.rs` | CPU time |
 
 The [test matrix](../../docs/testing-matrix.md) maps the regression contracts to these tests, and the [test mapping](../../docs/phase-1b2-test-mapping.md) the additional ones.

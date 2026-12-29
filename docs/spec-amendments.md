@@ -223,7 +223,7 @@ Status: **Accepted** means that the contract is settled but not implemented. **P
 | SR-01 | Static screen counts as a stall | S4 | One eligibility table and a check at dispatch | `stream`, `orchestrator` | P1B logic, P2 evidence | 0002 | RT-02-01 to -23, IT-03, IT-06, M4 | Partly done |
 | SR-02 | Recovery waits for an event that never comes | S3 | Derived session state | `orchestrator` | P1B | 0006 | RT-06-02, UT-S12 | Done |
 | SR-03 | Session state derived and also assigned | S2 | Derived only | `orchestrator` | P1B | 0006 | RT-06-01, -11 | Done |
-| SR-04 | Cooldown contradicts final failure | S4 | Retry rules | `orchestrator` | P1B, P3 | 0006 | RT-06-06, -07, -13, -14, IT-10 | Partly done |
+| SR-04 | Cooldown contradicts final failure | S4 | Retry rules | `orchestrator` | P1B, P3 | 0006 | RT-06-06, -07, -13, -14, IT-10 | Done with the mock. IT-10 needs P3. |
 | SR-05 | Gate stores one cause | S5 | Set of causes | `orchestrator` | P1B | 0003 | RT-03-01, -02, -08, -11 | Done |
 | SR-06 | Release can be blocked by the guard | S5 | One cleanup path | `orchestrator`, `control` | P1B, P3 | 0003 | RT-03-03 to -10, UT-I04 | Partly done |
 | SR-07 | BLE can never become active | S3 | Rules by coordinate mode | `orchestrator` | P1B | 0005 | RT-05-11, -12, -33 | Done |

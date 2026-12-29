@@ -283,3 +283,7 @@ Before it (`55081a6`) and after it (`9d881f8`), measured on 2026-12-28 on the sa
 - The 16 rows of the reducer, five runs: 1.00 times the old value, between 0.79 and 1.04.
 
 **Master Task 007.4.2 (2026-12-29) changes no product code,** so these numbers stay and were not measured again. How long CI takes is in [testing.md](testing.md#before-and-after). The [design of S5](phase-1b3-s5-design.md#8-bounds) expects about 260 more bytes of `State`, to be measured then.
+
+## Step S5: retries and reconnects
+
+Not measured yet. The results come here before the pull request is ready.

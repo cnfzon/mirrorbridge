@@ -4,16 +4,15 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 86 | The complete contract is tested |
-| Partly implemented | 5 | One part is tested: the backend's, for RT-02-02 the reducer's, or for RT-04-06 everything but the recovery. The part of a later phase is missing, so the contract counts as **not** implemented. |
-| Not implemented | 31 | No test exists |
+| Implemented | 94 | The complete contract is tested |
+| Partly implemented | 4 | One part is tested: the backend's, or for RT-04-06 everything but the recovery. The part of a later phase is missing, so the contract counts as **not** implemented. |
+| Not implemented | 24 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
 - The three test runs of CI use the [same programs](testing.md#what-the-three-configurations-prove), so a `PASS` is one configuration and not three.
-- The seven contracts of S5 have a [plan](phase-1b3-s5-contracts.md). A plan changes no state.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) are on the branch `feat/control-heartbeat`.
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) reached it with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Those of step S5 (7 contracts and the rest of RT-02-02) are on the branch `feat/retry-reconnect`.
 
 ## Implemented contracts of P1B-1
 
@@ -96,7 +95,7 @@ File names are in `crates/orchestrator/tests/`. Everything runs in virtual time 
 | Contract | State | Tests | Evidence and limit |
 |---|---|---|---|
 | RT-02-01 | PASS | `stream_model.rs`: `rt_02_01_…` | 10 s without a frame, probes answered: input stays open |
-| RT-02-02 | **PARTIAL** | `stream_model.rs`: `rt_02_02_…` (2) | Closing, `Dead` and the request at 2,000 ms are tested. The start comes from a stand-in for the scheduler of S5. |
+| RT-02-02 | PASS since [S5](#contracts-of-p1b-3-step-s5) | `stream_model.rs`: `rt_02_02_…` (2) | Closing, `Dead` and one start at 2,000 ms by the reducer. Until S5, a stand-in started it. |
 | RT-02-03 | PASS | `stream_model.rs`: `rt_02_03_…` | Closed exactly 250 ms after the frame began to wait |
 | RT-02-04 | PASS | `stream_model.rs`: `rt_02_04_…`, `probes.rs`: `a_part_that_…` (2) | Decoder, renderer and stream apart. The rebuild itself is modeled. |
 | RT-02-06 | PASS | `stream_model.rs`: `rt_02_06_…`, `late_evidence.rs`: `cr_11_…` | Earlier closure, old epoch, slow answer |
@@ -133,7 +132,7 @@ Tests of the specification that gained the queue's part, counted apart from the 
 | UT-I06, expired tap | PASS | `queue.rs`: `every_command_expires_…`, property P2 | — |
 | UT-I07, no answer after the execution | PASS | `mock_backend.rs`: `a_lost_answer_…`; `actor_grace.rs`: `rt_04_07_…` | — |
 | UT-I08, rotation during a drag | PASS | `queue.rs`: `whatever_closes_the_gate_…` | — |
-| UT-I09, reconnect with waiting input | PASS | `queue.rs`: `a_disconnect_during_a_dispatch_…`, property P3 | The reconnect itself is started by the test, S5 |
+| UT-I09, reconnect with waiting input | PASS | `queue.rs`: `a_disconnect_during_a_dispatch_…`, property P3 | The test starts the reconnect. The actor and its own reconnect: `actor_retry.rs`, `no_command_waits_for_a_reconnect`. |
 | UT-I10, unsupported multi-touch | PASS | `geometry.rs`: `ut_i10_…` | — |
 | UT-I11, overflow of a relative movement | PASS | `queue.rs`: `ut_i11_…` | — |
 | UT-I12, stale stream | PASS | Property P3, RT-02-19 | — |
@@ -164,6 +163,23 @@ File names are in `crates/orchestrator/tests/`. The [record of the step](phase-1
 | RT-04-26 | `actor_lost_events.rs`: `rt_04_26_…`, and the backend's part in `crates/control/tests/events.rs`: `rt_04_26_…` |
 | RT-05-31 | `actor_metrics.rs`: `rt_05_31_…` |
 
+## Contracts of P1B-3, step S5
+
+File names are in `crates/orchestrator/tests/`. The [page of these contracts](phase-1b3-s5-contracts.md) has the initial state, times, limits, negative cases, properties and mutants of each one.
+
+| Contract | State | Tests with the reducer | Tests with the actor, in `actor_retry.rs` |
+|---|---|---|---|
+| RT-02-02 | PASS, was PARTIAL | `stream_model.rs`: `rt_02_02_…` (2) | `rt_02_02_…` |
+| RT-03-09 | PASS | `retry_second_review.rs`: `rt_03_09_…` | `rt_03_09_…` (2) |
+| RT-06-03 | PASS | `retry.rs`: `rt_06_03_…` (2), `a27_…` (7) | The limit wakes the actor in `rt_02_02_…` |
+| RT-06-06 | PASS | `retry.rs`: `rt_06_06_…` (3) | `rt_06_06_…` |
+| RT-06-07 | PASS | `retry.rs`: `rt_06_07_…` (2) | `rt_06_07_…` |
+| RT-06-13 | PASS | `retry.rs`: `rt_06_13_…` (3) | `rt_06_13_…` |
+| RT-06-14 | PASS | `retry.rs`: `rt_06_14_…` (2), `a14_02_rt_06_14_…`, `a25_…` (6) | `rt_06_14_…` |
+| RT-06-15 | PASS | `retry.rs`: `rt_06_15_…`; vectors in `src/retry.rs` | `rt_06_15_…` |
+
+P1B2-P08-02, counted apart from the 122, is `PASS` too: `three_failures.rs` (2) and `actor_three_failures.rs` (3).
+
 ## Partly implemented contracts
 
 | Contract | Tests of the part that exists, in `crates/control/tests/` if no crate is named | Missing |
@@ -180,7 +196,7 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 | Test | Responsible | Phase | Needs | Implemented | Execution | Device check |
 |---|---|---|---|---|---|---|
 | RT-02-01 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
-| RT-02-02 | orchestrator | P1B-3 | Reducer, stream model | Partly | PASS for the part | M4 |
+| RT-02-02 | orchestrator | P1B-3 | Reducer, stream model, retry policy | Yes | PASS | M4 |
 | RT-02-03 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-05 | orchestrator | P1B-2 | Rotation barrier | Yes | PASS | No |
@@ -217,7 +233,7 @@ Situations and expected results: [source](adr/0003-input-gate-and-release.md#req
 | RT-03-06 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-07 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 | RT-03-08 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
-| RT-03-09 | orchestrator | P1B-3 | Actor, recovery | No | UNVERIFIED | No |
+| RT-03-09 | orchestrator | P1B-3 | Actor, recovery | Yes | PASS | No |
 | RT-03-10 | orchestrator | P1B-3 | Actor, recovery | Yes | PASS | No |
 | RT-03-11 | orchestrator | P1B-2 | Input gate, cleanup | Yes | PASS | No |
 
@@ -307,19 +323,19 @@ Situations and expected results: [source](adr/0006-session-derivation.md#require
 |---|---|---|---|---|---|---|
 | RT-06-01 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-02 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
-| RT-06-03 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
+| RT-06-03 | orchestrator | P1B-3 | Retry policy | Yes | PASS | No |
 | RT-06-04 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-05 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
-| RT-06-06 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
-| RT-06-07 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
+| RT-06-06 | orchestrator | P1B-3 | Retry policy | Yes | PASS | No |
+| RT-06-07 | orchestrator | P1B-3 | Retry policy | Yes | PASS | No |
 | RT-06-08 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-09 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-10 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-11 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
 | RT-06-12 | orchestrator | P1B-2 | Session derivation | Yes | PASS | No |
-| RT-06-13 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
-| RT-06-14 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
-| RT-06-15 | orchestrator | P1B-3 | Retry policy | No | UNVERIFIED | No |
+| RT-06-13 | orchestrator | P1B-3 | Retry policy | Yes | PASS | No |
+| RT-06-14 | orchestrator | P1B-3 | Retry policy | Yes | PASS | No |
+| RT-06-15 | orchestrator | P1B-3 | Retry policy | Yes | PASS | No |
 
 ## Rules across records
 

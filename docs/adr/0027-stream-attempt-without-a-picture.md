@@ -4,7 +4,7 @@
 - Accepted: 2026-12-29, by the maintainer in Master Task 007.5, section B4
 - Date: 2026-12-29
 - Amends: [ADR-0006](0006-session-derivation.md), point 3 of the derivation and the rows "Counted attempt" and "Not counted"
-- Classification: Conflict within an accepted record, and a gap (CR-49, question 5 of the [S5 design](../phase-1b3-s5-design.md#11-before-s5-can-start))
+- Classification: Conflict within an accepted record, and a gap (CR-49, question 5 of the [S5 design](../phase-1b3-s5-design.md#11-decided-and-open))
 
 The limit of 5,000 ms is that of the specification, section 1.4. It is `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 

@@ -9,11 +9,16 @@ mod plan;
 mod support;
 
 use judge::factor;
-use line::{Act, End, Error, Look, Seen, Try};
-use mirrorbridge_contracts::{ControlState, Delivery, ErrorKind, StreamState};
-use mirrorbridge_orchestrator::{reduce_batch, ClosingCause, ControlEvent, Event, Subsystem};
+use line::{Act, Close, End, Error, Look, Seen, Try};
+use mirrorbridge_contracts::{
+    BackendEventKind, ControlState, CoordinateMode, Delivery, ErrorKind, StreamState,
+};
+use mirrorbridge_control::backend_events;
+use mirrorbridge_orchestrator::{
+    reduce_batch, ClosingCause, ControlEvent, Event, Subsystem, UserEvent,
+};
 use plan::*;
-use support::MS;
+use support::{Auto, Sim, MS};
 
 const FAST: Try = Try::Fails {
     error: Error {
@@ -439,6 +444,140 @@ fn cr_48_the_bound_of_110_starts_is_reached_and_not_passed() {
     assert_eq!(line.control.worst_run, 110);
     assert!(all.windows(6).all(|six| six[5] >= six[0] + 60 * S));
     assert_eq!(control_state(&line), ControlState::Failed);
+}
+
+/// The first connection is lost, and the next one waits for the answer of its first release.
+fn releasing(in_doubt: bool) -> (Sim, impl Fn(Result<(), ErrorKind>) -> ControlEvent) {
+    let mut sim = Sim::active(CoordinateMode::Both);
+    if in_doubt {
+        sim.lose_a_command();
+        sim.run(MS);
+    }
+    sim.auto = Auto {
+        release: false,
+        read_state: false,
+        ..Auto::ALL
+    };
+    let gone = gone(&sim);
+    sim.control(gone);
+    sim.clear();
+    sim.run(700 * MS);
+    let (_, cleanup_id, attempt) = sim.release();
+    let began_us = sim.now;
+    let answer = move |result: Result<(), ErrorKind>| ControlEvent::CleanupFinished {
+        cleanup_id,
+        attempt,
+        began_us,
+        result: result.map_err(Into::into),
+    };
+    (sim, answer)
+}
+
+fn gone(sim: &Sim) -> ControlEvent {
+    let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+    sender.send(BackendEventKind::Disconnected, sim.now);
+    ControlEvent::Observed(Box::new(receiver.read()))
+}
+
+#[test]
+fn a24_11_a_refusal_and_the_end_of_the_link_in_one_batch() {
+    for refusal_first in [false, true] {
+        for in_one_batch in [false, true] {
+            let (mut sim, answer) = releasing(false);
+            let mut events = [answer(Err(LOCKED)), gone(&sim)];
+            if !refusal_first {
+                events.reverse();
+            }
+            let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+            let events = events.map(|event| Event::Control {
+                session_id,
+                control_epoch,
+                event,
+            });
+            if in_one_batch {
+                sim.send_batch(events.into());
+            } else {
+                for event in events {
+                    sim.send(event);
+                }
+            }
+            let status = sim.state.retry_status(Subsystem::Control);
+            let status = status.expect("a session");
+            // The event has its rank before the answer, so only a refusal that came in an
+            // earlier transition counts as one.
+            let is_refusal = refusal_first && !in_one_batch;
+            assert_eq!(status.refusals, u8::from(is_refusal));
+            assert_eq!(status.used_attempts, u8::from(!is_refusal));
+            assert_eq!(status.automatic_starts, 1);
+            assert!(status.next_start_us.is_some(), "one attempt is planned");
+        }
+    }
+}
+
+/// The stream has the same budget and the same starts, whether the phone is locked or not.
+#[test]
+fn a24_20_a_lock_changes_nothing_for_the_stream() {
+    let brief = Look::Shows {
+        after_us: MS,
+        lasts_us: 100 * MS,
+        close: Close::Reported,
+    };
+    let starts = |tries: Vec<Try>| {
+        let mut line = line(tries, vec![brief, brief, Look::GOOD]);
+        run(&mut line, 200 * S);
+        (receivers(&line), stream(&line), stream_state(&line))
+    };
+    let without = starts(vec![Try::GOOD]);
+    assert_eq!(without.0.len(), 2);
+    assert_eq!(starts(locked(100, 0)), without);
+    let mut refused = vec![Try::lasts(0)];
+    refused.extend([REFUSED_RELEASE; 20]);
+    assert_eq!(starts(refused), without);
+}
+
+/// In doubt, a refused release leaves the connection. The attempt is charged with the first check
+/// that answers, and the user may retry after that.
+#[test]
+fn a24_25_an_attempt_in_doubt_ends_with_its_first_check() {
+    for refused in [false, true] {
+        for (said, metrics) in [
+            (Some(false), true),
+            (Some(true), true),
+            (Some(false), false),
+            (None, true),
+        ] {
+            let (mut sim, answer) = releasing(true);
+            let result = if refused { Err(LOCKED) } else { Ok(()) };
+            sim.control(answer(result));
+            let status = |sim: &Sim| {
+                let status = sim.state.retry_status(Subsystem::Control);
+                status.expect("a session")
+            };
+            assert!(status(&sim).is_trying);
+            assert_eq!(status(&sim).used_attempts, 0);
+            sim.run(1_100 * MS); // After a refusal, the check waits for the heartbeat.
+            let request_id = sim.state_request();
+            sim.locked = said;
+            let mut reading = sim.state_reading();
+            if !metrics {
+                reading.metrics = None;
+            }
+            sim.control(ControlEvent::StateRead {
+                request_id,
+                began_us: sim.now,
+                result: Ok(Box::new(reading)),
+            });
+            let after = status(&sim);
+            assert!(!after.is_trying, "{refused} {said:?} {metrics}");
+            assert_eq!((after.used_attempts, after.refusals), (1, 0));
+            assert!(sim.state.doubt().is_some());
+            let connects = sim.connects();
+            sim.user(UserEvent::RetryControl);
+            sim.run(S);
+            assert_eq!(sim.connects(), connects + 1, "the user may go on");
+            assert!(sim.state.doubt().is_some());
+        }
+    }
 }
 
 // --- ADR-0026 ---------------------------------------------------------------------------

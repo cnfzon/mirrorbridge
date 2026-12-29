@@ -548,7 +548,9 @@ fn probes() {
         event,
     };
     let stale = |state: &State| state.is_closed_by(ClosingCause::StreamStale);
-    let probe = |effects: &[Effect]| matches!(effects, [Effect::SendProbe { .. }]);
+    // A heartbeat is due at the same time (step S4).
+    let is_probe = |effect: &Effect| matches!(effect, Effect::SendProbe { .. });
+    let probe = |effects: &[Effect]| effects.iter().any(is_probe);
 
     grouped("Next deadline (groups of 100)", |_| {
         next_deadline(black_box(&sim.state))
@@ -647,7 +649,10 @@ fn probes() {
         "Catch-up after a loop that stood still for 60 s",
         &stalled,
         &Event::Tick,
-        |next, _| next.stream_reconnect().is_some(),
+        |_, effects| {
+            let starts = |effect: &Effect| matches!(effect, Effect::StartReceiver { .. });
+            effects.iter().any(starts)
+        },
     );
 }
 

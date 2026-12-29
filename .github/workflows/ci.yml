@@ -9,7 +9,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A push to `main` has a group of its own. In a shared one, a second push would replace
+  # a run that still waits, and one commit would stay without a result.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -39,7 +41,7 @@ jobs:
   linux-tests:
     name: Linux tests (${{ matrix.name }})
     runs-on: ubuntu-latest
-    # The property tests run 100,000 cases each. One job took 10 to 25 minutes, depending on
+    # The property tests run 100,000 cases each. One test run took 10 to 25 minutes, depending on
     # the hosted runner. The limit is twice the slowest one. See docs/testing.md.
     timeout-minutes: 50
     strategy:
@@ -82,7 +84,7 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-latest
-    # 57 minutes, with the same allowance for a slow runner as on Linux.
+    # It took 50 to 64 minutes. The limit is 1.7 times the slowest run.
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

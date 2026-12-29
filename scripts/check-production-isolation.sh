@@ -5,6 +5,9 @@
 # dependencies of a crate turn `test-fixtures` on again for its own tests. So this
 # script builds a separate program that depends on the crates as a product does.
 #
+# It checks the names that are known today. A new way to create evidence under another
+# name needs a line of its own here.
+#
 # Every forbidden line must fail with the expected error. The lines that only the
 # feature unlocks must also compile with the feature. This shows that they fail
 # because of the feature and not because of a mistake in the line.
@@ -20,15 +23,38 @@ fail() {
   status=1
 }
 
-# 1. The feature is off in the graph of the product.
-crates=(contracts control coord orchestrator)
-for crate in "${crates[@]}"; do
-  tree=$(cargo tree --locked --package "mirrorbridge-$crate" --edges normal,build \
-    --target all --prefix none --format '{p} [{f}]')
-  if grep -E 'test-fixtures|proptest' <<<"$tree" >&2; then
-    fail "mirrorbridge-$crate reaches a test feature or a test dependency"
+# 1. The feature is off in the graph of everything that the workspace builds for a product,
+# also of an application that is added later. Each package is asked alone too, because Cargo
+# unites the features of packages that are built together.
+graph() {
+  cargo tree --locked --edges normal,build --target all --prefix none --format '{p} [{f}]' "$@"
+}
+for_tests='test-fixtures|proptest'
+metadata=$(cargo metadata --no-deps --locked --format-version 1)
+packages=$(jq -r '.packages[].name' <<<"$metadata" | tr -d '\r')
+for package in --workspace $packages; do
+  if [[ $package == --workspace ]]; then tree=$(graph --workspace); else tree=$(graph --package "$package"); fi
+  if grep -E "$for_tests" <<<"$tree" >&2; then
+    fail "$package reaches a test feature or a test dependency"
   fi
 done
+# The same search has to find the feature where it is on.
+tree=$(graph --package mirrorbridge-orchestrator --features test-fixtures)
+if ! grep -qE "$for_tests" <<<"$tree"; then
+  fail "the search for the test feature finds nothing, also where the feature is"
+fi
+# No other feature may unlock something, and none is on by default.
+features=$(jq -r '.packages[] | .name as $name | .features | to_entries[]
+  | select(.key != "test-fixtures" and (.key != "default" or .value != []))
+  | "\($name): \(.key)"' <<<"$metadata")
+if [[ -n $features ]]; then
+  fail "a feature that this script does not know: $features"
+fi
+# The feature only adds things. Code that exists only without it, or only in one build
+# profile, would run in a product and in no test.
+if grep -rnE 'not\(.*feature|debug_assertions' crates/*/src >&2; then
+  fail "code that no test can reach, because it depends on a missing feature or the profile"
+fi
 
 # 2. An external program can use the product interface.
 mkdir -p "$work/src/bin"
@@ -145,7 +171,8 @@ fi
 # 4. Control works in a product, and the feature only adds things. No test of the workspace
 # can show this, because every test program is built with the feature. A backend of the
 # program's own goes from the first picture to `Ready` and to a lost connection, and what
-# happens has to be the same with and without the feature.
+# happens has to be the same with and without the feature. It sends no command: nothing in a
+# product can confirm the target yet (P3), so input never opens.
 cat >"$work/src/bin/control.rs" <<'RUST'
 use std::cell::Cell;
 use std::future::Future;
@@ -314,12 +341,15 @@ fn main() {
     run(2_100);
 }
 RUST
-if without=$(run run --release --bin control) &&
-  with=$(run run --release --features fixtures --bin control) &&
-  [[ -n $without && $without == "$with" ]]; then
+if ! without=$(run run --release --bin control) || [[ -z $without ]]; then
+  fail "control does not work in a product"
+fi
+if ! with=$(run run --release --features fixtures --bin control); then
+  fail "control does not work with the feature"
+elif [[ $without == "$with" ]]; then
   echo "ok: control does the same in a product as with the feature"
 else
-  fail "control does not work in a product, or the feature changes what it does"
+  fail "the feature changes what control does"
 fi
 # The build with the feature is there now, so the search of step 3 has to find the mock.
 if ! contains_mock >/dev/null; then
@@ -331,12 +361,12 @@ checked=0
 forbid() {
   local name=$1 code=$2 kind=$3 body=$4 output
   printf '#![allow(unused)]\nfn main() {\n%s\n}\n' "$body" >"$work/src/bin/$name.rs"
-  if output=$(run check --bin "$name" 2>&1); then
+  if output=$(run check --release --bin "$name" 2>&1); then
     fail "$name compiles in a product"
   elif ! grep -q "error\[$code\]" <<<"$output"; then
     fail "$name fails for another reason than $code: $output"
   fi
-  if [[ $kind == feature ]] && ! output=$(run check --features fixtures --bin "$name" 2>&1); then
+  if [[ $kind == feature ]] && ! output=$(run check --release --features fixtures --bin "$name" 2>&1); then
     fail "$name does not compile with the feature either: $output"
   fi
   checked=$((checked + 1))

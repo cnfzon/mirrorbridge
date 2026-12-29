@@ -15,13 +15,13 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, Failure, ReadRefusal, RetryStatus, Subsystem,
-    UiEvent, UserEvent,
+    ClosingCause, ControlEvent, Effect, Event, Failure, PipelineHealth, ReadRefusal, RetryStatus,
+    StreamEvent, Subsystem, UiEvent, UserEvent,
 };
 use plan::*;
 use support::{
     dpi, key, other_target, portrait, second_target, target, Auto, Sim, ALL_VERIFIED, ERROR_KINDS,
-    LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
+    LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME,
 };
 
 fn status(sim: &Sim) -> RetryStatus {
@@ -686,6 +686,39 @@ fn a_late_failed_check_breaks_the_span() {
         let found = status(&sim).used_attempts;
         assert_eq!(found, used, "the old check fails: {fails}");
     }
+}
+
+/// A reconnect breaks the span of the stream also if the picture recovers before it starts. Without
+/// evidence support, nothing else happens between the last frame and the plan.
+#[test]
+fn a_planned_reconnect_breaks_the_span_of_the_stream() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.support = NO_EVIDENCE;
+    sim.start(None);
+    sim.connect_sender(None);
+    sim.pipeline(PipelineHealth::Healthy);
+    sim.frame();
+    // A later attempt has a longer delay than 2,000 ms, so its plan can be seen.
+    for _ in 0..3 {
+        sim.stream(StreamEvent::TransportClosed);
+        sim.reconnect_stream(None);
+    }
+    let stream = |sim: &Sim| {
+        let status = sim.state.retry_status(Subsystem::Stream);
+        status.expect("a session")
+    };
+    sim.run(20 * S);
+    sim.stream(StreamEvent::FramesMissing);
+    sim.wait(2 * S);
+    assert!(stream(&sim).next_start_us.is_some());
+    sim.frame();
+    assert!(stream(&sim).next_start_us.is_none());
+    let used = stream(&sim).used_attempts;
+    assert!(used > 0);
+    sim.run(29 * S);
+    assert_eq!(stream(&sim).used_attempts, used);
+    sim.run(2 * S);
+    assert_eq!(stream(&sim).used_attempts, 0);
 }
 
 /// Every error of a proof breaks the span, except that the phone is locked.

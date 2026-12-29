@@ -863,6 +863,50 @@ fn the_choice_of_the_user_survives_the_final_error_of_a_lost_release() {
     }
 }
 
+/// The answer of a check says that the authorization is gone, and the user retries in the same
+/// moment. Bad news come first, in any order of arrival, and without authorization nothing is
+/// tried again. Another error only ends the link that the user leaves anyway.
+#[test]
+fn bad_news_count_before_a_retry_of_the_same_batch() {
+    for (kind, connects, state) in [
+        (ErrorKind::AuthExpired, 0, ControlState::Unauthorized),
+        (LOST, 1, ControlState::Pairing),
+    ] {
+        for is_first in [false, true] {
+            let mut sim = Sim::new(CoordinateMode::Relative);
+            sim.reports_events = false;
+            sim.start(Some(target()));
+            sim.go_live();
+            sim.locked = Some(true);
+            sim.run(3 * S);
+            let request_id = until_check(&mut sim);
+            sim.auto = Auto::NONE;
+            sim.clear();
+            let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+            let retry = Event::User {
+                session_id,
+                event: UserEvent::RetryControl,
+            };
+            let news = Event::Control {
+                session_id,
+                control_epoch,
+                event: ControlEvent::StateRead {
+                    request_id,
+                    began_us: sim.now,
+                    result: Err(kind.into()),
+                },
+            };
+            let mut events = vec![retry, news];
+            if is_first {
+                events.reverse();
+            }
+            sim.send_batch(events);
+            assert_eq!(sim.view().control.state, state, "{kind:?} {is_first}");
+            assert_eq!(sim.connects(), connects, "{kind:?} {is_first}");
+        }
+    }
+}
+
 /// The user chooses another target while a command runs, and then the old link ends. The state
 /// stays the one of the choice, because this is no reconnect.
 #[test]

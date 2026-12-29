@@ -11,7 +11,7 @@
 | RT-03-09, RT-06-03, -06, -07, -13, -14, -15 | +7 | | −7 | |
 | After S5 | **94** | **4** | **24** | 122 |
 
-Checked against the [test matrix](testing-matrix.md). The four that stay `PARTIAL` are RT-04-06 (waits for S6), RT-04-17, RT-04-18 and RT-04-30. P1B2-P08-02 is counted apart from the 122, so its `PASS` does not change these numbers. The sum holds only if RT-06-14 gets its ruling (ADR-0025), and RT-06-06 the answer to [question 5](phase-1b3-s5-design.md#11-before-s5-can-start). Otherwise they stay as they are, and the numbers are lower.
+Checked against the [test matrix](testing-matrix.md). The four that stay `PARTIAL` are RT-04-06 (waits for S6), RT-04-17, RT-04-18 and RT-04-30. P1B2-P08-02 is counted apart from the 122, so its `PASS` does not change these numbers. The sum holds only if RT-06-14 gets its ruling (ADR-0025), and RT-06-03 and RT-06-06 the answer to [question 5](phase-1b3-s5-design.md#11-before-s5-can-start). Otherwise they stay as they are, and the numbers are lower.
 
 ## RT-02-02
 
@@ -64,7 +64,7 @@ No first frame for 5 s, ten times in a row.
 | | |
 |---|---|
 | 1. Status | Not implemented. The timer does not exist. |
-| 2. Decisions it needs | None for the rule. The new epoch of [topic 17](phase-1b3-s5-design.md#2-the-parts) is a detail of the design. |
+| 2. Decisions it needs | [Question 5](phase-1b3-s5-design.md#11-before-s5-can-start) for a timeout inside an automatic attempt. None for the rest. The new epoch of [topic 17](phase-1b3-s5-design.md#2-the-parts) is a detail of the design. |
 | 3. Initial state | Session started, stream `Discovering`, nothing shown yet |
 | 4. Events | Ten times: `SenderConnected`, answers to probes, no picture |
 | 5. Mock backend | Not used, control is not connected before the first picture |

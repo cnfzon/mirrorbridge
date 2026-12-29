@@ -170,7 +170,7 @@ In review with [pull request 12](https://github.com/cnfzon/mirrorbridge/pull/12)
 | CR-45, CR-46, locked phone | Proposed | [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md) to [ADR-0026](adr/0026-retry-hint-of-a-backend.md) |
 | Design and test plan of S5 | Ready for the maintainer | [Design](phase-1b3-s5-design.md), [contracts](phase-1b3-s5-contracts.md) |
 | Suspend, safe cancel, unreported turns | Design only | [Plan](pre-device-safety.md) |
-| Review by four other AI contexts | Done | It is no human review. No P0 and no P1. It found one defect in the merged code, [KI-36](known-issues.md), and corrected the S5 design in 20 points. |
+| Review by four other AI contexts | Done | It is no human review. No P0 and no P1. It found one defect in the merged code, [KI-36](known-issues.md), and many gaps in the S5 design. A fifth review of the corrections found more, all in documents and scripts. All are corrected. |
 | S5 and S6 | Not authorized | |
 
 ## Decisions waiting for the maintainer

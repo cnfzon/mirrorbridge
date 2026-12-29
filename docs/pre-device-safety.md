@@ -46,9 +46,9 @@
 |---|---|
 | The modifier still waits, its deadline has not passed | Both wait, in order, up to the deadline of the modifier. If the answer arrives, both are sent as meant. **The button is held longer than 200 ms:** the key has to be sent within its 200 ms, and may then run for up to 1,500 ms. The deadline of the end has to begin after it, or the end expires meanwhile and causes the same cleanup. |
 | The modifier has expired or was refused | **Cancel.** `CancelGesture` instead of the end |
-| The delivery of the modifier is `Unknown` | No new effect after it (KI-14). The gate is closed, and the cleanup of the last row runs. |
+| The delivery of the modifier is `Unknown` | Nothing is sent after it, also no `CancelGesture` (ADR-0004, KI-14). The gate is closed, and only `release_all` runs, as today. The report says that a drop may have happened. |
 | The backend has no `cancel_gesture` | `release_all`, and the report says that a drop may have happened |
-| The gate closes meanwhile | One cleanup, as today, but `CancelGesture` goes before `release_all` if the backend has it. ADR-0003 allows that within one request. Without it, the report says that a drop may have happened. |
+| The gate closes meanwhile | If nothing is `Unknown`: one cleanup, as today, but `CancelGesture` goes before `release_all` if the backend has it. ADR-0003 allows that within one request. Without it, the report says that a drop may have happened. |
 
 The first row changes "an end never waits" (ADR-0002, D4) and what goes before an overdue check (ADR-0020, points 2 and 7). The last row uses ADR-0003. The new ADR has to decide all three. Without it, every such drag is cancelled, which is safe and annoying.
 
@@ -64,7 +64,7 @@ The first row changes "an end never waits" (ADR-0002, D4) and what goes before a
 
 **Report.** The delivery of the parts stays as it is: press `Accepted`, modifier `NotSent`. The end gets `NotSent` with a refusal of its own, for example `GestureCancelled`, because `GestureEnded` does not say that the user's end was replaced. The caller learns whether the cancel was confirmed, and whether a drop may have happened.
 
-**Tests.** The modifier waits, expires 1 µs before and after the end, is refused, unknown, released during the drag, pressed twice, lost in the inbox. Two modifiers, one delivered. Both directions: pressed during, and held before and released during the drag. The answer to the probe before, with and after the end. With and without `cancel_gesture`, and a cancel that fails or hangs. Lock, `UserStop`, lost link and a new layout at each point. Property: with a backend that can cancel, the mock never sees an ordinary release of the button if a modifier of the same gesture did not arrive. Without one, each such case is reported. Measurements M4-10 and M4-11, and the same for each backend with a mouse.
+**Tests.** The modifier waits, expires 1 µs before and after the end, is refused, unknown, released during the drag, pressed twice, lost in the inbox. Two modifiers, one delivered. Both directions: pressed during, and held before and released during the drag. The answer to the probe before, with and after the end. With and without `cancel_gesture`, and a cancel that fails or hangs. Lock, `UserStop`, lost link and a new layout at each point. Property: if the cancel succeeds, the mock never sees an ordinary release of the button when a modifier of the same gesture did not arrive. In every other case it is reported. Measurements M4-10 and M4-11, and the same for each backend with a mouse.
 
 ## 3. Turns that nobody reports (KI-33)
 

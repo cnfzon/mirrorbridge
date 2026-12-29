@@ -71,7 +71,7 @@ A check can come later than that, and still nothing is wrong: a command may run 
 
 ## Compatibility impact
 
-The rule becomes stricter for a connection with failed checks and looser for one that is not `Ready` for a reason that is not the transport. The numbers of ADR-0006 stay. RT-06-14 keeps its limits, 29,999 and 30,000 ms, measured between proofs.
+The rule becomes stricter for a connection with failed checks and looser for one that is not `Ready` for a reason that is not the transport. While the phone is known to be locked, the reset waits. The numbers of ADR-0006 stay. RT-06-14 keeps its limits, 29,999 and 30,000 ms, measured between proofs.
 
 ## Alternatives considered
 
@@ -85,4 +85,4 @@ The rule becomes stricter for a connection with failed checks and looser for one
 
 ## Required regression tests
 
-RT-06-14 for both sides, in three modes, with 29,999 and 30,000 ms. Every row of the table. Gaps of 5,000 and 5,001 ms. For A14-01 of ADR-0014, the 30 s count between the first and the newest evidence, not until the close. A sleep of ten minutes. An hour of health and then three failed checks: the number is 1. The same answer twice, and answers of an old epoch: no change. A property with a judge of its own that calculates the spans from the reports.
+RT-06-14 for both sides, in three modes, with 29,999 and 30,000 ms. Every row of the table. Gaps of 5,000 and 5,001 ms. `Stalled` for 999 and 1,000 ms. For A14-01 of ADR-0014, the 30 s count between the first and the newest evidence, not until the close. A sleep of ten minutes. An hour of health and then three failed checks: the number is 1. The same answer twice, and answers of an old epoch: no change. A property with a judge of its own that calculates the spans from the reports.

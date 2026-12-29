@@ -2,7 +2,7 @@
 
 - Status: Proposed
 - Date: 2026-12-29
-- Would amend: [ADR-0006](0006-session-derivation.md), "Counted attempt" of control
+- Would amend: [ADR-0006](0006-session-derivation.md), "Counted attempt", "After the fifth failure" and "Reset" of control
 - Classification: Gap in an accepted record
 
 The maintainer gave the direction in Master Task 007.4.2, section F, and decides about this text. Nothing here is implemented. 30 s and 5 minutes are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
@@ -30,12 +30,16 @@ A lock is no failure of the transport. So it gets a pace and an end of its own.
 | 5 | 5 minutes after the first refusal in a row, or 11 refusals in a row | No more automatic starts, **whatever the last failure was**. An attempt that runs may end. If it fails, control waits for the user. |
 | 6 | `UserStop`, a lost authorization, a backend that is not supported, another target | End the schedule at once, in the same transition |
 
+**Rule 5 goes before rule 1.** A refusal that ends after the 5 minutes, or the eleventh in a row, leads to the pause, also on an open connection.
+
+**A later release that the phone refuses** is no attempt. It costs nothing, begins no 5 minutes and is not one of the 11. With events, control waits as in rule 1. If that wait ends by lost events or `Disconnected`, the next start is 30 s after the refusal. Without events the connection ends, and attempt 1 follows by ADR-0006.
+
 **What counts as a refusal.** An attempt ends in exactly one of three ways, and the first one counts:
 
 | End of an attempt | Examples | Cost |
 |---|---|---|
 | Refused by the lock | `connect` fails with `DeviceLocked`. The first release of the new connection fails with `DeviceLocked` and the connection ends. | The start in the window |
-| Failed or connected | Every other error that may be tried again. Also a connection that works: the first good health report after its first release. It need not become `Ready`, so a lock, a doubt or missing metrics do not keep an attempt open. | The start in the window, and one attempt of the cycle |
+| Failed or connected | Every other error that may be tried again. Also a connection that works: the first check that answers after its first release has ended. The answer is a good report or the error `DeviceLocked`, which means the same as a "locked" report (ADR-0018). The release succeeded, or it failed in doubt, where the connection stays. The connection need not become `Ready`, so a lock, a doubt or missing metrics do not keep an attempt open. | The start in the window, and one attempt of the cycle |
 | Ended for good, or replaced | `AuthExpired`, `UserStop`, a new target, `RetryControl` | Nothing is counted any more: the schedule ends |
 
 The attempt is charged **when it ends and not when it starts**. Nothing is ever refunded, so it cannot be refunded twice. The state keeps the running attempt in one place and takes it out when it is charged. A later answer of the same attempt finds nothing to charge.
@@ -66,11 +70,11 @@ Between two resets of the budget, a start is either charged or refused by the lo
 
 ### Transitions
 
-"Locked wait" is the wait of rule 3. **In every row, no start comes at or after the end of the 5 minutes.** All of these are for a connection that does not exist, unless the row says so.
+"Locked wait" is the wait of rule 3. **In every row, no start comes at or after the end of the 5 minutes, or after the eleventh refusal in a row.** The pause follows instead. All of these are for a connection that does not exist, unless the row says so.
 
 | State | Event | Next state | Window | Charged | Next start |
 |---|---|---|---|---|---|
-| `Recovering`, attempt runs | `connect` refused: locked | Locked wait. 5 minutes begin, if they do not run. | Start stays | No | Start + 30 s |
+| `Recovering`, attempt runs | `connect` refused: locked | Locked wait. The number stays. 5 minutes begin, if they do not run. | Start stays | No | Start + 30 s |
 | `Recovering`, attempt runs | First release refused: locked, no events | Locked wait | Start stays | No | Start + 30 s |
 | `Recovering`, attempt runs | First release refused: locked, with events | Waits for the unlock on the open connection | Start stays | No | None |
 | `Recovering`, attempt runs | Connected, the check says "locked" | Connected and locked, heartbeats go on | Start stays | Yes | None |
@@ -81,8 +85,7 @@ Between two resets of the budget, a start is either charged or refused by the lo
 | Locked wait | 5 minutes passed | Pause: `Failed` | — | — | None |
 | Locked wait | `RetryControl` | `Pairing`, connects | Emptied | Fresh budget | At once, not automatic |
 | Locked wait | `UserStop`, authorization lost, other target | Ends | — | — | None |
-| Backoff | Attempt refused: locked | Locked wait. The number stays. | Start stays | No | Start + 30 s |
-| Waits for the unlock | Unlock reported | `Recovering`, or the pause after 11 refusals | — | — | The latest of delay, window, cooldown and hint |
+| Waits for the unlock | Unlock reported | `Recovering` | — | — | The latest of delay, window, cooldown and hint |
 | Waits for the unlock | Events lost | Locked wait | — | — | Refused start + 30 s |
 | Waits for the unlock | `Disconnected` | Locked wait. The refused attempt is already settled. | — | No | The latest of refused start + 30 s and ADR-0006 |
 | Pause | Time, a late answer, a reported unlock | Pause | — | — | None |
@@ -90,7 +93,7 @@ Between two resets of the budget, a start is either charged or refused by the lo
 
 ## Compatibility impact
 
-ADR-0006 changes in one row: a refusal by the lock is a counted start of the window, and no counted attempt of a cycle. No frozen interface changes, and no enum gets a value. The first release needs its own error kind for this: today the state replaces `DeviceLocked` by `Transient` in two cases before it decides about the connection, so S5 has to classify the refusal before that.
+ADR-0006 changes in three places. **Counted attempt:** a refusal by the lock is a start of the window and no attempt of a cycle, and the charge comes at the end of the attempt. **After the fifth failure:** control can become `Failed` earlier, after 5 minutes or 11 refusals, even with no charged attempt. **Reset:** none while the phone is known to be locked. No frozen interface changes, and no enum gets a value. The first release needs its own error kind for this: today the state replaces `DeviceLocked` by `Transient` in two cases before it decides about the connection, so S5 has to classify the refusal before that.
 
 ## Alternatives considered
 
@@ -114,11 +117,11 @@ Written with S5, if this record is accepted. They are counted apart from the 122
 | A24-04 | Each refusal takes 0 s, and 5 s | The pace counts from the starts, no two attempts overlap, and 11 refusals fit into 5 minutes only with the 5 s |
 | A24-05 | Three failures, one refusal, one failure | The delay after the last one is that of attempt 5 |
 | A24-06 | Lock and transport failure in turn, for one hour | Ends with the user, at most 5 starts in any 60 s |
-| A24-07 | First release refused, without events | Locked wait, `ReleasePending` stays, input closed |
-| A24-08 | First release refused, with events. The unlock is reported after 8 hours; is lost with other events; the link breaks after 1 s | No start before, then one; one after 30 s; one after 30 s |
+| A24-07 | First release refused, without events | Locked wait, `ReleasePending` stays, input closed. A later release refused the same way: attempt 1 by ADR-0006, nothing counted as a refusal. |
+| A24-08 | First release refused, with events. The unlock is reported after 8 hours; is lost with other events; the link breaks after 1 s | No start before, then one; one after 30 s; one after 30 s. The same for a later release, counted from its refusal. |
 | A24-09 | Connected and locked, with and without events | No attempt for ten minutes |
 | A24-10 | Refusal, then a second answer of the same attempt | Charged once or not at all, one attempt |
-| A24-11 | Refusal and `Disconnected` in one batch, both orders | One attempt, the same result |
+| A24-11 | Refusal and `Disconnected` in one batch, both orders | One attempt, and in one batch both orders are charged as a failure of the transport, because the event is ranked first |
 | A24-12 | Unlock reported while the refused call runs | The next start does not wait for 30 s, the 5 minutes go on |
 | A24-13 | An unlock reported 100 times during the pause; an unlock after each of 100 refusals | No start; the pause after 11 refusals |
 | A24-14 | `UserStop` in the same batch as a start that is due, both orders | No start |
@@ -132,5 +135,6 @@ Written with S5, if this record is accepted. They are counted apart from the 122
 | A24-22 | Refused, then healthy and locked for an hour, then lost | Automatic starts go on, with new 5 minutes at the next refusal |
 | A24-23 | Locked, connects and drops after 31 s, for eight hours | Ends with the user after 10 charged attempts |
 | A24-24 | Refused with a hint of 60 s, unlock after 1 s; refused with a hint of exactly 300 s | Start at 60 s; pause, because the 5 minutes are over |
-| A24-25 | Connected in doubt, or without metrics in the mode `Absolute` | Charged at the first good report. `RetryControl` is not refused because of the attempt. |
+| A24-25 | Connected in doubt, also with a refused first release; without metrics in the mode `Absolute`; the check ends with the error `DeviceLocked` | Charged at the first check that answers. `RetryControl` is not refused because of the attempt. |
+| A24-26 | Start at 299 s, refused with events at 304 s; the eleventh refusal with events, then an unlock, lost events or `Disconnected` | Pause, no start |
 | Property | Random locks, failures, unlocks and user actions, 100,000 cases | A judge of its own counts starts, charges and windows. At most one attempt at a time. |

@@ -52,9 +52,15 @@ if [[ -n $features ]]; then
 fi
 # The feature only adds things. Code that exists only without it, or only in one build
 # profile, would run in a product and in no test.
-if grep -rnE 'not\(.*feature|debug_assertions' crates/*/src >&2; then
-  fail "code that no test can reach, because it depends on a missing feature or the profile"
-fi
+# `debug_assert!` stays allowed: it may only check something.
+while IFS= read -r manifest; do
+  source="$(dirname "${manifest//\\//}")/src"
+  if [[ ! -d $source ]]; then
+    fail "$source does not exist, so its code is not checked"
+  elif grep -rnE '(cfg.*|^ *)not\(|cfg!|debug_assertions|overflow_checks' "$source" >&2; then
+    fail "code that no test can reach, because it depends on a missing feature or the profile"
+  fi
+done < <(jq -r '.packages[].manifest_path' <<<"$metadata" | tr -d '\r')
 
 # 2. An external program can use the product interface.
 mkdir -p "$work/src/bin"

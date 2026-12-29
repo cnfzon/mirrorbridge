@@ -7,7 +7,7 @@
 - Resolves: KI-22
 - Classification: Conflict between two accepted records
 
-The decision is in force, and nothing here is implemented. S5 of P1B-3 builds the scheduler, not before. The maintainer had agreed with the direction on 2026-12-27 (Master Task 007.2.1).
+The decision is in force. Step S5 of P1B-3 implements it. The maintainer had agreed with the direction on 2026-12-27 (Master Task 007.2.1).
 
 ## Limits of the acceptance
 

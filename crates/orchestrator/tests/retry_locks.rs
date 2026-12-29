@@ -9,7 +9,7 @@ mod plan;
 mod support;
 
 use judge::factor;
-use line::{Act, Close, End, Error, Look, Seen, Try};
+use line::{Act, Close, End, Error, Line, Look, Seen, Try};
 use mirrorbridge_contracts::{
     BackendEventKind, ControlState, CoordinateMode, Delivery, ErrorKind, StreamState,
 };
@@ -416,6 +416,73 @@ fn a24_26_the_eleventh_refusal_needs_no_five_minutes() {
         run(&mut line, 3_600 * S);
         assert_eq!(connects(&line).len(), count);
     }
+}
+
+/// CR-48. What the user, a final error and time do to the values of ADR-0024, one by one: the
+/// charged attempts, the cycle, the refusals, and the window, whose first entry is 31 s old.
+#[test]
+fn cr_48_what_each_event_leaves() {
+    // Two charged failures and two refusals: four entries in the window.
+    let story = |next: Try| {
+        let mut tries = vec![Try::lasts(0)];
+        tries.extend([fails_after(LOST, 0); 2]);
+        tries.extend([FAST; 2]);
+        tries.push(next);
+        tries.extend([fails_after(LOST, 0); 40]);
+        let mut line = quiet_line(tries);
+        run_until_connect(&mut line, 5);
+        run(&mut line, 10 * MS);
+        let status = control(&line);
+        assert_eq!((status.used_attempts, status.cycle), (2, 1));
+        assert_eq!((status.refusals, status.automatic_starts), (2, 4));
+        line
+    };
+    let in_a_minute = |line: &Line, from: u64| {
+        let starts = connects(line).into_iter();
+        starts
+            .filter(|at| (from..from + 60 * S).contains(at))
+            .count()
+    };
+    // Time alone gives nothing back: one start after the pace of 30 s, and then the window.
+    let mut line = story(fails_after(LOST, 0));
+    let next = control(&line).next_start_us.expect("a schedule");
+    let before = control(&line);
+    line.run_until(next - 1).expect("the judges agree");
+    assert_eq!(control(&line), before);
+    run(&mut line, 10 * MS);
+    assert_eq!(control(&line).used_attempts, 3);
+    assert_eq!(
+        control(&line).refusals,
+        2,
+        "a failure is no proof of an unlock"
+    );
+
+    // The user: a fresh budget, no refusals, an empty window. The number of starts goes on.
+    for act in [Act::Retry, Act::Select(1)] {
+        let mut line = story(fails_after(LOST, 0));
+        let from = line.now;
+        line.act(0, act);
+        run(&mut line, 10 * MS);
+        let status = control(&line);
+        assert_eq!((status.used_attempts, status.cycle), (0, 1), "{act:?}");
+        assert_eq!((status.refusals, status.automatic_starts), (0, 4));
+        run(&mut line, 60 * S);
+        assert_eq!(in_a_minute(&line, from), 6, "one of the user, and five");
+    }
+    // The authorization is lost: nothing is planned. The user brings a fresh budget with it.
+    let mut line = story(fails_after(ErrorKind::AuthExpired, 0));
+    line.run_until(next + 10 * MS).expect("the judges agree");
+    assert_eq!(control_state(&line), ControlState::Unauthorized);
+    assert_eq!(control(&line).next_start_us, None);
+    line.act(0, Act::Authorize);
+    run(&mut line, 10 * MS);
+    let status = control(&line);
+    assert_eq!((status.used_attempts, status.refusals), (0, 0));
+    // The user stops: nothing is planned, and nobody asks for the rest any more.
+    let mut line = story(fails_after(LOST, 0));
+    line.act(0, Act::Stop);
+    run(&mut line, 3_600 * S);
+    assert_eq!(connects(&line).len(), 4);
 }
 
 /// CR-48. The largest number of automatic starts without the user and without a healthy

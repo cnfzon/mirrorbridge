@@ -164,6 +164,54 @@ fn a27_at_the_limit_the_deadline_comes_first() {
     assert_eq!(view.presentation.stream, StreamState::Failed);
 }
 
+/// CR-49. The sender comes in the attempts 1 to 5 and shows nothing. Only the fifth is the end.
+#[test]
+fn a27_every_attempt_whose_sender_shows_nothing() {
+    for attempt in 1..=5_u8 {
+        let mut looks = vec![Look::lasts(0); usize::from(attempt)];
+        looks.extend([Look::NoPicture { closes_us: None }, Look::Nobody]);
+        let mut line = line(Vec::new(), looks);
+        run(&mut line, 90 * S);
+        let is_last = attempt == 5;
+        assert_eq!(stream(&line).used_attempts, attempt);
+        assert_eq!(stream(&line).automatic_starts, u64::from(attempt));
+        assert_eq!(stream(&line).next_start_us, None);
+        // The receiver that waits for the user again is no automatic start.
+        let again = usize::from(!is_last);
+        assert_eq!(receivers(&line).len(), usize::from(attempt) + again);
+        let state = if is_last {
+            StreamState::Failed
+        } else {
+            StreamState::Discovering
+        };
+        assert_eq!(stream_state(&line), state, "{attempt}");
+        let count = receivers(&line).len();
+        run(&mut line, 3_600 * S);
+        assert_eq!(receivers(&line).len(), count);
+    }
+}
+
+/// CR-49. A second report of the same sender moves no limit, and it is no new attempt.
+#[test]
+fn a27_a_second_sender_does_not_move_the_limit() {
+    let mut line = line(Vec::new(), vec![Look::NoPicture { closes_us: None }]);
+    run(&mut line, 3 * S);
+    let again = StreamEvent::SenderConnected {
+        support: line.sim.support,
+        same_device: None,
+        appearance: mirrorbridge_orchestrator::SenderAppearance::default(),
+    };
+    let limit = S + MS + 5 * S;
+    let (state, effects) = batch(&line, vec![of_stream(&line, again)], line.now);
+    assert_eq!(starts(&effects), 0);
+    line.sim.state = state;
+    line.run_until(limit - 1).expect("the judges agree");
+    assert!(receivers(&line).is_empty());
+    run(&mut line, 1);
+    assert_eq!(receivers(&line), [limit]);
+    assert_eq!(stream(&line).used_attempts, 0);
+}
+
 /// The iPhone goes silent before the first picture was due: a loss, with its own charge.
 #[test]
 fn a27_a_loss_before_the_limit_is_a_loss() {
@@ -692,6 +740,58 @@ fn a25_a_report_that_is_heard_late_proves_only_the_past() {
     let status = checks.state.retry_status(Subsystem::Control);
     let next = status.expect("a session").next_start_us;
     assert_eq!(next, Some(heard + control_delay(3, 1)));
+}
+
+/// CR-51. The same late report in one transition with the end of the link, or with a lock. The
+/// event has its rank before the answer, whatever the order in the batch.
+#[test]
+fn a25_a_late_report_together_with_bad_news() {
+    use mirrorbridge_contracts::BackendEventKind;
+    for (news, reported_first) in [
+        (BackendEventKind::Disconnected, false),
+        (BackendEventKind::Disconnected, true),
+        (BackendEventKind::DeviceLocked, false),
+        (BackendEventKind::DeviceLocked, true),
+    ] {
+        let mut checks = Checks::new();
+        checks.proofs(&[5_000, 10_000, 15_000, 20_000, 25_000, 28_500]);
+        let (began, made) = (checks.first_us + 29_600 * MS, checks.first_us + 30 * S);
+        let asked = reduce_batch(&checks.state, vec![Event::Tick], began);
+        let request_id = asked.effects.iter().find_map(|effect| match effect {
+            Effect::ReadState { request_id, .. } => Some(*request_id),
+            _ => None,
+        });
+        let state = asked.next;
+        checks.sim.state = state.clone();
+        let mut reading = checks.sim.state_reading();
+        reading.health.observed_us = made;
+        let epoch = state.control_epoch().expect("a session");
+        let session_id = checks.sim.session;
+        let (sender, mut channel) = mirrorbridge_control::backend_events(session_id, epoch);
+        let heard = made + 600 * S;
+        sender.send(news, made + S);
+        let mut events = vec![
+            ControlEvent::StateRead {
+                request_id: request_id.expect("a check is due"),
+                began_us: began,
+                result: Ok(Box::new(reading)),
+            },
+            ControlEvent::Observed(Box::new(channel.read())),
+        ];
+        if reported_first {
+            events.reverse();
+        }
+        let events = events.into_iter().map(|event| Event::Control {
+            session_id,
+            control_epoch: epoch,
+            event,
+        });
+        let next = reduce_batch(&state, events, heard).next;
+        let status = next.retry_status(Subsystem::Control).expect("a session");
+        assert_eq!(status.used_attempts, 2, "{news:?}: nothing is given back");
+        let is_open = next.snapshot().expect("a session").control.gate;
+        assert_ne!(is_open, mirrorbridge_contracts::InputGate::Open);
+    }
 }
 
 type Change = fn(&mut StateReading) -> Option<ErrorKind>;

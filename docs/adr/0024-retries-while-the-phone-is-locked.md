@@ -1,11 +1,12 @@
 # ADR-0024: Reconnects of control while the phone is locked
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-29, by the maintainer in Master Task 007.5, section B1, on the condition that the resets are spelled out first (CR-48). [The matrix](#what-ends-what) does that. It changes no rule of this record.
 - Date: 2026-12-29
-- Would amend: [ADR-0006](0006-session-derivation.md), "Counted attempt", "After the fifth failure" and "Reset" of control
+- Amends: [ADR-0006](0006-session-derivation.md), "Counted attempt", "After the fifth failure" and "Reset" of control
 - Classification: Gap in an accepted record
 
-The maintainer gave the direction in Master Task 007.4.2, section F, and decides about this text. Nothing here is implemented. 30 s and 5 minutes are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
+The maintainer gave the direction in Master Task 007.4.2, section F. Step S5 implements it. 30 s, 5 minutes and 11 refusals are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 
 ## Original requirement
 
@@ -15,7 +16,7 @@ The maintainer gave the direction in Master Task 007.4.2, section F, and decides
 
 ## Evidence of the conflict
 
-A backend that refuses `connect` or the first release while the phone is locked fails each time. If it refuses at once, ten attempts are used up 75 s after the loss (calculated without the random factor). Control is `Failed` although nothing is broken. Phones are locked for longer than that all the time.
+At the time of this record nothing started an attempt by itself. A backend that refuses `connect` or the first release while the phone is locked fails each time. If it refuses at once, ten attempts are used up 75 s after the loss (calculated without the random factor). Control is `Failed` although nothing is broken. Phones are locked for longer than that all the time.
 
 ## Proposed change
 
@@ -52,7 +53,7 @@ The attempt is charged **when it ends and not when it starts**. Nothing is ever 
 
 While control waits for a reported unlock on an open connection (rule 1), no attempt runs, so that wait has no limit in time, and the 5 minutes begin again when it ends. The count of refusals goes on.
 
-**If events were lost during that wait,** the unlock may be among them. Then the wait ends and rule 3 applies: one attempt, at least 30 s after the refused one. Today nothing ends it ([KI-36](../known-issues.md)).
+**If events were lost during that wait,** the unlock may be among them. Then the wait ends and rule 3 applies: one attempt, at least 30 s after the refused one. Before S5 nothing ended it ([KI-36](../known-issues.md)). A lost event is no evidence of an unlock, so the lock itself stays.
 
 **The budget is not renewed while the phone is known to be locked.** A locked phone that connects and drops every 31 s would otherwise be called all night. The span of ADR-0025 grows meanwhile, and the reset follows with the first proof without a lock.
 
@@ -66,7 +67,11 @@ While control waits for a reported unlock on an open connection (rule 1), no att
 
 ### No endless retries
 
-Between two resets of the budget, a start is either charged or refused by the lock. At most 10 are charged, and nothing starts after the tenth. Only a charged start can end a row of refusals, and after the eleventh refusal in a row nothing starts. So each charged start has at most 10 refusals before it: at most 10 × 11 = **110 starts**, never more than 5 in 60 s, and then the user has to act. The same number holds if the last row ends with an eleventh refusal instead. A [model](../phase-1b3-s5-design.md#10-what-was-checked) of the rules, not of the product, reaches 110 and never more.
+Between two resets of the budget, a start is either charged or refused by the lock. At most 10 are charged, and nothing starts after the tenth. Only a charged start can end a row of refusals, and after the eleventh refusal in a row nothing starts. So each charged start has at most 10 refusals before it: at most 10 × 11 = **110 starts**, never more than 5 in 60 s, and then the user has to act. The same number holds if the last row ends with an eleventh refusal instead.
+
+**What the 110 count, exactly (CR-48).** Automatic starts of control within one session and for one target, from one reset of the budget to the next one or to the end. A reset of the budget is one of four things: 30 s of proven health without a known lock (ADR-0025), `RetryControl` or a new authorization, another target, another session. Nothing else is one. In particular, the end of a cooldown, the end of an entry of the window, a proof that the phone is not locked, and a connection that worked for less than 30 s are none. The start that the user asks for is not automatic and does not count. After 30 s of health a new 110 begin, so a phone that is well for 30 s between its failures is called without an end, and never more than 5 times in 60 s. That is wanted: such a connection works.
+
+The number was reached with the reducer (`cr_48_the_bound_of_110_starts_is_reached_and_not_passed`) and with the actor and the mock (`cr_48_a_hostile_phone_gets_110_starts_and_no_more`). A judge that knows only the inputs and the effects counts it in every random run. The model of the first version of this record had found the same.
 
 ### Transitions
 
@@ -91,6 +96,31 @@ Between two resets of the budget, a start is either charged or refused by the lo
 | Pause | Time, a late answer, a reported unlock | Pause | — | — | None |
 | Pause | `RetryControl` | `Pairing`, connects | Emptied | Fresh budget | At once |
 
+### What ends what
+
+Eight things are kept apart, and no event clears all of them by accident. "—" means that the event leaves it alone.
+
+| Event | Number and cycle | Window | Refusals in a row | 5 minutes | Healthy span | Planned attempt | Running attempt | Only the user can go on |
+|---|---|---|---|---|---|---|---|---|
+| Proof that the phone is not locked: a good check by ADR-0018 | — | — | 0 | End | Grows | — | Charged | — |
+| Reported unlock, no proof yet | — | — | — | Begin again if control waited for it | — | Planned if control waited for it. The 30 s of rule 3 do not apply if the unlock is newer than the refusal. | — | — |
+| Events lost | — | — | — | Begin again if control waited for an unlock | Nothing is added | Planned if control waited, at least 30 s after the refused start | — | — |
+| `DeviceLocked` refuses the attempt | — | — | One more | Begin if they do not run. Stand still while control waits for a report. | Ends | Planned, or a wait for the report | Ends without a charge | At 5 minutes or 11 refusals |
+| Connected, and the check says "locked" | — | — | — | — | Grows | — | Charged | — |
+| Connected and locked, proven for 30 s | Wait for the first proof without a lock | — | 0 | End | Grows | — | — | — |
+| Connected and not locked, proven for less than 30 s | — | — | 0 | End | Grows | — | Charged | — |
+| Not locked, proven for 30 s (ADR-0025) | 1, first cycle, no cooldown | — | 0 | End | Goes on | — | — | — |
+| Transport lost or any error that may be tried again | — | — | — | — | Ends | Planned | Charged | After the tenth charge |
+| `RetryControl`, `Reauthorized` | 1, first cycle | Empty | 0 | End | Ends | Replaced by that of the user | Forgotten | No |
+| `UserStop` | — | — | — | — | Ends | Dropped | Forgotten | The session ends |
+| Another target | 1, first cycle | Empty | 0 | End | Ends | Dropped, the new target connects | Forgotten | No |
+| Another session | All of it is new, with a new seed | | | | | | | No |
+| Authorization lost, or another final error | — | — | — | — | Ends | Dropped | Forgotten | Yes |
+| Cooldown is over | — | — | — | — | — | May start | — | — |
+| 60 s after a start | — | That entry ends | — | — | — | May start | — | — |
+
+No row touches a doubt, `ReleasePending`, a known lock or the confirmation of the target. Those have owners and rules of their own (ADR-0003, ADR-0004, ADR-0018). Another target needs a new confirmation, and a lock of the phone that was left stays known until evidence ends it.
+
 ## Compatibility impact
 
 ADR-0006 changes in three places. **Counted attempt:** a refusal by the lock is a start of the window and no attempt of a cycle, and the charge comes at the end of the attempt. **After the fifth failure:** control can become `Failed` earlier, after 5 minutes or 11 refusals, even with no charged attempt. **Reset:** none while the phone is known to be locked. No frozen interface changes, and no enum gets a value. The first release needs its own error kind for this: today the state replaces `DeviceLocked` by `Transient` in two cases before it decides about the connection, so S5 has to classify the refusal before that.
@@ -107,7 +137,7 @@ ADR-0006 changes in three places. **Counted attempt:** a refusal by the lock is 
 
 ## Required regression tests
 
-Written with S5, if this record is accepted. They are counted apart from the 122 contracts. Times in seconds after the first refusal, attempts refused at once.
+Written with S5: `retry_locks.rs`, `retry.rs` and `actor_retry.rs`. They are counted apart from the 122 contracts. Times in seconds after the first refusal, attempts refused at once.
 
 | ID | Situation | Expected |
 |---|---|---|

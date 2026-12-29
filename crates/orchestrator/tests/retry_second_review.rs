@@ -688,6 +688,44 @@ fn a_late_failed_check_breaks_the_span() {
     }
 }
 
+/// The proof that completes the 30 s arrives while the last release runs, and it says that the
+/// phone is locked, so the budget waits for the unlock. Then the release fails in doubt. That
+/// breaks the span, so the unlock renews nothing (ADR-0025, row 12).
+#[test]
+fn a_release_that_fails_during_a_lock_breaks_the_complete_span() {
+    for (fails, used) in [(false, 0), (true, 1)] {
+        let mut sim = after_one_attempt(CoordinateMode::Relative);
+        sim.confirm();
+        sim.run(100 * MS);
+        assert!(sim.is_open(), "{:?}", sim.causes());
+        // One check before the budget comes back.
+        let mut before = sim.clone();
+        while status(&sim).used_attempts > 0 {
+            before = sim.clone();
+            sim.run(MS);
+        }
+        let mut sim = before;
+        sim.auto = Auto::NONE;
+        sim.wait(MS);
+        let request_id = sim.state_request();
+        assert_eq!(status(&sim).used_attempts, 1);
+        sim.lose_a_command();
+        let (epoch, id, attempt) = sim.release();
+        sim.locked = Some(true);
+        check_works(&mut sim, request_id);
+        assert_eq!(status(&sim).used_attempts, 1, "locked");
+        let failure = Err(ErrorKind::Transient);
+        let result = if fails { failure } else { Ok(()) };
+        sim.finish_cleanup(epoch, id, attempt, result);
+        sim.auto = Auto::ALL;
+        sim.locked = Some(false);
+        report(&mut sim, Some(BackendEventKind::DeviceUnlocked));
+        sim.run(3 * S);
+        assert!(!sim.has(ClosingCause::DeviceLocked));
+        assert_eq!(status(&sim).used_attempts, used, "it fails: {fails}");
+    }
+}
+
 /// A reconnect breaks the span of the stream also if the picture recovers before it starts. Without
 /// evidence support, nothing else happens between the last frame and the plan.
 #[test]

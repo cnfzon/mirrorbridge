@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3aba5f9039662bcb9d972019112c0bb5d68a743801a33aa79182c4361b0d8373 # shrinks to ((Absolute, true, Transient), (2, false, false, 0, true), [])
+cc d3b71bc7f02eed107240625c00a8e1366e3ba46d9ad5176ede65b89b9e650e15 # shrinks to ((Absolute, false, StaleSession), (0, false, false, 0, false), [])
+cc a7e8c04b0036c268e9bb84cd95aaafb128131f4655cb6e3a13516df6c19c5ae0 # shrinks to ((Absolute, false, TransportLost), (0, false, false, 0, false), [])
+cc 9122f90aa9f1534ddad57efecc92a08805de78694f1135da1e12aefe7ce8b8c3 # shrinks to ((Absolute, false, TransportLost), (0, false, false, 0, false), [])

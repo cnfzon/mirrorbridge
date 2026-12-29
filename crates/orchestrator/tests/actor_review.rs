@@ -121,12 +121,7 @@ fn a_sender_without_a_proof_is_not_hidden_by_another_one() {
         let mut rig = open();
         rig.stream(StreamEvent::TransportClosed);
         rig.settle();
-        let attempt_id = rig.state().needed_attempt(Subsystem::Stream);
-        rig.send(Event::AttemptDue {
-            session_id: SESSION,
-            subsystem: Subsystem::Stream,
-            attempt_id: attempt_id.expect("the stream has to come back"),
-        });
+        rig.attempt(Subsystem::Stream);
         rig.run(MS);
         let sender = |same_device| StreamEvent::SenderConnected {
             support: E1_ON_REQUEST,
@@ -275,7 +270,11 @@ fn what_happens_during_a_connection_attempt_counts() {
     }
     // The end of the connection, as if it came right after it was made.
     let rig = connecting(Some(vec![Fault::Disconnect]), during);
-    assert!(rig.has(ClosingCause::ControlUnavailable));
+    let next = rig.times(|m| m == Method::Connect, Mark::Called)[1];
+    let gates = rig.stage().gates.clone();
+    let is_new = |(at, opens): &(u64, bool)| !opens || *at > next;
+    assert!(gates.iter().all(is_new), "the first one never opened input");
+    assert_eq!(rig.state().control_epoch(), Some(2), "but the next one may");
     rig.check();
     // A revision that the health check cannot know yet.
     let mut newer = capabilities(CoordinateMode::Absolute);
@@ -287,13 +286,8 @@ fn what_happens_during_a_connection_attempt_counts() {
     assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
 }
 
-fn connect_again(rig: &Rig) {
-    let attempt_id = rig.state().needed_attempt(Subsystem::Control);
-    rig.send(Event::AttemptDue {
-        session_id: SESSION,
-        subsystem: Subsystem::Control,
-        attempt_id: attempt_id.expect("the state asks for one"),
-    });
+fn connect_again(rig: &mut Rig) {
+    rig.attempt(Subsystem::Control);
 }
 
 /// `connect` hangs for 5 s and is given up.
@@ -318,7 +312,7 @@ fn half_a_link(disconnect_us: u64) -> Rig {
 #[test]
 fn the_connection_after_a_slow_clearing_up_starts_at_once() {
     let mut rig = half_a_link(600 * MS);
-    connect_again(&rig);
+    connect_again(&mut rig);
     rig.run(1_000 * MS);
     let cleared = rig.times(|m| m == Method::Disconnect, Mark::Returned);
     assert_eq!(cleared.len(), 1);
@@ -349,7 +343,7 @@ fn a_stuck_release_ends_with_its_link() {
     rig.settle();
     let now = rig.now();
     assert_eq!(rig.times(|m| m == Method::Release, Mark::Dropped), [now]);
-    connect_again(&rig);
+    connect_again(&mut rig);
     rig.settle();
     assert_eq!(rig.calls(Method::Connect), 1);
     rig.check();
@@ -495,7 +489,7 @@ fn an_event_that_waited_for_a_second_counts_as_a_gap() {
 #[test]
 fn a_connection_that_waits_does_not_start_after_a_stop() {
     let mut rig = half_a_link(600 * MS);
-    connect_again(&rig);
+    connect_again(&mut rig);
     rig.run(100 * MS);
     assert_eq!(rig.calls(Method::Disconnect), 1, "it clears up");
     assert_eq!(rig.calls(Method::Connect), 0, "it waits");
@@ -511,12 +505,7 @@ fn discovering() -> Rig {
     let mut rig = open();
     rig.stream(StreamEvent::TransportClosed);
     rig.settle();
-    let attempt_id = rig.state().needed_attempt(Subsystem::Stream);
-    rig.send(Event::AttemptDue {
-        session_id: SESSION,
-        subsystem: Subsystem::Stream,
-        attempt_id: attempt_id.expect("the stream has to come back"),
-    });
+    rig.attempt(Subsystem::Stream);
     rig.run(MS);
     rig
 }
@@ -627,6 +616,7 @@ fn a_command_before_its_session_runs_is_refused_at_once() {
     let start = |session_id| Event::Start {
         session_id,
         control: None,
+        retry_seed: 0x4D42_0B35,
     };
     rig.send(start(SESSION));
     let refused = rig.submit(None, tap());

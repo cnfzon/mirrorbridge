@@ -522,6 +522,11 @@ impl Liveness {
         self.transport_closed = true;
     }
 
+    /// The transport reported its end.
+    pub const fn is_closed(&self) -> bool {
+        self.transport_closed
+    }
+
     /// It is time to request a probe.
     pub fn probe_is_due(&self, now_us: u64) -> bool {
         matches!(self.schedule, Schedule::Due(at_us) if at_us <= now_us)
@@ -884,6 +889,11 @@ impl Liveness {
             ..breakage
         });
         Some((target, breakage.since_us))
+    }
+
+    /// The newest evidence, or the start of the epoch.
+    pub const fn evidence_us(&self) -> u64 {
+        self.evidence_us
     }
 
     pub const fn is_broken(&self) -> bool {

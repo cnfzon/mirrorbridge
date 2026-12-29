@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fd330d77c409c74e4e59614dadc863f27890e835697ab7b9d36051c8578ac7c0 # shrinks to (Relative, true, [Cost(1600, 0), Wait(1000), During(700000, Lock), Wait(1000), Cost(20, 0), Say(Disconnected), During(700000, Unlock), During(1000, Unlock)])
+cc b8feaa3aabd9486229780bb3db861889a9f23224456a516cecb3ca7497ab632b # shrinks to (Relative, true, [Disconnect, Say(Disconnected), During(10000, Lock), Say(CannotTell), Wait(999000)])
+cc 2d388cadb8ef0183b0d2f63108650a81e48f8819699e6b34299b6b4de21e523e # shrinks to (Relative, true, [Say(CannotTell), Disconnect, Lock, Wait(999000)])

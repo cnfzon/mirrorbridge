@@ -653,6 +653,8 @@ struct Judge {
     /// The connection may end, and for a reason that is not the metrics.
     may_end: bool,
     is_connected: bool,
+    /// The link has ended, and nothing can come over it any more.
+    is_gone: bool,
     needs_proof: bool,
     /// The process slept for so long that an event could count as lost (ADR-0004, point 7).
     /// The judge does not see the events of the backend, so both kinds of check are right.
@@ -902,7 +904,7 @@ impl Judge {
         let is_late = |since: u64| at >= since + LIMIT;
         match (method, mark) {
             (Method::Connect, Mark::Returned) if self.erred.is_none() => {
-                self.is_connected = true;
+                (self.is_connected, self.is_gone) = (true, false);
                 self.is_unusable = false;
                 self.may_end = false;
                 self.failures = 0;
@@ -1076,6 +1078,9 @@ impl Judge {
             }
         };
         match act {
+            // Without a connection nobody can report it. The first check of the next one asks.
+            Act::Lock | Act::Unlock
+                if (self.is_gone || !self.is_connected) && self.active.is_none() => {}
             Act::Lock => {
                 spoil();
                 self.is_locked = true;
@@ -1113,6 +1118,7 @@ impl Judge {
                 self.needs_proof = true;
             }
             Act::Gone => {
+                self.is_gone = true;
                 self.is_unusable = true;
                 self.may_end = true;
             }

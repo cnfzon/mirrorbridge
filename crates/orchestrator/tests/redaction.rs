@@ -158,7 +158,7 @@ fn rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator() {
                 delivery: Delivery::Unknown,
                 error: None,
             },
-            ControlEvent::ConnectFailed(ErrorKind::Transient),
+            ControlEvent::ConnectFailed(ErrorKind::Transient.into()),
         ] {
             let event = Event::Control {
                 session_id: sim.session,
@@ -228,6 +228,7 @@ fn rt_04_14_a_device_and_its_appearance_stay_hidden() {
     assert_no_canary(&sim.log);
     let start = Event::Start {
         session_id: 1,
+        retry_seed: 0x4D42_0B35,
         control: Some(ControlTarget {
             device: Some(DeviceHandle::new(DEVICE)),
             ..target()

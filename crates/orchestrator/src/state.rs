@@ -21,6 +21,7 @@ use crate::liveness::EvidenceView;
 use crate::liveness::{Liveness, PipelineFault, StreamAssessment, StreamConditions};
 use crate::pace::dispatch_rate;
 use crate::queue::{CommandQueue, CommandResult, QueuedCommand};
+use crate::retry::{Retry, RetryStatus};
 use crate::session::SessionInputs;
 
 /// Identifiers of the whole process. A new session does not reset them.
@@ -110,8 +111,7 @@ pub(crate) enum StreamPhase {
 
 /// The reconnect of the stream that the state asks for.
 ///
-/// It says when a reconnect is needed. It does not start one: the scheduler of a later
-/// step of P1B-3 does, with [`Event::AttemptDue`](crate::Event::AttemptDue). The delay
+/// [`State::retry_status`] says when it starts. The delay
 /// of ADR-0006 counts from `failed_us` and not from `requested_us`, so it is not added
 /// to the reconnect threshold of ADR-0002.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,18 +130,28 @@ pub(crate) struct Stream {
     pub phase: StreamPhase,
     /// A picture was presented in this session.
     pub shown: bool,
-    pub attempt: Option<StreamReconnect>,
-    pub automatic_starts: Counter,
+    /// When it tries again.
+    pub retry: Retry,
+    /// The receiver has to show something until then: a sender, and after that a picture
+    /// (ADR-0027). `None` if nobody waits for it.
+    pub show_until_us: Option<u64>,
+    /// The time ran out for a sender without a picture. The receiver begins again with a new
+    /// epoch at the end of the transition, so that nothing late of that sender counts.
+    pub begins_again: bool,
+    /// Since when it has been `Stalled` without a break.
+    pub stalled_since_us: Option<u64>,
 }
 
 impl Stream {
-    pub const fn new(epoch: u64) -> Self {
+    pub const fn new(epoch: u64, retry_seed: u64) -> Self {
         Self {
             epoch,
             phase: StreamPhase::Discovering,
             shown: false,
-            attempt: None,
-            automatic_starts: Counter::new(),
+            retry: Retry::of_stream(retry_seed),
+            show_until_us: None,
+            begins_again: false,
+            stalled_since_us: None,
         }
     }
 
@@ -209,6 +219,13 @@ impl Session {
         match self.teardown {
             None => SessionLifecycle::Running,
             Some(_) => SessionLifecycle::Stopping,
+        }
+    }
+
+    pub const fn retry(&self, subsystem: Subsystem) -> &Retry {
+        match subsystem {
+            Subsystem::Stream => &self.stream.retry,
+            Subsystem::Control => &self.control.retry,
         }
     }
 
@@ -515,20 +532,31 @@ impl State {
         self.core.doubt.as_ref()
     }
 
-    /// The reconnect that a side asks for. The scheduler of P1B-3 starts it.
+    /// The automatic reconnect that a side asks for and that has not started.
     #[must_use]
     pub fn needed_attempt(&self, subsystem: Subsystem) -> Option<u64> {
         let session = self.core.session.as_ref()?;
-        match subsystem {
-            Subsystem::Stream => session.stream.attempt.map(|a| a.attempt_id),
-            Subsystem::Control => session.control.attempt,
-        }
+        let request = session.retry(subsystem).automatic()?;
+        Some(request.attempt_id)
     }
 
     /// The needed reconnect of the stream, with its times.
     #[must_use]
     pub fn stream_reconnect(&self) -> Option<StreamReconnect> {
-        self.core.session.as_ref()?.stream.attempt
+        let session = self.core.session.as_ref()?;
+        let request = session.stream.retry.automatic()?;
+        Some(StreamReconnect {
+            attempt_id: request.attempt_id,
+            failed_us: request.failed_us,
+            requested_us: request.requested_us,
+        })
+    }
+
+    /// The budget and the schedule of a side. `None` without a session.
+    #[must_use]
+    pub fn retry_status(&self, subsystem: Subsystem) -> Option<RetryStatus> {
+        let session = self.core.session.as_ref()?;
+        Some(session.retry(subsystem).status())
     }
 
     /// What the eligibility of the stream follows from, at the time of the last event.
@@ -562,10 +590,8 @@ impl State {
     /// does not count.
     #[must_use]
     pub fn automatic_starts(&self, subsystem: Subsystem) -> u64 {
-        self.core.session.as_ref().map_or(0, |s| match subsystem {
-            Subsystem::Stream => s.stream.automatic_starts.last(),
-            Subsystem::Control => s.control.automatic_starts.last(),
-        })
+        let session = self.core.session.as_ref();
+        session.map_or(0, |session| session.retry(subsystem).starts())
     }
 
     /// The connection on which something may still be pressed.

@@ -13,7 +13,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, Event, Refusal, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Rig};
-use support::{area, button, capabilities, key, motion, tap, CENTER, MS};
+use support::{area, button, capabilities, key, motion, reconnects, tap, CENTER, MS};
 
 const S: u64 = 1_000 * MS;
 /// The mock needs this long for the two parts of a check together.
@@ -118,7 +118,7 @@ fn failures(rig: &Rig) -> Option<u8> {
 }
 
 fn is_lost(rig: &Rig) -> bool {
-    rig.state().needed_attempt(Subsystem::Control).is_some()
+    reconnects(&rig.state(), Subsystem::Control)
 }
 
 fn long_press(duration_ms: u32) -> ControlCommand {
@@ -416,12 +416,15 @@ fn the_third_failure_and_a_disconnect_at_once_need_one_attempt() {
                 rig.fault(Fault::Disconnect);
             }
             rig.settle();
-            rig.run(1_100 * MS);
+            rig.stage().stuck.health = false;
+            rig.run(390 * MS);
             let attempt = rig.state().needed_attempt(Subsystem::Control);
             assert!(attempt.is_some(), "{offset} {order}");
+            assert_eq!(rig.calls(Method::Connect), 0);
             rig.run(10 * S);
-            assert_eq!(rig.state().needed_attempt(Subsystem::Control), attempt);
-            assert_eq!(rig.state().automatic_starts(Subsystem::Control), 0);
+            assert_eq!(rig.calls(Method::Connect), 1, "{offset} {order}");
+            assert_eq!(rig.state().automatic_starts(Subsystem::Control), 1);
+            assert!(!reconnects(&rig.state(), Subsystem::Control));
             rig.check();
             rig.check_replay();
         }

@@ -46,7 +46,9 @@ use mirrorbridge_control::{BackendEventReceiver, ControlBackend, EventSnapshot};
 
 use crate::admission::Refusal;
 use crate::effect::{Effect, Report};
-use crate::event::{ControlEvent, ControlTarget, Event, StateReading, UserEvent, MAX_BATCH_EVENTS};
+use crate::event::{
+    ControlEvent, ControlTarget, Event, Failure, StateReading, UserEvent, MAX_BATCH_EVENTS,
+};
 use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
 use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::inbox::{Inbox, MAX_WAITING};
@@ -208,7 +210,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                         Ok(new) => backend = Some((target, new)),
                         Err(kind) => {
                             core.places.remove(purpose);
-                            core.connect_failed(purpose, kind);
+                            core.connect_failed(purpose, kind.into());
                             continue;
                         }
                     }
@@ -751,7 +753,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 // The backend may hold half a link, also if nobody connects again.
                 self.places.clear_up(link);
                 if is_over {
-                    self.connect_failed(purpose, ErrorKind::Timeout);
+                    self.connect_failed(purpose, ErrorKind::Timeout.into());
                 }
             }
             // The health check was in time. Only the metrics are missing (ADR-0017).
@@ -800,8 +802,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     },
                 ));
             }
-            (Purpose::Connect { .. }, Answer::Connected(Err(kind))) => {
-                self.connect_failed(purpose, kind);
+            (Purpose::Connect { .. }, Answer::Connected(Err(failure))) => {
+                self.connect_failed(purpose, failure);
             }
             (Purpose::Execute(identity), Answer::Executed(result)) => {
                 self.executed(identity, result);
@@ -822,19 +824,22 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 };
                 self.answers.push(control(link, event));
             }
-            (Purpose::ReadState { .. }, Answer::Health(Err(kind))) => {
-                self.check_failed(purpose, began_us, kind);
+            (Purpose::ReadState { .. }, Answer::Health(Err(failure))) => {
+                self.check_failed(purpose, began_us, failure);
             }
             (Purpose::ReadMetrics { link, request_id }, Answer::Metrics(result)) => match result {
                 // The connection works, and the phone was locked after the health part.
-                Err(ErrorKind::DeviceLocked) => {
+                Err(Failure {
+                    kind: ErrorKind::DeviceLocked,
+                    ..
+                }) => {
                     if let Some(check) = &mut self.check {
                         check.found.0.device_locked = Some(true);
                     }
                     self.checked(link, request_id, None, false);
                 }
-                Err(kind) if is_about_the_phone(kind) => {
-                    self.check_failed(purpose, began_us, kind);
+                Err(failure) if is_about_the_phone(failure.kind) => {
+                    self.check_failed(purpose, began_us, failure);
                 }
                 // Everything else is about the metrics alone (ADR-0005, point 7).
                 other => {
@@ -843,8 +848,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 }
             },
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
-                let refusal = metrics.err().filter(|kind| is_about_the_phone(*kind));
-                let refusal = refusal.map(|kind| ReadRefusal { kind, began_us });
+                let refusal = metrics.err();
+                let refusal = refusal.filter(|failure| is_about_the_phone(failure.kind));
+                let refusal = refusal.map(|failure| ReadRefusal { failure, began_us });
                 let reading = GeometryReading {
                     metrics: metrics.ok().flatten(),
                     orientations: self.ports.orientations(),
@@ -880,7 +886,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             // The state decides what the kind means for the connection, in the same turn and
             // before the next command (CR-16).
-            Err(error) => return self.ended(identity, error.delivery, Some(error.kind)),
+            Err(error) => {
+                return self.ended(identity, error.delivery, Some(Failure::from(&error)));
+            }
         };
         self.finished(identity, delivery);
     }
@@ -897,7 +905,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             Purpose::Connect { .. } => {
                 self.places.remove(purpose);
-                self.connect_failed(purpose, ErrorKind::Internal);
+                self.connect_failed(purpose, ErrorKind::Internal.into());
             }
             Purpose::Execute(identity) => {
                 self.places.take_command(identity);
@@ -918,7 +926,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         self.ended(identity, delivery, None);
     }
 
-    fn ended(&mut self, identity: CommandIdentity, delivery: Delivery, error: Option<ErrorKind>) {
+    fn ended(&mut self, identity: CommandIdentity, delivery: Delivery, error: Option<Failure>) {
         let link = (identity.session_id, identity.control_epoch);
         let event = ControlEvent::CommandFinished {
             sequence: identity.sequence,
@@ -936,10 +944,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     /// The backend gave no answer.
     fn release_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
-        self.released(purpose, self.began_us(), Err(kind));
+        self.released(purpose, self.began_us(), Err(kind.into()));
     }
 
-    fn released(&mut self, purpose: Purpose, began_us: u64, result: Result<(), ErrorKind>) {
+    fn released(&mut self, purpose: Purpose, began_us: u64, result: Result<(), Failure>) {
         if let Purpose::Release {
             link,
             cleanup_id,
@@ -968,10 +976,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         }
     }
 
-    fn connect_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
+    fn connect_failed(&mut self, purpose: Purpose, failure: Failure) {
         if let Purpose::Connect { link, .. } = purpose {
             self.answers
-                .push(control(link, ControlEvent::ConnectFailed(kind)));
+                .push(control(link, ControlEvent::ConnectFailed(failure)));
         }
     }
 
@@ -1002,14 +1010,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         self.answers.push(control(link, event));
     }
 
-    fn check_failed(&mut self, purpose: Purpose, began_us: u64, kind: ErrorKind) {
+    fn check_failed(&mut self, purpose: Purpose, began_us: u64, failure: Failure) {
         if let Purpose::ReadState { link, request_id } | Purpose::ReadMetrics { link, request_id } =
             purpose
         {
             let event = ControlEvent::StateRead {
                 request_id,
                 began_us,
-                result: Err(kind),
+                result: Err(failure),
             };
             self.answers.push(control(link, event));
         }
@@ -1018,7 +1026,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn read_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
         let (link, event) = match purpose {
             Purpose::ReadState { .. } | Purpose::ReadMetrics { .. } => {
-                return self.check_failed(purpose, self.began_us(), kind);
+                return self.check_failed(purpose, self.began_us(), kind.into());
             }
             Purpose::ReadGeometry { link, request_id } => {
                 let reading = GeometryReading::default();
@@ -1305,6 +1313,7 @@ mod tests {
         let start = Event::Start {
             session_id: 1,
             control: None,
+            retry_seed: 0x4D42_0B35,
         };
         let connected = Event::Stream {
             session_id: 1,

@@ -87,7 +87,11 @@ fn run(order: &[Ready]) -> Outcome {
     let dropped = rig.times(is_execute, Mark::Dropped);
     let ids: std::collections::BTreeSet<_> =
         rig.cleanups(moment).iter().map(|(id, _)| *id).collect();
-    let releases = rig.times(|m| m == Method::Release, Mark::Called);
+    // The next connection releases too, but that is another story.
+    let connects = rig.times(|m| m == Method::Connect, Mark::Called);
+    let until = connects.first().copied().unwrap_or(u64::MAX);
+    let mut releases = rig.times(|m| m == Method::Release, Mark::Called);
+    releases.retain(|at| *at < until);
     let ended = !rig.is_live();
     Outcome {
         delivery: rig.delivery(running),

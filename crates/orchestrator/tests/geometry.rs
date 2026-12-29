@@ -1055,9 +1055,8 @@ fn p1b2_d3_01_and_02_a_control_reconnect_needs_no_new_frame() {
         let frames = sim.frame_id;
         sim.run(5_000 * MS);
         lose_control(&mut sim);
-        sim.run(1_000 * MS);
-        sim.attempt(Subsystem::Control);
-        sim.run(100 * MS);
+        sim.run(700 * MS); // The delay is at most 600 ms.
+        assert_eq!(sim.state.automatic_starts(Subsystem::Control), 1);
         assert_eq!(sim.frame_id, frames, "a static screen");
         assert!(sim.is_open(), "{mode:?}: {:?}", sim.causes());
         let new = *sim.state.geometry().expect("committed");
@@ -1192,7 +1191,7 @@ fn p1b2_d3_06_presenting_a_frame_again_is_no_evidence() {
     assert!(sim.has(ClosingCause::StreamStale), "the time runs on");
     assert_eq!(sim.last_frame.expect("a frame").received_us, received);
     sim.wait(1_000 * MS);
-    assert!(sim.state.needed_attempt(Subsystem::Stream).is_some());
+    assert!(sim.reconnects(Subsystem::Stream));
 
     // It does not reopen a stale stream either.
     let mut sim = Sim::active(CoordinateMode::Relative);

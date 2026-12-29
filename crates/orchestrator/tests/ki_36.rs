@@ -13,7 +13,7 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::mock::{Fault, Outcome};
 use mirrorbridge_orchestrator::{ClosingCause, Subsystem, UiEvent};
 use rig::Rig;
-use support::{button, dpi, MS};
+use support::{button, dpi, reconnects, MS};
 
 const S: u64 = 1_000 * MS;
 const MODES: [CoordinateMode; 3] = [
@@ -45,7 +45,7 @@ fn recovery(rig: &Rig) -> Option<RecoveryReason> {
 }
 
 fn has_asked(rig: &Rig) -> bool {
-    rig.state().needed_attempt(Subsystem::Control).is_some()
+    reconnects(&rig.state(), Subsystem::Control)
 }
 
 /// Nothing opened input, and nothing was forgotten.

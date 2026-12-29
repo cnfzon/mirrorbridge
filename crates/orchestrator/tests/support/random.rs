@@ -402,6 +402,7 @@ impl World {
                     self.sim.send(Event::Start {
                         session_id,
                         control,
+                        retry_seed: 0x4D42_0B35,
                     });
                 }
             }
@@ -423,7 +424,7 @@ impl World {
             }
             Step::Connected => self.sim.connected(),
             Step::ConnectFailed(kind) => {
-                self.sim.control(ControlEvent::ConnectFailed(kind));
+                self.sim.control(ControlEvent::ConnectFailed(kind.into()));
             }
             Step::Report(kind) => {
                 let event = self.read(|sender, now| {
@@ -454,7 +455,7 @@ impl World {
                     let event = ControlEvent::StateRead {
                         request_id,
                         began_us,
-                        result,
+                        result: result.map_err(Into::into),
                     };
                     self.sim.control(event);
                 }
@@ -490,7 +491,7 @@ impl World {
                 self.sim.control(ControlEvent::CommandFinished {
                     sequence,
                     delivery,
-                    error: Some(kind),
+                    error: Some(kind.into()),
                 });
             }
             Step::InputLost => {

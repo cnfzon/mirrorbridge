@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1ceae9fec54b272c2ee494b4128a47ef58cd1ed1eb4b1ff58c6401ffbf9e9527 # shrinks to (EvidenceSupport { probe_answers: true, periodic_messages: false, probes_on_request: true }, false, [Frame(0), Leave(0), FramesMissing, Wait(257373), Serve(72612), Serve(104946), Serve(65069), Reconnect, Wait(1), Reconnect])
+cc efb42b19cec0329bd0b29d25188797b11d4d3548f1f619faa6b3c89300868974 # shrinks to (EvidenceSupport { probe_answers: true, periodic_messages: false, probes_on_request: true }, true, [FramesMissing, Serve(0), Serve(0), Serve(500000), Wait(0), Wait(0), Wait(0), Wait(0), Wait(0)])
+cc 0e2b793ec9eef90743e652d1900d71d3fe906b590f39b4eba2d093e1339a4c9f # shrinks to (EvidenceSupport { probe_answers: true, periodic_messages: false, probes_on_request: true }, false, [Frame(0), Jump(219524), Serve(21453), Wait(999999), Serve(759024)])

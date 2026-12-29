@@ -19,7 +19,9 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{ClosingCause, CommandOutcome, ControlEvent, Refusal, Subsystem};
 use rig::{Mark, Method, Note, Rig};
-use support::{button, capabilities, key, landscape, motion, scroll, tap, Sim, CENTER, MS};
+use support::{
+    button, capabilities, key, landscape, motion, reconnects, scroll, tap, Sim, CENTER, MS,
+};
 
 const S: u64 = 1_000 * MS;
 /// The mock needs this long for the two parts of a check together.
@@ -182,7 +184,7 @@ fn play(mode: CoordinateMode, check_us: u64, length: u64, mut act: Act) -> Run {
             }
         }
         rig.run(MS);
-        if rig.state().needed_attempt(Subsystem::Control).is_some() {
+        if reconnects(&rig.state(), Subsystem::Control) {
             break;
         }
     }
@@ -204,7 +206,7 @@ fn play(mode: CoordinateMode, check_us: u64, length: u64, mut act: Act) -> Run {
     run.interrupted = interrupted;
     run.length = length;
     run.releases = rig.calls(Method::Release);
-    run.is_lost = rig.state().needed_attempt(Subsystem::Control).is_some();
+    run.is_lost = reconnects(&rig.state(), Subsystem::Control);
     let stage = rig.stage();
     for (at, result) in &stage.results {
         let Some(role) = roles.get(&result.input.input_id) else {

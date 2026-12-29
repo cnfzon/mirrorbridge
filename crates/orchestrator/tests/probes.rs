@@ -186,10 +186,9 @@ fn an_unserved_request_is_not_repeated() {
     let mut model = open(E1_ON_REQUEST);
     let evidence = model.evidence_us();
     model.sends_probes = false;
-    model.run(60_000 * MS);
+    model.run_until(evidence + STREAM_RECONNECT_US);
     assert_eq!(requests(&model.sim).len(), 1);
-    let needed = model.sim.state.stream_reconnect().expect("needed");
-    assert_eq!(needed.requested_us, evidence + STREAM_RECONNECT_US);
+    assert_eq!(model.stream_starts(), [evidence + STREAM_RECONNECT_US]);
 }
 
 #[test]
@@ -254,7 +253,7 @@ fn only_a_receiver_that_takes_requests_gets_them() {
         };
         assert_eq!(transport(&sim), expected, "{support:?}");
         sim.wait(1_000 * MS);
-        assert_eq!(sim.state.stream_reconnect().is_some(), declared);
+        assert_eq!(sim.reconnects(Subsystem::Stream), declared);
         assert!(!sim.is_open());
     }
 }
@@ -335,11 +334,10 @@ fn a_declared_mechanism_that_never_works_ends_in_one_reconnect() {
         model.sim.start(Some(target()));
         model.settle();
         let connected = model.now + CONNECT;
-        model.run(60_000 * MS);
-        let needed = model.sim.state.stream_reconnect().expect("needed");
+        model.run_until(connected + 3_000 * MS);
         // The first frame is evidence of its own (E3), 4 ms after the connection.
         let evidence = connected + stream_model::TRANSIT;
-        assert_eq!(needed.requested_us, evidence + STREAM_RECONNECT_US);
+        assert_eq!(model.stream_starts(), [evidence + STREAM_RECONNECT_US]);
         assert!(model.changes.iter().all(|c| c.gate != InputGate::Open));
     }
 }
@@ -362,10 +360,10 @@ fn periodic_messages_that_stop_close_input_after_exactly_one_second() {
         model.run_until(last + after);
         let is_dead = model.conditions().transport == TransportEvidence::Dead;
         assert_eq!((is_dead, !model.sim.is_open()), (dead, dead), "{after}");
-        assert_eq!(model.sim.state.stream_reconnect().is_some(), needed);
+        assert_eq!(model.sim.reconnects(Subsystem::Stream), needed);
     }
     model.run(1);
-    assert!(model.sim.state.stream_reconnect().is_some());
+    assert!(model.sim.reconnects(Subsystem::Stream));
 }
 
 // --- Round trips -------------------------------------------------------------------
@@ -436,7 +434,7 @@ fn round_trips_of_each_length() {
         while model.now < last + 20_000 * MS {
             model.run(MS);
             assert!(!model.sim.is_open());
-            if model.sim.state.stream_reconnect().is_some() {
+            if model.sim.reconnects(Subsystem::Stream) {
                 break;
             }
             let view = view(&model.sim);
@@ -447,10 +445,10 @@ fn round_trips_of_each_length() {
                 seen.push(transport);
             }
         }
-        let needed = model.sim.state.stream_reconnect();
-        assert_eq!(needed.is_some(), row.reconnect, "{}", row.latency);
-        if let Some(needed) = needed {
-            assert_eq!(needed.requested_us, last + STREAM_RECONNECT_US);
+        let starts = model.stream_starts();
+        assert_eq!(!starts.is_empty(), row.reconnect, "{}", row.latency);
+        if row.reconnect {
+            assert_eq!(starts, [last + STREAM_RECONNECT_US]);
             assert_eq!(model.probes.len(), 3, "the schedule went on");
         } else {
             assert_eq!(seen.len(), row.states.len(), "{}: {seen:?}", row.latency);
@@ -502,7 +500,7 @@ fn every_limit_applies_at_exactly_its_time() {
     ] {
         let mut sim = base.clone();
         wait_until(&mut sim, start + after);
-        let is_needed = sim.state.stream_reconnect().is_some();
+        let is_needed = sim.reconnects(Subsystem::Stream);
         assert_eq!(is_needed, needed, "{after}");
         if !needed {
             let is_dead = transport(&sim) == TransportEvidence::Dead;
@@ -529,11 +527,9 @@ fn every_limit_applies_at_exactly_its_time() {
         assert_eq!(seen(&punctual), seen(&late), "{after}");
         assert_eq!(punctual.view(), late.view(), "{after}");
         assert_eq!(punctual.causes(), late.causes(), "{after}");
-        let needed = |sim: &Sim| {
-            let needed = sim.state.stream_reconnect();
-            needed.map(|n| (n.failed_us, n.requested_us)) // A heartbeat uses IDs too.
-        };
-        assert_eq!(needed(&punctual), needed(&late), "{after}");
+        // A start happens when somebody looks, and not before.
+        let starts = |sim: &Sim| sim.receiver_starts().len();
+        assert_eq!(starts(&punctual), starts(&late), "{after}");
     }
 }
 
@@ -562,7 +558,7 @@ fn the_reference_case_of_adr_0011() {
     wait_until(&mut sim, start + 2_500 * MS - 1);
     assert_eq!(sim.state.stream_reconnect(), None);
     sim.wait(1);
-    assert!(sim.state.stream_reconnect().is_some());
+    assert!(sim.reconnects(Subsystem::Stream));
 }
 
 // --- Answers ---------------------------------------------------------------------
@@ -693,7 +689,7 @@ fn a_late_event_loop_makes_no_evidence_younger() {
     wait_until(&mut sim, needed - 1);
     assert_eq!(sim.state.stream_reconnect(), None);
     sim.wait(1);
-    assert!(sim.state.stream_reconnect().is_some());
+    assert!(sim.reconnects(Subsystem::Stream));
 
     // The same with a periodic message.
     let mut sim = Sim::new(CoordinateMode::Relative);
@@ -991,10 +987,8 @@ fn a_recovery_is_requested_once_for_each_part() {
             _ => None,
         };
         let mut found: Vec<_> = sim.log.iter().filter_map(part).collect();
-        if let Some(needed) = sim.state.stream_reconnect() {
-            assert_eq!(needed.failed_us, start);
-            found.push((needed.requested_us - start, RecoveryTarget::Stream));
-        }
+        let starts = sim.receiver_starts();
+        found.extend(starts.iter().map(|at| (at - start, RecoveryTarget::Stream)));
         found
     };
     let expected = [
@@ -1008,9 +1002,8 @@ fn a_recovery_is_requested_once_for_each_part() {
         sim.wait(1);
         assert_eq!(found(&sim), expected[..=count]);
     }
-    answer_probes(&mut sim, start + 60_000 * MS);
+    sim.wait(60_000 * MS);
     assert_eq!(found(&sim), expected, "nothing is asked twice");
-    assert_eq!(transport(&sim), TransportEvidence::Alive);
 }
 
 fn rebuilt(sim: &Sim) -> Vec<u64> {
@@ -1041,11 +1034,10 @@ fn a_part_that_stays_broken_after_its_rebuild_needs_a_new_stream() {
         assert_eq!(rebuilt(&sim), [start + 2_000 * MS]);
         assert_eq!(sim.state.stream_reconnect(), None);
         sim.wait(1);
-        let needed = sim.state.stream_reconnect().expect("needed");
-        assert_eq!(needed.requested_us, start + 4_000 * MS);
-        answer_probes(&mut sim, start + 60_000 * MS);
+        assert_eq!(sim.receiver_starts(), [start + 4_000 * MS]);
+        sim.wait(60_000 * MS);
         assert_eq!(rebuilt(&sim).len(), 1);
-        assert_eq!(sim.state.stream_reconnect(), Some(needed));
+        assert_eq!(sim.receiver_starts().len(), 1);
     }
 }
 
@@ -1070,28 +1062,26 @@ fn a_part_that_fails_again_and_again_needs_a_new_stream() {
         let second = sim.now + 2_000 * MS;
         answer_probes(&mut sim, second);
         assert_eq!(rebuilt(&sim).len(), 1 + usize::from(again), "{good_for}");
-        assert_eq!(sim.state.stream_reconnect().is_some(), !again);
+        assert_eq!(sim.reconnects(Subsystem::Stream), !again);
     }
 }
 
-/// The picture is good again before the reconnect started, so it is not needed.
+/// The picture is good again in the same moment in which its reconnect is due, or while
+/// something holds it back. So it is not needed.
 #[test]
 fn a_recovered_picture_cancels_the_reconnect() {
     let mut sim = by_hand(E1_ON_REQUEST);
     let start = sim.now;
     sim.stream(StreamEvent::FramesMissing);
-    answer_probes(&mut sim, start + STREAM_RECONNECT_US);
-    let needed = sim.state.stream_reconnect().expect("needed");
+    answer_probes(&mut sim, start + STREAM_RECONNECT_US - 1);
+    let epoch = sim.stream_epoch();
+    sim.now = start + STREAM_RECONNECT_US;
     sim.frame();
     assert_eq!(sim.state.stream_reconnect(), None);
-    let epoch = sim.stream_epoch();
-    let session_id = sim.session;
-    sim.send(Event::AttemptDue {
-        session_id,
-        subsystem: Subsystem::Stream,
-        attempt_id: needed.attempt_id,
-    });
-    assert_eq!(sim.stream_epoch(), epoch, "the old attempt is void");
+    assert_eq!(
+        (sim.stream_epoch(), sim.receiver_starts().len()),
+        (epoch, 0)
+    );
     let until = sim.now + 1_500 * MS;
     answer_probes(&mut sim, until);
     assert!(sim.is_open(), "{:?}", sim.causes());
@@ -1102,9 +1092,33 @@ fn a_recovered_picture_cancels_the_reconnect() {
     answer_probes(&mut sim, again + STREAM_RECONNECT_US - 1);
     assert_eq!(sim.state.stream_reconnect(), None);
     sim.wait(1);
-    let second = sim.state.stream_reconnect().expect("needed again");
-    assert_ne!(second.attempt_id, needed.attempt_id);
-    assert_eq!(second.failed_us, again);
+    assert_eq!(sim.receiver_starts(), [again + STREAM_RECONNECT_US]);
+
+    // A later attempt has a longer delay than the 2,000 ms, so it can be seen waiting.
+    let mut sim = by_hand(E1_ON_REQUEST);
+    for _ in 0..3 {
+        sim.stream(StreamEvent::TransportClosed);
+        sim.reconnect_stream(None);
+    }
+    let start = sim.now;
+    sim.stream(StreamEvent::FramesMissing);
+    answer_probes(&mut sim, start + STREAM_RECONNECT_US);
+    let needed = sim
+        .state
+        .stream_reconnect()
+        .expect("attempt 4 waits for 3.2 s or more");
+    assert_eq!((needed.failed_us, needed.requested_us), (start, sim.now));
+    let epoch = sim.stream_epoch();
+    sim.frame();
+    assert_eq!(sim.state.stream_reconnect(), None);
+    sim.send(Event::AttemptDue {
+        session_id: sim.session,
+        subsystem: Subsystem::Stream,
+        attempt_id: needed.attempt_id,
+    });
+    let until = sim.now + 10_000 * MS;
+    answer_probes(&mut sim, until);
+    assert_eq!(sim.stream_epoch(), epoch, "the old attempt is void");
 }
 
 /// A connection that dies while a reconnect is needed for the picture does not ask for
@@ -1112,12 +1126,21 @@ fn a_recovered_picture_cancels_the_reconnect() {
 #[test]
 fn a_dead_connection_and_a_broken_picture_need_one_reconnect() {
     let mut sim = by_hand(E1_ON_REQUEST);
+    for _ in 0..4 {
+        sim.stream(StreamEvent::TransportClosed);
+        sim.reconnect_stream(None);
+    }
+    sim.clear();
     let start = sim.now;
     sim.stream(StreamEvent::FramesMissing);
     answer_probes(&mut sim, start + STREAM_RECONNECT_US);
     let needed = sim.state.stream_reconnect().expect("needed");
-    sim.wait(10_000 * MS);
-    assert_eq!(sim.state.stream_reconnect(), Some(needed));
+    sim.wait(4_000 * MS);
+    assert_eq!(
+        sim.state.stream_reconnect(),
+        Some(needed),
+        "it stays the same one"
+    );
     sim.attempt(Subsystem::Stream);
     assert_eq!(sim.count(|e| matches!(e, Effect::StartReceiver { .. })), 1);
     assert_eq!(sim.state.stream_reconnect(), None);
@@ -1135,8 +1158,7 @@ fn a_dead_connection_and_a_broken_picture_need_one_reconnect() {
     serve(&mut sim, 0);
     sim.wait(10_000 * MS);
     assert_eq!(rebuilt(&sim), [], "row 1 comes before row 3");
-    let needed = sim.state.stream_reconnect().expect("needed");
-    assert_eq!(needed.requested_us, start + STREAM_RECONNECT_US);
+    assert_eq!(sim.receiver_starts(), [start + STREAM_RECONNECT_US]);
 }
 
 /// The pipeline must be healthy for 250 ms, also after a fault that only time showed.
@@ -1202,7 +1224,6 @@ fn a_picture_without_changes_is_no_fault() {
 #[test]
 fn probes_of_several_epochs_never_mix() {
     let mut model = open(E1_ON_REQUEST);
-    model.backoff = Some(0);
     let mut ids = Vec::new();
     for round in 0..5 {
         model.fates = [NEVER; 8].into();
@@ -1254,7 +1275,6 @@ fn probes_of_several_epochs_never_mix() {
 fn a_reconnect_invalidates_the_open_request() {
     let mut model = open(E1_ON_REQUEST);
     model.sends_probes = false;
-    model.backoff = Some(0);
     model.run(501 * MS);
     let open_request = view(&model.sim).requested_probe.expect("open");
     model.close();
@@ -1345,6 +1365,10 @@ fn a_long_jump_requests_one_probe() {
             assert_eq!(late.effects.iter().filter(probes).count(), requests);
             assert_eq!(late.next.evidence_view().is_some(), requests == 1, "{jump}");
             assert!(late.effects.len() <= MAX_EFFECTS);
+            let receivers = |e: &&Effect| matches!(e, Effect::StartReceiver { .. });
+            let starts = late.effects.iter().filter(receivers).count();
+            assert_eq!(starts, 1 - requests, "one, however long it was");
+            assert_eq!(late.next.automatic_starts(Subsystem::Stream), starts as u64);
             let mut punctual = sim.clone();
             let mut wakes = 0;
             while let Some(at) = next_deadline(&punctual.state).filter(|at| *at <= sim.now + jump) {
@@ -1355,7 +1379,12 @@ fn a_long_jump_requests_one_probe() {
             }
             punctual.now = sim.now + jump;
             punctual.step(Event::Tick);
-            assert_eq!(late.next, punctual.state, "{jump}");
+            if starts == 0 {
+                assert_eq!(late.next, punctual.state, "{jump}");
+            } else {
+                // The punctual one started long ago, and waits for the user by now.
+                assert_eq!(punctual.receiver_starts(), [sim.now + STREAM_RECONNECT_US]);
+            }
         }
     }
 }
@@ -1388,7 +1417,7 @@ fn a_stalled_loop_reads_a_burst_and_stays_closed() {
     }
     model.stall(1_900 * MS);
     model.settle();
-    assert!(model.sim.state.stream_reconnect().is_some());
+    assert!(model.sim.reconnects(Subsystem::Stream));
     assert_eq!(model.sim.state.evidence_view(), None);
 }
 

@@ -7,7 +7,8 @@
 use std::fmt;
 
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, CommandEnvelope, Delivery, DeviceMetrics, ErrorKind, HealthReport,
+    BackendKind, Capabilities, CommandEnvelope, ControlError, Delivery, DeviceMetrics, ErrorKind,
+    HealthReport,
 };
 use mirrorbridge_control::EventSnapshot;
 use mirrorbridge_coord::{Dpi, PhysicalRect};
@@ -87,6 +88,10 @@ pub enum Event {
         session_id: u128,
         /// What to control, or `None` for mirror-only.
         control: Option<ControlTarget>,
+        /// Any number, best a different one for each session. The random part of every delay
+        /// follows from it, so the same events give the same delays (RT-06-15). It is no
+        /// secret, and nothing depends on it being hard to guess.
+        retry_seed: u64,
     },
     /// From the user, for a session.
     User {
@@ -143,8 +148,9 @@ pub enum Event {
         /// What happened.
         event: ControlEvent,
     },
-    /// It is time for a scheduled reconnect. Only the scheduler of P1B-3 decides
-    /// when, and it applies the budget of ADR-0006.
+    /// Starts a reconnect that waits now, whatever its schedule says. Only for tests. In a
+    /// product, nobody outside the state can start one.
+    #[cfg(feature = "test-fixtures")]
     AttemptDue {
         /// The session.
         session_id: u128,
@@ -171,9 +177,10 @@ impl Event {
             | Self::User { session_id, .. }
             | Self::Ui { session_id, .. }
             | Self::Stream { session_id, .. }
-            | Self::AttemptDue { session_id, .. }
             | Self::InputLost { session_id }
             | Self::Control { session_id, .. } => Some(*session_id),
+            #[cfg(feature = "test-fixtures")]
+            Self::AttemptDue { session_id, .. } => Some(*session_id),
             Self::TargetConfirmed(confirmation) => Some(confirmation.session_id),
             Self::Command { envelope, .. } => Some(envelope.session_id),
             Self::RecordsChanged(_) | Self::VersionsChanged(_) | Self::Tick => None,
@@ -198,7 +205,10 @@ impl Event {
             Self::Control {
                 event:
                     ControlEvent::Connected { .. }
-                    | ControlEvent::ConnectFailed(ErrorKind::DeviceLocked),
+                    | ControlEvent::ConnectFailed(Failure {
+                        kind: ErrorKind::DeviceLocked,
+                        ..
+                    }),
                 ..
             } => 3,
             Self::Control {
@@ -219,6 +229,7 @@ impl Event {
             Self::Ui { .. } => 8,
             Self::User { .. } => 9,
             Self::Stream { .. } => 10,
+            #[cfg(feature = "test-fixtures")]
             Self::AttemptDue { .. } => 11,
             Self::Control { .. } => 12,
             Self::TargetConfirmed(_) => 14,
@@ -362,6 +373,39 @@ pub enum StreamEvent {
     Stopped,
 }
 
+/// Why something of the control connection failed: the part of a [`ControlError`] that the state
+/// needs.
+///
+/// Whether a command was delivered is not in here, because it has its own field in
+/// [`CommandFinished`](ControlEvent::CommandFinished). The hint is never a permission to send a
+/// command again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    /// What went wrong. It alone decides whether another connection is tried.
+    pub kind: ErrorKind,
+    /// The backend expects no success before this time, in milliseconds from now (ADR-0026).
+    /// `None` if the backend did not say so, or if it did not answer at all.
+    pub retry_after_ms: Option<u64>,
+}
+
+impl From<ErrorKind> for Failure {
+    fn from(kind: ErrorKind) -> Self {
+        Self {
+            kind,
+            retry_after_ms: None,
+        }
+    }
+}
+
+impl From<&ControlError> for Failure {
+    fn from(error: &ControlError) -> Self {
+        Self {
+            kind: error.kind,
+            retry_after_ms: error.retry_after_ms,
+        }
+    }
+}
+
 /// What a check of the control connection found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateReading {
@@ -390,7 +434,7 @@ pub enum ControlEvent {
         reports_events: bool,
     },
     /// `connect` failed.
-    ConnectFailed(ErrorKind),
+    ConnectFailed(Failure),
     /// One read of the backend's event receiver.
     Observed(Box<EventSnapshot>),
     /// The first part of the answer to [`Effect::ReadState`](crate::Effect::ReadState): the
@@ -414,7 +458,7 @@ pub enum ControlEvent {
         /// When the backend was called. The answer says nothing about the time before.
         began_us: u64,
         /// The state, or why it could not be read.
-        result: Result<Box<StateReading>, ErrorKind>,
+        result: Result<Box<StateReading>, Failure>,
     },
     /// The answer to [`Effect::ReadGeometry`](crate::Effect::ReadGeometry).
     GeometryRead {
@@ -432,7 +476,7 @@ pub enum ControlEvent {
         /// When the backend was called. The answer says nothing about the time before.
         began_us: u64,
         /// The result.
-        result: Result<(), ErrorKind>,
+        result: Result<(), Failure>,
     },
     /// A test sends a command past the queue. It checked it with
     /// [`admit`](crate::admit) on this same state. In a product only the reducer
@@ -447,7 +491,7 @@ pub enum ControlEvent {
         delivery: Delivery,
         /// Why it failed, if the backend said so. It tells something about the connection
         /// and never about the command: whether it may be sent again is no question.
-        error: Option<ErrorKind>,
+        error: Option<Failure>,
     },
     /// `disconnect` returned.
     Disconnected,
@@ -463,23 +507,46 @@ impl ControlEvent {
                 ..
             } => matches!(reading.health.device_locked, Some(true)),
             Self::StateRead {
-                result: Err(kind), ..
+                result: Err(failure),
+                ..
             }
             | Self::CleanupFinished {
-                result: Err(kind), ..
-            } => matches!(kind, ErrorKind::DeviceLocked),
+                result: Err(failure),
+                ..
+            } => matches!(failure.kind, ErrorKind::DeviceLocked),
             Self::GeometryRead { reading, .. } => {
                 let refusal = reading.refusal.as_ref();
-                matches!(refusal, Some(refusal) if matches!(refusal.kind, ErrorKind::DeviceLocked))
+                matches!(refusal, Some(refusal) if matches!(refusal.failure.kind, ErrorKind::DeviceLocked))
             }
             _ => false,
+        }
+    }
+
+    /// The error in the answer to a call, if it is about more than a value that is missing.
+    pub(crate) const fn failure(&self) -> Option<Failure> {
+        match self {
+            Self::ConnectFailed(failure)
+            | Self::StateRead {
+                result: Err(failure),
+                ..
+            }
+            | Self::CleanupFinished {
+                result: Err(failure),
+                ..
+            } => Some(*failure),
+            Self::CommandFinished { error, .. } => *error,
+            Self::GeometryRead { reading, .. } => match reading.refusal {
+                Some(ReadRefusal { failure, .. }) => Some(failure),
+                None => None,
+            },
+            _ => None,
         }
     }
 
     /// The answer to a question says that its connection is over: the link is gone or the
     /// authorization, or the backend cannot or may not work with this phone. That is final for
     /// the connection, so it counts also if nobody waits for the answer any more.
-    pub(crate) const fn ends_link(&self) -> Option<ErrorKind> {
+    pub(crate) const fn ends_link(&self) -> Option<Failure> {
         let health = match self {
             Self::HealthChecked { health, .. } => health,
             Self::StateRead {
@@ -489,19 +556,25 @@ impl ControlEvent {
             Self::StateRead {
                 result:
                     Err(
-                        kind @ (ErrorKind::AuthExpired
-                        | ErrorKind::TransportLost
-                        | ErrorKind::StaleSession
-                        | ErrorKind::PermissionDenied
-                        | ErrorKind::HardwareUnsupported
-                        | ErrorKind::ProtocolMismatch),
+                        failure @ Failure {
+                            kind:
+                                ErrorKind::AuthExpired
+                                | ErrorKind::TransportLost
+                                | ErrorKind::StaleSession
+                                | ErrorKind::PermissionDenied
+                                | ErrorKind::HardwareUnsupported
+                                | ErrorKind::ProtocolMismatch,
+                            ..
+                        },
                     ),
                 ..
-            } => return Some(*kind),
+            } => return Some(*failure),
             Self::GeometryRead { reading, .. } => {
                 return match reading.refusal {
-                    Some(ReadRefusal { kind, .. }) if !matches!(kind, ErrorKind::DeviceLocked) => {
-                        Some(kind)
+                    Some(ReadRefusal { failure, .. })
+                        if !matches!(failure.kind, ErrorKind::DeviceLocked) =>
+                    {
+                        Some(failure)
                     }
                     _ => None,
                 };
@@ -509,12 +582,16 @@ impl ControlEvent {
             _ => return None,
         };
         // A dead link says nothing about the authorization. The next one will.
-        if !health.connected {
-            Some(ErrorKind::TransportLost)
+        let kind = if !health.connected {
+            ErrorKind::TransportLost
         } else if !health.authenticated {
-            Some(ErrorKind::AuthExpired)
+            ErrorKind::AuthExpired
         } else {
-            None
-        }
+            return None;
+        };
+        Some(Failure {
+            kind,
+            retry_after_ms: None,
+        })
     }
 }

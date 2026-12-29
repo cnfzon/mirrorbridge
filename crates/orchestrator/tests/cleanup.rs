@@ -66,6 +66,7 @@ fn rt_03_02_no_ordinary_event_removes_a_pending_release() {
         Event::Start {
             session_id: 7,
             control: None,
+            retry_seed: 0x4D42_0B35,
         },
         user(UserEvent::Stop),
         user(UserEvent::RetryControl),
@@ -98,7 +99,7 @@ fn rt_03_02_no_ordinary_event_removes_a_pending_release() {
         control(ControlEvent::StateRead {
             request_id: 1,
             began_us: 1,
-            result: Err(ErrorKind::Timeout),
+            result: Err(ErrorKind::Timeout.into()),
         }),
         control(ControlEvent::Disconnected),
     ];
@@ -199,7 +200,7 @@ fn rt_03_07_a_foreign_cleanup_result_is_ignored() {
                     cleanup_id,
                     attempt,
                     began_us: sim.now,
-                    result,
+                    result: result.map_err(Into::into),
                 },
             });
             assert!(sim.state.same_core(&base.state));
@@ -417,14 +418,14 @@ fn p1b2_p08_01_the_kind_of_a_failed_cleanup_decides_what_follows() {
         assert_eq!(sim.reports(Report::InternalDefect) == 1, defect, "{kind:?}");
         assert_eq!(view.presentation.stream, StreamState::Live, "{kind:?}");
         assert_eq!(sim.connects(), 0, "only the scheduler starts it");
-        sim.run(5_000 * MS);
+        sim.run(399 * MS);
         assert_eq!(sim.state.needed_attempt(Subsystem::Control), needed);
         assert_eq!(sim.view().presentation.stream, StreamState::Live);
 
         if kind == ErrorKind::DeviceLocked {
             assert!(sim.has(ClosingCause::DeviceLocked));
             sim.observe(snapshot(&sim, &[BackendEventKind::DeviceUnlocked]));
-            assert!(sim.state.needed_attempt(Subsystem::Control).is_some());
+            assert!(sim.reconnects(Subsystem::Control));
         }
         if reconnect {
             // The new epoch cleans up before control is ready.
@@ -483,7 +484,7 @@ fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
                         sim.control(ControlEvent::StateRead {
                             request_id,
                             began_us: sim.now,
-                            result: Err(ErrorKind::Timeout),
+                            result: Err(ErrorKind::Timeout.into()),
                         });
                     }
                     _ => {
@@ -499,7 +500,13 @@ fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
             assert_eq!(sim.view().control.state, ControlState::Recovering);
             assert_eq!(sim.state.automatic_starts(Subsystem::Control), 0);
             assert_eq!(sim.sequence, sequence_before);
-            assert!(sim.log.is_empty(), "nothing is sent: {:?}", sim.log);
+            let closes = |e: &Effect| matches!(e, Effect::Disconnect { .. });
+            // A link that is gone already needs no request.
+            let place = |signal| order.iter().position(|s| *s == signal);
+            let ends = if reading { place(1) } else { place(0) };
+            let is_open_yet = usize::from(ends < place(2));
+            assert_eq!(sim.count(closes), is_open_yet, "{reading} {order:?}");
+            assert_eq!(sim.log.len(), is_open_yet, "nothing is sent: {:?}", sim.log);
         }
     }
 }

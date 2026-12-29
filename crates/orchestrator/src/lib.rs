@@ -79,6 +79,7 @@ mod liveness;
 mod pace;
 mod queue;
 mod reducer;
+mod retry;
 mod session;
 mod state;
 
@@ -88,8 +89,8 @@ pub use cleanup::ReleaseOwner;
 pub use coalesce::merge_relative;
 pub use effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 pub use event::{
-    ControlEvent, ControlTarget, DeviceHandle, Event, OtherTraffic, SenderAppearance, StateReading,
-    StreamEvent, Subsystem, UiEvent, UserEvent, MAX_BATCH_EVENTS,
+    ControlEvent, ControlTarget, DeviceHandle, Event, Failure, OtherTraffic, SenderAppearance,
+    StateReading, StreamEvent, Subsystem, UiEvent, UserEvent, MAX_BATCH_EVENTS,
 };
 pub use evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 pub use gate::{ClosingCause, ClosingCauses};
@@ -114,6 +115,7 @@ pub use queue::{
 pub use reducer::{
     next_deadline, reduce, reduce_batch, Transition, GRACE_US, RELEASE_LIMIT_US, STOP_LIMIT_US,
 };
+pub use retry::RetryStatus;
 pub use session::SessionInputs;
 #[cfg(feature = "test-fixtures")]
 pub use state::TestCounter;

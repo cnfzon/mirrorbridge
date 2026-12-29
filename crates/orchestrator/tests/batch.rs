@@ -114,7 +114,7 @@ impl Scene {
             Completion => Some(control(ControlEvent::CommandFinished {
                 sequence: self.sequence,
                 delivery: self.delivery,
-                error: self.error,
+                error: self.error.map(Into::into),
             })),
             Timeout => Some(Event::Tick),
             UserStop => Some(Event::User {

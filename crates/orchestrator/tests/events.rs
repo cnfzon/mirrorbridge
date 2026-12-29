@@ -52,7 +52,7 @@ fn rt_04_09_a_disconnect_closes_input_at_once_while_idle_and_while_busy() {
         assert!(sim.has(ClosingCause::ReleasePending));
         assert_eq!(sim.view().control.state, ControlState::Recovering);
         assert_eq!(sim.releases(), 0, "nothing can release on a lost link");
-        assert!(sim.state.needed_attempt(Subsystem::Control).is_some());
+        assert!(sim.reconnects(Subsystem::Control));
         if let Some(sequence) = sequence {
             sim.finish(sequence, Delivery::Unknown);
             assert!(sim.state.doubt().is_some());
@@ -207,7 +207,7 @@ fn rt_04_27_the_last_events_before_the_end_are_processed() {
         sim.observe(receiver.read());
         assert!(sim.has(ClosingCause::DeviceLocked), "{events:?}");
         assert_eq!(sim.view().control.state, ControlState::Recovering);
-        assert!(sim.state.needed_attempt(Subsystem::Control).is_some());
+        assert!(sim.reconnects(Subsystem::Control));
         assert!(!sim.is_open());
     }
 }
@@ -248,7 +248,7 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
             capabilities: Box::new(sim.capabilities.clone()),
             reports_events: true,
         },
-        ControlEvent::ConnectFailed(ErrorKind::Timeout),
+        ControlEvent::ConnectFailed(ErrorKind::Timeout.into()),
         ControlEvent::StateRead {
             request_id: 1,
             began_us: sim.now,
@@ -257,7 +257,7 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::StateRead {
             request_id: 1,
             began_us: sim.now,
-            result: Err(ErrorKind::AuthExpired),
+            result: Err(ErrorKind::AuthExpired.into()),
         },
         ControlEvent::GeometryRead {
             request_id: 1,
@@ -273,7 +273,7 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
             cleanup_id: 1,
             attempt: 1,
             began_us: sim.now,
-            result: Err(ErrorKind::Timeout),
+            result: Err(ErrorKind::Timeout.into()),
         },
         ControlEvent::CommandDispatched(Box::new(sim.envelope(None, key(true)))),
         ControlEvent::CommandFinished {
@@ -435,7 +435,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
         ControlEvent::StateRead {
             request_id: sim.state_request(),
             began_us: sim.now,
-            result: Err(ErrorKind::AuthExpired),
+            result: Err(ErrorKind::AuthExpired.into()),
         },
         ControlEvent::GeometryRead {
             request_id: sim.geometry_request(),
@@ -445,7 +445,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
             cleanup_id: sim.release().1,
             attempt: 1,
             began_us: sim.now,
-            result: Err(ErrorKind::AuthExpired),
+            result: Err(ErrorKind::AuthExpired.into()),
         },
         ControlEvent::CommandFinished {
             sequence: 1,

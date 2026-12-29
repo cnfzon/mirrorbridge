@@ -127,7 +127,7 @@ impl Rig {
                         capabilities: Box::new(capabilities),
                         reports_events: self.events.is_some(),
                     },
-                    Err(error) => ControlEvent::ConnectFailed(error.kind),
+                    Err(error) => ControlEvent::ConnectFailed((&error).into()),
                 };
                 self.sim.send_control(control_epoch, event);
             }
@@ -154,7 +154,7 @@ impl Rig {
                 let event = ControlEvent::StateRead {
                     request_id,
                     began_us,
-                    result,
+                    result: result.map_err(Into::into),
                 };
                 self.sim.send_control(control_epoch, event);
             }
@@ -178,7 +178,7 @@ impl Rig {
                 let event = ControlEvent::CommandFinished {
                     sequence,
                     delivery,
-                    error,
+                    error: error.map(Into::into),
                 };
                 self.catch_up();
                 self.sim.send_control(identity.control_epoch, event);

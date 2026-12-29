@@ -355,11 +355,10 @@ fn a_quiet_screen_stays_open_and_a_cut_connection_asks_for_one_reconnect() {
     sim.wait(1);
     assert_eq!(sim.now, evidence + 2_000 * MS);
     assert_eq!(sim.view().presentation.stream, StreamState::Recovering);
-    let attempt = sim.state.needed_attempt(Subsystem::Stream);
-    assert!(attempt.is_some());
+    assert_eq!(sim.receiver_starts(), [sim.now], "at once");
     sim.wait(60_000 * MS);
-    assert_eq!(sim.state.needed_attempt(Subsystem::Stream), attempt);
-    assert_eq!(sim.count(|e| matches!(e, Effect::StartReceiver { .. })), 0);
+    assert_eq!(sim.receiver_starts().len(), 1);
+    assert_eq!(sim.view().presentation.stream, StreamState::Discovering);
     assert_eq!(sim.view().control.state, ControlState::Ready, "untouched");
 }
 
@@ -367,7 +366,7 @@ fn a_quiet_screen_stays_open_and_a_cut_connection_asks_for_one_reconnect() {
 fn a_damaged_picture_needs_a_random_access_point() {
     let mut sim = Sim::active(CoordinateMode::Relative);
     sim.stream(StreamEvent::FramesMissing);
-    sim.run(1_000 * MS);
+    sim.run(900 * MS);
     let mut frame = sim.next_frame();
     frame.random_access = false;
     sim.present_frame(frame);

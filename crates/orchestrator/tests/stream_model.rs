@@ -76,9 +76,8 @@ fn rt_02_01_a_static_picture_with_answered_probes_stays_live() {
     }
 }
 
-/// The part of the contract that S1 can show: closing in time, and one reconnect that
-/// is needed exactly 2,000 ms after the newest evidence. The start uses a stand-in for
-/// the scheduler of step S5, so the contract is only partly tested.
+/// Closing in time, and one reconnect that starts exactly 2,000 ms after the newest evidence.
+/// Nobody answers it, so after 5,000 ms more the receiver waits for the user (ADR-0027).
 #[test]
 fn rt_02_02_a_cut_connection_closes_in_time_and_needs_one_reconnect() {
     for (support, budget) in [
@@ -98,6 +97,9 @@ fn rt_02_02_a_cut_connection_closes_in_time_and_needs_one_reconnect() {
                 let cut = model.now;
                 model.clear();
                 model.wakes_every = wakes_every;
+                // Nothing that the iPhone sent arrives later than that.
+                model.run_until((cut / (100 * MS) + 10) * 100 * MS);
+                let evidence = model.evidence_us();
                 model.run_until((cut / (100 * MS) + 40) * 100 * MS);
 
                 let closed = model.closed_after(cut).expect("closed");
@@ -108,16 +110,22 @@ fn rt_02_02_a_cut_connection_closes_in_time_and_needs_one_reconnect() {
                     "{support:?}: {} us after the cut at {offset} ms",
                     closed - cut
                 );
-                let needed = model.sim.state.stream_reconnect().expect("needed");
-                let evidence = needed.requested_us - 2_000 * MS;
+                let starts = model.stream_starts();
+                assert_eq!(starts.len(), 1, "{support:?} {offset}");
+                // A slow loop looks later, and the first look at 2,000 ms starts it.
+                let late = if ideal { 0 } else { 100 * MS };
+                let after = starts[0] - evidence;
+                assert!((2_000 * MS..=2_000 * MS + late).contains(&after), "{after}");
                 assert!(evidence <= cut, "the newest evidence is from before");
                 assert!(cut - evidence <= 620 * MS + SEND, "{}", cut - evidence);
-                assert_eq!(needed.failed_us, evidence + 1_000 * MS, "Dead");
-                assert_eq!(model.stream_starts(), [], "nobody started it");
 
-                // Later nothing asks a second time.
+                // Later nothing starts a second time.
                 model.run(20_000 * MS);
-                assert_eq!(model.sim.state.stream_reconnect(), Some(needed));
+                assert_eq!(model.stream_starts(), starts);
+                assert_eq!(
+                    model.sim.view().presentation.stream,
+                    StreamState::Discovering
+                );
                 assert_control_untouched(&model, control);
             }
         }
@@ -129,14 +137,16 @@ fn rt_02_02_a_cut_connection_closes_in_time_and_needs_one_reconnect() {
 /// instead, the start would come too late.
 #[test]
 fn rt_02_02_the_first_delay_does_not_move_the_start() {
-    for backoff in [0, 400, 500, 600, 1_000] {
+    // The seeds give delays between 400 and 600 ms.
+    for seed in 0..50 {
         for support in [E1_ON_REQUEST, E2] {
-            let mut model = open(support);
+            let mut sim = Sim::new(CoordinateMode::Relative);
+            sim.retry_seed = seed;
+            let mut model = Model::open(sim, support);
             model.run(33 * MS);
             model.cut();
             let evidence = model.evidence_us();
             model.clear();
-            model.backoff = Some(backoff * MS);
             model.run(30_000 * MS);
             assert_eq!(model.stream_starts(), [evidence + 2_000 * MS]);
             assert_eq!(model.sim.state.automatic_starts(Subsystem::Stream), 1);
@@ -270,7 +280,7 @@ fn rt_02_04_each_fault_of_the_pipeline_rebuilds_the_right_part() {
                     _ => {}
                 }
             }
-            if model.sim.state.stream_reconnect().is_some() {
+            if model.sim.reconnects(Subsystem::Stream) {
                 found.push(Recovery::Stream);
             }
             found
@@ -279,15 +289,14 @@ fn rt_02_04_each_fault_of_the_pipeline_rebuilds_the_right_part() {
         assert_eq!(recoveries(&model), [], "{name}: 1 us before");
         model.run(1);
         assert_eq!(recoveries(&model), [case.recovery], "{name}");
-        assert_eq!(model.conditions().transport, TransportEvidence::Alive);
-        assert_eq!(model.sim.stream_epoch(), stream, "{name}: not started yet");
+        if case.recovery != Recovery::Stream {
+            assert_eq!(model.conditions().transport, TransportEvidence::Alive);
+        }
         assert_control_untouched(&model, control);
 
         // The recovery works, and nothing else was rebuilt.
         if case.recovery == Recovery::Stream {
-            let needed = model.sim.state.stream_reconnect().expect("needed");
-            assert_eq!(needed.failed_us, closes, "{name}");
-            model.sim.attempt(Subsystem::Stream);
+            assert_eq!(model.stream_starts(), [closes + 2_000 * MS], "{name}");
             assert_eq!(model.sim.state.automatic_starts(Subsystem::Stream), 1);
         }
         model.run(200 * MS);
@@ -356,7 +365,7 @@ fn rt_02_06_an_answer_from_before_the_closure_from_an_old_epoch_or_too_late_open
         model.run_until(sent + 2_000 * MS - 1);
         assert_eq!(model.sim.state.stream_reconnect(), None, "{latency}");
         model.run(1);
-        assert!(model.sim.state.stream_reconnect().is_some());
+        assert!(model.sim.reconnects(Subsystem::Stream));
         assert_eq!(model.opened_after(sent), None);
     }
 
@@ -366,7 +375,6 @@ fn rt_02_06_an_answer_from_before_the_closure_from_an_old_epoch_or_too_late_open
     model.fates = [Fate::Answered(170 * MS)].into();
     let sent = after_the_last_probe(&mut model, 10 * MS);
     let old = *model.probes.last().expect("on its way");
-    model.backoff = Some(0);
     model.sim.stream(StreamEvent::TransportClosed);
     model.settle();
     model.run_until(sent + 170 * MS - 1);
@@ -390,7 +398,6 @@ fn rt_02_08_a_static_screen_without_any_evidence_stays_closed_without_a_reconnec
     let epoch = model.sim.stream_epoch();
     let attempts = model.sim.state.automatic_starts(Subsystem::Stream);
     model.clear();
-    model.backoff = Some(0);
     for _ in 0..600 {
         model.run(100 * MS);
         let view = model.sim.view();

@@ -526,7 +526,10 @@ fn cr14_01_a_periodic_probe_does_not_outlive_its_stream() {
                 let result = step(&sim, stream(&sim, event), at_us);
                 assert!(!result.effects.iter().any(is_probe), "{state:?} +{late}");
                 assert_eq!(stream_state(&result.next), state);
-                assert_eq!(result.next.stream_epoch(), sim.state.stream_epoch());
+                // The first reconnect after a reported close starts at once (ADR-0014).
+                let starts = u64::from(state == StreamState::Recovering);
+                let epoch = sim.state.stream_epoch().map(|epoch| epoch + starts);
+                assert_eq!(result.next.stream_epoch(), epoch);
             }
             let result = step(&sim, stop(&sim), at_us);
             assert!(!result.effects.iter().any(is_probe));
@@ -553,10 +556,7 @@ fn cr14_02_a_stall_keeps_a_probe_only_before_the_reconnect() {
         assert_eq!(stream_state(&result.next), state, "{after}");
         let probes = result.effects.iter().filter(|e| is_probe(e)).count();
         assert_eq!(probes, usize::from(kept), "{after}");
-        assert_eq!(
-            result.next.needed_attempt(Subsystem::Stream).is_some(),
-            !kept
-        );
+        assert_eq!(support::reconnects(&result.next, Subsystem::Stream), !kept);
     }
 }
 

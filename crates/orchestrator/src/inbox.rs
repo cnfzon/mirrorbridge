@@ -37,7 +37,9 @@ use std::task::{Context, Waker};
 use mirrorbridge_contracts::{CommandEnvelope, ErrorKind};
 
 use crate::admission::Refusal;
-use crate::event::{Event, StreamEvent, Subsystem, UiEvent, UserEvent};
+#[cfg(feature = "test-fixtures")]
+use crate::event::Subsystem;
+use crate::event::{Event, StreamEvent, UiEvent, UserEvent};
 use crate::liveness::{Frame, PartState, PipelineHealth};
 use crate::queue::{discard_spare_memory, Rules, MAX_QUEUED, MAX_QUEUED_BYTES};
 
@@ -385,7 +387,9 @@ enum Kind {
     Area,
     Dpi,
     Presented,
+    #[cfg(feature = "test-fixtures")]
     ReconnectStream,
+    #[cfg(feature = "test-fixtures")]
     ReconnectControl,
     Records,
     Versions,
@@ -437,6 +441,7 @@ impl Kind {
                 UiEvent::DpiChanged(_) => Self::Dpi,
                 UiEvent::GeometryPresented { .. } => Self::Presented,
             },
+            #[cfg(feature = "test-fixtures")]
             Event::AttemptDue { subsystem, .. } => match subsystem {
                 Subsystem::Stream => Self::ReconnectStream,
                 Subsystem::Control => Self::ReconnectControl,
@@ -470,13 +475,13 @@ impl Kind {
             | Self::Reauthorized
             | Self::Confirmed
             | Self::Presented
-            | Self::ReconnectStream
-            | Self::ReconnectControl
             | Self::Revision
             | Self::Missing
             | Self::Periodic
             // The end of the connection stays, at the time of the last report.
             | Self::Closed => (1, Full::KeepNewest),
+            #[cfg(feature = "test-fixtures")]
+            Self::ReconnectStream | Self::ReconnectControl => (1, Full::KeepNewest),
             Self::Select | Self::Area | Self::Dpi | Self::Records | Self::Versions => {
                 (2, Full::KeepChange)
             }
@@ -861,6 +866,7 @@ pub(crate) mod tests {
         let start = |session_id| Event::Start {
             session_id,
             control: None,
+            retry_seed: 0x4D42_0B35,
         };
         sender.send(start(2)).expect("room");
         assert_eq!(take(&inbox).len(), 1); // Session 2 is the one that starts.

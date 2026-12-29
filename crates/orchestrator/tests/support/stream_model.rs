@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use mirrorbridge_contracts::{InputGate, StreamEligibility, StreamState};
 use mirrorbridge_orchestrator::{
     next_deadline, Effect, Event, EvidenceSupport, Frame, PartState, PipelineReport,
-    SameDeviceProof, StreamConditions, StreamEvent, Subsystem,
+    SameDeviceProof, StreamConditions, StreamEvent, UserEvent,
 };
 
 use crate::support::{target, Sim, ALL_VERIFIED, MS};
@@ -103,9 +103,6 @@ pub struct Model {
     pub sends_probes: bool,
     /// The event loop wakes up only at multiples of this time.
     pub wakes_every: Option<u64>,
-    /// How long the scheduler of a later step waits after a failure before it starts a
-    /// reconnect. `None`: nobody starts one.
-    pub backoff: Option<u64>,
 
     queue: BTreeMap<(u64, u64), Happening>,
     order: u64,
@@ -172,7 +169,6 @@ impl Model {
             renderer_stuck: false,
             sends_probes: true,
             wakes_every: None,
-            backoff: None,
             queue: BTreeMap::new(),
             order: 0,
             inbox: VecDeque::new(),
@@ -206,9 +202,9 @@ impl Model {
         view.expect("an iPhone is connected").evidence_us
     }
 
-    /// When the reducer asked for a reconnect of the stream, and when one started.
+    /// When a reconnect of the stream started.
     pub fn stream_starts(&self) -> Vec<u64> {
-        self.times(|e| matches!(e, Effect::StartReceiver { .. }))
+        self.sim.receiver_starts()
     }
 
     pub fn times(&self, matches: impl Fn(&Effect) -> bool) -> Vec<u64> {
@@ -296,6 +292,21 @@ impl Model {
         self.settle();
     }
 
+    /// The user stops the session, and starts another one with a phone that works.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn begin_again(&mut self) {
+        self.sim.user(UserEvent::Stop);
+        self.settle();
+        self.run(1_000 * MS);
+        self.sim.session += 1;
+        self.sim.start(Some(target()));
+        self.repair();
+        self.settle();
+        self.run(2_000 * MS);
+        self.sim.confirm();
+        self.settle();
+    }
+
     // --- Time ---------------------------------------------------------------
 
     pub fn run(&mut self, duration: u64) {
@@ -342,11 +353,7 @@ impl Model {
             // The loop does not know its deadlines any better than its next turn.
             Some(u64::MAX) => None,
             Some(every) => Some((self.now / every + 1) * every),
-            None => {
-                let deadline = next_deadline(&self.sim.state);
-                let reconnect = self.reconnect_at().filter(|at| *at > self.now);
-                deadline.into_iter().chain(reconnect).min()
-            }
+            None => next_deadline(&self.sim.state),
         }
     }
 
@@ -360,7 +367,6 @@ impl Model {
             }
             self.sim.send(Event::Tick);
             self.note();
-            self.start_reconnect();
             let Some((_, effect)) = self.sim.log.get(self.performed).copied() else {
                 if self.inbox.is_empty() {
                     return;
@@ -389,20 +395,6 @@ impl Model {
         if !same {
             self.changes.push(change);
         }
-    }
-
-    /// Stands for the scheduler of a later step. It takes the delay of ADR-0006 as
-    /// time since the failure, and never starts before the reconnect is needed.
-    fn start_reconnect(&mut self) {
-        if self.reconnect_at().is_some_and(|start| self.now >= start) {
-            self.sim.attempt(Subsystem::Stream);
-            self.note();
-        }
-    }
-
-    fn reconnect_at(&self) -> Option<u64> {
-        let needed = self.sim.state.stream_reconnect()?;
-        Some(needed.requested_us.max(needed.failed_us + self.backoff?))
     }
 
     fn later(&mut self, at: u64, happening: Happening) {

@@ -297,6 +297,7 @@ fn choices(world: &Sim) -> Vec<(u8, Event)> {
         Event::Start {
             session_id,
             control,
+            retry_seed: 0x4D42_0B35,
         },
     ));
     for event in [
@@ -381,7 +382,10 @@ fn checks(world: &Sim) -> Vec<Event> {
         found.extend(asked.map(|request_id| ControlEvent::GeometryRead {
             request_id,
             reading: GeometryReading {
-                refusal: Some(ReadRefusal { kind, began_us: 0 }),
+                refusal: Some(ReadRefusal {
+                    failure: kind.into(),
+                    began_us: 0,
+                }),
                 ..GeometryReading::default()
             },
         }));
@@ -570,7 +574,14 @@ fn the_deadlines_of_a_state_end_without_events() {
             );
             prop_assert!(late.effects.len() <= MAX_EFFECTS);
             prop_assert!(late.effects.len() <= sum);
-            prop_assert!(next_deadline(&late.next).is_none());
+            // The attempts that were due start now, and their own deadlines end too.
+            let mut state = late.next;
+            let mut left = 0;
+            while let Some(at_us) = next_deadline(&state) {
+                state = reduce(&state, Event::Tick, at_us).next;
+                left += 1;
+                prop_assert!(left <= moments, "they do not end");
+            }
             if most.get() < moments {
                 most.set(moments);
             }

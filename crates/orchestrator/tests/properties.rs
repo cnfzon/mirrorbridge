@@ -199,7 +199,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         }
     }
     let foreign = [
-        ControlEvent::ConnectFailed(ErrorKind::AuthExpired),
+        ControlEvent::ConnectFailed(ErrorKind::AuthExpired.into()),
         ControlEvent::Disconnected,
         ControlEvent::CommandDispatched(Box::new(sim.envelope(None, key(true)))),
     ];
@@ -221,7 +221,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         ControlEvent::StateRead {
             request_id: u64::MAX,
             began_us: u64::MAX,
-            result: Err(ErrorKind::AuthExpired),
+            result: Err(ErrorKind::AuthExpired.into()),
         },
         ControlEvent::GeometryRead {
             request_id: u64::MAX,
@@ -378,7 +378,7 @@ fn p6_an_old_release_never_ends_a_new_request() {
                         cleanup_id: *cleanup_id,
                         attempt: *attempt,
                         began_us: sim.now,
-                        result,
+                        result: result.map_err(Into::into),
                     },
                 };
                 let after = reduce(&sim.state, event, sim.now);
@@ -552,7 +552,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
             session_id,
             event: UiEvent::DpiChanged(dpi(240)),
         },
-        control(ControlEvent::ConnectFailed(ErrorKind::Timeout)),
+        control(ControlEvent::ConnectFailed(ErrorKind::Timeout.into())),
         control(ControlEvent::Disconnected),
         control(ControlEvent::CommandDispatched(Box::new(
             sim.envelope(None, key(true)),
@@ -591,7 +591,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
                 cleanup_id,
                 attempt,
                 began_us: sim.now,
-                result,
+                result: result.map_err(Into::into),
             }));
         }
     }
@@ -780,7 +780,7 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
                 }
             }
             let expired = sim.now >= seen.evidence_us + 2_000 * MS;
-            let needed = sim.state.needed_attempt(Subsystem::Stream).is_some();
+            let needed = sim.reconnects(Subsystem::Stream);
             let reason = expired || seen.broken;
             prop_assert_eq!(needed, reason, "evidence at {}", seen.evidence_us);
             rebuilt.count(seen.broken && !expired);

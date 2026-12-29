@@ -1020,7 +1020,11 @@ fn heard(event: &Event) -> Option<Note> {
                 control_epoch: *control_epoch,
                 sequence: *sequence,
             };
-            Some(Note::Heard(identity, *delivery, *error))
+            Some(Note::Heard(
+                identity,
+                *delivery,
+                error.map(|error| error.kind),
+            ))
         }
         ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
             Some(Note::OperationEnded)
@@ -1059,7 +1063,7 @@ fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failu
             sequence: *sequence,
         },
         delivery: *delivery,
-        kind: (*error)?,
+        kind: (*error)?.kind,
     })
 }
 
@@ -1110,13 +1114,23 @@ fn answers_a_call(event: &Event) -> Option<(usize, u64)> {
     match event {
         ControlEvent::StateRead {
             began_us,
-            result: Ok(_) | Err(ErrorKind::DeviceLocked),
+            result:
+                Ok(_)
+                | Err(mirrorbridge_orchestrator::Failure {
+                    kind: ErrorKind::DeviceLocked,
+                    ..
+                }),
             ..
         }
         | ControlEvent::HealthChecked { began_us, .. } => Some((0, *began_us)),
         ControlEvent::CleanupFinished {
             began_us,
-            result: Ok(()) | Err(ErrorKind::DeviceLocked),
+            result:
+                Ok(())
+                | Err(mirrorbridge_orchestrator::Failure {
+                    kind: ErrorKind::DeviceLocked,
+                    ..
+                }),
             ..
         } => Some((1, *began_us)),
         _ => None,
@@ -1234,6 +1248,7 @@ impl Rig {
         self.send(Event::Start {
             session_id,
             control: Some(target()),
+            retry_seed: 0x4D42_0B35,
         });
         self.ui(UiEvent::AreaChanged(Some(area(800.0, 1200.0))));
         self.ui(UiEvent::DpiChanged(dpi(96)));
@@ -1355,6 +1370,25 @@ impl Rig {
 
     pub fn send(&self, event: Event) {
         self.outbox.send(event).expect("the inbox takes it");
+    }
+
+    /// Makes sure that the reconnect has started, whatever its schedule says.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn attempt(&mut self, subsystem: Subsystem) {
+        self.settle();
+        let state = self.state();
+        if let Some(attempt_id) = state.needed_attempt(subsystem) {
+            self.send(Event::AttemptDue {
+                session_id: SESSION,
+                subsystem,
+                attempt_id,
+            });
+        } else {
+            assert!(
+                super::support::reconnects(&state, subsystem),
+                "a reconnect is needed"
+            );
+        }
     }
 
     pub fn user(&self, event: UserEvent) {

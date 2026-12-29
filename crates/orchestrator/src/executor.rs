@@ -27,7 +27,7 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 
-use crate::event::ControlTarget;
+use crate::event::{ControlTarget, Failure};
 use crate::heartbeat::CHECK_LIMIT_US;
 
 /// Limit for one `release_all()` (ADR-0004, point 4). `[ASSUMPTION]`
@@ -250,14 +250,14 @@ impl Places {
 
 /// What a call returned.
 pub(crate) enum Answer {
-    Released(Result<(), ErrorKind>),
+    Released(Result<(), Failure>),
     /// Whether it worked or not, the link is not used again.
     Disconnected,
-    Connected(Result<(Box<Capabilities>, Option<BackendEventReceiver>), ErrorKind>),
+    Connected(Result<(Box<Capabilities>, Option<BackendEventReceiver>), Failure>),
     Executed(Result<CommandAck, ControlError>),
     /// Boxed, because the abilities are large.
-    Health(Result<Box<(HealthReport, Capabilities)>, ErrorKind>),
-    Metrics(Result<Option<DeviceMetrics>, ErrorKind>),
+    Health(Result<Box<(HealthReport, Capabilities)>, Failure>),
+    Metrics(Result<Option<DeviceMetrics>, Failure>),
 }
 
 /// Makes one call. Nothing happens before the first poll, so a future that was never
@@ -273,7 +273,7 @@ pub(crate) async fn perform(
     match purpose {
         Purpose::Release { .. } => {
             let result = backend.release_all().await;
-            Answer::Released(result.map_err(|error| error.kind))
+            Answer::Released(result.map_err(|error| Failure::from(&error)))
         }
         Purpose::Disconnect { .. } => {
             let _ = backend.disconnect().await;
@@ -291,7 +291,7 @@ pub(crate) async fn perform(
                     let events = backend.take_events();
                     Answer::Connected(Ok((Box::new(capabilities), events)))
                 }
-                Err(error) => Answer::Connected(Err(error.kind)),
+                Err(error) => Answer::Connected(Err(Failure::from(&error))),
             }
         }
         Purpose::Execute(_) => match command {
@@ -300,11 +300,11 @@ pub(crate) async fn perform(
         },
         Purpose::ReadState { .. } => Answer::Health(match backend.health_check().await {
             Ok(health) => Ok(Box::new((health, backend.capabilities()))),
-            Err(error) => Err(error.kind),
+            Err(error) => Err(Failure::from(&error)),
         }),
         Purpose::ReadMetrics { .. } | Purpose::ReadGeometry { .. } => {
             let metrics = backend.device_metrics().await;
-            Answer::Metrics(metrics.map_err(|error| error.kind))
+            Answer::Metrics(metrics.map_err(|error| Failure::from(&error)))
         }
     }
 }

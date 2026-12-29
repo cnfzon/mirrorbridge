@@ -4,7 +4,7 @@ mod dispatch;
 
 use mirrorbridge_contracts::{
     CommandEnvelope, ControlState, CoordinateMode, Counter, Delivery, DeviceMetrics, ErrorKind,
-    HealthReport, RecoveryReason, SessionLifecycle,
+    HealthReport, RecoveryReason, SessionLifecycle, StreamState,
 };
 use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
 
@@ -12,10 +12,12 @@ use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
 use crate::admission::admit_to;
 use crate::admission::Refusal;
 use crate::cleanup::{Call, Cleanup, ReleaseOwner, Returned};
-use crate::control::{Control, RunningCommand, Validation};
+use crate::control::{Control, Link, RunningCommand, Validation};
 use crate::effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
+#[cfg(feature = "test-fixtures")]
+use crate::event::Subsystem;
 use crate::event::{
-    ControlEvent, ControlTarget, Event, StateReading, StreamEvent, Subsystem, UiEvent, UserEvent,
+    ControlEvent, ControlTarget, Event, Failure, StateReading, StreamEvent, UiEvent, UserEvent,
     MAX_BATCH_EVENTS,
 };
 use crate::gate::{ClosingCause, ClosingCauses};
@@ -25,9 +27,9 @@ use crate::geometry::{
 use crate::heartbeat::CHECK_LIMIT_US;
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
+use crate::retry::{PROOF_GAP_US, STALL_US};
 use crate::state::{
-    Core, Doubt, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase,
-    StreamReconnect, Teardown,
+    Core, Doubt, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase, Teardown,
 };
 
 /// How long the teardown waits for a release. `[ASSUMPTION]`
@@ -37,6 +39,9 @@ pub const STOP_LIMIT_US: u64 = 2_000_000;
 /// How long a running command may go on after input closed for a reason that is known to be
 /// harmless for it (ADR-0004, point 3). Every other reason ends it at once. `[ASSUMPTION]`
 pub const GRACE_US: u64 = 500_000;
+/// A receiver that waits for something specific gets it within this time: a sender after an
+/// automatic start, and a picture after a sender (ADR-0006, ADR-0027). `[ASSUMPTION]`
+const FIRST_FRAME_US: u64 = 5_000_000;
 
 /// The result of one transition.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,8 +312,18 @@ fn deadline(state: &State, command_ended: bool) -> Option<u64> {
     // No time for a check that waits for a read of the barrier: it runs already, and its end
     // brings the next transition.
     let heartbeat = control.and_then(|control| control.heartbeat.due_us());
+    // A start that is due and has to wait for something else has no time. The end of what it
+    // waits for brings the next transition.
+    let running = Some(session).filter(|session| session.teardown.is_none());
+    let retries = running.into_iter().flat_map(|session| {
+        let stream = &session.stream;
+        let first_frame = stream.show_until_us.into_iter();
+        let own = stream.retry.deadlines().chain(first_frame);
+        own.chain(session.control.retry.deadlines())
+    });
     teardown
         .chain(heartbeat)
+        .chain(retries)
         .chain(command.map(RunningCommand::drop_at_us))
         .chain(stream)
         .chain(geometry)
@@ -332,8 +347,9 @@ fn fit(state: &State, event: &Event) -> Fit {
         | Event::Ui { session_id, .. }
         | Event::Stream { session_id, .. }
         | Event::Control { session_id, .. }
-        | Event::AttemptDue { session_id, .. }
         | Event::InputLost { session_id } => *session_id,
+        #[cfg(feature = "test-fixtures")]
+        Event::AttemptDue { session_id, .. } => *session_id,
         Event::TargetConfirmed(confirmation) => confirmation.session_id,
         Event::Command { envelope, .. } => envelope.session_id,
     };
@@ -364,16 +380,15 @@ fn fit(state: &State, event: &Event) -> Fit {
             }
             fit_control(session, event)
         }
+        #[cfg(feature = "test-fixtures")]
         Event::AttemptDue {
             subsystem,
             attempt_id,
             ..
         } => {
-            let needed = match subsystem {
-                Subsystem::Stream => session.stream.attempt.map(|a| a.attempt_id),
-                Subsystem::Control => session.control.attempt,
-            };
-            Fit::when(needed == Some(*attempt_id), Fit::Stale)
+            let request = session.retry(*subsystem).automatic();
+            let is_needed = request.is_some_and(|request| request.attempt_id == *attempt_id);
+            Fit::when(is_needed && session.teardown.is_none(), Fit::Stale)
         }
         Event::TargetConfirmed(confirmation) => {
             let epochs = (confirmation.stream_epoch, confirmation.control_epoch);
@@ -382,7 +397,7 @@ fn fit(state: &State, event: &Event) -> Fit {
             }
             let both_present = session.control.connected && session.stream.liveness().is_some();
             // The user has chosen another target since, so this one is not meant any more.
-            let is_leaving = session.control.replacement.is_some();
+            let is_leaving = session.control.is_leaving();
             Fit::when(both_present && !is_leaving, Fit::Ignored)
         }
         // A command with an old epoch is refused with a reason.
@@ -415,7 +430,7 @@ fn fit_user(session: &Session, event: &UserEvent, exhausted: bool) -> Fit {
                         control.validation,
                         Validation::Reading { is_proof: true, .. }
                     )
-                    || control.replacement.is_some()
+                    || control.is_leaving()
                     || (control.connected && session.cleanup.is_calling());
                 // Never without authorization, and not without need. Nobody has to report that
                 // the phone was unlocked, so the user can have it checked.
@@ -462,9 +477,10 @@ fn stream_accepts(session: &Session, event: &StreamEvent) -> bool {
     let stream = &session.stream;
     match event {
         StreamEvent::SenderConnected { .. } => match stream.phase {
-            StreamPhase::Discovering => true,
-            // Before the reconnect starts, only the old receiver can report this.
-            StreamPhase::Recovering => stream.attempt.is_none(),
+            // Before the receiver begins again, only the old one can report this.
+            StreamPhase::Discovering => !stream.begins_again,
+            // The same before the reconnect starts.
+            StreamPhase::Recovering => stream.retry.request().is_none(),
             StreamPhase::Connected(_) | StreamPhase::Failed => false,
         },
         StreamEvent::Fatal => stream.phase != StreamPhase::Failed,
@@ -492,9 +508,9 @@ fn stream_accepts(session: &Session, event: &StreamEvent) -> bool {
 /// never about that one.
 fn ends_connection(session: &Session, event: &ControlEvent) -> bool {
     session.teardown.is_none()
-        && event.ends_link().is_some_and(|kind| {
+        && event.ends_link().is_some_and(|failure| {
             let needs_user = matches!(
-                kind,
+                failure.kind,
                 ErrorKind::AuthExpired
                     | ErrorKind::PermissionDenied
                     | ErrorKind::HardwareUnsupported
@@ -505,6 +521,37 @@ fn ends_connection(session: &Session, event: &ControlEvent) -> bool {
 }
 
 fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
+    match fit_answer(session, event) {
+        Fit::Current => Fit::Current,
+        _ if only_brings_a_hint(session, event) => Fit::Current,
+        other => other,
+    }
+}
+
+/// The connection has ended, and a reconnect waits. A call that had not returned by then can
+/// still say how long to wait (ADR-0026, point 6).
+fn only_brings_a_hint(session: &Session, event: &ControlEvent) -> bool {
+    let control = &session.control;
+    let hint = event.failure().and_then(|failure| failure.retry_after_ms);
+    let has_hint = hint.is_some_and(|ms| ms > 0);
+    let is_unanswered = match event {
+        ControlEvent::StateRead { request_id, .. } => control.is_unanswered(*request_id),
+        ControlEvent::GeometryRead { request_id, .. } => session.geometry.was_read(*request_id),
+        ControlEvent::CleanupFinished {
+            cleanup_id,
+            attempt,
+            ..
+        } => session.cleanup.has_lost(Call {
+            cleanup_id: *cleanup_id,
+            attempt: *attempt,
+        }),
+        _ => false,
+    };
+    has_hint && is_unanswered && control.retry.automatic().is_some()
+}
+
+/// Whether the event is an answer that somebody waits for, or news.
+fn fit_answer(session: &Session, event: &ControlEvent) -> Fit {
     let control = &session.control;
     match event {
         ControlEvent::Connected { .. } | ControlEvent::ConnectFailed(_) => Fit::when(
@@ -554,7 +601,7 @@ fn fit_control(session: &Session, event: &ControlEvent) -> Fit {
             let expected = session
                 .teardown
                 .is_some_and(|teardown| teardown.disconnect_requested && !teardown.disconnected);
-            Fit::when(expected, Fit::Ignored)
+            Fit::when(expected || control.link == Link::Closing, Fit::Ignored)
         }
     }
 }
@@ -581,8 +628,9 @@ fn advance(state: &mut State, moment: Moment, event: Option<Event>, effects: &mu
         Some(Event::Start {
             session_id,
             control,
+            retry_seed,
         }) => {
-            start(&mut state.core, session_id, control, effects);
+            start(&mut state.core, session_id, control, retry_seed, effects);
             None
         }
         Some(Event::RecordsChanged(records)) => {
@@ -641,6 +689,7 @@ fn start(
     core: &mut Core,
     session_id: u128,
     control: Option<ControlTarget>,
+    retry_seed: u64,
     effects: &mut Vec<Effect>,
 ) {
     let ids = &mut core.identifiers;
@@ -654,8 +703,8 @@ fn start(
         id: session_id,
         revision: Counter::new(),
         teardown: None,
-        stream: Stream::new(stream_epoch),
-        control: Control::new(control),
+        stream: Stream::new(stream_epoch, retry_seed),
+        control: Control::new(control, retry_seed),
         geometry: Geometry::new(geometry_epoch, core.now_us),
         cleanup: Cleanup::new(),
         causes: ClosingCauses::new(),
@@ -706,16 +755,10 @@ impl Step<'_> {
             } => self.submit(input_id, stream_epoch, *envelope),
             Event::Stream { event, .. } => self.apply_stream(event),
             Event::Control { event, .. } => self.apply_control(event),
+            #[cfg(feature = "test-fixtures")]
             Event::AttemptDue { subsystem, .. } => match subsystem {
-                Subsystem::Stream => self.restart_stream(),
-                Subsystem::Control => {
-                    self.s
-                        .control
-                        .set(ControlState::Recovering, Some(self.recovery_reason()));
-                    let started = self.s.control.automatic_starts.advance();
-                    self.core.exhausted |= started.is_none();
-                    self.connect();
-                }
+                Subsystem::Stream => self.s.stream.retry.force(),
+                Subsystem::Control => self.s.control.retry.force(),
             },
             Event::RecordsChanged(_) | Event::VersionsChanged(_) => {
                 self.s.geometry.require_new_frame(self.core.now_us);
@@ -761,8 +804,13 @@ impl Step<'_> {
             UserEvent::Stop => self.stop(),
             UserEvent::SelectControl(target) => self.select_control(target),
             UserEvent::RetryControl | UserEvent::Reauthorized => {
-                self.s.control.set(ControlState::Pairing, None);
-                self.connect();
+                // It starts at the end of the transition, or when the old link is closed.
+                let now_us = self.core.now_us;
+                if let Some(attempt_id) = self.next_request_id() {
+                    let control = &mut self.s.control;
+                    control.retry.plan_for_user(attempt_id, now_us);
+                    control.set(ControlState::Pairing, None);
+                }
             }
         }
     }
@@ -776,11 +824,13 @@ impl Step<'_> {
             disconnected: false,
             stream_stopped: false,
         });
-        self.s.stream.attempt = None;
+        self.s.stream.retry.cancel();
+        self.s.stream.show_until_us = None;
+        self.s.stream.begins_again = false;
         if let StreamPhase::Connected(liveness) = &mut self.s.stream.phase {
             liveness.stop_probes();
         }
-        self.s.control.attempt = None;
+        self.s.control.retry.cancel();
         self.s.control.replacement = None;
         self.s.control.validation = Validation::NotNeeded;
         self.effects.push(Effect::StopReceiver {
@@ -794,7 +844,7 @@ impl Step<'_> {
     fn select_control(&mut self, target: ControlTarget) {
         let control = &mut self.s.control;
         control.target_confirmed = false;
-        control.attempt = None;
+        control.retry.renew();
         control.validation = Validation::NotNeeded;
         if control.epoch == 0 {
             // Nothing was connected yet. The first picture starts the connection,
@@ -844,14 +894,15 @@ impl Step<'_> {
                 appearance: _, // Never a proof (D2).
             } => {
                 self.s.stream.phase = StreamPhase::Connected(Liveness::new(support, now_us));
+                self.s.stream.show_until_us = Some(now_us.saturating_add(FIRST_FRAME_US));
+                self.s.stream.retry.end_span();
                 if same_device.is_none() {
                     self.s.control.target_confirmed = false;
                 }
                 return;
             }
             StreamEvent::Fatal => {
-                self.s.stream.phase = StreamPhase::Failed;
-                self.s.stream.attempt = None;
+                self.stream_gives_up();
                 return;
             }
             StreamEvent::Stopped => {
@@ -914,25 +965,47 @@ impl Step<'_> {
             return self.ignore();
         }
         self.s.stream.shown = true;
+        if liveness.conditions(self.core.now_us).frame_valid == Some(true) {
+            // The sender works. That is the end of the attempt, and it used one of the budget.
+            self.s.stream.show_until_us = None;
+            self.s.stream.retry.charge();
+        }
         if self.s.geometry.frame_changes_geometry(&frame) {
             self.restart_geometry();
         }
         self.s.geometry.count_frame(&frame);
     }
 
+    /// Only the user can go on with the stream, with a new session.
+    fn stream_gives_up(&mut self) {
+        let stream = &mut self.s.stream;
+        stream.phase = StreamPhase::Failed;
+        stream.retry.cancel();
+        stream.show_until_us = None;
+        stream.begins_again = false;
+    }
+
     /// Starts an automatic reconnect of the stream.
     fn restart_stream(&mut self) {
-        self.s.stream.attempt = None;
-        let started = self.s.stream.automatic_starts.advance();
-        let epoch = self.core.identifiers.stream_epoch.advance();
-        let (Some(_), Some(epoch)) = (started, epoch) else {
+        let now_us = self.core.now_us;
+        if !self.s.stream.retry.start(now_us) {
             self.core.exhausted = true;
-            self.s.stream.phase = StreamPhase::Failed;
-            return;
-        };
-        self.s.stream.epoch = epoch;
+            return self.stream_gives_up();
+        }
         // A broken picture is rebuilt while the old connection still exists.
         self.s.stream.phase = StreamPhase::Recovering;
+        self.s.stream.show_until_us = Some(now_us.saturating_add(FIRST_FRAME_US));
+        self.start_receiver();
+    }
+
+    /// A new receiver, whose events cannot be mistaken for those of the old one. This alone is
+    /// no automatic reconnect: it can also wait for the user.
+    fn start_receiver(&mut self) {
+        let Some(epoch) = self.core.identifiers.stream_epoch.advance() else {
+            self.core.exhausted = true;
+            return self.stream_gives_up();
+        };
+        self.s.stream.epoch = epoch;
         self.effects.push(Effect::StartReceiver {
             session_id: self.s.id,
             stream_epoch: epoch,
@@ -944,6 +1017,12 @@ impl Step<'_> {
     // --- Control ------------------------------------------------------------
 
     fn apply_control(&mut self, event: ControlEvent) {
+        if only_brings_a_hint(&self.s, &event) {
+            self.hear_hint(event.failure());
+            if fit_answer(&self.s, &event) != Fit::Current {
+                return;
+            }
+        }
         match event {
             ControlEvent::Connected {
                 capabilities,
@@ -969,12 +1048,16 @@ impl Step<'_> {
                 self.begin_cleanup();
                 self.restart_geometry();
             }
-            ControlEvent::ConnectFailed(kind) => {
-                self.s.control.open = false;
-                if kind == ErrorKind::DeviceLocked {
+            ControlEvent::ConnectFailed(failure) => {
+                self.s.control.link = Link::Closed;
+                let is_locked = failure.kind == ErrorKind::DeviceLocked;
+                let refusal = is_locked.then(|| {
                     self.device_locked();
-                }
-                self.control_failed(kind, Failed::Connect);
+                    let control = &self.s.control;
+                    let began_us = control.retry.trial_began_us();
+                    began_us.is_some_and(|at_us| control.was_unlocked_since(at_us))
+                });
+                self.control_failed(failure, Failed::Connect, refusal);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
             ControlEvent::HealthChecked {
@@ -1033,17 +1116,18 @@ impl Step<'_> {
                         }
                         self.state_read(*reading, began_us, is_proof, is_good);
                     }
-                    Err(kind) => {
-                        if kind == ErrorKind::DeviceLocked {
+                    Err(failure) => {
+                        if failure.kind == ErrorKind::DeviceLocked {
                             // The connection works, and the next check finds out.
                             self.s.control.owes_proof = is_proof;
+                            self.s.control.retry.charge();
                             self.locked_by_answer(began_us, saw_unlock);
                             return;
                         }
-                        if is_proof && kind == ErrorKind::CapabilityChanged {
+                        if is_proof && failure.kind == ErrorKind::CapabilityChanged {
                             return self.not_proven_yet();
                         }
-                        self.check_failed(kind, is_proof);
+                        self.check_failed(failure, is_proof);
                     }
                 }
             }
@@ -1094,9 +1178,15 @@ impl Step<'_> {
                             self.needs_cleanup |= error.is_some();
                         }
                     }
-                    if let Some(kind) = error {
-                        self.command_failed(kind);
+                    if let Some(failure) = error {
+                        self.command_failed(failure);
                     }
+                }
+            }
+            ControlEvent::Disconnected if self.s.control.link == Link::Closing => {
+                self.s.control.link = Link::Closed;
+                if let Some(teardown) = &mut self.s.teardown {
+                    teardown.disconnected = true;
                 }
             }
             ControlEvent::Disconnected => self.connection_ended(),
@@ -1108,15 +1198,19 @@ impl Step<'_> {
     /// The result of the command is settled before, and nothing here changes it. Whatever
     /// forbids the next command closes input in this same moment. Nobody waits for an event
     /// or a health check that says the same again: a backend without events sends none.
-    fn command_failed(&mut self, kind: ErrorKind) {
-        let is_leaving = self.s.control.replacement.is_some();
-        match kind {
+    fn command_failed(&mut self, failure: Failure) {
+        let is_leaving = self.s.control.is_leaving();
+        match failure.kind {
             ErrorKind::DeviceLocked => self.device_locked(),
             ErrorKind::AuthExpired => self.authorization_lost(),
-            ErrorKind::TransportLost => self.connection_failed(),
+            ErrorKind::TransportLost => {
+                self.hear_hint(Some(failure));
+                self.connection_failed();
+            }
             // The backend works with another connection than the state.
             ErrorKind::StaleSession => {
                 self.report(Report::InternalDefect);
+                self.hear_hint(Some(failure));
                 self.connection_failed();
             }
             // The link still works, so what is pressed can be released.
@@ -1155,7 +1249,7 @@ impl Step<'_> {
     fn connection_failed(&mut self) {
         self.needs_cleanup = true;
         self.s.control.is_dying = true;
-        let is_leaving = self.s.control.replacement.is_some();
+        let is_leaving = self.s.control.is_leaving();
         if !is_leaving && !self.s.control.needs_user() {
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
@@ -1229,7 +1323,7 @@ impl Step<'_> {
             return;
         };
         self.abandon_command();
-        if self.s.control.open {
+        if self.s.control.link == Link::Open {
             self.effects.push(Effect::Disconnect {
                 session_id: self.s.id,
                 control_epoch: self.s.control.epoch,
@@ -1256,22 +1350,62 @@ impl Step<'_> {
         }
     }
 
-    /// Records that one automatic reconnect is needed. A repeated failure does not
-    /// ask for a second one.
-    fn need_attempt(&mut self) {
-        let control = &self.s.control;
-        if self.is_running()
-            && !control.connecting
-            && control.attempt.is_none()
-            && control.replacement.is_none()
-        {
-            self.s.control.attempt = self.next_request_id();
+    /// Records that one automatic reconnect is needed, or that none is left. A repeated failure
+    /// does not ask for a second one.
+    fn need_attempt(&mut self, failed_us: u64) {
+        let now_us = self.core.now_us;
+        let control = &mut self.s.control;
+        let has_one = control.connecting || control.is_leaving();
+        if has_one || control.retry.request().is_some() || self.s.teardown.is_some() {
+            return;
+        }
+        if !control.retry.may_go_on(now_us) {
+            return self.needs_user(ControlState::Failed);
+        }
+        if let Some(attempt_id) = self.next_request_id() {
+            let retry = &mut self.s.control.retry;
+            retry.plan(attempt_id, failed_us, now_us, false);
+        }
+    }
+
+    /// The error ends the attempt or the connection, so its hint counts for the next one
+    /// (ADR-0026).
+    fn hear_hint(&mut self, failure: Option<Failure>) {
+        let hint = failure.and_then(|failure| failure.retry_after_ms);
+        self.s.control.retry.hint(self.core.now_us, hint);
+    }
+
+    /// A check of this connection had a good report.
+    fn control_proven(&mut self, observed_us: u64) {
+        let control = &mut self.s.control;
+        // Whatever follows, the attempt has its result.
+        control.retry.charge();
+        if control.has_released {
+            let _ = control.retry.proven(observed_us, Some(PROOF_GAP_US));
+            self.renew_if_healthy();
+        }
+    }
+
+    /// After 30 s of proven health, the budget is full again (ADR-0025). While the phone is
+    /// known to be locked, it is not, or a connection that keeps dropping would be called all
+    /// night (ADR-0024).
+    fn renew_if_healthy(&mut self) {
+        let control = &mut self.s.control;
+        if control.retry.is_healthy() {
+            control.retry.forget_refusals();
+            if !control.locked {
+                control.retry.renew_budget();
+            }
         }
     }
 
     /// The table of P-08, also used for the other calls of a connection. The caller remembers
     /// a lock, because only it knows since when.
-    fn control_failed(&mut self, kind: ErrorKind, failed: Failed) {
+    ///
+    /// `refusal` is present if the locked phone refused, and says whether an unlock may be the
+    /// newer news. That is not always visible in the kind.
+    fn control_failed(&mut self, failure: Failure, failed: Failed, refusal: Option<bool>) {
+        let kind = failure.kind;
         let next = match kind {
             ErrorKind::AuthExpired => ControlState::Unauthorized,
             ErrorKind::PermissionDenied => ControlState::Failed,
@@ -1300,24 +1434,39 @@ impl Step<'_> {
         }
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
-        if self.s.control.replacement.is_some() {
-            return; // Another backend follows anyway.
+        if self.s.control.is_leaving() {
+            return; // Another connection follows anyway.
         }
         if next != ControlState::Recovering {
-            self.needs_user(next);
-        } else if !self.s.control.needs_user() {
-            // Without events nobody would ever hear of the unlock. A new connection asks.
-            let control = &self.s.control;
-            let waits = kind == ErrorKind::DeviceLocked && control.open && control.reports_events;
-            let reason = if waits {
-                RecoveryReason::WaitingForUnlock
-            } else {
-                self.recovery_reason()
-            };
-            self.s.control.set(next, Some(reason));
-            if !waits {
-                self.need_attempt();
+            return self.needs_user(next);
+        }
+        if self.s.control.needs_user() {
+            return;
+        }
+        self.hear_hint(Some(failure));
+        let now_us = self.core.now_us;
+        let control = &mut self.s.control;
+        let is_first = control.retry.trial_began_us().is_some();
+        match refusal {
+            Some(saw_unlock) => control.retry.refused(now_us, saw_unlock),
+            None => control.retry.charge(),
+        }
+        if control.retry.is_over(now_us) {
+            return self.needs_user(ControlState::Failed);
+        }
+        // Without events nobody would ever hear of the unlock. A new connection asks.
+        let is_open = control.link == Link::Open;
+        if kind == ErrorKind::DeviceLocked && is_open && control.reports_events {
+            if !is_first {
+                control.retry.pace_from(now_us);
             }
+            control.retry.stop_lock_clock();
+            control.refused_us = now_us;
+            control.set(next, Some(RecoveryReason::WaitingForUnlock));
+        } else {
+            let reason = self.recovery_reason();
+            self.s.control.set(next, Some(reason));
+            self.need_attempt(now_us);
         }
     }
 
@@ -1325,7 +1474,7 @@ impl Step<'_> {
     /// state, because only the user can remove it.
     fn needs_user(&mut self, state: ControlState) {
         let control = &mut self.s.control;
-        control.attempt = None;
+        control.retry.cancel();
         control.validation = Validation::NotNeeded;
         if control.state != ControlState::Unauthorized {
             control.set(state, None);
@@ -1353,17 +1502,20 @@ impl Step<'_> {
 
     /// The link is gone.
     fn connection_ended(&mut self) {
-        self.s.control.open = false;
+        self.s.control.link = Link::Closed;
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
         if let Some(teardown) = &mut self.s.teardown {
             teardown.disconnect_requested = true;
             teardown.disconnected = true;
         }
-        if !self.s.control.needs_user() && self.s.control.replacement.is_none() {
+        if !self.s.control.needs_user() && !self.s.control.is_leaving() {
+            let now_us = self.core.now_us;
+            self.s.control.retry.charge();
+            self.s.control.retry.restart_lock_clock(now_us);
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
-            self.need_attempt();
+            self.need_attempt(now_us);
         }
     }
 
@@ -1407,7 +1559,7 @@ impl Step<'_> {
         }
         if news.ended {
             // A repeated read of the same end changes nothing.
-            if self.s.control.open {
+            if self.s.control.link == Link::Open {
                 self.connection_ended();
             }
             return;
@@ -1443,7 +1595,7 @@ impl Step<'_> {
     /// Only the user can authorize again, and nothing tries it before. The next backend has
     /// an authorization of its own.
     fn authorization_lost(&mut self) {
-        if self.s.control.replacement.is_some() {
+        if self.s.control.is_leaving() {
             return;
         }
         self.needs_user(ControlState::Unauthorized);
@@ -1475,6 +1627,9 @@ impl Step<'_> {
             return;
         }
         if control.recovery == Some(RecoveryReason::WaitingForUnlock) {
+            if control.unlock_from_us.is_none() {
+                control.retry.end_pace();
+            }
             self.end_unlock_wait();
         } else if control.locked
             && control.connected
@@ -1486,18 +1641,20 @@ impl Step<'_> {
     }
 
     /// Control does not wait for a reported unlock any more. That proves nothing: the lock stays
-    /// until a check of the next connection has passed (ADR-0018).
+    /// until a check of the next connection has passed (ADR-0018). The failure is the refusal, so
+    /// a long wait has used up the delay.
     fn end_unlock_wait(&mut self) {
         let reason = self.recovery_reason();
         self.s.control.set(ControlState::Recovering, Some(reason));
-        self.need_attempt();
+        self.s.control.retry.restart_lock_clock(self.core.now_us);
+        self.need_attempt(self.s.control.refused_us);
     }
 
     /// The connection works, but nobody knows its state any more.
     fn check_again(&mut self) {
         let is_useless = !self.s.control.connected || !self.is_running();
         let control = &mut self.s.control;
-        if is_useless || control.needs_user() || control.replacement.is_some() {
+        if is_useless || control.needs_user() || control.is_leaving() {
             return;
         }
         control.need_proof();
@@ -1511,6 +1668,7 @@ impl Step<'_> {
     /// ever. If not even the health part can end, the connection is over after three failures.
     fn not_proven_yet(&mut self) {
         self.s.control.owes_proof = true;
+        self.s.control.retry.end_span();
         if self.s.control.is_ready() {
             self.s.control.set(ControlState::Recovering, None);
         }
@@ -1557,9 +1715,9 @@ impl Step<'_> {
                 self.s.control.validation = validation;
             }
         }
-        if let Some(kind) = event.ends_link() {
+        if let Some(failure) = event.ends_link() {
             self.s.control.validation = Validation::NotNeeded;
-            self.check_failed(kind, is_proof);
+            self.check_failed(failure, is_proof);
         } else {
             // A report from the future does not become good while the metrics are read.
             let known = self.s.control.known_revision();
@@ -1567,6 +1725,7 @@ impl Step<'_> {
             self.s.control.report_came(is_good);
             if is_good {
                 self.s.control.heartbeat.succeeded();
+                self.control_proven(health.observed_us);
             }
             if capability_revision > known && self.s.control.is_ready() {
                 self.abilities_changed(capability_revision);
@@ -1614,14 +1773,18 @@ impl Step<'_> {
         if !self.is_running() {
             return;
         }
-        if let Some(kind) = event.ends_link() {
-            self.command_failed(kind);
-        } else if matches!(event, ControlEvent::StateRead { result: Err(kind), .. }
-            if *kind != ErrorKind::DeviceLocked)
-            && self.s.control.heartbeat.failed()
+        if let Some(failure) = event.ends_link() {
+            self.command_failed(failure);
+        } else if let ControlEvent::StateRead {
+            result: Err(failure),
+            ..
+        } = event
         {
-            // Otherwise news that keep replacing the check would hide a backend that hangs.
-            self.connection_failed();
+            if failure.kind != ErrorKind::DeviceLocked {
+                self.s.control.retry.end_span();
+                // Otherwise news that keep replacing the check would hide a backend that hangs.
+                self.heartbeat_failed(*failure);
+            }
         }
     }
 
@@ -1630,11 +1793,12 @@ impl Step<'_> {
     /// If it had to prove something, one failure is enough. A heartbeat may fail twice in a
     /// row, unless the error itself says what is wrong: then it means the same as the error of
     /// a command.
-    fn check_failed(&mut self, kind: ErrorKind, is_proof: bool) {
+    fn check_failed(&mut self, failure: Failure, is_proof: bool) {
+        self.s.control.retry.end_span();
         if is_proof {
-            return self.control_failed(kind, Failed::Read);
+            return self.control_failed(failure, Failed::Read, None);
         }
-        match kind {
+        match failure.kind {
             ErrorKind::Transient
             | ErrorKind::Timeout
             | ErrorKind::Cancelled
@@ -1651,9 +1815,16 @@ impl Step<'_> {
             | ErrorKind::HardwareUnsupported
             | ErrorKind::ProtocolMismatch
             | ErrorKind::CapabilityChanged
-            | ErrorKind::UnsupportedOperation => return self.command_failed(kind),
+            | ErrorKind::UnsupportedOperation => return self.command_failed(failure),
         }
+        self.heartbeat_failed(failure);
+    }
+
+    /// One more check in a row without an answer. Only the last one ends the connection, so only
+    /// its hint counts.
+    fn heartbeat_failed(&mut self, failure: Failure) {
         if self.s.control.heartbeat.failed() {
+            self.hear_hint(Some(failure));
             self.connection_failed();
         }
     }
@@ -1661,10 +1832,10 @@ impl Step<'_> {
     fn state_read(&mut self, reading: StateReading, began_us: u64, is_proof: bool, is_good: bool) {
         let health = reading.health;
         if !health.connected {
-            return self.check_failed(ErrorKind::TransportLost, is_proof);
+            return self.check_failed(ErrorKind::TransportLost.into(), is_proof);
         }
         if !health.authenticated {
-            return self.check_failed(ErrorKind::AuthExpired, is_proof);
+            return self.check_failed(ErrorKind::AuthExpired.into(), is_proof);
         }
         let capabilities = reading.capabilities;
         let known = self.s.control.known_revision();
@@ -1693,7 +1864,7 @@ impl Step<'_> {
                 began_us,
                 Some(old_mode),
             );
-            self.check_failed(ErrorKind::Transient, is_proof);
+            self.check_failed(ErrorKind::Transient.into(), is_proof);
             // Nothing is sent with the old abilities, however late the news of the new ones are.
             if capabilities.capability_revision > known && self.s.control.is_ready() {
                 self.abilities_changed(capabilities.capability_revision);
@@ -1701,6 +1872,7 @@ impl Step<'_> {
             return;
         }
         self.s.control.heartbeat.succeeded();
+        self.control_proven(health.observed_us);
         if capabilities.capability_revision > known && self.s.control.is_ready() {
             return self.abilities_changed(capabilities.capability_revision);
         }
@@ -1728,6 +1900,10 @@ impl Step<'_> {
                 control.locked &= control.awaits_unlock || control.unlock_from_us.is_some();
             }
         }
+        if !self.s.control.locked {
+            self.s.control.retry.forget_refusals();
+        }
+        self.renew_if_healthy();
 
         let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
         let control = &mut self.s.control;
@@ -1812,26 +1988,36 @@ impl Step<'_> {
         });
     }
 
-    fn cleanup_finished(&mut self, call: Call, began_us: u64, result: Result<(), ErrorKind>) {
+    fn cleanup_finished(&mut self, call: Call, began_us: u64, result: Result<(), Failure>) {
         let mut result = result;
-        if result == Err(ErrorKind::DeviceLocked) {
+        let mut refusal = None;
+        if let Err(Failure {
+            kind: kind @ ErrorKind::DeviceLocked,
+            ..
+        }) = &mut result
+        {
             // Also if only the next attempt counts, or if the link has ended.
             self.device_locked();
             // Perhaps an unlock was the newer one, and no other one follows. A dead link reports
             // none either. So nobody waits for it, and the next connection finds out.
             let control = &self.s.control;
-            if control.is_dying || control.was_unlocked_since(began_us) {
-                result = Err(ErrorKind::Transient);
+            let is_unclear = control.was_unlocked_since(began_us);
+            if control.is_dying || is_unclear {
+                *kind = ErrorKind::Transient;
             }
+            // For the budget, it stays a refusal, unless the link failed before (ADR-0024).
+            refusal = (!control.is_dying).then_some(is_unclear);
         }
         if !self.s.cleanup.awaits(call) {
             return self.s.cleanup.forget_lost();
         }
         match self.s.cleanup.returned(result.is_ok()) {
-            Returned::Released => {}
+            Returned::Released => self.s.control.has_released = true,
             Returned::Failed => {
-                let kind = result.err().unwrap_or(ErrorKind::Internal);
-                self.control_failed(kind, Failed::Cleanup);
+                self.s.control.has_released = false;
+                self.s.control.retry.end_span();
+                let failure = result.err().unwrap_or(ErrorKind::Internal.into());
+                self.control_failed(failure, Failed::Cleanup, refusal);
             }
             Returned::Superseded(call) => {
                 let late = self
@@ -1852,7 +2038,7 @@ impl Step<'_> {
     /// Brings all parts in line with each other. Returns whether the session
     /// ended.
     fn settle(&mut self, was_open: bool, moment: Moment) -> bool {
-        self.advance_stream();
+        self.advance_stream(moment);
         if self.is_running() {
             self.advance_geometry();
         }
@@ -1908,7 +2094,7 @@ impl Step<'_> {
         let is_over = self.s.teardown.is_some()
             || !control.connected
             || control.needs_user()
-            || control.replacement.is_some();
+            || control.is_leaving();
         if is_over || self.is_urgent {
             return Some(0);
         }
@@ -1916,7 +2102,80 @@ impl Step<'_> {
         causes.map(ClosingCause::grace_us).min()
     }
 
-    fn advance_stream(&mut self) {
+    /// The stream and its receiver. Everything that starts a receiver waits for the last moment,
+    /// because an event of the same batch can still make it useless, above all `UserStop`.
+    fn advance_stream(&mut self, moment: Moment) {
+        self.advance_liveness();
+        if !self.is_running() {
+            return;
+        }
+        self.limit_first_frame();
+        if !moment.is_last {
+            return;
+        }
+        if self.s.stream.retry.is_due(self.core.now_us) {
+            self.restart_stream();
+        } else if std::mem::take(&mut self.s.stream.begins_again) {
+            self.start_receiver();
+        }
+    }
+
+    /// Nobody waits for ever for a sender or for its first picture (ADR-0027). An iPhone cannot
+    /// be called back, so the receiver waits for the user again. That is no automatic start, but
+    /// one that led here keeps its charge, and after the last one the stream has failed.
+    fn limit_first_frame(&mut self) {
+        let stream = &mut self.s.stream;
+        if stream.retry.request().is_some() {
+            // The reconnect is planned already, and it brings a limit of its own.
+            stream.show_until_us = None;
+        }
+        let now_us = self.core.now_us;
+        if stream
+            .show_until_us
+            .is_none_or(|until_us| now_us < until_us)
+        {
+            return;
+        }
+        stream.show_until_us = None;
+        stream.retry.charge();
+        if !stream.retry.may_go_on(now_us) {
+            return self.stream_gives_up();
+        }
+        // Only a sender that connected can still show something, and too late.
+        stream.begins_again = matches!(stream.phase, StreamPhase::Connected(_));
+        stream.phase = StreamPhase::Discovering;
+    }
+
+    /// How long the stream has been `Live` (ADR-0025). A short `Stalled` adds nothing and takes
+    /// nothing away.
+    fn measure_stream_health(&mut self) {
+        let now_us = self.core.now_us;
+        let state = self.s.stream.assess(now_us).state;
+        let stream = &mut self.s.stream;
+        let StreamPhase::Connected(liveness) = &stream.phase else {
+            return;
+        };
+        let evidence_us = liveness.evidence_us();
+        let stalled_us = stream.stalled_since_us;
+        if stalled_us.is_some_and(|since_us| now_us >= since_us.saturating_add(STALL_US)) {
+            stream.retry.end_span();
+        }
+        if state != StreamState::Live {
+            stream.stalled_since_us.get_or_insert(now_us);
+            return;
+        }
+        stream.stalled_since_us = None;
+        let at_us = if stream.retry.has_span() {
+            evidence_us
+        } else {
+            now_us
+        };
+        if stream.retry.proven(at_us, None) {
+            stream.retry.renew_budget();
+        }
+    }
+
+    fn advance_liveness(&mut self) {
         let now_us = self.core.now_us;
         let running = self.is_running();
         let StreamPhase::Connected(liveness) = &mut self.s.stream.phase else {
@@ -1925,9 +2184,10 @@ impl Step<'_> {
         liveness.evaluate(now_us);
         if liveness.needs_reconnect(now_us) {
             let failed_us = liveness.dead_since_us(now_us);
+            let is_reported = liveness.is_closed();
             self.s.stream.phase = StreamPhase::Recovering;
             if running {
-                self.need_stream_attempt(failed_us);
+                self.need_stream_attempt(failed_us, is_reported);
             }
             return;
         }
@@ -1936,10 +2196,10 @@ impl Step<'_> {
         }
         if !liveness.is_broken() {
             // The picture recovered before the reconnect started.
-            self.s.stream.attempt = None;
+            self.s.stream.retry.withdraw();
         }
         let probe_is_due = liveness.probe_is_due(now_us);
-        let recovery = if self.s.stream.attempt.is_none() {
+        let recovery = if self.s.stream.retry.request().is_none() {
             liveness.take_recovery(now_us)
         } else {
             None // The whole stream is about to be rebuilt.
@@ -1957,23 +2217,33 @@ impl Step<'_> {
                 session_id,
                 stream_epoch,
             }),
-            Some((RecoveryTarget::Stream, failed_us)) => self.need_stream_attempt(failed_us),
+            Some((RecoveryTarget::Stream, failed_us)) => self.need_stream_attempt(failed_us, false),
             None => {}
         }
+        self.measure_stream_health();
     }
 
     /// Records that one reconnect of the stream is needed. A second reason does not
     /// ask for a second one.
-    fn need_stream_attempt(&mut self, failed_us: u64) {
-        if self.s.stream.attempt.is_some() {
+    fn need_stream_attempt(&mut self, failed_us: u64, is_reported: bool) {
+        let now_us = self.core.now_us;
+        let stream = &mut self.s.stream;
+        stream.retry.end_span();
+        stream.stalled_since_us = None;
+        if stream.retry.request().is_some() {
+            if is_reported {
+                stream.retry.close_reported();
+            }
             return;
         }
-        let requested_us = self.core.now_us;
-        self.s.stream.attempt = self.next_request_id().map(|attempt_id| StreamReconnect {
-            attempt_id,
-            failed_us,
-            requested_us,
-        });
+        stream.retry.charge();
+        if !stream.retry.may_go_on(now_us) {
+            return self.stream_gives_up();
+        }
+        if let Some(attempt_id) = self.next_request_id() {
+            let retry = &mut self.s.stream.retry;
+            retry.plan(attempt_id, failed_us, now_us, is_reported);
+        }
     }
 
     fn request_probe(&mut self) {
@@ -2041,38 +2311,82 @@ impl Step<'_> {
         }
     }
 
-    /// Connects, replaces the backend or checks the connection, if it is time.
     fn advance_control(&mut self, moment: Moment) {
+        self.use_control(moment);
+        if moment.is_last {
+            self.close_old_link();
+        }
+    }
+
+    /// Nothing can be done with a link that failed, and the next connection may be minutes away
+    /// or never come. So it is closed at once and not with the next one (KI-34). Only a link on
+    /// which an unlock can still be reported stays.
+    fn close_old_link(&mut self) {
+        let control = &mut self.s.control;
+        let is_useless = !control.connected
+            && !control.connecting
+            && control.recovery != Some(RecoveryReason::WaitingForUnlock);
+        if control.link == Link::Open && is_useless {
+            control.link = Link::Closing;
+            self.effects.push(Effect::Disconnect {
+                session_id: self.s.id,
+                control_epoch: self.s.control.epoch,
+            });
+        }
+    }
+
+    /// Connects, replaces the backend or checks the connection, if it is time.
+    fn use_control(&mut self, moment: Moment) {
         if self.core.exhausted {
             return;
         }
         // The result of a running command belongs to this connection, and the actor always
         // reports one. A new connection would turn it into a doubt that may be wrong.
         let is_busy = self.s.cleanup.is_calling() || self.s.control.running.is_some();
+        // Whatever starts a connection waits for the last moment, because an event of the same
+        // batch can still forbid it. The old link has to be closed by then.
+        let may_connect = !is_busy && moment.is_last && self.s.control.link != Link::Closing;
+        let now_us = self.core.now_us;
         let control = &mut self.s.control;
         if let Some(next) = control.replacement {
             // Whatever else is in the batch is about the old connection, and it can still show
             // something that the next one has to know: a locked phone, or one that turned.
-            if !is_busy && moment.is_last {
-                control.change_target(next, self.core.now_us);
+            if may_connect {
+                control.change_target(next, now_us);
+                control.retry.begin_first(now_us);
                 self.connect();
             }
             return;
         }
         if control.is_dying {
             if !is_busy {
-                self.control_failed(ErrorKind::TransportLost, Failed::Command);
+                self.control_failed(ErrorKind::TransportLost.into(), Failed::Command, None);
             }
             return;
         }
         if control.state == ControlState::Offline {
-            if self.s.stream.shown {
+            if self.s.stream.shown && may_connect {
                 control.set(ControlState::Pairing, None);
+                control.retry.begin_first(now_us);
                 self.connect();
             }
             return;
         }
-        let now_us = self.core.now_us;
+        if control.retry.is_hopeless(now_us) {
+            return self.needs_user(ControlState::Failed);
+        }
+        if let Some(request) = control.retry.request() {
+            let by_user = request.by_user;
+            if may_connect && control.retry.is_due(now_us) {
+                self.core.exhausted |= !control.retry.start(now_us);
+                if !by_user {
+                    let reason = self.recovery_reason();
+                    self.s.control.set(ControlState::Recovering, Some(reason));
+                }
+                self.connect();
+            }
+            return;
+        }
         let is_useful = !(control.is_ready() && control.awaits_unlock);
         let is_needed = control.validation == Validation::Needed && is_useful;
         // A heartbeat also goes on while a release is missing, and only the call has priority:
@@ -2129,7 +2443,7 @@ impl Step<'_> {
         }
         self.s.geometry.stop();
         self.s.control.replacement = None;
-        self.s.control.attempt = None;
+        self.s.control.retry.cancel();
         if self.s.control.target.is_some() && !self.s.control.needs_user() {
             self.needs_user(ControlState::Failed);
         }
@@ -2144,13 +2458,14 @@ impl Step<'_> {
         let may_wait = now_us < teardown.release_until_us;
         if !teardown.disconnect_requested && !(may_wait && self.s.cleanup.is_calling()) {
             teardown.disconnect_requested = true;
-            if self.s.control.open {
-                self.effects.push(Effect::Disconnect {
+            match self.s.control.link {
+                Link::Open => self.effects.push(Effect::Disconnect {
                     session_id: self.s.id,
                     control_epoch: self.s.control.epoch,
-                });
-            } else {
-                teardown.disconnected = true;
+                }),
+                // The answer to the request that was made before ends this one too.
+                Link::Closing => {}
+                Link::Closed => teardown.disconnected = true,
             }
         }
         self.s.teardown = Some(teardown);

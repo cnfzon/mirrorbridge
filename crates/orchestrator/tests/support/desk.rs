@@ -556,7 +556,6 @@ impl Desk {
         sim.capabilities.max_event_rate_hz = rate;
         let mut model = Model::open(sim, support);
         model.always_static = model.frame_interval.is_none();
-        model.backoff = Some(500 * MS);
         model.sim.backend_us = Some(MS);
         model.run(1);
         model.sim.clear();

@@ -503,9 +503,13 @@ fn a_probe_for_a_command_never_pushes_out_a_young_one() {
         model.settle();
         model.run(130 * MS + round * 1_037 % (170 * MS));
         let Some(view) = model.sim.state.evidence_view() else {
-            model = quiet(260 * MS); // A reconnect is needed.
+            model = quiet(260 * MS); // The stream reconnects.
             continue;
         };
+        if model.sim.state.automatic_starts(Subsystem::Stream) > 0 {
+            model = quiet(260 * MS); // The probes of the old epoch mean nothing now.
+            continue;
+        }
         remembered = remembered.max(view.remembered_probes);
         let now = model.now;
         let young = model.probes.iter().filter(|p| {
@@ -1033,9 +1037,13 @@ fn a_disconnect_during_a_dispatch_repeats_nothing() {
     sim.observe(receiver.read());
     assert!(sim.was_dispatched(running));
     assert!(matches!(sim.refusal(waiting), Some(Refusal::GateClosed(_))));
+    // The actor gives up the call, and only then the next connection may start.
     sim.attempt(Subsystem::Control);
-    assert!(sim.state.doubt().is_some(), "unknown and never not sent");
+    assert_eq!(sim.connects(), 0);
+    sim.finish(sim.sent[0].1.sequence, Delivery::Unknown);
+    assert_eq!(sim.connects(), 1);
     sim.run(3_000 * MS);
+    assert!(sim.state.doubt().is_some(), "unknown and never not sent");
     assert_eq!(sim.sent.len(), 1);
 }
 

@@ -772,6 +772,23 @@ fn the_choice_of_the_user_survives_the_final_error_of_a_lost_release() {
     }
 }
 
+/// The user chooses another target while a command runs, and then the old link ends. The state
+/// stays the one of the choice, because this is no reconnect.
+#[test]
+fn the_end_of_the_old_link_does_not_hide_the_choice() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto.connect = false;
+    let sequence = sim.dispatch(None, key(true));
+    sim.clear();
+    sim.user(UserEvent::SelectControl(second_target()));
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    assert_eq!(sim.connects(), 0, "the command has not ended");
+    assert_eq!(sim.view().control.state, ControlState::Pairing);
+    sim.finish(sequence, Delivery::NotSent);
+    assert_eq!(sim.connects(), 1);
+    assert_eq!(sim.view().control.state, ControlState::Pairing);
+}
+
 /// The session stops, so the final error of a release that was lost before is not news any more.
 #[test]
 fn a_stopping_session_ignores_the_final_error_of_a_lost_release() {

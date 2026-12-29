@@ -468,11 +468,11 @@ fn rt_05_12_both_is_limited_to_relative_commands_without_a_valid_transform() {
     }
 }
 
-/// KI-26, a record of today and no rule. The barrier completes without metrics, and nothing
-/// starts it again when the same metrics come back. Input at a position stays closed until
-/// another change. S4 has to start the barrier then (ADR-0005, point 7).
+/// KI-26. The barrier completes without metrics. When the same metrics come back, the barrier
+/// starts again, and input at a position opens (ADR-0005, point 7, and ADR-0017). In step S3
+/// it stayed closed until another change.
 #[test]
-fn ki_26_metrics_that_come_back_do_not_start_the_barrier_again() {
+fn ki_26_metrics_that_come_back_start_the_barrier_again() {
     for mode in [CoordinateMode::Absolute, CoordinateMode::Both] {
         let mut sim = Sim::active(mode);
         let known = sim.metrics;
@@ -497,8 +497,8 @@ fn ki_26_metrics_that_come_back_do_not_start_the_barrier_again() {
         };
         read_again(&mut sim, kind);
         assert_eq!(sim.view().control.state, ControlState::Ready);
-        assert_eq!((sim.validity(), sim.is_open()), (Some(Ambiguous), is_open));
-        assert!(sim.accepts(None, tap()).is_err(), "{mode:?}");
+        assert_eq!((sim.validity(), sim.is_open()), (Some(Valid), true));
+        assert_eq!(sim.accepts(None, tap()), Ok(()), "{mode:?}");
     }
 }
 

@@ -36,6 +36,14 @@
 //! [`State::results`], under its [`InputIdentity`]. A closed gate empties the queue, so
 //! nothing survives a reconnect, a rotation or a stop.
 //!
+//! # Health checks
+//!
+//! A connection is checked every second, from start to start, and never twice at once. New
+//! commands and movements go first until a check has waited for a second. The end of something
+//! pressed always goes first, and so do the movements of a gesture that is held: they live too
+//! short to wait. Three failures in a row end the connection. What a check finds out for
+//! certain, such as a locked phone, counts at once (ADR-0016).
+//!
 //! # Limits
 //!
 //! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
@@ -50,9 +58,9 @@
 //!
 //! # Not implemented yet
 //!
-//! Regular health checks, delays between reconnects and every way out of a [`Doubt`]
-//! belong to later steps of P1B-3. Until then, the state only says which reconnect is
-//! needed, and a doubt keeps input closed.
+//! Delays between reconnects and every way out of a [`Doubt`] belong to later steps of
+//! P1B-3. Until then, the state only says which reconnect is needed, and a doubt keeps input
+//! closed.
 
 mod actor;
 mod admission;
@@ -65,6 +73,7 @@ mod evidence;
 mod executor;
 mod gate;
 mod geometry;
+mod heartbeat;
 mod inbox;
 mod liveness;
 mod pace;
@@ -85,8 +94,8 @@ pub use event::{
 pub use evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 pub use gate::{ClosingCause, ClosingCauses};
 pub use geometry::{
-    GeometryReading, GeometrySnapshot, OrientationReading, OrientationSource, TransformValidity,
-    BARRIER_REPORT_US, SETTLE_US,
+    GeometryReading, GeometrySnapshot, OrientationReading, OrientationSource, ReadRefusal,
+    TransformValidity, BARRIER_REPORT_US, SETTLE_US,
 };
 pub use inbox::{inbox, Inbox, InboxCounters, InboxSender};
 #[cfg(feature = "test-fixtures")]

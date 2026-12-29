@@ -13,7 +13,7 @@ use mirrorbridge_control::EventSnapshot;
 use mirrorbridge_coord::{Dpi, PhysicalRect};
 
 use crate::evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
-use crate::geometry::GeometryReading;
+use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::liveness::{EvidenceSupport, Frame, PipelineHealth, PipelineReport};
 
 /// An opaque in-process name for a device. The application maps it to the real
@@ -207,7 +207,7 @@ impl Event {
             } => 4,
             // News about the phone too. If the user leaves it in the same batch, the lock comes
             // first and is remembered.
-            Self::Control { event, .. } if event.shows_lock() => 5,
+            Self::Control { event, .. } if event.shows_lock() || event.ends_link().is_some() => 5,
             Self::InputLost { .. } => 6,
             Self::RecordsChanged(_) | Self::VersionsChanged(_) => 7,
             // What can open input comes after everything that closes it. Otherwise it
@@ -369,8 +369,14 @@ pub struct StateReading {
     pub health: HealthReport,
     /// The current abilities.
     pub capabilities: Capabilities,
-    /// The metrics. `None` if the read failed or the backend has none.
+    /// The metrics. `None` if only their read failed, or if the backend has none. The health
+    /// check counts all the same (ADR-0017).
     pub metrics: Option<DeviceMetrics>,
+    /// The metrics came after the limit of the check. They carry no time of their own, so they
+    /// can only show that something has changed (ADR-0021).
+    pub are_metrics_late: bool,
+    /// Orientation readings, at most one for each source.
+    pub orientations: [Option<OrientationReading>; 2],
 }
 
 /// Events of one control epoch.
@@ -387,6 +393,20 @@ pub enum ControlEvent {
     ConnectFailed(ErrorKind),
     /// One read of the backend's event receiver.
     Observed(Box<EventSnapshot>),
+    /// The first part of the answer to [`Effect::ReadState`](crate::Effect::ReadState): the
+    /// health check has ended, and the metrics are still to come. So whatever interrupts the
+    /// second part cannot hide what the first one found (CR-18).
+    HealthChecked {
+        /// Copied from the request.
+        request_id: u64,
+        /// When the backend was called. The answer says nothing about the time before.
+        began_us: u64,
+        /// What the health check said.
+        health: HealthReport,
+        /// The revision of the abilities after it. The abilities themselves come with the
+        /// whole answer.
+        capability_revision: u64,
+    },
     /// The answer to [`Effect::ReadState`](crate::Effect::ReadState).
     StateRead {
         /// Copied from the request.
@@ -434,10 +454,10 @@ pub enum ControlEvent {
 }
 
 impl ControlEvent {
-    /// The answer to a health check or a release says that the phone is locked. It never opens
-    /// input.
+    /// The answer of the backend says that the phone is locked. It never opens input.
     pub(crate) const fn shows_lock(&self) -> bool {
         match self {
+            Self::HealthChecked { health, .. } => matches!(health.device_locked, Some(true)),
             Self::StateRead {
                 result: Ok(reading),
                 ..
@@ -448,7 +468,53 @@ impl ControlEvent {
             | Self::CleanupFinished {
                 result: Err(kind), ..
             } => matches!(kind, ErrorKind::DeviceLocked),
+            Self::GeometryRead { reading, .. } => {
+                let refusal = reading.refusal.as_ref();
+                matches!(refusal, Some(refusal) if matches!(refusal.kind, ErrorKind::DeviceLocked))
+            }
             _ => false,
+        }
+    }
+
+    /// The answer to a question says that its connection is over: the link is gone or the
+    /// authorization, or the backend cannot or may not work with this phone. That is final for
+    /// the connection, so it counts also if nobody waits for the answer any more.
+    pub(crate) const fn ends_link(&self) -> Option<ErrorKind> {
+        let health = match self {
+            Self::HealthChecked { health, .. } => health,
+            Self::StateRead {
+                result: Ok(reading),
+                ..
+            } => &reading.health,
+            Self::StateRead {
+                result:
+                    Err(
+                        kind @ (ErrorKind::AuthExpired
+                        | ErrorKind::TransportLost
+                        | ErrorKind::StaleSession
+                        | ErrorKind::PermissionDenied
+                        | ErrorKind::HardwareUnsupported
+                        | ErrorKind::ProtocolMismatch),
+                    ),
+                ..
+            } => return Some(*kind),
+            Self::GeometryRead { reading, .. } => {
+                return match reading.refusal {
+                    Some(ReadRefusal { kind, .. }) if !matches!(kind, ErrorKind::DeviceLocked) => {
+                        Some(kind)
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        };
+        // A dead link says nothing about the authorization. The next one will.
+        if !health.connected {
+            Some(ErrorKind::TransportLost)
+        } else if !health.authenticated {
+            Some(ErrorKind::AuthExpired)
+        } else {
+            None
         }
     }
 }

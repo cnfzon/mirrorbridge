@@ -9,7 +9,7 @@ Last updated: 2026-12-28
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
 | P1B-2 | Done, with one accepted exception | Deterministic session logic, [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Tested with virtual time and the mock only. P1B2-P08-02 is `PARTIAL` until P1B-3. Two findings of the review after the merge, CR-10 and CR-11, are [fixed](#phase-1b-2). |
-| P1B-3 | Steps S1 and S2 done, step S3 in review | [Probes and stream deadlines](#step-s1), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). [Command queue and dispatch policy](#step-s2), [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). [Actor and executor](#step-s3), [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). S4 to S6 are not authorized. See the [plan](phase-1b3-plan.md). |
+| P1B-3 | Steps S1 to S3 done, step S4 in review | [Probes and stream deadlines](#step-s1), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). [Command queue and dispatch policy](#step-s2), [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). [Actor and executor](#step-s3), [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). [Heartbeat and recovery of the metrics](#step-s4), [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). S5 and S6 are not authorized. See the [plan](phase-1b3-plan.md). |
 | P1B-4 | Not started | Integration. See the [steps](roadmap.md#p1-core-contracts-state-machine-and-mock). |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
@@ -84,7 +84,7 @@ Merged with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6) on 2
 | Mutation tests | PASS | [Result](testing.md#mutation-tests-of-the-orchestrator) |
 | Product build without mock and test evidence | PASS | `scripts/check-production-isolation.sh` |
 | CPU time and memory | Measured on a cloud VM | [Performance baseline](performance-baseline.md). Not measured on the target PC. |
-| Actor, scheduler, heartbeat, retries, recovery from a doubt | Not started | P1B-3 |
+| Actor, scheduler, heartbeat, retries, recovery from a doubt | Not in this phase | [P1B-3](#phase-1b-3) |
 | Any behavior with a real iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B |
 
 ## Phase 1B-3
@@ -123,7 +123,7 @@ Merged with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9) on 2
 
 ### Step S3
 
-On the branch `feat/orchestrator-actor`, [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Authorized by Master Task 007.3, and hardened by Master Task 007.3.1 after an external review. Not merged.
+Merged with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10) on 2026-12-28. Authorized by Master Task 007.3, and hardened by Master Task 007.3.1 after an external review.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -135,17 +135,33 @@ On the branch `feat/orchestrator-actor`, [pull request 10](https://github.com/cn
 | Review by nine other AI contexts | Done | It is no human review. All confirmed defects are [fixed](phase-1b3-s3-design.md#18-what-the-review-found). |
 | External review, Master Task 007.3.1 | Done | [CR-15 and CR-16](phase-1b3-s3-design.md#the-external-review-of-master-task-00731) are confirmed defects and fixed. CR-17 is a defect of the documentation. Two more defects, AD-1 and AD-2, were found on the way and fixed. |
 | D4 at the moment of the call, errors of a command, deferrals, bound of a poll | PASS | [Tests](testing.md#hardening-of-step-s3), 10 more properties |
-| Grace time of causes that ADR-0004 does not list | PASS | Ruling of the maintainer. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) is proposed. |
+| Grace time of causes that ADR-0004 does not list | PASS | Ruling of the maintainer. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) is accepted. |
 | Review of the hardening by other AI contexts, nine rounds | Done | It is no human review. All findings of severity P0 to P2 are [fixed](phase-1b3-s3-design.md#18-what-the-review-found) or open points for the maintainer. |
-| Readiness of S4 | Design only | [Review](phase-1b3-s4-design.md) with eight decisions. Nothing of it is implemented. |
 | Closing input within 850 ms | PASS in virtual time, up to 50 ms of lateness | [Time budget](phase-1b3-s3-design.md#14-time-budget). Windows is `UNVERIFIED`. |
-| S4 to S6 | Not authorized | |
 | Any behavior with a real receiver, backend or iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B, and test M4 |
+
+### Step S4
+
+In review with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Authorized by Master Task 007.4, and hardened under Master Task 007.4.1.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Heartbeat, failures in a row, order of checks and commands, metrics that fail and return, evidence of an unlock | PASS | [Record](phase-1b3-s4-design.md), [ADR-0016](adr/0016-heartbeat-schedule.md), [ADR-0017](adr/0017-metrics-after-lost-events.md), [ADR-0018](adr/0018-evidence-of-an-unlock.md) |
+| RT-04-01, RT-04-26, RT-05-31 | 3 PASS | [Test matrix](testing-matrix.md#contracts-of-p1b-3-step-s4). All phases together: 86 of 122. |
+| P1B2-P08-02 | PARTIAL | The loss of a real heartbeat is tested. The one reconnect belongs to S5. |
+| CR-18, KI-25, KI-26 | Fixed | [Section 8](phase-1b3-s4-design.md#8-cr-18-does-a-failure-of-the-metrics-hide-other-bad-news) |
+| Properties, boundary tests, ten minutes of input | PASS | [Tests](testing.md#tests-of-p1b-3-step-s4) |
+| Mutation tests | PASS | [Result](testing.md#mutation-tests-of-p1b-3-step-s4), and [of the hardening](testing.md#mutation-tests-of-the-hardening-of-s4) |
+| Review by other AI contexts | Done | It is no human review. It found one P0 and five kinds of P1 in the new code. All are [fixed](phase-1b3-s4-design.md#9-what-the-reviews-found). |
+| Hardening: errors of the metrics (CR-33), held gestures (CR-34), answers from after the limit (CR-35), cost of interrupted checks (CR-36), and seven findings of the reviews | Fixed. CR-36 is an analysis, KI-30. | [ADR-0019](adr/0019-errors-of-the-metrics-call.md) to [ADR-0021](adr/0021-evidence-after-the-limit.md), [findings](phase-1b3-s4-design.md#9-what-the-reviews-found) |
+| S5 | Design only, not authorized | [Design](phase-1b3-s5-design.md) |
+| S6 | Not authorized | |
+| Any behavior with a real backend or iPhone | UNVERIFIED | Needs E1, P4A or P4B |
 
 ## Decisions waiting for the maintainer
 
-1. Review [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10), with the [open points](phase-1b3-s3-design.md#17-open-points-for-the-maintainer) of step S3 and [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md).
-2. Authorize S4 after the [eight decisions](phase-1b3-s4-design.md#6-decisions-needed) of its readiness review, and decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: before S5 [ADR-0014](adr/0014-first-reconnect-after-a-close.md) (KI-22), before S6 [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
-3. Before E1: approve its implementation.
-4. Before P2: evaluate ADR-0007 again.
+1. Decide what the [plan](phase-1b3-plan.md#needed-from-the-maintainer) lists before later steps: before S5 [ADR-0014](adr/0014-first-reconnect-after-a-close.md) (KI-22), before S6 [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
+2. Before E1: approve its implementation.
+3. Before P2: evaluate ADR-0007 again.
+4. Before the first test with a device: [ADR-0022](adr/0022-gesture-that-never-ends.md) (a gesture that never ends), KI-30 and KI-32. Before a real backend: [ADR-0023](adr/0023-evidence-heard-late.md), KI-27, KI-28 and [KI-29](known-issues.md).
 5. Before a backend with continuous gestures, or before P3 sends `Touch` in general: decide [KI-15](known-issues.md).

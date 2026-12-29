@@ -50,6 +50,27 @@ fn right_after_an_answer(late_us: u64) -> (Rig, u64) {
     (rig, sent)
 }
 
+/// The same, and the heartbeat needs no turn for at least 1,150 ms after the probe was sent.
+/// A turn for it would see a time limit of the probe that has passed before its late timer.
+fn right_after_an_answer_without_a_heartbeat(late_us: u64) -> (Rig, u64) {
+    let (mut rig, _) = right_after_an_answer(late_us);
+    // Each check is slow, and the next one begins when it ends. So the two schedules shift.
+    rig.stage().health_us = 1_390 * MS;
+    for _ in 0..200 {
+        rig.clear();
+        while probes(&rig).is_empty() {
+            rig.run(MS);
+        }
+        let sent = probes(&rig)[0].0;
+        rig.run_until(sent + 2 * MS);
+        let checks = rig.stage().check_began_us();
+        if checks + 1_390 * MS > sent + 1_150 * MS && rig.is_open() {
+            return (rig, sent);
+        }
+    }
+    panic!("the two schedules never met");
+}
+
 /// When input closed after `start`.
 fn closed(rig: &Rig) -> u64 {
     let (at, is_open) = *rig.stage().gates.first().expect("input closed");
@@ -66,7 +87,7 @@ fn the_probe_and_its_time_limit_are_late_independently() {
     const LATE_MS: [u64; 6] = [0, 1, 20, 49, 100, 200];
     for probe_ms in LATE_MS {
         for limit_ms in LATE_MS {
-            let (mut rig, sent) = right_after_an_answer(probe_ms * MS);
+            let (mut rig, sent) = right_after_an_answer_without_a_heartbeat(probe_ms * MS);
             rig.stage().probe_latency = None;
             rig.clear();
             // The next effect on a quiet screen is the probe. The timer after it is the limit.
@@ -183,7 +204,7 @@ fn run_slowly(rig: &mut Rig, end: u64, delay: u64) {
 #[test]
 fn many_late_turns_cost_no_more_than_two_late_timers() {
     for delay_ms in [0, 1, 10, 49, 100, 200] {
-        let (mut rig, sent) = right_after_an_answer(0);
+        let (mut rig, sent) = right_after_an_answer_without_a_heartbeat(0);
         rig.stage().probe_latency = None;
         rig.clear();
         let polls = rig.polls;
@@ -502,13 +523,15 @@ fn a_geometry_read_has_1500_ms_of_its_own() {
         (1_600, Mark::Dropped, 1_500),
     ] {
         let mut rig = Rig::active(CoordinateMode::Both, |_| {});
+        rig.run(100 * MS); // The heartbeat that was due is over.
         rig.clear();
         rig.stage().metrics_us = metrics_ms * MS;
         rig.ui(UiEvent::AreaChanged(Some(area(700.0, 1_100.0))));
         rig.run(1_700 * MS);
-        assert_eq!(rig.calls(Method::Health), 0, "only the metrics");
         let start = rig.times(|m| m == Method::Metrics, Mark::Called)[0];
         let end = rig.times(|m| m == Method::Metrics, mark)[0];
+        let health = rig.times(|m| m == Method::Health, Mark::Called);
+        assert!(health.iter().all(|at| *at >= end), "only the metrics");
         assert_eq!(end - start, after_ms * MS);
         rig.check();
         rig.check_replay();

@@ -14,9 +14,9 @@ use std::cell::Cell;
 
 use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Delivery, ErrorKind};
 use mirrorbridge_orchestrator::{
-    next_deadline, reduce, reduce_batch, Effect, Event, PartState, PipelineHealth, PipelineReport,
-    Report, State, StreamEvent, Subsystem, UserEvent, MAX_BATCH_EFFECTS, MAX_BATCH_EVENTS,
-    MAX_EFFECTS, MAX_QUEUED,
+    next_deadline, reduce, reduce_batch, ControlEvent, Effect, Event, GeometryReading, PartState,
+    PipelineHealth, PipelineReport, ReadRefusal, Report, State, StateReading, StreamEvent,
+    Subsystem, UserEvent, MAX_BATCH_EFFECTS, MAX_BATCH_EVENTS, MAX_EFFECTS, MAX_QUEUED,
 };
 use proptest::prelude::*;
 use random::{any_step, mode, step, Step, World};
@@ -217,6 +217,8 @@ const LIMITS: [Limit; 18] = [
     }),
     ("SendProbe", 3, |e| matches!(e, Effect::SendProbe { .. })),
     ("Connect", 2, |e| matches!(e, Effect::Connect { .. })),
+    // One that is due or the first request of a turn, one after each of the two answers of a
+    // check, and one after the snapshot of the channel.
     ("ReadState", 4, |e| matches!(e, Effect::ReadState { .. })),
     ("ReadGeometry or PresentGeometry", 4, |e| {
         matches!(e, Effect::ReadGeometry { .. } | Effect::PresentGeometry(_))
@@ -286,6 +288,7 @@ fn choices(world: &Sim) -> Vec<(u8, Event)> {
     add(CHANNEL, Step::Report(BackendEventKind::AuthorizationLost));
     add(CHANNEL, Step::Report(BackendEventKind::DeviceUnlocked));
     add(FREE, Step::InputLost);
+    choices.extend(checks(world).into_iter().map(|event| (ANSWER, event)));
     // The next session, and all that can already be there for it.
     let session_id = world.session + 1;
     let control = Some(support::target());
@@ -328,6 +331,67 @@ fn choices(world: &Sim) -> Vec<(u8, Event)> {
         }));
     }
     choices
+}
+
+/// What a health check or a barrier can say apart from "all is well" and an error: each part of
+/// it, in the half and in the whole answer.
+fn checks(world: &Sim) -> Vec<Event> {
+    type Change = fn(&mut StateReading);
+    const CHANGES: [Change; 7] = [
+        |_| {},
+        |reading| reading.health.device_locked = Some(true),
+        |reading| reading.health.connected = false,
+        |reading| reading.health.authenticated = false,
+        |reading| reading.health.observed_us = 0,
+        |reading| reading.capabilities.capability_revision += 1,
+        |reading| reading.metrics = None,
+    ];
+    let mut found = Vec::new();
+    let asked = world
+        .log
+        .iter()
+        .rev()
+        .find_map(|(at_us, effect)| match effect {
+            Effect::ReadState { request_id, .. } => Some((*at_us, *request_id)),
+            _ => None,
+        });
+    for change in CHANGES {
+        let Some((began_us, request_id)) = asked else {
+            break;
+        };
+        let mut reading = world.state_reading();
+        change(&mut reading);
+        found.push(ControlEvent::HealthChecked {
+            request_id,
+            began_us,
+            health: reading.health,
+            capability_revision: reading.capabilities.capability_revision,
+        });
+        found.push(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result: Ok(Box::new(reading)),
+        });
+    }
+    let asked = world.log.iter().rev().find_map(|(_, effect)| match effect {
+        Effect::ReadGeometry { request_id, .. } => Some(*request_id),
+        _ => None,
+    });
+    for kind in [ErrorKind::DeviceLocked, ErrorKind::TransportLost] {
+        found.extend(asked.map(|request_id| ControlEvent::GeometryRead {
+            request_id,
+            reading: GeometryReading {
+                refusal: Some(ReadRefusal { kind, began_us: 0 }),
+                ..GeometryReading::default()
+            },
+        }));
+    }
+    let wrap = |event| Event::Control {
+        session_id: world.session,
+        control_epoch: world.control_epoch(),
+        event,
+    };
+    found.into_iter().map(wrap).collect()
 }
 
 /// How many choices with this number one batch can have. See `PER_SESSION` in `inbox.rs` and

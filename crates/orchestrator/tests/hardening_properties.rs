@@ -731,6 +731,9 @@ fn h2_an_unfit_backend_gets_no_command_before_a_new_proof() {
             stuck: 0,
             ..Focus::ALL
         },
+        // A few commands of the user now wait for a heartbeat, so there are fewer of them to
+        // fail.
+        fail: 7,
         ..Weights::ALL
     };
     let (tally, _) = check("H2", weights, nothing);

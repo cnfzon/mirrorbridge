@@ -18,7 +18,9 @@ use std::hint::black_box;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mirrorbridge_contracts::{BackendEventKind, CommandEnvelope, ControlCommand, CoordinateMode};
+use mirrorbridge_contracts::{
+    BackendEventKind, CommandEnvelope, ControlCommand, CoordinateMode, ErrorKind,
+};
 use mirrorbridge_control::backend_events;
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{
@@ -249,11 +251,208 @@ fn main() {
         assert!(stage.performed.iter().any(asks));
     });
 
+    heartbeats();
     gap();
     full(&mut quiet());
     channel();
     replay();
     sizes();
+}
+
+/// A quiet session shortly before its next heartbeat. The check of the mock takes as long as
+/// `script` says.
+fn before_a_check(script: impl FnOnce(&mut Rig)) -> Rig {
+    thread_local! {
+        /// Every rig runs the same way, so one search is enough.
+        static LEFT_US: u64 = {
+            let mut rig = quiet();
+            let start = rig.now();
+            while !is_called(&rig, Method::Health) {
+                rig.run(MS);
+            }
+            rig.now() - start - 2 * MS
+        };
+    }
+    let mut rig = quiet();
+    rig.run(LEFT_US.with(|left_us| *left_us));
+    rig.frame();
+    rig.poll_once();
+    rig.clear();
+    script(&mut rig);
+    rig
+}
+
+/// The check runs and waits for an answer that never comes.
+fn during_a_check(script: impl FnOnce(&mut Rig)) -> Rig {
+    let mut rig = before_a_check(|rig| rig.stage().stuck.health = true);
+    let id = rig.now();
+    rig.clock.advance_by(3 * MS);
+    rig.poll_once();
+    assert!(is_called(&rig, Method::Health), "due after {id}");
+    script(&mut rig);
+    rig
+}
+
+/// Everything that a check can cause (step S4).
+fn heartbeats() {
+    let due = |rig: &mut Rig| {
+        rig.clock.advance_by(3 * MS);
+        rig.poll_once();
+    };
+    // The call begins, the health part ends, and the metrics end.
+    let whole = |rig: &mut Rig| {
+        for _ in 0..3 {
+            due(rig);
+        }
+    };
+    let late = |rig: &mut Rig| {
+        rig.clock.advance_by(1_500 * MS);
+        rig.poll_once();
+    };
+    let missing = |rig: &mut Rig| {
+        let failed = Some(Err(ErrorKind::Transient));
+        rig.stage().metrics_fail = failed;
+    };
+    let has_metrics = |rig: &Rig| {
+        let state = rig.state();
+        let geometry = state.geometry();
+        geometry.is_some_and(|geometry| geometry.metrics().is_some())
+    };
+
+    let stuck = || before_a_check(|rig| rig.stage().stuck.health = true);
+    sample("Heartbeat: due, the call begins", FEW, stuck, |rig| {
+        due(rig);
+        assert!(is_called(rig, Method::Health));
+    });
+    let good = || before_a_check(|_| {});
+    sample("Heartbeat: a whole good one, 3 polls", FEW, good, |rig| {
+        whole(rig);
+        assert!(is_called(rig, Method::Metrics));
+    });
+    let running = || during_a_check(|_| {});
+    sample("Heartbeat: the time limit", FEW, running, late);
+    let failures = |mut rig: Rig| {
+        rig.stage().is_quiet = false; // So it writes down the state.
+        late(&mut rig);
+        rig.state().failed_checks()
+    };
+    assert_eq!(failures(running()), Some(1), "the sample above is one");
+    let without = || before_a_check(missing);
+    sample(
+        "Heartbeat: the metrics fail, 3 polls",
+        FEW,
+        without,
+        |rig| {
+            whole(rig);
+            assert!(is_called(rig, Method::Metrics));
+        },
+    );
+    let returning = |is_quiet: bool| {
+        let mut rig = before_a_check(missing);
+        rig.stage().is_quiet = is_quiet;
+        whole(&mut rig);
+        rig.run(985 * MS);
+        rig.frame();
+        rig.poll_once();
+        rig.clear();
+        rig.stage().metrics_fail = None;
+        rig.clock.advance_by(15 * MS);
+        rig
+    };
+    sample(
+        "Heartbeat: the metrics return, 3 polls",
+        FEW,
+        || returning(true),
+        |rig| {
+            whole(rig);
+            assert!(is_called(rig, Method::Metrics));
+        },
+    );
+    let mut one = returning(false);
+    assert!(!has_metrics(&one));
+    whole(&mut one);
+    for _ in 0..30 {
+        one.frame(); // The barrier needs pictures.
+        one.run(10 * MS);
+    }
+    assert!(has_metrics(&one), "the sample above brings them back");
+    let tapped = || {
+        during_a_check(|rig| {
+            rig.submit(None, tap()).expect("room");
+        })
+    };
+    sample("Heartbeat: a tap interrupts it", FEW, tapped, |rig| {
+        rig.poll_once();
+        assert_eq!(rig.executions(), 1);
+    });
+    let protected = || {
+        during_a_check(|rig| {
+            // Only a check that is overdue already goes before the tap.
+            rig.clock.advance_by(1_010 * MS);
+            rig.poll_once();
+            rig.frame();
+            rig.poll_once();
+            rig.submit(None, tap()).expect("room");
+        })
+    };
+    sample(
+        "Heartbeat: a tap has to wait for it",
+        FEW,
+        protected,
+        |rig| {
+            rig.poll_once();
+            assert_eq!(rig.executions(), 0);
+        },
+    );
+    let third = || {
+        let mut rig = before_a_check(|rig| rig.stage().stuck.health = true);
+        rig.stage().is_quiet = false;
+        // Pictures go on, so only the checks fail.
+        let wait = |rig: &mut Rig| {
+            rig.frame();
+            rig.run(100 * MS);
+        };
+        while rig.state().failed_checks() != Some(2) {
+            wait(&mut rig);
+        }
+        for _ in 0..13 {
+            wait(&mut rig);
+        }
+        rig.clear();
+        rig.stage().is_quiet = true;
+        rig
+    };
+    sample("Heartbeat: the third failure in a row", FEW, third, |rig| {
+        rig.clock.advance_by(200 * MS);
+        rig.poll_once();
+        assert!(is_called(rig, Method::Release));
+    });
+    sample("Heartbeat: UserStop during it", FEW, running, |rig| {
+        rig.user(UserEvent::Stop);
+        rig.poll_once();
+        assert!(is_called(rig, Method::Release));
+    });
+    let news = || {
+        during_a_check(|rig| {
+            rig.fault(Fault::EventsLost(1));
+            rig.fault(Fault::DeviceLocked);
+            rig.fault(Fault::GeometryChanged(None));
+            rig.send(Event::InputLost {
+                session_id: SESSION,
+            });
+            rig.submit(None, tap()).expect("room");
+        })
+    };
+    sample(
+        "Heartbeat: four reasons to close at once",
+        FEW,
+        news,
+        |rig| {
+            rig.poll_once();
+            assert_eq!(rig.executions(), 0);
+            assert!(is_called(rig, Method::Release));
+        },
+    );
 }
 
 /// From the last look at the clock, which decides whether the evidence is recent, to the

@@ -429,6 +429,26 @@ impl State {
         session.is_some_and(|s| s.control.connected && s.control.epoch == control_epoch)
     }
 
+    /// How many heartbeats have failed in a row (ADR-0016). `None` without a session.
+    #[must_use]
+    pub fn failed_checks(&self) -> Option<u8> {
+        let session = self.core.session.as_ref()?;
+        Some(session.control.heartbeat.failures())
+    }
+
+    /// Only the user can go on with the control connection.
+    pub(crate) fn control_needs_user(&self) -> bool {
+        let session = self.core.session.as_ref();
+        session.is_some_and(|session| session.control.needs_user())
+    }
+
+    /// The check with this number is still of use for the state.
+    pub(crate) fn awaits_check(&self, session_id: u128, control_epoch: u64, id: u64) -> bool {
+        let session = self.core.session.as_ref();
+        self.has_link(session_id, control_epoch)
+            && session.is_some_and(|session| session.control.awaits_state(id))
+    }
+
     /// Whether a dispatched command may still be handed to the backend. Between the
     /// dispatch and this moment, time can have passed and input can have closed.
     pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal> {

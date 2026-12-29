@@ -568,6 +568,26 @@ impl Step<'_> {
         let Some(first) = self.s.queue.get(0) else {
             return Decision::Idle;
         };
+        if self.starts_another_gesture(first.envelope()) {
+            return Decision::Reject(0, Refusal::CheckIsDue);
+        }
+        if self.s.control.is_overdue(now_us) {
+            let own = self.next_of_held_gesture();
+            if own != Some(0) {
+                // The end of something that is pressed never waits, also if it interrupts the
+                // check once more. But it does not go before an earlier command of the gesture,
+                // which would mean something else without a modifier.
+                let end = self.overtaking();
+                if let Some(index) = end.filter(|end| own.is_none_or(|own| *end <= own)) {
+                    return self.decide_about(index);
+                }
+                return match own {
+                    // The gesture cannot wait, and nothing else may go before the check.
+                    Some(_) => Decision::Reject(0, Refusal::CheckIsDue),
+                    None => Decision::Idle,
+                };
+            }
+        }
         let lacks = lacks_evidence(&self.s, first.envelope(), now_us);
         let waiting = self.s.queue.waiting;
         let waiting = waiting.filter(|waiting| waiting.input_id == first.input_id);
@@ -578,13 +598,56 @@ impl Step<'_> {
         if !lacks {
             return Decision::Dispatch(0);
         }
-        match self.overtaking() {
-            Some(index) => match self.admit_entry(index) {
-                Ok(()) => Decision::Dispatch(index),
-                Err(refusal) => Decision::Reject(index, refusal),
-            },
-            None => Decision::Wait,
+        if let Some(index) = self.overtaking() {
+            return self.decide_about(index);
         }
+        let Some(index) = self.passing_movement() else {
+            return Decision::Wait;
+        };
+        // A movement can come for every slot, so nobody else would ask for the evidence.
+        self.wait_for_evidence();
+        self.decide_about(index)
+    }
+
+    fn decide_about(&mut self, index: usize) -> Decision {
+        match self.admit_entry(index) {
+            Ok(()) => Decision::Dispatch(index),
+            Err(refusal) => Decision::Reject(index, refusal),
+        }
+    }
+
+    /// The first waiting command that belongs to a gesture that is held.
+    ///
+    /// It goes on although a check has waited for so long that everything else waits for it
+    /// (ADR-0016, ADR-0020). The movements of a gesture live only for 50 ms, and one that is
+    /// lost ends the whole gesture. So a slow check would cancel a drag that works.
+    ///
+    /// A modifier key belongs to it too, because it decides what the end of a drag does: whether
+    /// a file is copied or moved, for example. The end is sent in any case.
+    fn next_of_held_gesture(&self) -> Option<usize> {
+        let validator = self.s.control.validator.as_ref()?;
+        if validator.is_idle() {
+            return None;
+        }
+        self.s
+            .queue
+            .iter()
+            .map(Entry::envelope)
+            .position(|envelope| {
+                validator.continues_gesture(envelope) || envelope.modifier().is_some()
+            })
+    }
+
+    /// A check waits for the end of a gesture, and this would begin the next one before that.
+    /// With a finger and a button in turn, nothing would ever be released. It does not wait
+    /// either, because the movements of the first gesture may be behind it.
+    fn starts_another_gesture(&self, envelope: &CommandEnvelope) -> bool {
+        let control = &self.s.control;
+        let validator = control.validator.as_ref();
+        control.is_overdue(self.core.now_us)
+            && envelope.starts_effect()
+            && envelope.gesture_id.is_some()
+            && validator.is_some_and(|v| !v.is_idle() && !v.continues_gesture(envelope))
     }
 
     /// The command that must not wait behind the first one: the end of something that
@@ -610,6 +673,20 @@ impl Step<'_> {
             let envelope = entry.envelope();
             let same = envelope.gesture_id == Some(gesture_id) && !envelope.starts_effect();
             same && fits(envelope)
+        })
+    }
+
+    /// What starts an effect waits for evidence, also during a gesture. The movements of a held
+    /// gesture need none and live only for 50 ms, so they do not wait behind it. Within one
+    /// gesture the order stays: a movement does not pass a press of its own gesture.
+    fn passing_movement(&self) -> Option<usize> {
+        let validator = self.s.control.validator.as_ref()?;
+        let queue = self.s.queue.iter().map(Entry::envelope);
+        queue.clone().enumerate().position(|(index, envelope)| {
+            let mut before = queue.clone().take(index);
+            envelope.moves()
+                && validator.continues_gesture(envelope)
+                && before.all(|earlier| earlier.gesture_id != envelope.gesture_id)
         })
     }
 
@@ -655,16 +732,25 @@ impl Step<'_> {
         self.conclude(entry.input_id, CommandOutcome::Dispatched(identity));
         self.effects.push(Effect::Dispatch(identity));
         let gesture = envelope.gesture_id;
+        let moves_pointer = matches!(envelope.command, ControlCommand::MoveRelative { .. });
         self.output.outgoing = Some(Box::new(envelope));
         if index > 0 {
-            self.passed(gesture, index);
+            self.passed(gesture, moves_pointer, index);
         }
     }
 
     /// The command went before `count` others. If it ended a gesture, the presses of the
     /// same gesture among them can no longer happen together with it. A modifier that
-    /// went up changes what the others mean.
-    fn passed(&mut self, gesture: Option<u64>, count: usize) {
+    /// went up changes what the others mean, and a movement of the pointer where they act.
+    fn passed(&mut self, gesture: Option<u64>, moves_pointer: bool, count: usize) {
+        if let Some(mode) = self.s.control.mode().filter(|_| moves_pointer) {
+            for index in (0..count).rev() {
+                let entry = self.s.queue.get(index);
+                if entry.is_some_and(|entry| entry.envelope().is_aimed(mode)) {
+                    self.end_entry(index);
+                }
+            }
+        }
         if gesture.is_some_and(|id| !self.is_held(Held::Gesture(id))) {
             for index in (0..count).rev() {
                 let entry = self.s.queue.get(index);

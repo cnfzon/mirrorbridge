@@ -1,6 +1,6 @@
 # Performance baseline
 
-CPU time of the orchestrator. The first two sections are the core at step S2, and the [last one](#actor) is the actor of step S3. The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
+CPU time of the orchestrator. The first two sections are the core at step S2, and the others are the actor: [step S3](#actor) and [step S4](#the-actor-before-and-after-step-s4). The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
 
 | | |
 |---|---|
@@ -205,3 +205,79 @@ The same two versions and the same method, `--bench reducer`:
 | A mouse with 1,000 Hz, for each event | 434 | 465 | 483 | 562 |
 
 All 51 rows stayed between 0.97 and 1.07 times the old value, and the median over all rows is 1.04. `State` grew from 1,920 to 2,048 bytes, and a transition copies it.
+
+## The actor before and after step S4
+
+Step S3 (`c28b475`) and step S4 (`fdb9d76`), measured on 2026-12-28 on a cloud machine (Intel Xeon, 2.10 GHz, 4 cores, Rust 1.100.1). Both versions ran alternately, five times each, and nothing else ran. Each value is the median of the five runs, "Max" the highest value of all. **It is no latency on Windows and none of an iPhone.**
+
+| Operation | S3, median ns | S4, median ns | P95 ns | P99 ns | Max ns | Samples per run |
+|---|---|---|---|---|---|---|
+| Reading the clock | 30 | 26 | 30 | 34 | 188,575 | 100,000 |
+| Poll without any work | 360 | 336 | 356 | 391 | 167,792 | 100,000 |
+| Batch with one event | 1,084 | 1,017 | 1,070 | 1,451 | 135,990 | 100,000 |
+| Batch with 6 events | 2,052 | 2,011 | 2,679 | 3,938 | 306,885 | 100,000 |
+| Batch with many closing reasons | 6,118 | 6,189 | 9,098 | 12,828 | 123,760 | 10,000 |
+| Send a command and start it | 2,632 | 2,601 | 3,721 | 4,910 | 139,399 | 10,000 |
+| The command ends, and the reducer hears it | 1,393 | 1,346 | 1,710 | 2,256 | 111,224 | 10,000 |
+| Send a lock: drop the future, start the release | 3,295 | 3,333 | 4,518 | 8,350 | 57,201 | 10,000 |
+| The grace time ends | 4,131 | 4,111 | 5,228 | 10,184 | 159,544 | 10,000 |
+| Send a lost input: request and start the release | 1,672 | 1,623 | 2,174 | 2,876 | 36,911 | 10,000 |
+| Send UserStop during a command: start the release | 3,196 | 3,309 | 4,786 | 7,322 | 233,463 | 10,000 |
+| A tap that needs a new probe | 2,540 | 2,498 | 3,278 | 3,991 | 273,085 | 10,000 |
+| Heartbeat: due, the call begins | — | 1,712 | 2,099 | 2,608 | 75,495 | 10,000 |
+| Heartbeat: a whole good one, 3 polls | — | 5,333 | 7,351 | 12,250 | 167,602 | 10,000 |
+| Heartbeat: the time limit | — | 4,556 | 5,539 | 9,495 | 331,684 | 10,000 |
+| Heartbeat: the metrics fail, 3 polls | — | 8,198 | 11,117 | 30,515 | 1,984,482 | 10,000 |
+| Heartbeat: the metrics return, 3 polls | — | 7,440 | 9,905 | 22,535 | 216,327 | 10,000 |
+| Heartbeat: a tap interrupts it | — | 2,547 | 3,482 | 4,800 | 54,928 | 10,000 |
+| Heartbeat: a tap has to wait for it | — | 1,694 | 2,033 | 2,631 | 83,915 | 10,000 |
+| Heartbeat: the third failure in a row | — | 6,246 | 9,208 | 28,125 | 587,843 | 10,000 |
+| Heartbeat: UserStop during it | — | 2,958 | 3,975 | 5,907 | 70,130 | 10,000 |
+| Heartbeat: four reasons to close at once | — | 2,584 | 3,896 | 5,778 | 2,087,950 | 10,000 |
+| The last look at the evidence, until `execute` is called | 276 | 294 | 383 | 549 | 100,292 | 10,000 |
+| Full inbox: refuse a tap | 54 | 55 | 57 | 58 | 57,362 | 100,000 |
+| Full inbox: refuse an end that is lost already | 81 | 81 | 84 | 85 | 290,246 | 100,000 |
+| Reject an event of an old stream | 43 | 44 | 44 | 47 | 32,997 | 100,000 |
+| Full inbox and full queue: one poll | 21,022 | 20,962 | 26,859 | 38,958 | 100,000 | 2,000 |
+| Read a snapshot of the event channel | 61 | 61 | 62 | 63 | 27,252 | 100,000 |
+
+- **Step S4 costs nothing that can be seen here.** The median over the rows that both versions have is 1.00 times the old value, between 0.87 and 1.07. For the rows of the reducer it is 0.95, between 0.73 and 1.00. The 0.73 is a row of 0.5 to 0.8 ns, so all of this is noise.
+- A whole good check costs 5.3 µs of CPU time each second, without the work of a real backend.
+- 600 s of virtual time with a busy user took between 2,439 and 3,326 ns for each poll, and 2,158 to 2,509 ns before. S4 has 1,800 polls more, three for each check.
+- "The third failure" contains the first release after it. The maxima include interruptions by the operating system and other machines on the same host.
+
+| Poll of a heartbeat | Allocations | Peak above the start |
+|---|---|---|
+| Nothing to do | 1 | 0 |
+| The check begins | 9 | 832 bytes |
+| The health part ends, the metrics begin | 6 | 80 |
+| The metrics end | 3 | 0 |
+| The metrics fail | 7 | 0 |
+| The time limit | 8 | 704 |
+| A tap interrupts the check and starts | 13 | 3,648 |
+
+`State` has 2,080 bytes (2,048 before), the future of the actor 6,048 (6,016) and `Event` 128 (112). The allocations were counted with a throwaway allocator outside the repository, together with those of the test rig. No test checks them.
+
+## The hardening of step S4
+
+Before it (`55081a6`) and after it (`9d881f8`), measured on 2026-12-28 on the same kind of machine. Both versions ran alternately, ten times each, five times with the old one first and five times with the new one first. Nothing else ran. Each value is the median of the ten runs. **It is no latency on Windows and none of an iPhone.**
+
+| Operation | Before, median ns | After, median ns | Before, P99 ns | After, P99 ns |
+|---|---|---|---|---|
+| Batch with one event | 1,028 | 1,045 | 1,446 | 1,698 |
+| Batch with 6 events | 2,036 | 2,034 | 3,484 | 3,652 |
+| Batch with many closing reasons | 6,155 | 6,268 | 15,018 | 18,268 |
+| Send a command and start it | 2,690 | 2,726 | 4,674 | 5,826 |
+| The command ends, and the reducer hears it | 1,380 | 1,414 | 2,224 | 2,508 |
+| Send UserStop during a command: start the release | 3,276 | 3,358 | 6,336 | 9,568 |
+| A tap that needs a new probe | 2,490 | 2,532 | 4,614 | 5,364 |
+| Heartbeat: a whole good one, 3 polls | 5,427 | 5,542 | 12,404 | 13,838 |
+| Heartbeat: the time limit | 4,606 | 4,608 | 10,247 | 11,398 |
+| Heartbeat: the metrics fail, 3 polls | 8,526 | 8,739 | 31,144 | 31,225 |
+| Heartbeat: a tap interrupts it | 2,512 | 2,560 | 5,086 | 4,982 |
+| Heartbeat: a tap has to wait for it | 1,656 | 1,690 | 2,322 | 2,558 |
+| Full inbox and full queue: one poll | 20,574 | 20,610 | 37,336 | 38,380 |
+
+- **The actor is about 2% slower in the median and 11% in the P99**, over all 28 rows (median: 0.98 to 1.08 times the old value, P99: 0.94 to 1.51). It is higher in 20 and 23 of the rows and in both orders of the runs, so it is probably not only noise. In absolute terms it is at most 0.3 µs in the median and mostly less than 2 µs in the P99.
+- The likely reason is the larger state, which each transition copies `[ASSUMPTION]`: `State` has 2,128 bytes (2,080 before), because the barrier remembers what it has heard. The future of the actor has 6,144 (6,048), and `Event` still has 128.
+- The 16 rows of the reducer, five runs: 1.00 times the old value, between 0.79 and 1.04.

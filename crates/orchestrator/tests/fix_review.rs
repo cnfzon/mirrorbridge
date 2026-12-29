@@ -318,7 +318,8 @@ fn the_user_can_have_a_locked_phone_checked_again() {
             if !unlocks {
                 rig.fault(Fault::DeviceLocked);
             }
-            rig.run(1_000 * MS);
+            // The heartbeat of a backend without events looks by itself (ADR-0018).
+            rig.run(500 * MS);
             assert!(rig.has(ClosingCause::DeviceLocked));
             rig.user(UserEvent::RetryControl);
             confirm_and_wait(&mut rig);
@@ -1243,10 +1244,17 @@ fn a_slow_check_does_not_lock_the_phone_for_ever() {
         rig.run(20 * MS); // Now the check has seen the lock, and still runs.
         rig.stage().hides_lock = !can_tell;
         rig.fault(Fault::DeviceUnlocked);
+        rig.run(500 * MS);
+        // The second one is a heartbeat, which also looks at a locked phone.
+        assert_eq!(rig.calls(Method::Health), 3);
         confirm_and_wait(&mut rig);
-        let causes = rig.state().closing_causes();
-        assert_eq!(rig.is_open(), can_tell, "{causes:?}");
-        assert_eq!(rig.calls(Method::Health), 2);
+        // The lock was known when the health part ended, so it is older than the unlock that
+        // was reported later. In step S3 it was known only after the metrics.
+        assert!(
+            rig.is_open(),
+            "{can_tell}: {:?}",
+            rig.state().closing_causes()
+        );
         rig.fault(Fault::DeviceLocked);
         rig.fault(Fault::DeviceUnlocked);
         confirm_and_wait(&mut rig);
@@ -1634,7 +1642,14 @@ fn a_failed_release_in_doubt_leaves_a_way_out() {
         ErrorKind::UnsupportedOperation,
         ErrorKind::Timeout,
     ] {
-        for news in [None, Some(Fault::EventsLost(1))] {
+        // The proof still waits for the release at first, and a heartbeat takes its place later.
+        // The user does not have to wait for that.
+        for (news, pause) in [
+            (None, 100 * MS),
+            (None, 1_000 * MS),
+            (Some(Fault::EventsLost(1)), 100 * MS),
+            (Some(Fault::EventsLost(1)), 1_000 * MS),
+        ] {
             let mut rig = ready(|script| {
                 script.cleanups = [Outcome::Succeed, Outcome::Fail(ErrorKind::Transient)].into();
             });
@@ -1642,10 +1657,10 @@ fn a_failed_release_in_doubt_leaves_a_way_out() {
             rig.give(Some(7), button(true));
             rig.run(10 * MS);
             end_with(&mut rig, kind, Delivery::Unknown);
-            rig.run(1_000 * MS);
+            rig.run(pause);
             if let Some(news) = news {
                 rig.fault(news);
-                rig.run(1_000 * MS);
+                rig.run(pause);
             }
             rig.user(UserEvent::RetryControl);
             rig.run(1_000 * MS);

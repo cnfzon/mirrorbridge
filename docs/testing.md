@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 858 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 65 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,031 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 74 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -50,11 +50,11 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 |---|---|---|---|---|---|---|---|---|
 | RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
 | RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 10 | 10 | 10 | 0 |
-| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 19 (5 partly) | 19 | 19 | 0 |
-| RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 23 | 23 | 23 | 0 |
+| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 21 (4 partly) | 21 | 21 | 0 |
+| RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 24 | 24 | 24 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **83** (6 partly) | **83** | **83** | **0** |
+| **Total** | | | | **122** | **86** (5 partly) | **86** | **86** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
@@ -191,7 +191,7 @@ Tests of Master Task 007.3.1. Each confirmed defect has tests that failed on the
 | Limits of the calls, lateness, a slow stop | 12 | `actor_lateness.rs` |
 | Bounds of one batch for each kind of effect | 2 more | `bounds.rs` |
 | Findings of the nine reviews | 51 | `fix_review.rs` |
-| Records of KI-25 and KI-26 | 2 | `actor_errors.rs` (counted above), `geometry.rs` |
+| Records of KI-25 and KI-26, which expect the correct behavior since step S4 | 2 | `actor_errors.rs` (counted above), `geometry.rs` |
 
 **Ten more properties**, 100,000 cases each, seed `0x4D420B35`, in `hardening_properties.rs`. They use the world of `actor_properties.rs`, and add errors of every kind, lost events, sleeps inside the actor, and news while a command waits for its start. **All rules of both files are checked in every case.**
 
@@ -246,7 +246,7 @@ The invariants of the [crate](../crates/orchestrator/README.md#invariants) are c
 | P9, order of closing causes | `actor_together.rs`, P10 | — |
 | P10, repeated events | Partly: P9 and the inbox | Repeated reconnects, S5 |
 | RT-06-09, a stop | P15 | — |
-| Long traces | The long sequences | Reconnects after a backoff, S5, and heartbeats, S4 |
+| Long traces | The long sequences | Reconnects after a backoff, S5. Heartbeats run in all of them since S4. |
 
 ### Older tests that changed in step S3
 
@@ -257,6 +257,63 @@ The invariants of the [crate](../crates/orchestrator/README.md#invariants) are c
 | `queue_properties.rs` | Old hash | New hash, and the long run must see more than 10 limits and 10 grace times | A command that never ends is given up now |
 
 No other test changed, and none lost an assertion. The 557 tests of `main` are all still there.
+
+## Tests of P1B-3, step S4
+
+The same rig, clock and mock as in step S3. **Virtual time proves the logic. It is no measurement on Windows and none of an iPhone.**
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 3 PASS: RT-04-01, RT-04-26, RT-05-31 | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s4) |
+| Schedule, limits, order, starvation, continuous input, drags, slow and hanging backends | 40 test functions | `actor_heartbeat.rs` |
+| The rules without the actor, and P1B2-P08-02 in six orders | 34 | `heartbeat.rs` |
+| Metrics that fail and return | 11 | `actor_metrics.rs` |
+| Lost events | 10 | `actor_lost_events.rs` |
+| CR-18, twelve cases | 8 | `actor_health.rs` |
+| The numbers of the schedule | 5 unit tests | `src/heartbeat.rs` |
+| Properties P1 to P16 | 5 test functions | `heartbeat_properties.rs`, below |
+
+### Properties of the heartbeat
+
+**Generator.** A case is a mode, a backend with or without events, and 1 to 14 steps around the real actor: waiting, commands, movements at up to 1,000 Hz, slow, failing and hanging parts of a check, contradicting reports, events of the phone, changes by the user, pauses of the process and late timers. For P16, forged answers go into the reducer.
+
+**Judge.** `support/pulse.rs` sees only the calls of the backend, their results and what the state shows. It counts failures and due times by itself and uses nothing of the product. **It checks P1 to P15 in every case.** The four groups differ in what they send most. Each input also runs a second time and has to give the same trace.
+
+| Test function | Must occur at least, in 100,000 cases |
+|---|---|
+| `p1_p4_p5_p11_p12_…`: one call at a time, interruptions count for nothing, a command changes no count, the longest wait, cleanup goes first | 50,000 interruptions, 5,000 overdue checks, 10,000 commands and 1,000 interruptions after a failure, 1,000 releases instead of a check |
+| `p2_p3_p8_p9_…`: nothing caught up, three failures, metrics never end a connection, old ones are never used | 50,000 failures, 5,000 third ones, 100,000 good checks, 10,000 lost and 20,000 returned metrics, 20,000 commands at a position |
+| `p6_p7_p10_…`: bad news count, old good news open nothing, revisions only grow | 10,000 locks from checks, 5,000 from the first part, 50,000 proofs, 1,000 useless and 5,000 untimely answers, 5,000 new revisions |
+| `p13_p15_…`: no check ends a doubt, every poll ends | 5,000 doubts, 10,000 good checks in doubt |
+| `p16_…`: only the check that was asked for can answer | 500,000 forged answers, 5,000 real ones |
+
+P14, the same result from the same input, is checked by the second run of every case.
+
+- **Seeds:** CI uses 1295977280 (`0x4D420B40`). The final code also passed with 20261228 and 7004004, 100,000 cases each, and the two groups with the most locks and pauses with three more each: 1, 2, 3 and 4, 5, 6.
+- **Shrinking:** `proptest` makes a failing case smaller and writes its seed next to the test. The failures that were left after the first round of the review were errors of the judge: a check from before a pause, and three rare orders of a lock and an unlock. The product code was right.
+- **To run one again:** `PULSE_SEED=20261228 PULSE_CASES=100000 cargo test -p mirrorbridge-orchestrator --test heartbeat_properties p6 -- --nocapture`. It prints how often each situation occurred.
+
+### Hardening of step S4
+
+Master Task 007.4.1 added 60 test functions, all of them in virtual time.
+
+| Kind | Count | Where |
+|---|---|---|
+| Every error kind from every place that asks for metrics | 13 | `actor_metrics_errors.rs` |
+| Held gestures with other input, for 30 s, 60 s and ten minutes | 24 | `actor_gestures.rs` |
+| Answers around and after the limit, turns during the barrier | 19 | `actor_deadline.rs` |
+| Properties S1 to S4 | 4 test functions, 100,000 cases each | `safety_properties.rs` |
+
+| Property | Must occur in 100,000 cases, and occurred with the seed of CI |
+|---|---|
+| S1: an error that is about the phone stops input, whoever asked. One about the metrics does not. | 40,891 connections that ended, 58,941 missing metrics, 11,582 relative commands without metrics, 50,266 doubts that stayed |
+| S2: only a report from within the limit speaks for the connection, and every one can speak against it | 13,296 good reports from after the limit, 11,090 from within it and heard late, 26,054 late bad ones, 13,491 third failures |
+| S3: only the held gesture and what ends something go before an overdue check | 79,410 movements and 84,694 ends before the check, 27,061 refused commands, 42,620 ends with others in front |
+| S4: only a new check opens input after a lock, whatever an old connection says | 12,172 locks that ended, 79,544 answers of an old connection, 48,555 repeated locks |
+
+Each has a small model of its own and minimum counts. CI uses the seed 1296172865 (`0x4D420741`). The final code also passed with 20261229 and 7004104. To run one again: `SAFETY_SEED=7004104 SAFETY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test safety_properties s3 -- --nocapture`.
+
+The tests that had to change are listed in the [record of the step](phase-1b3-s4-design.md#11-tests-that-had-to-change).
 
 ## Mutation tests of the orchestrator
 
@@ -352,7 +409,7 @@ Run on 2026-12-27 in copies outside the repository: 85 mutants chosen by hand. T
 | A confirmation counts while the target changes | The change of the target removes it again |
 | The change of the target does not remove a confirmation | None can be accepted meanwhile. Mutant 84 removes both guards and is killed. Mutant 85 covers finding I-1. |
 | The end of a call without an answer is no reason to look for the next one | `gives_up()` also says so when no call runs |
-| A read that was interrupted for a command is forgotten | Cannot happen before the heartbeat of S4, which must [test it](phase-1b3-s3-design.md#19-what-s4-has-to-do) |
+| A read that was interrupted for a command is forgotten | Could not happen before the heartbeat. Since S4 it can, and [the mutant is killed](#mutation-tests-of-p1b-3-step-s4). |
 
 ### Mutation tests of the hardening
 
@@ -380,6 +437,81 @@ Each mutant ran against the unit and example tests, then the races, batches and 
 |---|---|
 | A command of an old connection starts, with only one of its guards removed | `State::may_start()` checks the same. The mutant without both guards is killed. |
 | The five of the section above | As before |
+
+### Mutation tests of P1B-3, step S4
+
+Run on 2026-12-28 in copies outside the repository, on the final code of the step (`fdb9d76`). 68 mutants are new. The other 216 are those of the hardening. Where S4 had moved or replaced a line, the mutant was carried over to the line that has the rule now. The copy without a mutation passed with the same settings.
+
+Each mutant ran against the unit and example tests, then the races, batches and sequences, and then, if it survived, all properties, with 20,000 cases for the heartbeat and the hardening and 6,000 for the others.
+
+| Result | In the run | At the end |
+|---|---|---|
+| Killed | 274 | 277 |
+| Survived | 10 | 0 |
+| Equivalent | | 7 |
+| Timeout, invalid, not executed | 0 | 0 |
+| **Mutants** | **284** | **284** |
+
+- The new ones cover the interval, the patience, the count and what resets it, the order of a check and a command, a release, the barrier and the end of a key, second gestures, both parts of a check, metrics that fail and return, revisions, evidence of a lock and an unlock, replaced checks, proofs, and answers of old connections.
+- **Three survivors showed gaps in the tests, and no defect in the code.** The new tests kill all three:
+  - A refused read of the barrier used the time of its answer and not the time of its call, so an unlock in between was taken for an older one. `an_unlock_during_a_read_of_the_barrier_may_be_the_newer_news` covers it.
+  - An `Absolute` backend without metrics stayed `Ready`. Input was closed all the same. `metrics_that_fail_are_no_failed_check` now looks at the state too.
+  - The user could not retry in the first second after a failed release. The test for it waited so long that a heartbeat had already changed the situation. `a_failed_release_in_doubt_leaves_a_way_out` now also tries early.
+- **"A read that was interrupted for a command is forgotten" is killed now.** It was equivalent in S3, because nothing could interrupt a read. `rt_05_31_metrics_that_hang_leave_room_for_relative_input` failed first, and `a_check_that_a_command_interrupted_begins_again` covers the rule itself.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| A connection without authorization is checked | New in S4: the place that starts a check asks for the authorization again. Without both guards, three tests fail. |
+| A late lock asks for a check without authorization | The same. Without both guards, `a_late_lock_does_not_hide_a_lost_authorization` fails. |
+| A command of an old connection starts, with only one of its guards removed | As before |
+| The deadline of a command that has ended is still visited, both mutants of a confirmation, and the end of a call without an answer | As [in S3](#mutation-tests-of-p1b-3-step-s3) |
+
+### Mutation tests of the hardening of S4
+
+Run on 2026-12-28 in copies outside the repository. Each mutant ran against the unit and example tests, then the races, batches and sequences, and then, if it survived, all properties, with 20,000 cases for S1 to S4, the heartbeat and the hardening, and 6,000 for the others. The code without a mutation passed with the same settings.
+
+| Group | Mutants | Killed | Equivalent |
+|---|---|---|---|
+| New, for ADR-0019 to ADR-0021 and the findings of the reviews | 51 | 48 | 3 |
+| The 68 of S4, carried over to the lines that have the rules now | 68 | 68 | 0 |
+| Older ones in a function that this task changed (29), and all that need more than one replacement (23) | 52 | 51 | 1 |
+
+- **Eleven mutants survived at first and showed gaps in the tests, and no defect in the code.** The new tests kill all of them: an error of the link after a disconnect, other abilities in a proof of an unlock, three about what may pass a command that waits for the picture, two about late metrics while a barrier runs or for a relative backend, two about a turn that only one answer of the barrier shows, and two about the press of another gesture while a check is overdue. The last two are mutants of S4: the new order in front of an overdue check hid them from the older test.
+- The tests were added while the mutants ran. A mutant that was killed before that did not run again. The product code changed once in between: a filter in `Geometry::hear` was redundant, as two of the equivalent mutants had shown, and it is gone. The seven mutants of that place ran again.
+- **The other 164 older mutants did not run again.** Their rules, their lines and the functions around them are the same as in the run of S4, and no test was removed or made weaker. The [result of S4](#mutation-tests-of-p1b-3-step-s4) stays valid for them.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| An error of the link is news during a teardown | `late_news` asks again whether the session still runs. Only the counter of ignored events differs. |
+| Two about values that the barrier has already heard | What it has heard is also what it knows, so the first comparison finds every difference. The line is gone. |
+| A connection without authorization is checked | As [in S4](#mutation-tests-of-p1b-3-step-s4) |
+
+## How CI can grow
+
+Analysis for Master Task 007.4.1. **The workflow and its limits did not change.** The numbers are from [run 52331654404](https://github.com/cnfzon/mirrorbridge/actions/runs/52331654404) of 2026-12-28 (`55081a6`), a slow runner on Linux: 63 min 42 s of 70, and 55 min 32 s of 110 on Windows. The run before took 41 min 12 s and 60 min 40 s for nearly the same code.
+
+| Part | Linux | Windows |
+|---|---|---|
+| The three test runs | 22.7, 20.4 and 20.2 min | 20.5, 16.6 and 17.2 min |
+| Compiling, all steps | 2.5 min, 4% | 4.2 min, 8% |
+| Tests that run | 60.9 min, 96% | 50.4 min, 91% |
+| Longest test programs, share of the test time | `actor_properties` 20%, `queue_properties` 14%, `heartbeat_properties` 12%, `actor_overflow` 12% | 20%, 13%, 14%, 14% |
+
+**The three test runs execute the same programs.** The development dependencies of `control` and `orchestrator` turn `test-fixtures` on, and Cargo unites the features. So `--no-default-features` and `--features test-fixtures` build nothing new: the second and the third step compile for 0.02 s, and the 72 test programs are the same files with the same content (checked on 2026-12-28). The product without the fixtures is checked by the Clippy step for the libraries, the release build and the isolation script, and by no test run. The specification asks for these runs, so only the maintainer can change them.
+
+| Option | Time until the result, Linux | Minutes of all runners | Remarks |
+|---|---|---|---|
+| A. One job, as it is | 41 to 64 min | 1 × | 6 min below the limit on a slow runner |
+| B. One job for each configuration | About 25 min on the slow runner | 1.1 ×: compiling and set-up three times | No test is lost. Three required checks instead of one, if checks are ever required. |
+| C. Long properties apart from everything else | About 45 min for the properties, a few minutes for the rest | 1.05 × | Quick news about ordinary mistakes. The long job stays long, because it runs three times too. |
+| B and C together | About 20 min | 1.2 × | Six jobs for each system |
+| D. A build cache | At most 2.5 min less on Linux and 4 min on Windows | 0.95 × | Compiling is not the problem. A cache is one more action to trust. Hits and misses: `UNVERIFIED`. |
+
+The values for B to D are calculated from the table above and not measured.
+
+- **Required checks:** `main` has no branch protection and no ruleset (asked on 2026-12-28), so new names of jobs break nothing today.
+- **Quota and price:** `UNVERIFIED`. The interface reports 0 billable minutes for the run. The [rules of GitHub](https://docs.github.com/en/billing/concepts/product-billing/github-actions) decide what a private repository pays.
+- **Recommendation:** B now, because it costs little and keeps every run. Later, the maintainer can decide whether three runs of the same programs are worth two thirds of the time, or whether the second and third should become a test of the libraries without the fixtures. Neither is done here.
 
 ## GPU benchmark plan for P2
 

@@ -14,17 +14,21 @@
 //! | Execute | `DropCommand`, closed input, news before the start | `DropCommand` | `CommandFinished`, always |
 //! | Reads | A newer read, a new link, a stop | 1,500 ms passed, any other call waits, or its link is gone | The reading or an error; nothing if it begins again or its link is gone |
 //!
+//! A check of the state has two parts with one limit: the health check and the metrics. The
+//! state hears the result of the first one before the second one begins (CR-18).
+//!
 //! Only a command and a disconnect are never given up for another call.
 
 use std::future::Future;
 
 use mirrorbridge_contracts::{
     Capabilities, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext, ControlError,
-    DeviceMetrics, ErrorKind,
+    DeviceMetrics, ErrorKind, HealthReport,
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 
-use crate::event::{ControlTarget, StateReading};
+use crate::event::ControlTarget;
+use crate::heartbeat::CHECK_LIMIT_US;
 
 /// Limit for one `release_all()` (ADR-0004, point 4). `[ASSUMPTION]`
 pub(crate) const RELEASE_CALL_US: u64 = 1_000_000;
@@ -32,8 +36,8 @@ pub(crate) const RELEASE_CALL_US: u64 = 1_000_000;
 pub(crate) const DISCONNECT_CALL_US: u64 = 800_000;
 /// Limit for one connection attempt. `[ASSUMPTION]`
 pub(crate) const CONNECT_CALL_US: u64 = 5_000_000;
-/// Limit for one read of the state or the geometry. `[ASSUMPTION]`
-pub(crate) const READ_CALL_US: u64 = 1_500_000;
+/// Limit for one read of the state or the geometry.
+pub(crate) const READ_CALL_US: u64 = CHECK_LIMIT_US;
 
 /// Session and control epoch of one connection.
 pub(crate) type Link = (u128, u64);
@@ -61,6 +65,11 @@ pub(crate) enum Purpose {
         link: Link,
         request_id: u64,
     },
+    /// The second part of the same check. It has the place of the first one.
+    ReadMetrics {
+        link: Link,
+        request_id: u64,
+    },
     ReadGeometry {
         link: Link,
         request_id: u64,
@@ -77,7 +86,7 @@ impl Purpose {
             Self::Disconnect { .. } => 1,
             Self::Connect { .. } => 2,
             Self::Execute(_) => 3,
-            Self::ReadState { .. } => 4,
+            Self::ReadState { .. } | Self::ReadMetrics { .. } => 4,
             Self::ReadGeometry { .. } => 5,
         }
     }
@@ -89,12 +98,17 @@ impl Purpose {
             Self::Disconnect { .. } => Some(DISCONNECT_CALL_US),
             Self::Connect { .. } => Some(CONNECT_CALL_US),
             Self::Execute(_) => None,
-            Self::ReadState { .. } | Self::ReadGeometry { .. } => Some(READ_CALL_US),
+            Self::ReadState { .. } | Self::ReadMetrics { .. } | Self::ReadGeometry { .. } => {
+                Some(READ_CALL_US)
+            }
         }
     }
 
     pub const fn is_read(self) -> bool {
-        matches!(self, Self::ReadState { .. } | Self::ReadGeometry { .. })
+        matches!(
+            self,
+            Self::ReadState { .. } | Self::ReadMetrics { .. } | Self::ReadGeometry { .. }
+        )
     }
 }
 
@@ -133,13 +147,33 @@ impl Places {
         self.waiting[purpose.rank()].get_or_insert(purpose);
     }
 
-    /// Puts a read back that had to make room. A newer one is already in its place.
+    /// Puts a read back that had to make room, or its second part. A newer one is already in
+    /// its place.
     ///
-    /// The reducer reads only while input is closed, and then no release and no command
-    /// follows. So only a read that belongs to an open input, such as a heartbeat (S5),
-    /// can come here.
+    /// A check always begins again from its start, because its first part is older than
+    /// whatever interrupted it.
     pub fn put_back(&mut self, purpose: Purpose) {
+        let purpose = match purpose {
+            Purpose::ReadMetrics { link, request_id } => Purpose::ReadState { link, request_id },
+            other => other,
+        };
         self.waiting[purpose.rank()].get_or_insert(purpose);
+    }
+
+    /// The first part of a check has ended. The second one follows, if nothing else comes
+    /// before it and no newer check waits.
+    pub fn go_on(&mut self, link: Link, request_id: u64) {
+        let purpose = Purpose::ReadMetrics { link, request_id };
+        self.waiting[purpose.rank()].get_or_insert(purpose);
+    }
+
+    /// Something else is about to happen between the two parts of a check, so it begins again.
+    pub fn restart_check(&mut self) {
+        for place in &mut self.waiting {
+            if let Some(Purpose::ReadMetrics { link, request_id }) = *place {
+                *place = Some(Purpose::ReadState { link, request_id });
+            }
+        }
     }
 
     pub fn put_command(&mut self, envelope: Box<CommandEnvelope>) {
@@ -207,7 +241,9 @@ impl Places {
                     Purpose::Disconnect { .. } | Purpose::Connect { .. }
                 )
             }
-            Purpose::ReadState { .. } | Purpose::ReadGeometry { .. } => !waiting.is_read(),
+            Purpose::ReadState { .. }
+            | Purpose::ReadMetrics { .. }
+            | Purpose::ReadGeometry { .. } => !waiting.is_read(),
         })
     }
 }
@@ -219,8 +255,9 @@ pub(crate) enum Answer {
     Disconnected,
     Connected(Result<(Box<Capabilities>, Option<BackendEventReceiver>), ErrorKind>),
     Executed(Result<CommandAck, ControlError>),
-    State(Result<Box<StateReading>, ErrorKind>),
-    Metrics(Option<DeviceMetrics>),
+    /// Boxed, because the abilities are large.
+    Health(Result<Box<(HealthReport, Capabilities)>, ErrorKind>),
+    Metrics(Result<Option<DeviceMetrics>, ErrorKind>),
 }
 
 /// Makes one call. Nothing happens before the first poll, so a future that was never
@@ -261,21 +298,15 @@ pub(crate) async fn perform(
             Some(command) => Answer::Executed(backend.execute(*command).await),
             None => Answer::Executed(Err(ControlError::not_sent(ErrorKind::Internal))),
         },
-        Purpose::ReadState { .. } => Answer::State(read_state(backend).await.map(Box::new)),
-        Purpose::ReadGeometry { .. } => {
-            Answer::Metrics(backend.device_metrics().await.ok().flatten())
+        Purpose::ReadState { .. } => Answer::Health(match backend.health_check().await {
+            Ok(health) => Ok(Box::new((health, backend.capabilities()))),
+            Err(error) => Err(error.kind),
+        }),
+        Purpose::ReadMetrics { .. } | Purpose::ReadGeometry { .. } => {
+            let metrics = backend.device_metrics().await;
+            Answer::Metrics(metrics.map_err(|error| error.kind))
         }
     }
-}
-
-async fn read_state(backend: &mut dyn ControlBackend) -> Result<StateReading, ErrorKind> {
-    let health = backend.health_check().await.map_err(|error| error.kind)?;
-    let metrics = backend.device_metrics().await.map_err(|error| error.kind)?;
-    Ok(StateReading {
-        health,
-        capabilities: backend.capabilities(),
-        metrics,
-    })
 }
 
 /// A call in progress.

@@ -194,6 +194,8 @@ impl Rig {
             health: health.map_err(|error| error.kind)?,
             capabilities: self.backend.capabilities(),
             metrics: metrics.map_err(|error| error.kind)?,
+            are_metrics_late: false,
+            orientations: [None, None],
         })
     }
 

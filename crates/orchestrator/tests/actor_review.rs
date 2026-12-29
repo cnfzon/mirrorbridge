@@ -6,7 +6,7 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{CoordinateMode, Delivery, ErrorKind};
+use mirrorbridge_contracts::{ControlState, CoordinateMode, Delivery, ErrorKind};
 use mirrorbridge_control::mock::{Fault, Outcome};
 use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, Event, OrientationRecords, PartState, PipelineHealth,
@@ -474,13 +474,18 @@ fn a_command_that_ended_just_before_a_stop_keeps_its_result() {
 /// health is checked again.
 #[test]
 fn an_event_that_waited_for_a_second_counts_as_a_gap() {
-    for (waited, checks) in [(999, 0), (1_000, 1)] {
+    for (waited, state) in [
+        (999, ControlState::Ready),
+        (1_000, ControlState::Recovering),
+    ] {
         let mut rig = open();
         rig.fault(Fault::GeometryChanged(None));
         rig.clock.advance_by(waited * MS);
         rig.settle();
+        let control = rig.state().snapshot().expect("a session").control;
+        assert_eq!(control.state, state, "after {waited} ms");
         rig.run(20 * MS);
-        assert_eq!(rig.calls(Method::Health), checks, "after {waited} ms");
+        assert_eq!(rig.calls(Method::Health), 1, "the heartbeat or the proof");
         rig.check();
         rig.check_replay();
     }

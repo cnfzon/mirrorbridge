@@ -329,7 +329,7 @@ impl fmt::Debug for CommandQueue {
 }
 
 impl CommandQueue {
-    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+    pub fn iter(&self) -> impl Iterator<Item = &Entry> + Clone {
         self.entries.iter()
     }
 

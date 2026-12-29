@@ -15,8 +15,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use async_trait::async_trait;
 use mirrorbridge_contracts::{
     BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext,
-    ControlCommand, ControlError, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport,
-    InputGate, OperationIsolation, Orientation, Phase, Reliability, SessionLifecycle,
+    ControlCommand, ControlError, ControlState, CoordinateMode, Delivery, DeviceMetrics, ErrorKind,
+    HealthReport, InputGate, OperationIsolation, Orientation, Phase, Reliability, SessionLifecycle,
 };
 use mirrorbridge_control::mock::{
     Fault, MockBackend, MockHandle, MockScript, Sleep, TraceStep, VirtualClock,
@@ -24,10 +24,10 @@ use mirrorbridge_control::mock::{
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 use mirrorbridge_orchestrator::{
     inbox, reduce_batch, Actor, ClosingCause, CommandOutcome, CommandResult, ControlEvent,
-    ControlTarget, Crop, Effect, Event, EvidenceSupport, Frame, InboxSender, InputIdentity,
-    OrientationReading, OrientationRecords, OrientationSource, PipelineHealth, Ports, Refusal,
-    Report, SenderAppearance, State, StreamEvent, TargetConfirmation, Timer, Transition, Turn,
-    UiEvent, UserEvent,
+    ControlTarget, Crop, Effect, Event, EvidenceSupport, Frame, GeometrySnapshot, InboxSender,
+    InputIdentity, OrientationReading, OrientationRecords, OrientationSource, PipelineHealth,
+    Ports, Refusal, Report, SenderAppearance, State, StreamEvent, Subsystem, TargetConfirmation,
+    Timer, Transition, Turn, UiEvent, UserEvent,
 };
 
 use crate::support::{
@@ -89,6 +89,73 @@ pub enum Note {
     Result(InputIdentity, Option<CommandIdentity>),
     /// A test made something happen.
     Test(Deed),
+}
+
+/// What a judge of the heartbeat sees, in one order: the calls, what the backend answered,
+/// and what the state showed after each turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Look {
+    Call(Method, Mark),
+    /// The command that begins now has a position.
+    Aimed,
+    Report(HealthReport),
+    /// What the backend answered to a question about the metrics.
+    Measured(Option<DeviceMetrics>),
+    Erred(Method, ErrorKind),
+    /// The state changed.
+    View(View),
+    Test(Act),
+}
+
+/// The part of the state that others can see.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct View {
+    pub epoch: Option<u64>,
+    pub is_open: bool,
+    pub is_ready: bool,
+    pub is_locked: bool,
+    pub failures: Option<u8>,
+    pub attempt: Option<u64>,
+    pub in_doubt: bool,
+    pub revision: Option<u64>,
+    pub metrics: Option<DeviceMetrics>,
+}
+
+impl View {
+    fn of(state: &State) -> Self {
+        Self {
+            epoch: state.control_epoch(),
+            is_open: is_open(state),
+            is_ready: state
+                .snapshot()
+                .is_some_and(|view| view.control.state == ControlState::Ready),
+            is_locked: state.is_closed_by(ClosingCause::DeviceLocked),
+            failures: state.failed_checks(),
+            attempt: state.needed_attempt(Subsystem::Control),
+            in_doubt: state.doubt().is_some(),
+            revision: state.capability_revision(),
+            metrics: state.geometry().and_then(GeometrySnapshot::metrics),
+        }
+    }
+}
+
+/// What a test did, for the judge of the heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Lock,
+    Unlock,
+    /// Whatever was known about the connection has to be proven again.
+    Unproven,
+    /// The link is gone.
+    Gone,
+    /// The abilities are new, and only a check finds out.
+    NewAbilities,
+    Leave,
+    Stop,
+    /// The user holds something from now on, or lets go of it.
+    Hold(bool),
+    /// The process slept for so long, or every timer is so late from now on.
+    Late(u64),
 }
 
 /// What a test did, for its judge.
@@ -177,6 +244,8 @@ pub struct Stage {
     /// When a session ended. The snapshot of an ended session says `Stopped`.
     pub ends: Vec<(u64, u128)>,
     pub keeps_batches: bool,
+    /// Filled only if a judge asked for it.
+    pub looks: Option<Vec<(u64, Look)>>,
     /// Notes nothing about the turns, so that a benchmark times only the actor.
     pub is_quiet: bool,
 
@@ -188,6 +257,20 @@ pub struct Stage {
     pub metrics_us: u64,
     /// The backend knows the lock only from its events.
     pub hides_lock: bool,
+    /// The next reports of the backend are changed in this way, at the given time.
+    pub reports: VecDeque<Change>,
+    /// The time of a call passes after the mock has answered and not before. So the call ends by
+    /// itself while nobody polls the actor.
+    pub asks_first: bool,
+    /// The next reports say that the phone was observed at these times. The mock knows only the
+    /// moment at which somebody polls it.
+    pub made_us: VecDeque<u64>,
+    /// Every health check fails with this error.
+    pub health_fails: Option<ErrorKind>,
+    /// Every read of the metrics fails, or finds none.
+    pub metrics_fail: Option<Result<(), ErrorKind>>,
+    /// The metrics that every read finds instead of those of the mock, without any event.
+    pub metrics_are: Option<DeviceMetrics>,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -206,6 +289,8 @@ pub struct Stage {
     pub hook: Option<Hook>,
     /// Commands end only after `finish` was set. Otherwise the mock decides.
     pub is_manual: bool,
+    /// Movements end after 2 ms without the mock, which only remembers 65,536 commands.
+    pub is_light: bool,
     /// The next acknowledgement names another command.
     pub wrong_ack: bool,
     /// The next commands fail with these errors. If one says `NotSent`, the phone never
@@ -219,6 +304,9 @@ pub struct Stage {
 }
 
 pub type Shared = Arc<Mutex<Stage>>;
+
+/// Changes a health report that was made at this time.
+pub type Change = fn(u64, &mut HealthReport);
 
 /// A place in the code of the actor at which something else can happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -242,6 +330,19 @@ pub enum Point {
 }
 
 pub type Hook = Box<dyn FnMut(Point, &Shared) + Send>;
+
+impl Stage {
+    pub fn look(&mut self, at_us: u64, look: Look) {
+        if let Some(looks) = &mut self.looks {
+            looks.push((at_us, look));
+        }
+    }
+
+    /// When the last health check began.
+    pub fn check_began_us(&self) -> u64 {
+        self.began_us[0].1
+    }
+}
 
 fn reach(shared: &Shared, point: Point) {
     let hook = enter(shared).hook.take();
@@ -321,6 +422,7 @@ impl Visit {
             let now = watched.clock.now_us();
             stage.calls.push((now, method, Mark::Called));
             stage.journal.push((now, Note::Call(method, Mark::Called)));
+            stage.look(now, Look::Call(method, Mark::Called));
             stage.overlaps += u32::from(stage.active.replace(method).is_some());
             let began_us = (stage.turned_us, now);
             match method {
@@ -340,10 +442,12 @@ impl Visit {
 
     fn end<T>(mut self, result: Result<T, ControlError>) -> Result<T, ControlError> {
         self.returned = true;
-        if result.is_err() {
+        if let Err(error) = &result {
             let now = self.clock.now_us();
             let note = Note::Failed(self.method);
-            enter(&self.shared).journal.push((now, note));
+            let mut stage = enter(&self.shared);
+            stage.journal.push((now, note));
+            stage.look(now, Look::Erred(self.method, error.kind));
         }
         result
     }
@@ -360,6 +464,7 @@ impl Drop for Visit {
         let now = self.clock.now_us();
         stage.calls.push((now, self.method, mark));
         stage.journal.push((now, Note::Call(self.method, mark)));
+        stage.look(now, Look::Call(self.method, mark));
         stage.active = None;
     }
 }
@@ -430,21 +535,58 @@ impl ControlBackend for Watched {
     async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
         visit!(self, Method::Health, |s| s.health, async {
             let hides_lock = enter(&self.shared).hides_lock;
-            self.wait(|stage| stage.health_us).await;
-            let report = self.inner.health_check().await?;
-            let device_locked = report.device_locked.filter(|_| !hides_lock);
-            self.note(Note::Locked(device_locked));
-            Ok(HealthReport {
-                device_locked,
-                ..report
-            })
+            let asks_first = enter(&self.shared).asks_first;
+            self.wait(|stage| if stage.asks_first { 0 } else { stage.health_us })
+                .await;
+            let mut report = self.inner.health_check().await?;
+            if asks_first {
+                self.wait(|stage| stage.health_us).await;
+            }
+            if let Some(kind) = enter(&self.shared).health_fails {
+                return Err(ControlError::not_sent(kind));
+            }
+            report.device_locked = report.device_locked.filter(|_| !hides_lock);
+            let change = enter(&self.shared).reports.pop_front();
+            if let Some(change) = change {
+                change(self.clock.now_us(), &mut report);
+            }
+            if let Some(at_us) = enter(&self.shared).made_us.pop_front() {
+                report.observed_us = at_us;
+            }
+            self.note(Note::Locked(report.device_locked));
+            let now = self.clock.now_us();
+            enter(&self.shared).look(now, Look::Report(report));
+            Ok(report)
         })
     }
 
     async fn device_metrics(&mut self) -> Result<Option<DeviceMetrics>, ControlError> {
         visit!(self, Method::Metrics, |s| s.metrics, async {
-            self.wait(|stage| stage.metrics_us).await;
-            self.inner.device_metrics().await
+            let asks_first = enter(&self.shared).asks_first;
+            self.wait(|stage| {
+                if stage.asks_first {
+                    0
+                } else {
+                    stage.metrics_us
+                }
+            })
+            .await;
+            let metrics = self.inner.device_metrics().await?;
+            if asks_first {
+                self.wait(|stage| stage.metrics_us).await;
+            }
+            let (fails, other) = {
+                let stage = enter(&self.shared);
+                (stage.metrics_fail, stage.metrics_are)
+            };
+            let found = match fails {
+                None => other.or(metrics),
+                Some(Ok(())) => None,
+                Some(Err(kind)) => return Err(ControlError::not_sent(kind)),
+            };
+            let now = self.clock.now_us();
+            enter(&self.shared).look(now, Look::Measured(found));
+            Ok(found)
         })
     }
 
@@ -519,6 +661,27 @@ fn is_new_effect(command: &ControlCommand) -> bool {
     }
 }
 
+/// The command names a place on the phone.
+fn is_aimed(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::Tap { .. }
+        | ControlCommand::Swipe { .. }
+        | ControlCommand::LongPress { .. }
+        | ControlCommand::MultiTouch { .. }
+        | ControlCommand::Touch { .. }
+        | ControlCommand::Scroll { at: Some(_), .. } => true,
+        ControlCommand::Scroll { at: None, .. }
+        | ControlCommand::MoveRelative { .. }
+        | ControlCommand::PointerButton { .. }
+        | ControlCommand::Key { .. }
+        | ControlCommand::Text { .. }
+        | ControlCommand::CancelGesture { .. }
+        | ControlCommand::ClipboardRead
+        | ControlCommand::ClipboardWrite { .. }
+        | ControlCommand::ReleaseAll => false,
+    }
+}
+
 fn is_movement(command: &ControlCommand) -> bool {
     match command {
         ControlCommand::MoveRelative { .. } => true,
@@ -557,6 +720,9 @@ impl Watched {
             stage.finish_waker = None;
         }
         let visit = Visit::begin(self, Method::Execute(identity));
+        if is_aimed(&command.command) {
+            enter(&self.shared).look(self.clock.now_us(), Look::Aimed);
+        }
         let own_us = u64::from(command.command.timeout_ms()) * MS;
         let pressed = enter(&self.shared).phones.last().map(MockHandle::pressed);
         let may_hold = pressed.is_some_and(|count| count > 0) || touches(&command.command);
@@ -569,7 +735,18 @@ impl Watched {
                 stage.errors.pop_front(),
             )
         };
+        let is_light = enter(&self.shared).is_light;
         let mut result = match error {
+            None if is_light && matches!(command.command, ControlCommand::MoveRelative { .. }) => {
+                self.clock.sleep(2 * MS).await;
+                Ok(CommandAck {
+                    control_epoch: identity.control_epoch,
+                    sequence: identity.sequence,
+                    delivery: Delivery::BackendAcknowledged,
+                    completed_us: self.clock.now_us(),
+                    clipboard_text: None,
+                })
+            }
             Some(error) if error.delivery == Delivery::NotSent => {
                 self.clock.sleep(MS).await;
                 Err(error)
@@ -811,6 +988,9 @@ impl Ports for Desk {
             stage.ends.push((turn.now_us, session));
             stage.journal.push((turn.now_us, Note::Ended(session)));
         }
+        if stage.looks.is_some() && View::of(state) != View::of(&stage.state) {
+            stage.look(turn.now_us, Look::View(View::of(state)));
+        }
         stage.state = state.clone();
         drop(stage);
         reach(&self.shared, Point::Transitioned);
@@ -932,7 +1112,8 @@ fn answers_a_call(event: &Event) -> Option<(usize, u64)> {
             began_us,
             result: Ok(_) | Err(ErrorKind::DeviceLocked),
             ..
-        } => Some((0, *began_us)),
+        }
+        | ControlEvent::HealthChecked { began_us, .. } => Some((0, *began_us)),
         ControlEvent::CleanupFinished {
             began_us,
             result: Ok(()) | Err(ErrorKind::DeviceLocked),
@@ -1401,6 +1582,12 @@ impl Rig {
         stage.performed.clear();
         stage.gates.clear();
         stage.turns.clear();
+    }
+
+    /// Tells the judge of the heartbeat what the test does now.
+    pub fn act(&self, act: Act) {
+        let now = self.now();
+        self.stage().look(now, Look::Test(act));
     }
 
     pub fn note(&self, deed: Deed) {

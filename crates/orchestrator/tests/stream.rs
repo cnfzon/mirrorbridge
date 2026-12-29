@@ -346,7 +346,8 @@ fn a_quiet_screen_stays_open_and_a_cut_connection_asks_for_one_reconnect() {
     sim.clear();
     sim.run(10_000 * MS);
     assert!(sim.is_open());
-    assert!(sim.log.is_empty(), "{:?}", sim.log);
+    assert_eq!(sim.count(|e| matches!(e, Effect::ReadState { .. })), 10);
+    assert_eq!(sim.log.len(), 10, "only the heartbeat: {:?}", sim.log);
 
     let evidence = sim.now;
     sim.wait(1_999 * MS + 999);

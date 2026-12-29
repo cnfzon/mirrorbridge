@@ -143,7 +143,7 @@ File names are in `crates/orchestrator/tests/`. The fixture and the expected res
 | P13-03 | `p1_no_sequence_of_events_breaks_an_invariant` | `properties.rs` | PASS | Property, virtual time | None |
 | P14-01 | `p1b2_p14_01_a_scroll_with_a_position_scrolls_as_its_mode_says` | `mock_backend.rs` | PASS | Mock backend | B5 |
 
-- **P08-02 is `PARTIAL`.** P1B-2 has no heartbeat, so a failed reading of the state stands for its loss. That is partial evidence and no test of a heartbeat. The complete test is an [exit criterion of P1B-3](phase-1b3-plan.md#exit-criteria).
+- **P08-02 is `PARTIAL`.** P1B-2 has no heartbeat, so a failed reading of the state stands for its loss. That is partial evidence and no test of a heartbeat. The complete test is an [exit criterion of P1B-3](phase-1b3-plan.md#exit-criteria). Since step S4, `p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_reconnect` in `heartbeat.rs` loses a real heartbeat in all six orders. The reconnect itself is part of S5.
 - P13-02 and P13-03 are checked by the test support after every transition of every test. The property is the test that reaches the most states.
 - `p1b2_p14_a_scroll_is_admitted_as_adr_0010_says` in `geometry.rs` tests the decision before the dispatch for P14-01.
 - D3-13 passes since step S2 of P1B-3: `p1b2_d3_13_…` in `dispatch.rs`.

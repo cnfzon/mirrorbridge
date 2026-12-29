@@ -31,7 +31,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - ADR-0011, accepted: the evidence of a late probe answer has the age of the sending.
 - Orchestrator: schedule of liveness probes, limits of the video pipeline by facts and their times, requests to rebuild the decoder, the renderer or the stream, and a deterministic stream model for tests.
 - Orchestrator: a bounded command queue with merging, deadlines, a rate limit, the dispatch policy of ADR-0002, and probes on demand. Every submitted command gets one result.
-- Design of the actor and the executor (step S3, not implemented), and proposed ADR-0014 about the first reconnect after a reported close.
+- Orchestrator: the actor and the executor (step S3). One owner of the state and the backend, `reduce_batch()`, a bounded inbox, a grace time for each closing cause, and a last check directly before `execute`.
+- Orchestrator: the heartbeat (step S4). One check each second, three failures end the connection, and a check that has waited for 1,000 ms goes before new commands. Metrics that are only missing limit input and never end the connection. An error that says more than that counts by its kind, whichever call finds it. Only the held gesture and what ends something go before an overdue check. Good news from after the limit of a check proves nothing.
+- Orchestrator: `ControlEvent::HealthChecked`, `Refusal::CheckIsDue`, and `ReadRefusal` for what a read of the geometry says about the connection.
+- Control: `CommandValidator::continues_gesture`.
+- ADR-0015 to ADR-0018, accepted: the grace time of each closing cause, the schedule of the heartbeat, metrics after lost events, and what proves that the phone is unlocked. ADR-0014 about the first reconnect after a reported close is proposed.
+- Design of the automatic reconnects (step S5, not implemented).
 
 ### Changed
 
@@ -41,6 +46,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 
 ### Fixed
 
+- Orchestrator: a failure of the metrics no longer hides a lock, a lost link or a lost authorization that the same check has seen, and the read of the geometry no longer drops them (CR-18).
+- Orchestrator: a failed read of the metrics no longer ends the connection (KI-25), and metrics that return are used again (KI-26).
+- Orchestrator: an end that is reported again and again no longer repeats the release (CR-27).
+- Orchestrator: a backend without events that refuses a release because of a lock no longer waits for a report that cannot come (CR-30).
 - Orchestrator: a waiting command no longer keeps the spare capacity of its text or contacts (CR-13).
 - Orchestrator: no request for a probe or a rebuild remains for a stream that ended in the same transition (CR-14).
 - Orchestrator: a picture with an older geometry than the confirmed one now closes input until the current picture is back.

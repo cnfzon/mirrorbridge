@@ -7,6 +7,7 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::{CommandValidator, EventSnapshot, SlotReading};
 
 use crate::event::{ControlTarget, DeviceHandle};
+use crate::heartbeat::Heartbeat;
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
 
@@ -19,7 +20,18 @@ const UNREAD_LIMIT_US: u64 = 1_000_000;
 pub(crate) enum Validation {
     NotNeeded,
     Needed,
-    Reading { request_id: u64 },
+    Reading {
+        request_id: u64,
+        /// Something has to be proven: a new connection, or one whose state nobody knows. One
+        /// failure is enough then. Otherwise it is a regular heartbeat.
+        is_proof: bool,
+        /// Its health report came already, and it was no good one: not from the time of the
+        /// check, or with abilities that are older than the known ones.
+        is_useless: bool,
+        /// An unlock was reported since the check was requested. Every earlier one is older than
+        /// the answer.
+        saw_unlock: bool,
+    },
 }
 
 /// A command that was handed to the backend and has not ended.
@@ -118,6 +130,8 @@ pub(crate) struct Control {
     /// A command said that the connection is gone. Only a last release may still use it.
     pub is_dying: bool,
     pub capabilities: Option<Capabilities>,
+    /// The backend says by itself when the phone is locked and unlocked.
+    pub reports_events: bool,
     /// Oldest capability revision that a read may report.
     pub min_revision: u64,
     pub validator: Option<CommandValidator>,
@@ -125,6 +139,14 @@ pub(crate) struct Control {
     pub keys: Keys,
     pub pace: Pace,
     pub validation: Validation,
+    /// A proof ended with the error "locked". The connection works, but nothing was proven, so
+    /// the next heartbeat has to prove it. Asking at once could go on for ever.
+    pub owes_proof: bool,
+    pub heartbeat: Heartbeat,
+    /// The last check that was requested, and the last one that has ended. The backend works on
+    /// one at a time and in this order, so everything in between can still answer.
+    last_check: u64,
+    ended_check: u64,
     seen: Seen,
 
     /// `DeviceLocked` is set until a health check after the unlock passed.
@@ -168,11 +190,16 @@ impl Control {
             connected: false,
             is_dying: false,
             capabilities: None,
+            reports_events: false,
             min_revision: 0,
             validator: None,
             keys: Keys::new(),
             pace: Pace::new(),
             validation: Validation::NotNeeded,
+            owes_proof: false,
+            heartbeat: Heartbeat::NONE,
+            last_check: 0,
+            ended_check: 0,
             seen: Seen {
                 sequence: 0,
                 connection: 0,
@@ -215,7 +242,101 @@ impl Control {
     /// This is the answer to the last health check, and nothing happened since that makes it
     /// useless.
     pub fn awaits_state(&self, answer: u64) -> bool {
-        matches!(self.validation, Validation::Reading { request_id } if request_id == answer)
+        matches!(self.validation, Validation::Reading { request_id, .. } if request_id == answer)
+    }
+
+    /// A check runs.
+    pub const fn is_checking(&self) -> bool {
+        matches!(self.validation, Validation::Reading { .. })
+    }
+
+    /// Whether the health report of the running check is a good one. Otherwise the check has
+    /// failed, whatever its rest says. A check that was interrupted brings a second report, and
+    /// only that counts.
+    pub fn report_came(&mut self, is_good: bool) {
+        if let Validation::Reading { is_useless, .. } = &mut self.validation {
+            *is_useless = !is_good;
+        }
+    }
+
+    pub const fn is_useless(&self) -> bool {
+        matches!(
+            self.validation,
+            Validation::Reading {
+                is_useless: true,
+                ..
+            }
+        )
+    }
+
+    pub const fn saw_unlock(&self) -> bool {
+        matches!(
+            self.validation,
+            Validation::Reading {
+                saw_unlock: true,
+                ..
+            }
+        )
+    }
+
+    /// The newest revision of the abilities that anybody has mentioned.
+    pub fn known_revision(&self) -> u64 {
+        let own = self.capabilities.as_ref();
+        own.map_or(0, |own| own.capability_revision)
+            .max(self.min_revision)
+    }
+
+    /// The running check may have seen the time before something that is known now. A new one
+    /// follows. A heartbeat is still due, so nothing has to ask for it.
+    pub fn void_check(&mut self) {
+        if let Validation::Reading { is_proof, .. } = self.validation {
+            self.validation = if is_proof {
+                Validation::Needed
+            } else {
+                Validation::NotNeeded
+            };
+        }
+    }
+
+    /// Something has to be proven again. A check that already runs is no proof.
+    pub fn need_proof(&mut self) {
+        self.void_check();
+        self.validation = Validation::Needed;
+    }
+
+    /// The next check.
+    pub fn check(&mut self, request_id: u64, is_needed: bool) {
+        let is_proof = std::mem::take(&mut self.owes_proof) || is_needed;
+        self.last_check = request_id;
+        self.validation = Validation::Reading {
+            request_id,
+            is_proof,
+            is_useless: false,
+            saw_unlock: false,
+        };
+    }
+
+    /// This check was requested on this connection. Its answer may have come already.
+    pub const fn was_asked(&self, answer: u64) -> bool {
+        answer <= self.last_check
+    }
+
+    /// This check was requested on this connection and has not ended. If nobody waits for it
+    /// any more, only its bad news counts.
+    pub const fn is_unanswered(&self, answer: u64) -> bool {
+        self.ended_check < answer && answer <= self.last_check
+    }
+
+    /// The last answer of this check has arrived.
+    pub fn check_ended(&mut self, answer: u64) {
+        if self.is_unanswered(answer) {
+            self.ended_check = answer;
+        }
+    }
+
+    /// A check has waited for so long that it goes before new commands (ADR-0016).
+    pub fn is_overdue(&self, now_us: u64) -> bool {
+        self.connected && !self.needs_user() && self.heartbeat.is_overdue(now_us)
     }
 
     /// An unlock was reported. It ends every lock that was seen before.
@@ -264,6 +385,8 @@ impl Control {
         self.validator = None;
         self.keys.clear();
         self.validation = Validation::NotNeeded;
+        self.owes_proof = false;
+        self.heartbeat = Heartbeat::NONE;
     }
 
     /// The mode of a connection that can be used.

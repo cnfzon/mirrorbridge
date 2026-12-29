@@ -293,6 +293,9 @@ pub struct Stage {
     pub is_light: bool,
     /// The next acknowledgement names another command.
     pub wrong_ack: bool,
+    /// The next calls of these methods end like this after 1 ms, whatever the mock would say.
+    /// `Ok` lets the mock answer. Each method has a row of its own.
+    pub planned: Vec<(Method, Result<(), ControlError>)>,
     /// The next commands fail with these errors. If one says `NotSent`, the phone never
     /// hears of its command.
     pub errors: VecDeque<ControlError>,
@@ -481,6 +484,12 @@ impl Watched {
         }
     }
 
+    fn planned(&self, method: Method) -> Result<(), ControlError> {
+        let mut stage = enter(&self.shared);
+        let found = stage.planned.iter().position(|(own, _)| *own == method);
+        found.map_or(Ok(()), |index| stage.planned.remove(index).1)
+    }
+
     fn note(&self, note: Note) {
         let now = self.clock.now_us();
         enter(&self.shared).journal.push((now, note));
@@ -505,6 +514,10 @@ macro_rules! visit {
             let is_stuck = $self.is_stuck($stuck);
             if is_stuck {
                 std::future::pending::<()>().await;
+            }
+            if let Err(error) = $self.planned($method) {
+                $self.clock.sleep(MS).await;
+                return visit.end(Err(error));
             }
             let result = $call.await;
             visit.end(result)

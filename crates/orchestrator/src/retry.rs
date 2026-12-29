@@ -93,6 +93,14 @@ struct Refusals {
     since_us: Option<u64>,
 }
 
+/// The pace of a locked phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pace {
+    until_us: u64,
+    /// When the call began that the phone refused.
+    called_us: u64,
+}
+
 /// The budget and the schedule of one side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Retry {
@@ -109,7 +117,7 @@ pub(crate) struct Retry {
     request: Option<Request>,
     span: Option<Span>,
     lock: Option<Refusals>,
-    lock_pace_until_us: Option<u64>,
+    pace: Option<Pace>,
     /// `u64::MAX` for a wait that is longer than the limit.
     hint_until_us: Option<u64>,
 }
@@ -171,7 +179,7 @@ impl Retry {
             request: None,
             span: None,
             lock: None,
-            lock_pace_until_us: None,
+            pace: None,
             hint_until_us: None,
         }
     }
@@ -191,7 +199,7 @@ impl Retry {
         self.trial = None;
         self.request = None;
         self.span = None;
-        self.lock_pace_until_us = None;
+        self.pace = None;
         self.hint_until_us = None;
     }
 
@@ -305,7 +313,7 @@ impl Retry {
             Some(backoff_us),
             window_us,
             self.cooldown_until_us,
-            self.lock_pace_until_us,
+            self.pace.map(|pace| pace.until_us),
             self.hint_until_us,
         ];
         let latest = limits.into_iter().flatten().max();
@@ -373,7 +381,7 @@ impl Retry {
     fn begin(&mut self, now_us: u64, is_automatic: bool) {
         self.request = None;
         self.cooldown_until_us = None;
-        self.lock_pace_until_us = None;
+        self.pace = None;
         self.hint_until_us = None;
         self.span = None;
         self.trial = Some(Trial {
@@ -397,9 +405,10 @@ impl Retry {
 
     // --- Locked phone -------------------------------------------------------
 
-    /// The locked phone refused the attempt that runs. That costs none of the budget. If an
-    /// unlock may be the newer news, the next start does not have to wait for the pace.
-    pub fn refused(&mut self, now_us: u64, saw_unlock: bool) {
+    /// The locked phone refused the attempt that runs, in a call that began at `called_us`. That
+    /// costs none of the budget. If an unlock may be the newer news, the next start does not have
+    /// to wait for the pace.
+    pub fn refused(&mut self, now_us: u64, called_us: u64, saw_unlock: bool) {
         let Some(trial) = self.trial.take() else {
             return;
         };
@@ -410,17 +419,21 @@ impl Retry {
         lock.count = lock.count.saturating_add(1).min(MAX_REFUSALS);
         lock.since_us.get_or_insert(now_us);
         if !saw_unlock {
-            self.pace_from(trial.began_us);
+            self.pace_from(trial.began_us, called_us);
         }
     }
 
-    pub fn pace_from(&mut self, at_us: u64) {
-        self.lock_pace_until_us = Some(at_us.saturating_add(LOCK_PACE_US));
+    pub fn pace_from(&mut self, at_us: u64, called_us: u64) {
+        self.pace = Some(Pace {
+            until_us: at_us.saturating_add(LOCK_PACE_US),
+            called_us,
+        });
     }
 
-    /// The phone was unlocked after the refusal.
-    pub fn end_pace(&mut self) {
-        self.lock_pace_until_us = None;
+    /// The phone was unlocked at this time. If that was after the start of the refused call,
+    /// nobody knows which was first, and the next start does not wait for the pace.
+    pub fn unlocked(&mut self, at_us: u64) {
+        self.pace.take_if(|pace| at_us >= pace.called_us);
     }
 
     /// Control waits for a reported unlock. That wait has no limit.
@@ -695,8 +708,8 @@ mod tests {
         let mut at_us = 0;
         retry.begin_first(0);
         for count in 1..MAX_REFUSALS {
-            retry.refused(at_us + 100, false);
-            retry.refused(at_us + 200, false); // The same attempt again.
+            retry.refused(at_us + 100, at_us, false);
+            retry.refused(at_us + 200, at_us, false); // The same attempt again.
             assert_eq!(retry.status().refusals, count);
             assert!(retry.may_go_on(at_us + 200, at_us + 200));
             retry.plan(1, at_us + 200, at_us + 200, false);
@@ -707,7 +720,7 @@ mod tests {
             assert!(retry.start(at_us));
         }
         assert_eq!((retry.charged, retry.starts()), (0, 10));
-        retry.refused(at_us + 50, false);
+        retry.refused(at_us + 50, at_us, false);
         assert_eq!(retry.status().refusals, MAX_REFUSALS);
         assert!(!retry.may_go_on(at_us + 50, at_us + 50), "the eleventh");
     }
@@ -716,7 +729,7 @@ mod tests {
     fn the_lock_ends_the_wait_after_five_minutes_or_eleven_refusals() {
         let mut retry = Retry::of_control(3);
         retry.begin_first(0);
-        retry.refused(7, false);
+        retry.refused(7, 0, false);
         assert!(!retry.is_over(LOCK_LIMIT_US + 6));
         assert!(retry.is_over(LOCK_LIMIT_US + 7));
         retry.stop_lock_clock();
@@ -732,7 +745,7 @@ mod tests {
         for count in 1..=MAX_REFUSALS {
             assert!(!retry.is_over(S), "{count}");
             retry.begin_first(S);
-            retry.refused(S, true);
+            retry.refused(S, S, true);
         }
         assert!(retry.is_over(S));
         retry.forget_refusals();

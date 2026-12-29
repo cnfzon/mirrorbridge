@@ -745,16 +745,23 @@ fn start(
     });
 }
 
-/// The locked phone refused a call. What else was heard while the call ran.
+/// The locked phone refused a call that began at this time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LockRefusal {
+struct LockRefusal {
+    called_us: u64,
+    meanwhile: Meanwhile,
+}
+
+/// What else was heard while the refused call ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meanwhile {
     /// Nothing about the lock, so its end is still to come.
-    Plain,
+    Nothing,
     /// An unlock, and nobody knows which one was first. No other report of it follows.
-    PerhapsOver,
+    Unlock,
     /// Events were lost. If the unlock was one of them, no other report of it follows either
     /// (KI-36). But a loss is no unlock.
-    PerhapsUnheard,
+    Loss,
 }
 
 /// Which part of the control failed.
@@ -849,6 +856,8 @@ impl Step<'_> {
                 if let Some(attempt_id) = self.next_request_id() {
                     let control = &mut self.s.control;
                     control.retry.plan_for_user(attempt_id, now_us);
+                    // A check of the old connection says nothing about the next one.
+                    control.validation = Validation::NotNeeded;
                     control.set(ControlState::Pairing, None);
                 }
             }
@@ -1095,10 +1104,14 @@ impl Step<'_> {
                     self.device_locked();
                     let control = &self.s.control;
                     let began_us = control.retry.trial_began_us();
-                    if began_us.is_some_and(|at_us| control.was_unlocked_since(at_us)) {
-                        LockRefusal::PerhapsOver
-                    } else {
-                        LockRefusal::Plain // Nobody waits for a report without a connection.
+                    let called_us = began_us.unwrap_or(self.core.now_us);
+                    LockRefusal {
+                        called_us,
+                        meanwhile: if control.was_unlocked_since(called_us) {
+                            Meanwhile::Unlock
+                        } else {
+                            Meanwhile::Nothing // Nobody waits for a report without a connection.
+                        },
                     }
                 });
                 self.control_failed(failure, Failed::Connect, refusal);
@@ -1462,13 +1475,22 @@ impl Step<'_> {
         }
         let end = final_state(kind);
         // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
-        let in_doubt = failed == Failed::Cleanup && self.core.doubt.is_some();
-        if in_doubt && end.is_none() {
-            if self.s.control.is_dying {
-                // This was its last release, so the connection ends now.
-                self.hear_hint(Some(failure));
+        if failed == Failed::Cleanup && self.core.doubt.is_some() {
+            let control = &self.s.control;
+            match end {
+                None => {
+                    if control.is_dying {
+                        // This was its last release, so the connection ends now.
+                        self.hear_hint(Some(failure));
+                    }
+                    return;
+                }
+                // The end of the operation can still be reported on a link that works.
+                Some(end) if !control.is_dying && !control.is_leaving() => {
+                    return self.needs_user(end);
+                }
+                Some(_) => {}
             }
-            return;
         }
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
@@ -1487,8 +1509,9 @@ impl Step<'_> {
         let is_first = control.retry.trial_began_us().is_some();
         match refusal {
             Some(refusal) => {
-                let saw_unlock = refusal == LockRefusal::PerhapsOver;
-                control.retry.refused(now_us, saw_unlock);
+                let saw_unlock = refusal.meanwhile == Meanwhile::Unlock;
+                let retry = &mut control.retry;
+                retry.refused(now_us, refusal.called_us, saw_unlock);
             }
             None => control.retry.charge(),
         }
@@ -1496,22 +1519,20 @@ impl Step<'_> {
             return self.needs_user(ControlState::Failed);
         }
         // Without events nobody would ever hear of the unlock. A new connection asks.
-        let is_open = control.link == Link::Open;
-        if kind == ErrorKind::DeviceLocked && is_open && control.reports_events {
+        let can_hear = control.link == Link::Open && control.reports_events;
+        let refusal = refusal.filter(|_| kind == ErrorKind::DeviceLocked && can_hear);
+        if let Some(refusal) = refusal.filter(|_| !is_first) {
+            control.retry.pace_from(now_us, refusal.called_us);
+        }
+        if refusal.is_some_and(|refusal| refusal.meanwhile != Meanwhile::Loss) {
             if !control.retry.has_next() {
                 // No unlock could help any more.
                 return self.needs_user(ControlState::Failed);
-            }
-            if !is_first {
-                control.retry.pace_from(now_us);
             }
             control.retry.stop_lock_clock();
             control.refused_us = now_us;
             let reason = RecoveryReason::WaitingForUnlock;
             control.set(ControlState::Recovering, Some(reason));
-            if refusal == Some(LockRefusal::PerhapsUnheard) {
-                self.end_unlock_wait();
-            }
         } else {
             let reason = self.recovery_reason();
             self.s.control.set(ControlState::Recovering, Some(reason));
@@ -1660,6 +1681,8 @@ impl Step<'_> {
         let control = &mut self.s.control;
         let old = (control.awaits_unlock, control.unlock_from_us);
         control.end_older_lock(observed_us, self.core.now_us);
+        // Also if a loss has ended the wait and the old link still closes.
+        control.retry.unlocked(observed_us.min(self.core.now_us));
         control.awaits_unlock = false;
         // A check that already runs may still answer with the lock from before. But it goes on if
         // no lock is known, and a proof also if this unlock was known. Otherwise a backend that
@@ -1679,9 +1702,6 @@ impl Step<'_> {
             return;
         }
         if control.recovery == Some(RecoveryReason::WaitingForUnlock) {
-            if control.unlock_from_us.is_none() {
-                control.retry.end_pace();
-            }
             self.end_unlock_wait();
         } else if control.locked
             && control.connected
@@ -2056,12 +2076,15 @@ impl Step<'_> {
                 *kind = ErrorKind::Transient;
             }
             // For the budget, it stays a refusal, unless the link failed before (ADR-0024).
-            refusal = (!control.is_dying).then_some(if is_unclear {
-                LockRefusal::PerhapsOver
-            } else if control.lost_us.is_some_and(|at_us| at_us >= began_us) {
-                LockRefusal::PerhapsUnheard
-            } else {
-                LockRefusal::Plain
+            refusal = (!control.is_dying).then_some(LockRefusal {
+                called_us: began_us,
+                meanwhile: if is_unclear {
+                    Meanwhile::Unlock
+                } else if control.lost_us.is_some_and(|at_us| at_us >= began_us) {
+                    Meanwhile::Loss
+                } else {
+                    Meanwhile::Nothing
+                },
             });
         }
         if !self.s.cleanup.awaits(call) {

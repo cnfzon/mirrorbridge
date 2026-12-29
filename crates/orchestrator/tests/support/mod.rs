@@ -1302,6 +1302,13 @@ pub fn check_invariants(state: &State) -> Result<(), &'static str> {
         state.doubt().is_none() || inputs.control != ControlState::Ready,
         "a doubt excludes Ready",
     )?;
+    let is_trying = state
+        .retry_status(Subsystem::Control)
+        .is_some_and(|status| status.is_trying);
+    ensure(
+        inputs.control != ControlState::Ready || !is_trying,
+        "Ready needs a connection that has answered a check",
+    )?;
     if inputs.control == ControlState::Disabled {
         ensure(
             [
@@ -1410,6 +1417,12 @@ pub fn check_transition(
     if old.session_id != new.session_id {
         return Ok(());
     }
+    ensure(
+        new.control.state != ControlState::Ready
+            || count(|e| matches!(e, Effect::Connect { .. } | Effect::Disconnect { .. })) == 0
+            || new.lifecycle != SessionLifecycle::Running,
+        "Ready needs a connection",
+    )?;
     // P1B2-P13-02. Several visible changes can happen in one catch-up.
     let same = SessionSnapshot {
         revision: old.revision,

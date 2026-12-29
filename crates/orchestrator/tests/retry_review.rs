@@ -394,8 +394,8 @@ fn a_later_refused_release_keeps_the_pace() {
     }
 }
 
-/// The backend dates the unlock before the refusal, and the state hears of it afterwards. Nobody
-/// knows which was first, so the wait ends, but not the 30 s.
+/// The unlock is older than the refused call, and the state hears of it afterwards. Then the
+/// refusal is the newer news, so the wait ends, but not the 30 s.
 #[test]
 fn an_unlock_that_is_older_than_the_refusal_keeps_the_pace() {
     let mut sim = Sim::active(CoordinateMode::Both);
@@ -414,7 +414,9 @@ fn an_unlock_that_is_older_than_the_refusal_keeps_the_pace() {
     let started = sim.log.iter().find(is_connect).expect("a start").0;
     sim.run(MS);
     let answer = finish_release(&sim, Err(LOCKED.into()));
-    let unlock = heard(&sim, Some(BackendEventKind::DeviceUnlocked));
+    let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+    sender.send(BackendEventKind::DeviceUnlocked, sim.now - 1);
+    let unlock = ControlEvent::Observed(Box::new(receiver.read()));
     sim.now += MS;
     sim.control(answer);
     assert_eq!(status(&sim, Subsystem::Control).next_start_us, None);

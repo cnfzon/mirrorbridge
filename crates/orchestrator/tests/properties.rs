@@ -289,10 +289,20 @@ fn p4_the_same_steps_give_the_same_trace() {
     });
 }
 
-/// A caller that serves deadlines late gets the same result as a punctual one.
+/// A caller that serves deadlines late gets the same result as a punctual one, until the retry
+/// scheduler starts something. A start is an act of the present: a late caller gets it once, at
+/// the time of its call, and with the new epoch everything after it is different.
 #[test]
 fn p4_late_deadlines_give_the_same_trace() {
     let several = Met::new("several deadlines had passed at once");
+    let started = Met::new("a start was among them");
+    let starts = |effects: &[Effect]| {
+        [
+            |e: &Effect| matches!(e, Effect::StartReceiver { .. }),
+            |e: &Effect| matches!(e, Effect::Connect { .. }),
+        ]
+        .map(|is_start| effects.iter().filter(|effect| is_start(effect)).count())
+    };
     check(
         "P4 late deadlines",
         (case(), 0..4_000_000_u64),
@@ -310,14 +320,21 @@ fn p4_late_deadlines_give_the_same_trace() {
             }
             let last = reduce(&state, Event::Tick, end);
             effects.extend(last.effects);
-            prop_assert_eq!(at_once.next, last.next);
             prop_assert!(at_once.effects.len() <= MAX_EFFECTS);
+            let punctual = starts(&effects);
+            if punctual != [0, 0] {
+                started.count(true);
+                prop_assert_eq!(starts(&at_once.effects), punctual.map(|count| count.min(1)));
+                return Ok(());
+            }
+            prop_assert_eq!(at_once.next, last.next);
             prop_assert_eq!(at_once.effects, effects);
             several.count(served > 1);
             Ok(())
         },
     );
     several.at_least(CASES / 5);
+    started.at_least(CASES / 100);
 }
 
 #[test]
@@ -761,6 +778,14 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
                 seen.broken = seen
                     .impaired_us
                     .is_some_and(|since| seen.broken || (alive && sim.now >= since + 2_000 * MS));
+                if !sim.receiver_starts().is_empty() {
+                    // A new connection begins, and the observer knows only the first one.
+                    let expired = sim.now >= seen.evidence_us + 2_000 * MS;
+                    prop_assert!(expired || seen.broken, "evidence at {}", seen.evidence_us);
+                    lost.count(expired);
+                    rebuilt.count(!expired);
+                    return Ok(());
+                }
                 let stale = sim.has(ClosingCause::StreamStale);
                 if stale && !was_stale {
                     (seen.closed, seen.fast) = (seen.order, 0);
@@ -783,11 +808,6 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
             let needed = sim.reconnects(Subsystem::Stream);
             let reason = expired || seen.broken;
             prop_assert_eq!(needed, reason, "evidence at {}", seen.evidence_us);
-            rebuilt.count(seen.broken && !expired);
-            if expired {
-                lost.count(true);
-                break; // The scheduler of P1B-3 takes over.
-            }
         }
         Ok(())
     });

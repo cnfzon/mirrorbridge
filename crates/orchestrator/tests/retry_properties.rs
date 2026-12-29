@@ -210,6 +210,8 @@ fn one_act() -> impl Strategy<Value = Act> {
         1 => Just(Act::Stop),
         3 => Just(Act::Lock),
         5 => Just(Act::Unlock),
+        1 => (0..2 * S).prop_map(Act::LateUnlock),
+        3 => Just(Act::RetryWithAnswer),
         2 => Just(Act::LoseEvents),
         1 => Just(Act::AuthorizationLost),
         3 => Just(Act::Call),
@@ -370,11 +372,21 @@ type Parts = (u64, Vec<Try>, Vec<Look>, Vec<(u64, Act)>, bool, u64, u64);
 /// Releases of a connection that works are refused, and something comes while they run.
 fn refusals() -> impl Strategy<Value = (u64, Vec<Result<(), Error>>, Vec<Act>)> {
     let later = prop_oneof![2 => Just(Ok(())), 1 => error(60).prop_map(Err)];
-    let crossing = select(vec![Act::Unlock, Act::LoseEvents, Act::Break, Act::Lock]);
+    let crossing = select(vec![
+        Act::Unlock,
+        Act::LateUnlock(MS / 2),
+        Act::LateUnlock(500 * MS),
+        Act::LoseEvents,
+        Act::LoseEvents,
+        Act::Break,
+        Act::Lock,
+        Act::Retry,
+        Act::Select(1),
+    ]);
     let some = (
         select(vec![MS, 900 * MS]),
         prop::collection::vec(later, 1..5),
-        prop::collection::vec(crossing, 0..4),
+        prop::collection::vec(crossing, 0..6),
     );
     prop_oneof![2 => Just((MS, Vec::new(), Vec::new())), 1 => some]
 }
@@ -681,22 +693,29 @@ fn p7_p8_one_request_one_start(moments: &[Moment], counts: &Counts) -> Verdict {
 /// starts by itself. P11. After the end of the session nothing starts at all.
 fn p10_p11_the_end_is_the_end(moments: &[Moment], counts: &Counts) -> Verdict {
     let (mut is_over, mut stream_over, mut is_stopped) = (false, false, false);
+    // The user has chosen, and the new connection has not begun. Whatever the old one still says
+    // is no reason against it.
+    let mut is_leaving = false;
     for moment in moments {
         match moment.fact {
             Some(Fact::Stopped) => {
                 is_stopped = true;
                 counts.count("P11: the user stopped a session", true);
             }
-            Some(fact) if fact.is_of_user() => is_over = false,
+            Some(fact) if fact.is_of_user() => {
+                is_over = false;
+                is_leaving = true;
+            }
             Some(
                 Fact::ConnectFailed(kind, _)
                 | Fact::Checked(Err((kind, _)))
                 | Fact::Released(Err((kind, _))),
             ) if is_final(kind) => {
-                is_over = true;
-                counts.count("P10: an error for the user", true);
+                is_over |= !is_leaving;
+                counts.count("P10: an error for the user", !is_leaving);
+                counts.count("P10: an old error after the choice", is_leaving);
             }
-            Some(Fact::AuthorizationLost) => is_over = true,
+            Some(Fact::AuthorizationLost) => is_over |= !is_leaving,
             _ => {}
         }
         stream_over |= moment.stream_fact == Some(StreamFact::Fatal);
@@ -712,6 +731,7 @@ fn p10_p11_the_end_is_the_end(moments: &[Moment], counts: &Counts) -> Verdict {
             "P10: the stream starts at {}",
             moment.at_us
         );
+        is_leaving &= moment.connects.is_none();
         is_over |= moment
             .control_state
             .is_some_and(|state| state == mirrorbridge_contracts::ControlState::Failed);
@@ -808,8 +828,8 @@ fn p14_refusals(moments: &[Moment], counts: &Counts) -> Verdict {
         if after.fact.is_some_and(|fact| fact.is_of_user()) {
             (refusals, first_us, paced) = (0, None, None);
         }
-        if after.fact == Some(Fact::Unlocked) {
-            unlocked_us = Some(after.at_us);
+        if let Some(Fact::Unlocked(at_us)) = after.fact {
+            unlocked_us = unlocked_us.max(Some(at_us));
         }
         let is_automatic = asked.is_automatic(after);
         if is_automatic {
@@ -984,7 +1004,9 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
         ("a gap between two reports", 800),
         ("a hint for a planned start", 300),
         ("a late actor", 30_000),
+        ("a click: with the answer of a check", 1_000),
         ("a later release: refused", 2_000),
+        ("news of a link that closes", 3_000),
         ("a release that fails: a loss", 2_000),
         ("a release that fails: an unlock", 2_000),
         ("a release that fails: the link ends", 2_000),
@@ -1334,7 +1356,7 @@ fn an_hour_of_mixed_faults() {
     let report = long("an hour of faults", line, HOUR);
     assert!(report.connections > 200 && report.receivers > 5);
     // The same on Linux and Windows. A change of the rules may change it on purpose.
-    assert_eq!(report.trace, 0xCAF7_F211_0811_7CF7, "{:#x}", report.trace);
+    assert_eq!(report.trace, 0x24B4_68DF_FB74_4061, "{:#x}", report.trace);
 }
 
 /// The phone locks and refuses for hours. Without the user, control ends after 11 refusals.

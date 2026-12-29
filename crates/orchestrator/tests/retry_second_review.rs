@@ -1,0 +1,609 @@
+//! What the second independent review of S5 found, at the level of the reducer. Each test failed
+//! before its fix, or covers a rule that no other test noticed when it was taken out.
+#[path = "support/judge.rs"]
+mod judge;
+#[path = "support/line.rs"]
+mod line;
+#[path = "support/plan.rs"]
+mod plan;
+mod support;
+
+use line::{Act, Look, Try};
+use mirrorbridge_contracts::{
+    BackendEventKind, ControlState, CoordinateMode, Delivery, ErrorKind, RecoveryReason,
+    StreamState,
+};
+use mirrorbridge_control::backend_events;
+use mirrorbridge_orchestrator::{
+    ClosingCause, ControlEvent, Effect, Event, Failure, ReadRefusal, RetryStatus, Subsystem,
+    UiEvent, UserEvent,
+};
+use plan::*;
+use support::{
+    dpi, key, portrait, target, Auto, Sim, ALL_VERIFIED, ERROR_KINDS, LANDSCAPE_FRAME, MS,
+    PORTRAIT_FRAME,
+};
+
+fn status(sim: &Sim) -> RetryStatus {
+    sim.state
+        .retry_status(Subsystem::Control)
+        .expect("a session")
+}
+
+/// What the event channel of the current connection says. `None` stands for a lost event.
+fn heard_at(sim: &Sim, kind: Option<BackendEventKind>, at_us: u64) -> ControlEvent {
+    let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+    match kind {
+        Some(kind) => sender.send(kind, at_us),
+        None => sender.report_lost(1),
+    }
+    ControlEvent::Observed(Box::new(receiver.read()))
+}
+
+fn report(sim: &mut Sim, kind: Option<BackendEventKind>) {
+    let event = heard_at(sim, kind, sim.now);
+    sim.control(event);
+}
+
+fn disconnects(sim: &Sim) -> usize {
+    sim.count(|effect| matches!(effect, Effect::Disconnect { .. }))
+}
+
+const NO_RELEASE: Auto = Auto {
+    release: false,
+    ..Auto::ALL
+};
+const NO_CHECK: Auto = Auto {
+    read_state: false,
+    ..Auto::ALL
+};
+
+fn finish_release(sim: &Sim, began_us: u64, result: Result<(), Failure>) -> ControlEvent {
+    let (_, cleanup_id, attempt) = sim.release();
+    ControlEvent::CleanupFinished {
+        cleanup_id,
+        attempt,
+        began_us,
+        result,
+    }
+}
+
+/// Time passes until the state asks for the next check. Nobody answers it.
+fn until_check(sim: &mut Sim) -> u64 {
+    sim.auto = NO_CHECK;
+    let reads = |sim: &Sim| sim.count(|effect| matches!(effect, Effect::ReadState { .. }));
+    let before = reads(sim);
+    while reads(sim) == before {
+        sim.run(MS);
+    }
+    sim.state_request()
+}
+
+fn check_fails(sim: &mut Sim, request_id: u64, failure: Failure) {
+    sim.control(ControlEvent::StateRead {
+        request_id,
+        began_us: sim.now,
+        result: Err(failure),
+    });
+}
+
+fn check_works(sim: &mut Sim, request_id: u64) {
+    sim.control(ControlEvent::StateRead {
+        request_id,
+        began_us: sim.now,
+        result: Ok(Box::new(sim.state_reading())),
+    });
+}
+
+/// Control works again after one charged attempt, and nothing is proven for 30 s yet.
+fn after_one_attempt(mode: CoordinateMode) -> Sim {
+    let mut sim = Sim::active(mode);
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    sim.run(2 * S);
+    let found = status(&sim);
+    assert_eq!((found.used_attempts, found.is_trying), (1, false));
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+    sim
+}
+
+// --- A click and the answer of a check in one batch (K1) --------------------------------
+
+/// A heartbeat runs, and its good answer comes in the same batch as the click. The user clicks
+/// because the phone was locked, or because its metrics were missing.
+fn click_during_a_check(mode: CoordinateMode, is_locked: bool) -> Sim {
+    let mut sim = Sim::new(mode);
+    sim.reports_events = false;
+    sim.verify(ALL_VERIFIED);
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.confirm();
+    assert!(sim.is_open());
+    if is_locked {
+        sim.locked = Some(true);
+    } else {
+        sim.metrics = None;
+    }
+    sim.run(3 * S);
+    assert!(!sim.is_open());
+    // From now on, nobody answers a check or a connect by itself.
+    let request_id = until_check(&mut sim);
+    sim.auto.connect = false;
+    sim.locked = Some(false);
+    if !is_locked {
+        sim.metrics = Some(portrait());
+    }
+    let read = ControlEvent::StateRead {
+        request_id,
+        began_us: sim.now - 5 * MS,
+        result: Ok(Box::new(sim.state_reading())),
+    };
+    let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+    sim.send_batch(vec![
+        Event::User {
+            session_id,
+            event: UserEvent::RetryControl,
+        },
+        Event::Control {
+            session_id,
+            control_epoch,
+            event: read,
+        },
+    ]);
+    assert_eq!(sim.control_epoch(), control_epoch + 1, "another connection");
+    sim
+}
+
+/// The first state of a connection comes from its own health check (ADR-0003, ADR-0004), and
+/// never from the one before.
+#[test]
+fn an_old_check_makes_no_new_connection_ready() {
+    for (mode, is_locked) in [
+        (CoordinateMode::Relative, true),
+        (CoordinateMode::Both, true),
+        (CoordinateMode::Absolute, true),
+        (CoordinateMode::Absolute, false),
+    ] {
+        let mut sim = click_during_a_check(mode, is_locked);
+        assert_eq!(sim.view().control.state, ControlState::Pairing, "{mode:?}");
+        sim.connected(); // No check of this connection has an answer.
+        sim.run(500 * MS);
+        assert!(!sim.is_open(), "{mode:?} {is_locked}");
+        let id = sim.submit(None, key(true));
+        sim.run(10 * MS);
+        assert!(!sim.was_dispatched(id), "{mode:?} {is_locked}");
+        // Its own check opens input as always, once the new geometry is known.
+        let request_id = sim.state_request();
+        sim.auto = Auto::ALL;
+        check_works(&mut sim, request_id);
+        sim.confirm();
+        sim.run(5 * S);
+        assert!(sim.is_open(), "{mode:?} {is_locked}: {:?}", sim.causes());
+    }
+}
+
+// --- The old link in doubt (KI-34, K3) --------------------------------------------------
+
+/// The end of the operation can still be reported on this link, whoever says that only the
+/// user can go on: an event, a heartbeat or the release.
+#[test]
+fn in_doubt_a_final_error_of_the_release_keeps_the_link() {
+    for kind in ERROR_KINDS {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto = NO_RELEASE;
+        sim.clear();
+        let sequence = sim.lose_a_command();
+        let (epoch, id, attempt) = sim.release();
+        sim.finish_cleanup(epoch, id, attempt, Err(kind));
+        sim.run(MS);
+        assert_eq!(disconnects(&sim), 0, "{kind:?}");
+        assert!(sim.has(ClosingCause::ReleasePending), "{kind:?}");
+        let state = match kind {
+            ErrorKind::AuthExpired => ControlState::Unauthorized,
+            ErrorKind::PermissionDenied => ControlState::Failed,
+            ErrorKind::HardwareUnsupported
+            | ErrorKind::ProtocolMismatch
+            | ErrorKind::UnsupportedOperation => ControlState::Unsupported,
+            _ => continue,
+        };
+        assert_eq!(sim.view().control.state, state, "{kind:?}");
+        // Now nothing more can come.
+        report(
+            &mut sim,
+            Some(BackendEventKind::OperationEnded {
+                command_sequence: sequence,
+            }),
+        );
+        assert!(sim.state.doubt().is_some_and(|doubt| doubt.end_reported()));
+        assert_eq!(disconnects(&sim), 1, "{kind:?}");
+        assert!(sim.has(ClosingCause::ReleasePending), "{kind:?}");
+    }
+}
+
+/// A backend without events can never report the end of the operation, so nothing keeps its link.
+#[test]
+fn a_doubt_does_not_keep_the_link_of_a_backend_without_events() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.reports_events = false;
+    sim.verify(ALL_VERIFIED);
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.confirm();
+    assert!(sim.is_open(), "{:?}", sim.causes());
+    sim.lose_a_command();
+    sim.clear();
+    let request_id = until_check(&mut sim);
+    check_fails(&mut sim, request_id, ErrorKind::AuthExpired.into());
+    sim.run(60 * S);
+    assert_eq!(sim.view().control.state, ControlState::Unauthorized);
+    assert!(sim.state.doubt().is_some());
+    assert_eq!(disconnects(&sim), 1, "nobody can report the end");
+}
+
+/// The end of an operation can only be reported on its own connection.
+#[test]
+fn a_doubt_of_an_older_connection_keeps_no_link() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.lose_a_command();
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    sim.run(2 * S);
+    assert_eq!((sim.connects(), sim.control_epoch()), (2, 2));
+    assert!(sim.state.doubt().is_some());
+    sim.clear();
+    let request_id = until_check(&mut sim);
+    check_fails(&mut sim, request_id, ErrorKind::AuthExpired.into());
+    sim.run(60 * S);
+    assert_eq!(sim.view().control.state, ControlState::Unauthorized);
+    assert_eq!(disconnects(&sim), 1, "nobody can report it on this one");
+}
+
+// --- A locked phone (ADR-0024) ----------------------------------------------------------
+
+/// `connect` is refused with a hint of 250 s, and then the first release of the next connection
+/// is refused while this happens. The five minutes began with the first refusal and go on.
+#[test]
+fn a_loss_during_the_refused_release_does_not_begin_new_five_minutes() {
+    for (act, expected) in [
+        (Act::Unlock, vec![0, 250_000, 250_512, 280_512]),
+        (Act::LoseEvents, vec![0, 250_000, 280_000]),
+    ] {
+        let refused = Try::Fails {
+            error: hinted(LOCKED, 250_000),
+            after_us: 0,
+        };
+        let mut tries = vec![Try::lasts(0), refused, REFUSED_RELEASE];
+        tries.extend([fails_after(LOCKED, 0); 30]);
+        let mut line = quiet_line(tries);
+        // The crossing is for a release that fails, and only this one does.
+        line.crossing = vec![act];
+        let first = run_until_connect(&mut line, 2);
+        run(&mut line, 3_600 * S);
+        let starts = connects(&line);
+        let starts: Vec<_> = starts.iter().map(|at| (at - first) / MS).collect();
+        assert_eq!(starts, expected, "{act:?}");
+        assert_eq!(control_state(&line), ControlState::Failed);
+    }
+}
+
+/// When the next start comes after a refused later release. The call begins at 0 and is refused
+/// after 10 ms. The unlock is reported before the answer or after it, and its report says when it
+/// happened. `lost_us` is when events were lost.
+fn start_after(unlock_at: i64, is_heard_later: bool, lost_us: Option<u64>) -> u64 {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.run(S);
+    sim.auto = NO_RELEASE;
+    sim.ui(UiEvent::DpiChanged(dpi(144)));
+    let began_us = sim.now;
+    let answer = finish_release(&sim, began_us, Err(LOCKED.into()));
+    let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+    let mut hear = |sim: &mut Sim, kind: Option<BackendEventKind>, at_us: u64| {
+        match kind {
+            Some(kind) => sender.send(kind, at_us),
+            None => sender.report_lost(1),
+        }
+        sim.control(ControlEvent::Observed(Box::new(receiver.read())));
+    };
+    let refused_us = began_us + 10 * MS;
+    let unlock_us = began_us.saturating_add_signed(unlock_at);
+    let unlocked = Some(BackendEventKind::DeviceUnlocked);
+    if let Some(at_us) = lost_us.filter(|at_us| *at_us < 10 * MS) {
+        sim.now = began_us + at_us;
+        hear(&mut sim, None, 0);
+    }
+    if !is_heard_later {
+        sim.now = sim.now.max(unlock_us);
+        hear(&mut sim, unlocked, unlock_us);
+    }
+    sim.now = refused_us;
+    sim.control(answer);
+    if let Some(at_us) = lost_us.filter(|at_us| *at_us >= 10 * MS) {
+        sim.now = began_us + at_us;
+        hear(&mut sim, None, 0);
+    }
+    if is_heard_later {
+        sim.now = (sim.now + 1).max(unlock_us);
+        hear(&mut sim, unlocked, unlock_us);
+    }
+    status(&sim).next_start_us.expect("a plan") - refused_us
+}
+
+/// The time in the report counts, and not the time at which it is heard. An unlock from before
+/// the refused call is older than the lock that refused it.
+#[test]
+fn an_unlock_during_the_refused_call_counts_by_its_time() {
+    let pace = 30 * S;
+    for unlock_at in [0, 1, 5_000, 9_999] {
+        for is_heard_later in [false, true] {
+            let wait = start_after(unlock_at, is_heard_later, None);
+            assert!(wait < 2 * S, "{unlock_at} {is_heard_later}: {wait}");
+        }
+    }
+    for unlock_at in [10_000, 10_001, 90_000] {
+        let wait = start_after(unlock_at, true, None);
+        assert!(wait < 2 * S, "{unlock_at}: {wait}");
+    }
+    for unlock_at in [-1, -10_000] {
+        assert_eq!(start_after(unlock_at, true, None), pace, "{unlock_at}");
+    }
+}
+
+/// A loss ended the wait, and the unlock is reported on the old link while it closes. It ends the
+/// pace as well as without the loss.
+#[test]
+fn an_unlock_after_a_loss_still_ends_the_pace() {
+    for lost_us in [5_000, 10_000, 12_000] {
+        let wait = start_after(15_000, true, Some(lost_us));
+        assert!(wait < 2 * S, "{lost_us}: {wait}");
+        let wait = start_after(-1, true, Some(lost_us));
+        assert!(wait >= 30 * S, "{lost_us}: {wait}");
+    }
+}
+
+/// Events that nobody read for a second count as lost, also for a refusal (KI-36).
+#[test]
+fn events_that_nobody_read_count_as_lost_for_the_refusal() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto = NO_RELEASE;
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    sim.clear();
+    while sim.connects() == 0 {
+        sim.run(MS);
+    }
+    let answer = finish_release(&sim, sim.now, Err(LOCKED.into()));
+    let old = heard_at(&sim, Some(BackendEventKind::GeometryChanged), sim.now);
+    sim.now += 1_000 * MS;
+    sim.control(old);
+    sim.control(answer);
+    let found = status(&sim);
+    assert_eq!(found.refusals, 1);
+    let recovery = sim.view().control.recovery;
+    assert_ne!(recovery, Some(RecoveryReason::WaitingForUnlock));
+    assert!(found.next_start_us.is_some());
+}
+
+/// The five minutes end while an attempt runs. Its connection opens, and then the first release is
+/// refused. It would wait for a report on that link, but the pause comes first (A24-26).
+#[test]
+fn a_refusal_after_the_five_minutes_is_the_pause_and_no_wait() {
+    for (start_s, state) in [
+        (294, ControlState::Recovering),
+        (295, ControlState::Failed),
+        (299, ControlState::Failed),
+    ] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto = Auto {
+            connect: false,
+            release: false,
+            ..Auto::ALL
+        };
+        report(&mut sim, Some(BackendEventKind::Disconnected));
+        sim.run(S);
+        let first_us = sim.now;
+        let refused = hinted(LOCKED, start_s * 1_000).into();
+        sim.control(ControlEvent::ConnectFailed(refused));
+        sim.wait(start_s * S);
+        assert_eq!(sim.count(|e| matches!(e, Effect::Connect { .. })), 3);
+        sim.wait(4 * S);
+        sim.connected();
+        let answer = finish_release(&sim, sim.now, Err(LOCKED.into()));
+        sim.wait(S);
+        assert_eq!(sim.now, first_us + (start_s + 5) * S);
+        sim.control(answer);
+        assert_eq!(sim.view().control.state, state, "start at {start_s} s");
+        assert_eq!(status(&sim).next_start_us, None, "{start_s}");
+        let closed = usize::from(state == ControlState::Failed);
+        assert_eq!(disconnects(&sim), closed, "{start_s}");
+    }
+}
+
+/// RT-03-09. The release of a held key fails right before its limit of 1,000 ms. Until then the
+/// link stays, and the delay counts from the failure.
+#[test]
+fn rt_03_09_a_release_that_fails_after_999_ms() {
+    let mut line = plan::line(vec![Try::GOOD, Try::GOOD], vec![Look::GOOD]);
+    run(&mut line, 3 * S);
+    line.release_us = 999 * MS;
+    line.later = vec![Err(ErrorKind::Transient.into())];
+    line.act(0, Act::Release);
+    let began = line.now;
+    run(&mut line, 998 * MS);
+    assert!(has(&line, ClosingCause::ReleasePending));
+    assert_eq!(line.times(line::Seen::Disconnect), []);
+    let next = run_until_connect(&mut line, 2);
+    assert_eq!(next, began + 999 * MS + control_delay(1, 1));
+    assert_eq!(line.times(line::Seen::Disconnect), [began + 999 * MS]);
+    assert!(has(&line, ClosingCause::ReleasePending));
+    run(&mut line, 3 * S);
+    assert!(!has(&line, ClosingCause::ReleasePending));
+    assert_eq!(connects(&line).len(), 1);
+    assert_eq!(receivers(&line), []);
+}
+
+// --- Hints (ADR-0026) -------------------------------------------------------------------
+
+/// A check that does not end the link delays nothing.
+#[test]
+fn the_hint_of_a_first_failed_check_delays_nothing() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    let request_id = until_check(&mut sim);
+    let failure = hinted(ErrorKind::Transient, 250_000).into();
+    check_fails(&mut sim, request_id, failure);
+    sim.auto = Auto::ALL;
+    sim.run(20 * S);
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    let next = status(&sim).next_start_us;
+    assert!(next.is_some_and(|at| at <= sim.now + 600 * MS), "{next:?}");
+}
+
+#[test]
+fn the_hint_of_a_stale_session_counts_like_that_of_a_lost_transport() {
+    for kind in [LOST, ErrorKind::StaleSession] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        let sequence = sim.dispatch(None, key(true));
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::NotSent,
+            error: Some(hinted(kind, 20_000).into()),
+        });
+        let next = status(&sim).next_start_us;
+        assert_eq!(next, Some(sim.now + 20 * S), "{kind:?}");
+    }
+}
+
+/// A read of the barrier had not returned when the link ended.
+#[test]
+fn the_hint_of_a_lost_read_of_the_barrier_moves_the_plan() {
+    let mut sim = Sim::active(CoordinateMode::Absolute);
+    sim.auto = Auto {
+        read_geometry: false,
+        ..Auto::ALL
+    };
+    sim.clear();
+    sim.set_picture(LANDSCAPE_FRAME);
+    sim.frame();
+    sim.run(200 * MS);
+    let request_id = sim.geometry_request();
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    // The phone turns back, so nobody waits for that read any more.
+    sim.set_picture(PORTRAIT_FRAME);
+    let mut reading = sim.geometry_reading();
+    reading.metrics = None;
+    reading.refusal = Some(ReadRefusal {
+        failure: hinted(LOST, 20_000).into(),
+        began_us: sim.now,
+    });
+    sim.control(ControlEvent::GeometryRead {
+        request_id,
+        reading,
+    });
+    assert_eq!(status(&sim).next_start_us, Some(sim.now + 20 * S));
+}
+
+// --- The healthy span of control (ADR-0025) ---------------------------------------------
+
+const MODES: [CoordinateMode; 3] = [
+    CoordinateMode::Relative,
+    CoordinateMode::Both,
+    CoordinateMode::Absolute,
+];
+
+/// In every mode, 30 s of heartbeats renew the budget, and 29 s do not.
+#[test]
+fn control_earns_its_budget_in_every_mode() {
+    for mode in MODES {
+        let mut sim = after_one_attempt(mode);
+        let began_us = sim.now;
+        while status(&sim).used_attempts > 0 {
+            sim.run(MS);
+            assert!(sim.now < began_us + 40 * S, "{mode:?}");
+        }
+        // It took the two seconds before this function too, and one heartbeat at most.
+        let lasted = sim.now - began_us;
+        assert!((27 * S..=32 * S).contains(&lasted), "{mode:?}: {lasted}");
+    }
+}
+
+/// Missing metrics close input in the mode `Absolute`, but the connection is healthy.
+#[test]
+fn missing_metrics_do_not_break_the_span() {
+    for mode in MODES {
+        let mut sim = after_one_attempt(mode);
+        sim.run(10 * S);
+        let metrics = sim.metrics.take();
+        sim.run(5 * S);
+        let state = if mode == CoordinateMode::Absolute {
+            ControlState::Recovering
+        } else {
+            ControlState::Ready
+        };
+        assert_eq!(sim.view().control.state, state, "{mode:?}");
+        sim.metrics = metrics;
+        sim.run(17 * S);
+        assert_eq!(status(&sim).used_attempts, 0, "{mode:?}");
+    }
+}
+
+/// A check that was replaced and fails is a failed heartbeat too.
+#[test]
+fn a_late_failed_check_breaks_the_span() {
+    for (fails, used) in [(false, 0), (true, 1)] {
+        let mut sim = after_one_attempt(CoordinateMode::Relative);
+        sim.run(20 * S);
+        let old = until_check(&mut sim);
+        // Lost events: a proof replaces the check that still runs.
+        report(&mut sim, None);
+        let new = sim.state_request();
+        assert_ne!(new, old);
+        if fails {
+            check_fails(&mut sim, old, ErrorKind::Timeout.into());
+        }
+        sim.auto = Auto::ALL;
+        check_works(&mut sim, new);
+        sim.run(12 * S);
+        let found = status(&sim).used_attempts;
+        assert_eq!(found, used, "the old check fails: {fails}");
+    }
+}
+
+/// Every error of a proof breaks the span, except that the phone is locked.
+#[test]
+fn a_proof_that_ends_with_new_abilities_breaks_the_span() {
+    for (fails, used) in [(false, 0), (true, 1)] {
+        let mut sim = after_one_attempt(CoordinateMode::Relative);
+        sim.run(20 * S);
+        sim.auto = NO_CHECK;
+        report(&mut sim, None);
+        let request_id = sim.state_request();
+        if fails {
+            check_fails(&mut sim, request_id, ErrorKind::CapabilityChanged.into());
+        } else {
+            check_works(&mut sim, request_id);
+        }
+        sim.auto = Auto::ALL;
+        sim.run(12 * S);
+        assert_eq!(sim.view().control.state, ControlState::Ready);
+        let found = status(&sim).used_attempts;
+        assert_eq!(found, used, "the proof fails: {fails}");
+    }
+}
+
+// --- The first picture (ADR-0027) -------------------------------------------------------
+
+/// Four senders end 1 s after they connected. The fifth start waits for 6.4 s or more, so the
+/// limit of the fourth sender would pass in between. It is dropped with that sender.
+#[test]
+fn a_planned_reconnect_has_no_limit_for_the_first_picture() {
+    let mut looks = vec![Look::NoPicture { closes_us: Some(S) }; 5];
+    looks.push(Look::Nobody);
+    let mut line = plan::line(Vec::new(), looks);
+    let mut longest = 0;
+    for _ in 0..4_000 {
+        run(&mut line, 10 * MS);
+        let found = plan::stream(&line);
+        if found.next_start_us.is_some() {
+            assert_eq!(plan::stream_state(&line), StreamState::Recovering);
+            longest = longest.max(found.used_attempts);
+        }
+    }
+    assert_eq!(longest, 4);
+}

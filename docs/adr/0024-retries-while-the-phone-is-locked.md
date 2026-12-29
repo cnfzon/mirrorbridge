@@ -62,14 +62,14 @@ While control waits for a reported unlock on an open connection (rule 1), no att
 **An unlock during the attempt.** If the backend reported an unlock while the refused call ran, nobody knows which was first. The refusal costs the same, but the 30 s of rule 3 do not apply. All other limits do: delay, window, cooldown and hint. The 5 minutes go on. Three details:
 
 - A check that began while the call ran and says "not locked" counts like such a report.
-- The time in the report counts, and not the time at which it is heard. An unlock that is older than the refused call but heard after it ends the wait of rule 1. The 30 s still apply, because the refusal is newer.
-- If events were lost while the refused call ran, the unlock may be among them, and no other report may follow. Then control does not begin to wait, and rule 3 applies at once.
+- The time in the report counts, and not the time at which it is heard. An unlock that is older than the refused call but heard after it ends the wait of rule 1. The 30 s still apply, because the refusal is newer. An unlock from the start of the call on ends the 30 s, whenever it is heard, also on a link that closes already.
+- If events were lost while the refused call ran, the unlock may be among them, and no other report may follow. Then control does not begin to wait, and rule 3 applies at once. No wait has begun, so the 5 minutes go on.
 
 **The old connection closes first.** A start after a reported unlock waits until `disconnect()` has returned, at most 800 ms.
 
 **The end of the budget.** The cooldown after the fifth attempt counts from the failure, so it goes on while control waits for the unlock. If ten attempts are charged and a later release is refused, control is `Failed` at once: no attempt is left that an unlock could start.
 
-**The user** goes on with `RetryControl` at any time, also in the pause. It starts at once, with a fresh budget, an empty window and new 5 minutes. If the phone is still locked, rule 3 begins again. While the pause lasts, the window shows the lock (`DeviceLocked` has priority over other causes) and that a retry is needed. No new value of `ControlState` is needed: `Failed` means that only the user can go on.
+**The user** goes on with `RetryControl` at any time, also in the pause. It starts at once, with a fresh budget, an empty window and new 5 minutes. A check of the old connection that still runs counts for nothing any more, except that it can say that the phone is locked. The next connection begins with a check of its own. If the phone is still locked, rule 3 begins again. While the pause lasts, the window shows the lock (`DeviceLocked` has priority over other causes) and that a retry is needed. No new value of `ControlState` is needed: `Failed` means that only the user can go on.
 
 **How the application learns of an unlock without a connection.** It does not. Neither the picture nor time proves it. Only an attempt finds out, so an unlock can stay unnoticed for up to 30 s, or until the user retries after the pause.
 

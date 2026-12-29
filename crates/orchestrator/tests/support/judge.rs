@@ -68,7 +68,8 @@ pub enum Fact {
     /// `disconnect` returned.
     LinkClosed,
     CommandEnded,
-    Unlocked,
+    /// The time that the report has.
+    Unlocked(u64),
     EventsLost,
     AuthorizationLost,
     Retry,
@@ -90,8 +91,31 @@ impl Fact {
 #[derive(Debug, Clone, Copy)]
 struct Rest {
     failed: u64,
-    /// The latest of all limits that do not depend on the window.
+    /// The latest of all limits that do not depend on the window and the lock.
     not_before: u64,
+    pace: Option<Pace>,
+}
+
+/// The locked phone is not called more often than this.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    until: u64,
+    /// When the refused call began. An unlock from then on ends the pace.
+    called: u64,
+}
+
+impl Rest {
+    fn ends(&self) -> u64 {
+        self.not_before.max(self.pace.map_or(0, |pace| pace.until))
+    }
+}
+
+/// Control waits for a reported unlock.
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    refused: u64,
+    pace: Pace,
+    hinted: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,8 +156,7 @@ pub struct ControlJudge {
     attempt: Option<Attempt>,
     connection: Option<Connection>,
     rest: Option<Rest>,
-    /// Waits for a reported unlock: the time of the refusal and what still holds then.
-    waits: Option<(u64, u64, u64)>,
+    waits: Option<Wait>,
     is_over: bool,
     by_user: bool,
     is_first: bool,
@@ -241,7 +264,7 @@ impl ControlJudge {
 
     /// Another automatic attempt has to follow. `hinted` is the end of the wait that an error
     /// asked for.
-    fn fail(&mut self, now: u64, failed: u64, hinted: Option<u64>, floor: u64) {
+    fn fail(&mut self, now: u64, failed: u64, hinted: Option<u64>, pace: Option<Pace>) {
         self.connection = None;
         if self.is_over || self.by_user {
             return;
@@ -252,7 +275,8 @@ impl ControlJudge {
         let hinted = hinted.unwrap_or(0);
         if let Some(rest) = &mut self.rest {
             // It waits already.
-            rest.not_before = rest.not_before.max(hinted).max(floor);
+            rest.not_before = rest.not_before.max(hinted);
+            rest.pace = pace.or(rest.pace);
             if hinted > rest.failed + 300 * S {
                 self.give_up();
             }
@@ -269,10 +293,11 @@ impl ControlJudge {
         }
         let number = self.all_starts.len() as u64 + 1;
         let delay = BASES[self.charged.len()] * factor(self.seed, b"CONTROL1", number);
-        let not_before = [now, failed + delay, cooldown, floor, hinted];
+        let not_before = [now, failed + delay, cooldown, hinted];
         self.rest = Some(Rest {
             failed,
             not_before: not_before.into_iter().max().unwrap_or(now),
+            pace,
         });
     }
 
@@ -288,11 +313,11 @@ impl ControlJudge {
             began
         };
         let is_unclear = called.is_some_and(|at| self.unlocked.is_some_and(|unlock| unlock >= at));
-        let floor = if is_unclear {
-            0
-        } else {
-            began.unwrap_or(now) + 30 * S
+        let pace = Pace {
+            until: began.unwrap_or(now) + 30 * S,
+            called: called.unwrap_or(now),
         };
+        let pace = (!is_unclear).then_some(pace);
         if began.is_some() {
             self.refusals.push(now);
             self.clock.get_or_insert(now);
@@ -301,35 +326,37 @@ impl ControlJudge {
             self.connection = None;
             return self.give_up();
         }
-        if link_works && self.reports_events && !is_unclear {
-            self.connection = None;
-            if self.charged.len() == 5 && self.cycle == 2 {
-                return self.give_up();
+        let hinted = wait_end(now, hint);
+        // The unlock can be one of the events that were lost during the call. Then nobody waits
+        // for a report, and the five minutes go on.
+        let is_lost = called.is_some_and(|at| self.lost.is_some_and(|lost| lost >= at));
+        match pace.filter(|_| link_works && self.reports_events) {
+            Some(pace) if !is_lost => {
+                self.connection = None;
+                if self.charged.len() == 5 && self.cycle == 2 {
+                    return self.give_up();
+                }
+                self.clock = None;
+                self.waits = Some(Wait {
+                    refused: now,
+                    pace,
+                    hinted,
+                });
             }
-            self.clock = None;
-            let hinted = hint.map_or(0, |ms| now + ms * MS);
-            self.waits = Some((now, floor, hinted));
-            // The unlock can be one of the events that were lost during the call.
-            if called.is_some_and(|at| self.lost.is_some_and(|lost| lost >= at)) {
-                self.end_wait(now, 0, false);
+            Some(pace) => self.fail(now, now, hinted, Some(pace)),
+            None => {
+                let pace = pace.filter(|_| began.is_some());
+                self.fail(now, now, hinted, pace);
             }
-        } else {
-            let floor = if began.is_some() { floor } else { 0 };
-            self.fail(now, now, wait_end(now, hint), floor);
         }
     }
 
-    fn end_wait(&mut self, now: u64, failed: u64, is_unlocked: bool) {
-        if let Some((refused, pace, hinted)) = self.waits.take() {
+    fn end_wait(&mut self, now: u64, failed: u64) {
+        if let Some(wait) = self.waits.take() {
             if !self.refusals.is_empty() {
                 self.clock.get_or_insert(now);
             }
-            let floor = if is_unlocked {
-                hinted
-            } else {
-                pace.max(hinted)
-            };
-            self.fail(now, refused.max(failed), None, floor);
+            self.fail(now, wait.refused.max(failed), wait.hinted, Some(wait.pace));
         }
     }
 
@@ -368,7 +395,7 @@ impl ControlJudge {
                 ErrorKind::DeviceLocked => self.refuse(now, hint, false),
                 _ => {
                     self.charge(now);
-                    self.fail(now, now, wait_end(now, hint), 0);
+                    self.fail(now, now, wait_end(now, hint), None);
                 }
             },
             Fact::Released(result) => self.released(now, result, in_doubt),
@@ -378,23 +405,31 @@ impl ControlJudge {
                 self.is_releasing = false;
                 if self.waits.is_some() {
                     // The end of the link is a failure of its own.
-                    self.end_wait(now, now, false);
+                    self.end_wait(now, now);
                 } else if self.attempt.is_some() || self.connection.is_some() {
                     // The failure that made the link useless counts with its hint.
                     let hint = self.connection.as_ref().and_then(|link| link.hint);
                     self.charge(now);
-                    self.fail(now, now, hint, 0);
+                    self.fail(now, now, hint, None);
                 }
             }
             Fact::LinkClosed => self.is_closing = false,
             Fact::CommandEnded => self.is_commanding = false,
-            Fact::Unlocked => {
-                self.unlocked = self.unlocked.max(Some(now));
-                self.end_wait(now, 0, true);
+            Fact::Unlocked(at) => {
+                self.unlocked = self.unlocked.max(Some(at));
+                if now >= at + S {
+                    // Nobody read the channel for a second, so something else can be missing.
+                    self.lost = Some(now);
+                }
+                self.end_wait(now, 0);
+                // It counts by its own time, whether anybody still waited for it or not.
+                if let Some(rest) = &mut self.rest {
+                    rest.pace.take_if(|pace| at >= pace.called);
+                }
             }
             Fact::EventsLost => {
                 self.lost = Some(now);
-                self.end_wait(now, 0, false);
+                self.end_wait(now, 0);
             }
             Fact::AuthorizationLost => self.give_up(),
             Fact::Retry | Fact::Authorized => {
@@ -446,7 +481,7 @@ impl ControlJudge {
             self.give_up();
         } else if self.rest.is_some() {
             self.late_hints += u32::from(hint.is_some_and(|ms| ms > 0));
-            self.fail(now, now, wait_end(now, hint), 0);
+            self.fail(now, now, wait_end(now, hint), None);
         }
     }
 
@@ -499,7 +534,7 @@ impl ControlJudge {
     /// The time of the next automatic start, if nothing else happens.
     pub fn expected(&self) -> Option<u64> {
         let rest = self.rest?;
-        let at = with_room(&self.starts, rest.not_before);
+        let at = with_room(&self.starts, rest.ends());
         Some(at)
     }
 
@@ -515,7 +550,7 @@ impl ControlJudge {
         if effects.iter().any(closes) {
             if let Some(connection) = self.connection.take() {
                 self.charge(now);
-                self.fail(now, now, connection.hint.max(connection.own_hint), 0);
+                self.fail(now, now, connection.hint.max(connection.own_hint), None);
             }
         } else if let Some(connection) = &mut self.connection {
             connection.own_hint = None;
@@ -792,6 +827,7 @@ impl StreamJudge {
         self.rest = Some(Rest {
             failed,
             not_before: now.max(failed + if is_free { 0 } else { delay }),
+            pace: None,
         });
     }
 

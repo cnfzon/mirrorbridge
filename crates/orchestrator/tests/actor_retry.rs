@@ -12,16 +12,16 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    ControlError, ControlState, CoordinateMode, Delivery, ErrorKind, StreamState,
+    CommandIdentity, ControlError, ControlState, CoordinateMode, Delivery, ErrorKind, StreamState,
 };
-use mirrorbridge_control::mock::Fault;
+use mirrorbridge_control::mock::{Answer, CommandScript, Fault};
 use mirrorbridge_orchestrator::{
     ClosingCause, ControlEvent, Effect, Event, Failure, RetryStatus, SenderAppearance, StreamEvent,
     Subsystem, UiEvent, UserEvent,
 };
 use plan::{control_delay, stream_delay, S};
 use rig::{Mark, Method, Rig};
-use support::{button, dpi, motion, tap, MS};
+use support::{button, dpi, key, motion, tap, MS, SESSION};
 
 const HOUR: u64 = 3_600 * S;
 
@@ -812,6 +812,95 @@ fn ki_34_a_working_link_closes_after_a_final_error() {
             assert_eq!(rig.state().doubt().is_some(), in_doubt);
             finish(&rig);
         }
+    }
+}
+
+/// The process is busy for 20 ms while a heartbeat runs, and the user clicks in that time. So the
+/// click and the good answer of the old connection come in one turn. The first check of the next
+/// connection hangs, and input stays closed until it has answered.
+#[test]
+fn an_old_check_opens_no_input_on_the_next_connection() {
+    for stall_us in [0, 20 * MS] {
+        let mut rig = Rig::active(CoordinateMode::Relative, |script| {
+            script.reports_events = false;
+        });
+        rig.is_strict = true;
+        rig.fault(Fault::DeviceLocked);
+        rig.run(3 * S);
+        assert!(rig.has(ClosingCause::DeviceLocked));
+        rig.fault(Fault::DeviceUnlocked);
+        rig.stage().health_us = 20 * MS;
+        rig.stage().asks_first = true;
+        rig.clear();
+        let checks = |rig: &Rig, mark| rig.times(|m| m == Method::Health, mark);
+        while checks(&rig, Mark::Called).is_empty() {
+            rig.run(MS);
+        }
+        let began_us = checks(&rig, Mark::Called)[0];
+        rig.run_until(began_us + 5 * MS);
+        rig.user(UserEvent::RetryControl);
+        if stall_us > 0 {
+            rig.stall(stall_us);
+        } else {
+            rig.settle();
+        }
+        rig.stage().stuck.health = true;
+        rig.run(400 * MS);
+        let connected = rig.times(|m| m == Method::Connect, Mark::Returned);
+        assert_eq!(connected.len(), 1, "stalled for {stall_us} us");
+        let answered = checks(&rig, Mark::Returned);
+        assert!(answered.iter().all(|at| *at <= connected[0]));
+        assert!(!rig.is_open(), "stalled for {stall_us} us");
+        assert_ne!(control(&rig), ControlState::Ready);
+        rig.stage().stuck.health = false;
+        rig.run(3 * S);
+        assert!(rig.is_open(), "stalled for {stall_us} us");
+        finish(&rig);
+    }
+}
+
+/// The authorization ends while a command without an answer runs, and its answer comes 5 s later.
+/// The link stays for it, whether the event says so or the release finds it out as well.
+#[test]
+fn ki_34_the_end_of_an_operation_is_heard_after_a_final_error() {
+    for release_fails in [false, true] {
+        let identity = CommandIdentity {
+            session_id: SESSION,
+            control_epoch: 1,
+            sequence: 1,
+        };
+        let mut rig = Rig::active(CoordinateMode::Relative, |script| {
+            let late = CommandScript {
+                answer: Answer::DelayedUs(5 * S),
+                ..CommandScript::default()
+            };
+            script.commands.insert(identity, late);
+        });
+        rig.is_strict = true;
+        rig.clear();
+        let id = rig.give(None, key(true));
+        rig.run(100 * MS);
+        if release_fails {
+            plan(
+                &rig,
+                Method::Release,
+                1,
+                &hinted(ErrorKind::AuthExpired, None),
+            );
+        }
+        rig.fault(Fault::AuthenticationExpired);
+        rig.run(4 * S);
+        assert_eq!(rig.delivery(id), Some(Delivery::Unknown));
+        assert!(
+            disconnects(&rig).is_empty(),
+            "release fails: {release_fails}"
+        );
+        rig.run(4 * S);
+        let doubt = *rig.state().doubt().expect("a doubt");
+        assert!(doubt.end_reported(), "release fails: {release_fails}");
+        assert_eq!(disconnects(&rig).len(), 1);
+        assert_eq!(control(&rig), ControlState::Unauthorized);
+        finish(&rig);
     }
 }
 

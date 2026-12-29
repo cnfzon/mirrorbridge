@@ -1412,6 +1412,13 @@ impl Step<'_> {
             }
             return;
         }
+        // The unlock may be among the lost events, and then no other report of it follows.
+        if news.events_lost
+            && self.is_running()
+            && self.s.control.recovery == Some(RecoveryReason::WaitingForUnlock)
+        {
+            self.end_unlock_wait();
+        }
         if !self.s.control.connected || !self.is_running() {
             return;
         }
@@ -1468,9 +1475,7 @@ impl Step<'_> {
             return;
         }
         if control.recovery == Some(RecoveryReason::WaitingForUnlock) {
-            let reason = self.recovery_reason();
-            self.s.control.set(ControlState::Recovering, Some(reason));
-            self.need_attempt();
+            self.end_unlock_wait();
         } else if control.locked
             && control.connected
             && !control.needs_user()
@@ -1478,6 +1483,14 @@ impl Step<'_> {
         {
             control.need_proof();
         }
+    }
+
+    /// Control does not wait for a reported unlock any more. That proves nothing: the lock stays
+    /// until a check of the next connection has passed (ADR-0018).
+    fn end_unlock_wait(&mut self) {
+        let reason = self.recovery_reason();
+        self.s.control.set(ControlState::Recovering, Some(reason));
+        self.need_attempt();
     }
 
     /// The connection works, but nobody knows its state any more.

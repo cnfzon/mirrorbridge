@@ -16,7 +16,7 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     ClosingCause, ControlEvent, Effect, Event, Failure, PipelineHealth, ReadRefusal, RetryStatus,
-    StreamEvent, Subsystem, UiEvent, UserEvent,
+    StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
 };
 use plan::*;
 use support::{
@@ -905,6 +905,32 @@ fn bad_news_count_before_a_retry_of_the_same_batch() {
             assert_eq!(sim.connects(), connects, "{kind:?} {is_first}");
         }
     }
+}
+
+/// The user confirms the target and retries in the same moment. The confirmation names the old
+/// connection, so it says nothing about the next one.
+#[test]
+fn a_confirmation_of_the_old_connection_ends_with_a_retry() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.locked = Some(true);
+    sim.run(3 * S);
+    let session_id = sim.session;
+    let retry = Event::User {
+        session_id,
+        event: UserEvent::RetryControl,
+    };
+    let old = TargetConfirmation::for_test(session_id, sim.stream_epoch(), sim.control_epoch());
+    let ignored = sim.state.counters().ignored;
+    sim.clear();
+    sim.send_batch(vec![Event::TargetConfirmed(old), retry]);
+    assert_eq!(sim.connects(), 1);
+    assert_eq!(sim.state.counters().ignored, ignored + 1);
+    assert!(sim.has(ClosingCause::TargetUnconfirmed));
+    sim.run(MS);
+    sim.confirm();
+    assert!(!sim.has(ClosingCause::TargetUnconfirmed));
 }
 
 /// The user chooses another target while a command runs, and then the old link ends. The state

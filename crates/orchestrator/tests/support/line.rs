@@ -247,6 +247,15 @@ fn place(event: &Event, fact: Option<Fact>) -> u8 {
     }
 }
 
+/// The checks that begin with these effects.
+fn checks(effects: &[Effect]) -> Vec<u64> {
+    let ids = effects.iter().filter_map(|effect| match effect {
+        Effect::ReadState { request_id, .. } => Some(*request_id),
+        _ => None,
+    });
+    ids.collect()
+}
+
 /// When a check began that found the phone not locked.
 fn saw_no_lock(event: &Event) -> Option<u64> {
     let Event::Control {
@@ -367,7 +376,8 @@ pub struct Line {
     pub moments: Option<Vec<Moment>>,
     /// A hash over the time and the effects of every transition, if somebody wants it.
     pub trace: Option<u64>,
-    /// The most that happened while the computer slept.
+    /// The most that happened while the computer slept, and the most clicks that a late actor
+    /// found at once. Each click has a transition of its own.
     pub crowd: usize,
     /// What happened at least once, so that a property can prove that it does not miss it.
     pub met: BTreeSet<&'static str>,
@@ -387,6 +397,10 @@ pub struct Line {
     /// world makes one after the other, and a newer one takes the place of one that waits.
     is_reading: bool,
     next_read: Option<(u64, u64)>,
+    /// The channel said in this batch that events were lost or that the phone was locked.
+    brings_doubt: bool,
+    /// The check that was due before such news in the same batch. It proves nothing.
+    void_check: Option<u64>,
     /// The epoch and the number of the newest frame.
     newest_frame: (u64, u64),
     /// Collects one batch.
@@ -436,6 +450,8 @@ impl Line {
             busy_until_us: 0,
             is_reading: false,
             next_read: None,
+            brings_doubt: false,
+            void_check: None,
             newest_frame: (0, 0),
         }
     }
@@ -542,6 +558,9 @@ impl Line {
             self.late_us * (dice - 200) / 201
         };
         self.now = self.now.max(at_us + late_us);
+        let missed = self.queue.range(..=(self.now, u64::MAX));
+        let clicks = missed.filter(|(_, next)| matches!(next, Next::Act(Act::Tap(_))));
+        self.crowd = self.crowd.max(clicks.count());
         self.held = Some(Vec::new());
         while let Some(entry) = self.queue.first_entry() {
             // The user does one thing at a time.
@@ -654,6 +673,15 @@ impl Line {
             tape.push((self.now, events.clone(), Vec::new()));
         }
         let transition = reduce_batch(&before, events, self.now);
+        if std::mem::take(&mut self.brings_doubt) {
+            // Without the news, time alone asks the same.
+            let was_due = checks(&reduce_batch(&before, [], self.now).effects);
+            let asked = checks(&transition.effects);
+            if let ([_], [only]) = (&*was_due, &*asked) {
+                self.void_check = Some(*only);
+                self.met.insert("a check: void from the start");
+            }
+        }
         self.sim.now = self.now;
         self.sim.state = transition.next;
         let effects = transition.effects;
@@ -838,6 +866,13 @@ impl Line {
             ControlEvent::CleanupFinished { result, .. } => Some(Fact::Released(
                 result.map_err(|failure| (failure.kind, failure.retry_after_ms)),
             )),
+            // Nobody believes good news of a check that may have seen the time before a loss or
+            // a lock (ADR-0018). Bad news still count.
+            ControlEvent::StateRead {
+                request_id,
+                result: Ok(_),
+                ..
+            } if self.void_check == Some(*request_id) => None,
             ControlEvent::StateRead { result, .. } => Some(Fact::Checked(match result {
                 Ok(reading) => Ok(reading.health.observed_us),
                 Err(failure) => Err((failure.kind, failure.retry_after_ms)),
@@ -1161,6 +1196,7 @@ impl Line {
         let Some((sender, receiver)) = &mut self.channel else {
             return Ok(());
         };
+        self.brings_doubt |= matches!(kind, None | Some(BackendEventKind::DeviceLocked));
         match kind {
             Some(kind) => sender.send(kind, at_us),
             None => sender.report_lost(1),

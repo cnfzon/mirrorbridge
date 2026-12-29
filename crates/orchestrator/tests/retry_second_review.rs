@@ -1084,3 +1084,74 @@ fn the_judge_knows_that_the_user_has_chosen() {
     assert_eq!(line.run(5 * S), Ok(()));
     assert_eq!(line.sim.view().control.state, ControlState::Ready);
 }
+
+/// In one moment, a heartbeat is due and something makes a release necessary, so both calls begin.
+/// The check finds the phone not locked, and then the locked phone refuses the release. Returns
+/// how long the next start waits after that.
+fn after_a_check_during_the_release(event: fn(&Sim) -> Event) -> u64 {
+    let reads = |sim: &Sim| sim.count(|effect| matches!(effect, Effect::ReadState { .. }));
+    let quiet = || {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto = Auto {
+            read_state: false,
+            ..NO_RELEASE
+        };
+        sim
+    };
+    let mut sim = quiet();
+    let before = reads(&sim);
+    let steps = (1..5_000).find(|_| {
+        sim.run(MS);
+        reads(&sim) > before
+    });
+    let steps = steps.expect("a heartbeat");
+    let mut sim = quiet();
+    (1..steps).for_each(|_| sim.run(MS));
+    assert_eq!(reads(&sim), before, "it is not due yet");
+    sim.now += MS;
+    let news = event(&sim);
+    sim.send(news);
+    assert_eq!(reads(&sim), before + 1);
+    let began_us = sim.now;
+    let request_id = sim.state_request();
+    check_works(&mut sim, request_id);
+    let refused = finish_release(&sim, began_us, Err(LOCKED.into()));
+    sim.control(refused);
+    status(&sim).next_start_us.expect("a plan") - began_us
+}
+
+/// The check counts like a reported unlock, so the 30 s do not apply. But if events are lost after
+/// it became due, it may have seen the time before them, so it proves nothing and the 30 s apply.
+/// The random world met that only with other seeds, and its judge believed the check.
+#[test]
+fn a_check_that_a_loss_made_void_is_no_unlock() {
+    let wait = after_a_check_during_the_release(|sim| Event::Ui {
+        session_id: sim.session,
+        event: UiEvent::DpiChanged(dpi(144)),
+    });
+    assert!(wait < 2 * S, "{wait}");
+    let wait = after_a_check_during_the_release(|sim| Event::Control {
+        session_id: sim.session,
+        control_epoch: sim.control_epoch(),
+        event: heard_at(sim, None, sim.now),
+    });
+    assert_eq!(wait, 30 * S);
+}
+
+/// The same with the judge: the heartbeat is due in the batch that brings the loss. The time of
+/// the answer comes from a random run.
+#[test]
+fn the_judge_does_not_believe_a_void_check() {
+    let mut met = 0;
+    for offset in 0..12 {
+        let mut line = line(vec![Try::GOOD], vec![Look::GOOD]);
+        line.late_us = 200 * MS;
+        line.release_us = 900 * MS;
+        line.later = vec![Err(LOCKED.into())];
+        line.act(3 * S, Act::Release);
+        line.act(5 * S + offset * 100 * MS, Act::LoseEvents);
+        assert_eq!(line.run(40 * S), Ok(()), "{offset}");
+        met += u32::from(line.met.contains("a check: void from the start"));
+    }
+    assert!(met > 0);
+}

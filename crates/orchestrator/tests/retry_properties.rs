@@ -926,7 +926,8 @@ fn p18_time_goes_on(moments: &[Moment], crowd: usize, counts: &Counts) -> Verdic
         );
     }
     // Several events can come at one time, but not without end. After sleep, whatever happened
-    // in the meantime comes at once, and a command takes five transitions.
+    // in the meantime comes at once, and a command takes five transitions. A late actor finds
+    // the clicks of the meantime at once.
     let most = moments.chunk_by(|a, b| a.at_us == b.at_us);
     let most = most.map(<[Moment]>::len).max().unwrap_or(0);
     let limit = 12 + 5 * crowd;
@@ -1529,4 +1530,36 @@ fn sixteen_hostile_sequences() {
     assert!(all
         .iter()
         .all(|(steps, connections, _)| *steps >= 20_000 && *connections > 20));
+}
+
+/// The computer clicks six times while the actor is 2 s late. Each click has transitions of its
+/// own, all at one time, and that is no circle. Another seed found it.
+#[test]
+fn p18_a_late_actor_finds_many_clicks() {
+    let clicks = [
+        3_953_254, 3_953_254, 4_253_611, 5_996_903, 5_926_398, 5_926_398,
+    ];
+    let tap = Act::Tap(Delivery::BackendAcknowledged);
+    let works = Try::Works {
+        release: Ok(()),
+        is_locked: false,
+        lasts_us: 5_922_397,
+        end: End::Reported,
+    };
+    let shows = Look::Shows {
+        after_us: MS,
+        lasts_us: 0,
+        close: Close::Never,
+    };
+    let acts = clicks.map(|at_us| (at_us, tap)).to_vec();
+    let seed = 12_895_640_292_181_060_008;
+    let case = case((seed, vec![works], vec![shows], acts, true, 0, 25 * S));
+    let line = play(&Case {
+        late_us: 2 * S,
+        ..case
+    });
+    let line = line.expect("the judges agree");
+    assert_eq!(line.crowd, 6);
+    let verdict = p18_time_goes_on(moments(&line), line.crowd, &Counts::default());
+    assert!(verdict.is_ok(), "{verdict:?}");
 }

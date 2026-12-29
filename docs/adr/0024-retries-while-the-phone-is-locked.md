@@ -61,7 +61,7 @@ While control waits for a reported unlock on an open connection (rule 1), no att
 
 **An unlock during the attempt.** If the backend reported an unlock while the refused call ran, nobody knows which was first. The refusal costs the same, but the 30 s of rule 3 do not apply. All other limits do: delay, window, cooldown and hint. The 5 minutes go on. Three details:
 
-- A check that began while the call ran and says "not locked" counts like such a report.
+- A check that began while the call ran and says "not locked" counts like such a report, as long as the state still waits for its answer. A check that became void, because events were lost or a lock was reported after it was due, proves nothing (ADR-0018). Then the 30 s apply.
 - The time in the report counts, and not the time at which it is heard. An unlock that is older than the refused call but heard after it ends the wait of rule 1. The 30 s still apply, because the refusal is newer. An unlock from the start of the call on ends the 30 s, whenever it is heard, also on a link that closes already. So does a report that a wrong clock dates in the future: the 11 refusals and the window still bound the attempts.
 - If events were lost while the refused call ran, the unlock may be among them, and no other report may follow. Then control does not begin to wait, and rule 3 applies at once. No wait has begun, so the 5 minutes go on.
 

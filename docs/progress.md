@@ -186,8 +186,9 @@ In review on the branch `feat/retry-reconnect`. Authorized by Master Task 007.5.
 | KI-34, the old link | Fixed | [The old link](phase-1b3-s5-design.md#the-old-link) |
 | CR-44, the reason of a failure with its hint | Fixed | [Matrix](phase-1b3-s5-design.md#4-errors-on-their-way-to-the-state) |
 | CR-48 to CR-51 | Decided by the maintainer and recorded | [Findings](spec-amendments.md) |
-| Properties P1 to P20, long replays, hostile sequences | PASS | [Tests](testing.md#tests-of-p1b-3-step-s5) |
-| Mutation tests | Not finished | [Result](testing.md#mutation-tests-of-step-s5) |
+| Properties P1 to P20 with 100,000 cases and three seeds, long replays, hostile sequences | PASS | [Tests](testing.md#tests-of-p1b-3-step-s5) |
+| CPU time and memory against `main` | Measured on a cloud VM | [Baseline](performance-baseline.md#step-s5-retries-and-reconnects). No result for Windows or an iPhone. |
+| Mutation tests: 410 mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-step-s5) |
 | Review by independent AI contexts, three rounds | Done | It is no human review. The last round found no P0 and no P1. Every finding is corrected or [recorded](known-issues.md): KI-37, KI-38, KI-39. |
 | Any behavior with a real receiver, backend or iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B |
 

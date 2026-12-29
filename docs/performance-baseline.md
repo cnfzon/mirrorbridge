@@ -1,6 +1,6 @@
 # Performance baseline
 
-CPU time of the orchestrator. The first two sections are the core at step S2, and the others are the actor: [step S3](#actor) and [step S4](#the-actor-before-and-after-step-s4). The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
+CPU time of the orchestrator. The first two sections are the core at step S2, and the others are the actor, [step S3](#actor) and [step S4](#the-actor-before-and-after-step-s4), and both in [step S5](#step-s5-retries-and-reconnects). The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
 
 | | |
 |---|---|
@@ -286,4 +286,99 @@ Before it (`55081a6`) and after it (`9d881f8`), measured on 2026-12-28 on the sa
 
 ## Step S5: retries and reconnects
 
-Not measured yet. The results come here before the pull request is ready.
+Measured on 2026-12-29 on an Intel Xeon at 2.80 GHz with 4 cores (shared cloud VM, Linux, `bench` profile). `main` (`1e63cce`) and the branch of step S5 ran alternately, five times each, and nothing else ran. Each value is the median of the five runs, and "Max" the highest value of all. **It is no latency on Windows, none of an iPhone and none of a network.** The other sections come from another CPU, so compare only inside one section.
+
+### What a retry costs
+
+`cargo bench -p mirrorbridge-orchestrator --bench retry`. Before step S5 there was no such code, so there is no older value.
+
+| Transition | Median ns | P95 ns | P99 ns | Max ns | Samples per run |
+|---|---|---|---|---|---|
+| Nothing is due while a start waits | 550 | 575 | 985 | 129,666 | 200,000 |
+| Next deadline while a start waits (groups of 100) | 81 | 91 | 250 | 4,188 | 20,000 |
+| Evidence of the stream while a start waits | 574 | 1,187 | 2,706 | 248,264 | 200,000 |
+| A failure plans the next start | 589 | 611 | 1,050 | 342,162 | 200,000 |
+| The same failure comes again | 568 | 611 | 968 | 172,553 | 200,000 |
+| An automatic start | 932 | 953 | 1,626 | 993,953 | 200,000 |
+| A failure of an older connection | 190 | 201 | 211 | 78,900 | 200,000 |
+| The user retries while a start waits | 593 | 719 | 748 | 67,404 | 200,000 |
+| A failure with a hint of 60 s | 586 | 702 | 1,140 | 281,652 | 200,000 |
+| The locked phone refuses for the second time | 604 | 629 | 1,083 | 195,586 | 200,000 |
+| The last failure of the cycle begins the cooldown | 607 | 646 | 1,002 | 241,308 | 200,000 |
+| The first start after the cooldown | 922 | 952 | 1,620 | 118,439 | 200,000 |
+| A failure with a full window | 519 | 539 | 876 | 129,484 | 200,000 |
+| The proof after 30 s renews the budget | 627 | 749 | 1,080 | 647,798 | 200,000 |
+| The old link closes | 648 | 742 | 1,354 | 562,370 | 200,000 |
+| A stop while the old link closes | 510 | 539 | 949 | 295,139 | 200,000 |
+| Heartbeat, release and `Disconnected` at once | 1,004 | 1,120 | 2,137 | 471,844 | 200,000 |
+| Replay of a day, for each transition | 801 | 1,170 | 1,187 | 1,843 | 20 |
+
+The day has 392,466 transitions, 266 starts of control and 267 of the stream, and a replay needs 305 to 316 ms. The mock and the virtual clock make that day, no phone does.
+
+### What everything else costs since then
+
+| Operation | `main`, median ns | S5, median ns | S5, P95 ns | `main`, P99 ns | S5, P99 ns | S5, max ns | Samples per run |
+|---|---|---|---|---|---|---|---|
+| Transition: time only | 450 | 566 | 775 | 663 | 1,101 | 120,693 | 200,000 |
+| Transition: a new frame | 481 | 604 | 620 | 855 | 1,040 | 159,969 | 200,000 |
+| Transition: a command is dispatched | 545 | 659 | 678 | 1,100 | 1,068 | 141,256 | 200,000 |
+| Transition: a stale event | 185 | 229 | 230 | 276 | 248 | 139,913 | 200,000 |
+| Geometry: a change closes input | 500 | 620 | 639 | 786 | 796 | 189,798 | 200,000 |
+| Cleanup: a release returned | 479 | 609 | 623 | 576 | 1,118 | 1,729,471 | 200,000 |
+| Event snapshot with three events | 577 | 707 | 732 | 742 | 1,280 | 609,474 | 200,000 |
+| Next deadline (groups of 100) | 55 | 85 | 86 | 95 | 247 | 1,598 | 20,000 |
+| Liveness evaluation (groups of 100) | 9 | 10 | 10 | 10 | 15 | 660 | 20,000 |
+| Admission of a command | 50 | 52 | 54 | 83 | 96 | 63,647 | 200,000 |
+| Liveness: a slow probe closes input | 757 | 951 | 971 | 914 | 1,687 | 104,127 | 200,000 |
+| Pipeline: the decoder fails and input closes | 521 | 641 | 662 | 968 | 1,068 | 114,100 | 200,000 |
+| Catch-up after a loop that stood still for 60 s | 1,400 | 1,761 | 1,793 | 2,515 | 3,072 | 238,977 | 200,000 |
+| Queue: a command goes straight out | 733 | 859 | 895 | 1,213 | 1,559 | 169,980 | 200,000 |
+| Queue: the first of 64 is sent | 1,673 | 1,928 | 1,974 | 2,907 | 3,239 | 818,679 | 200,000 |
+| Queue: input closes with 64 commands | 1,905 | 2,031 | 2,096 | 2,841 | 3,272 | 464,767 | 200,000 |
+| One hour with probes, for each event | 596 | 770 | 817 | 756 | 855 | 1,588 | 200 |
+| Poll without any work | 357 | 379 | 410 | 496 | 577 | 59,906 | 100,000 |
+| Batch with one event | 1,208 | 1,370 | 1,406 | 2,055 | 2,277 | 192,403 | 100,000 |
+| Batch with many closing reasons | 7,583 | 9,103 | 14,060 | 27,570 | 31,465 | 1,202,573 | 10,000 |
+| Send a command and start it | 3,124 | 3,474 | 4,036 | 6,804 | 7,021 | 127,261 | 10,000 |
+| Send UserStop during a command: start the release | 3,993 | 4,606 | 6,303 | 8,336 | 9,589 | 100,831 | 10,000 |
+| Heartbeat: a whole good one, 3 polls | 6,301 | 7,322 | 9,393 | 14,118 | 24,879 | 127,861 | 10,000 |
+| Heartbeat: the third failure in a row | 6,600 | 7,404 | 13,660 | 29,230 | 32,215 | 208,289 | 10,000 |
+| Full inbox and full queue: one poll | 22,681 | 24,790 | 40,322 | 49,282 | 56,367 | 301,083 | 2,000 |
+
+- **One transition is about 0.1 to 0.2 µs slower.** Over the 51 rows of the reducer the median of the ratios is 1.22 (1.00 to 1.55), over the 28 rows of the actor 1.12 (0.90 to 1.21). The highest ratio is the next deadline, 55 to 85 ns, because it compares more candidates.
+- The likely reason of the rest is the larger state, which each transition copies `[ASSUMPTION]`.
+- It was not optimized, because 0.2 µs is small next to a frame of 16.7 ms at 60 frames per second. Nothing here says how long a frame or a tap needs in a product.
+- A maximum is mostly the scheduler of the machine. It says nothing about a real-time limit.
+
+`benches/reducer.rs` had stopped in the middle since step S4, because a heartbeat became due together with a probe and the check of the bench expected one effect. No CI job runs the benches. The check is repaired, also in the copy of `main` that gave the values above, and so is the check of the catch-up, because a due reconnect now starts in the same transition.
+
+### Memory and bounds
+
+| Item | `main` | S5 |
+|---|---|---|
+| `State` | 2,128 bytes | 2,656 bytes |
+| `Event` | 128 bytes | 144 bytes |
+| `Effect` | 112 bytes | 112 bytes |
+| Future of the actor with the ports of the bench | 6,144 bytes | 7,200 bytes |
+| Result of the public retry status | None | 32 bytes |
+
+The design expected about 260 more bytes of `State`. It is 528, and the future of the actor holds two states.
+
+| Heap allocations | Allocations | Bytes |
+|---|---|---|
+| A failure plans a start, the same failure again, a hint, a second refusal of a locked phone, a cooldown begins, a full window, a renewed budget, nothing is due | 0 | 0 |
+| A transition with an effect: an automatic start, a retry by the user, the first start after a cooldown, the old link closes, a stop while it closes | 1 | 448 |
+| The retry state after a day | 0 | 0 |
+| Poll of the actor: a failure plans a start | 8 | 4,360 |
+| Poll of the actor: nothing is due while a start waits | 2 | 32 |
+| Poll of the actor: the start begins | 10 | 4,784 |
+
+The polls contain the allocations of the test rig. The peak during a replay of the day is 880 bytes above the start, without the recorded events, which belong to the caller. The allocations were counted with a throwaway allocator outside the repository, and no test checks them.
+
+| Bound | Limit | Most that was found |
+|---|---|---|
+| Effects of one batch | 96 | 13. The sum over all rules is 37. |
+| Events of one batch | 92 | 92, in a test |
+| Requests and attempts for each side | 1 | 1 |
+| Automatic starts in the window for each side | 5 entries in an array of fixed size | 5 |
+| Results of one transition | 65 | Not searched again. Step S5 adds none. |

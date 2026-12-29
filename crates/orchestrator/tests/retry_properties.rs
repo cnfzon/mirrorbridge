@@ -1297,7 +1297,15 @@ fn many_failures_of_the_transport() {
 fn many_nights() {
     const LASTS: u64 = 12 * 3_600 * S;
     let line = || {
-        let tries = runner::sample(SEED, 4_000, &one_try(6));
+        let mut tries = runner::sample(SEED, 4_000, &one_try(6));
+        for one in &mut tries {
+            if let Try::Works { lasts_us, end, .. } = one {
+                // Every connection ends some day.
+                if *end == End::Never {
+                    (*lasts_us, *end) = (600 * S, End::Reported);
+                }
+            }
+        }
         let mut line = Line::new(SEED, tries, faithful_looks(400));
         line.start();
         let sleeps = prop_oneof![0..5 * S, 5 * S..100 * S, 100 * S..400 * S];

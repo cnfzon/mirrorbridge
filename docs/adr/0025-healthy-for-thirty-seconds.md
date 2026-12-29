@@ -2,7 +2,7 @@
 
 - Status: Proposed
 - Date: 2026-12-29
-- Would amend: [ADR-0006](0006-session-derivation.md), the rule "Reset"
+- Would amend: [ADR-0006](0006-session-derivation.md), the rule "Reset", and the same words in [ADR-0014](0014-first-reconnect-after-a-close.md) ("`Live` for 30 s without interruption")
 - Classification: Contract ambiguity (CR-45)
 
 The maintainer rejected the time between the first evidence and the end of the connection as a measure, and prefers a predicate of its own or evidence that has to stay recent. Nothing here is implemented. The times are `[ASSUMPTION]`.
@@ -26,7 +26,7 @@ Since step S4, a control connection that works can leave `Ready`: for new abilit
 | Begins | With the first proof after the first release of this epoch has succeeded |
 | A proof | A health report of a check of this epoch that is good by ADR-0021: made for this check and within its limit, connected, authorized, and with abilities that are not older than the known ones. It counts once, at `observed_us`. |
 | Grows | With each proof, to its time. Never with time alone. |
-| Is broken by | The end of the connection. An error or a bad report of a check. A failed release. A state in which only the user can go on. More than 5,000 ms between two proofs. Then the next proof begins a new span. |
+| Is broken by | The end of the connection. A bad report of a check, or an error of it other than `DeviceLocked`. A failed release. A state in which only the user can go on. More than 5,000 ms between two proofs. Then the next proof begins a new span. |
 
 **Stream**
 
@@ -34,9 +34,13 @@ Since step S4, a control connection that works can leave `Ready`: for new abilit
 |---|---|
 | Begins | With the first `Live` of this epoch |
 | Grows | To the newest evidence while the state is `Live`. Without evidence support, to the newest valid frame. |
-| Is broken by | `Dead`, a close, a reconnect, or 1,000 ms without interruption in `Stalled`. A shorter `Stalled` only adds nothing. |
+| Is broken by | `Dead`, a close, a reconnect, or 1,000 ms without interruption in `Stalled`. During a shorter `Stalled` the span does not grow. It is not subtracted either: the next evidence counts from where the span began. |
 
 **5,000 ms** is longer than the 4.0 s that can lie between two answers of a backend that works while commands go first ([S4](../phase-1b3-s4-design.md#13-what-interrupted-checks-cost-a-backend)).
+
+A check can come later than that, and still nothing is wrong: a command may run for up to 6.5 s, and two checks with a read of the geometry between them can take 5,000 ms. Then the span begins again. That is the safe direction, and it delays the reset by 30 s at most, unless such commands never stop.
+
+**While the phone is known to be locked, the span grows and nothing is reset.** The reset follows with the first proof without a lock ([ADR-0024](0024-retries-while-the-phone-is-locked.md)).
 
 **What it does not do.** It does not clear the rolling window, a doubt, `ReleasePending` or a lock. It opens nothing. The two sides never read each other's span. A repeated event adds nothing, because a check answers once and `last` only grows. An answer of an older epoch is stale and never reaches the span.
 
@@ -46,7 +50,7 @@ Since step S4, a control connection that works can leave `Ready`: for new abilit
 |---|---|---|---|
 | 1 | Connected, released, checks good | Yes | |
 | 2 | Connected, nothing proven yet | No | No proof |
-| 3 | Locked, and the report says so | Yes | The transport answered. Input stays closed by its own cause. |
+| 3 | Locked, and the report says so | The span grows, the reset waits for the unlock | The transport answered. A reset during a lock would allow retries without end. |
 | 4 | Locked, and the check ends with the error `DeviceLocked` | Adds nothing, breaks after 5 s | An error carries no report |
 | 5 | Unauthorized | No, broken | Only the user goes on, with a fresh budget |
 | 6 | Metrics missing, any mode | Yes | ADR-0005 and ADR-0017: the metrics are no sign of the transport |
@@ -63,6 +67,7 @@ Since step S4, a control connection that works can leave `Ready`: for new abilit
 | 17 | Windows sleeps or the actor is not polled | Broken by the gap | Nobody knows what happened in between |
 | 18 | Stream `Stalled` or `Recovering` | Yes | The sides are independent |
 | 19 | Works for 29 s, fails, again and again | No | Each connection begins a new span |
+| 20 | A command of 5 s | Yes, or broken if the gap passes 5 s | See above |
 
 ## Compatibility impact
 
@@ -80,4 +85,4 @@ The rule becomes stricter for a connection with failed checks and looser for one
 
 ## Required regression tests
 
-RT-06-14 for both sides, in three modes, with 29,999 and 30,000 ms. Every row of the table. Gaps of 5,000 and 5,001 ms. A sleep of ten minutes. An hour of health and then three failed checks: the number is 1. The same answer twice, and answers of an old epoch: no change. A property with a judge of its own that calculates the spans from the reports.
+RT-06-14 for both sides, in three modes, with 29,999 and 30,000 ms. Every row of the table. Gaps of 5,000 and 5,001 ms. For A14-01 of ADR-0014, the 30 s count between the first and the newest evidence, not until the close. A sleep of ten minutes. An hour of health and then three failed checks: the number is 1. The same answer twice, and answers of an old epoch: no change. A property with a judge of its own that calculates the spans from the reports.

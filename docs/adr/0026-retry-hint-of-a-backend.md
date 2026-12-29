@@ -45,7 +45,7 @@ The value is lost before the reducer sees it (CR-44, [error matrix](../phase-1b3
 | 300,000 | 300,000 | None |
 | 300,001; `u64::MAX` | None, the user | None |
 
-The window, the cooldown and the wait of a lock can only move these times later. The stream has no hint, because the receiver reports no `ControlError`.
+With a refusal by a locked phone, the 5 minutes of [ADR-0024](0024-retries-while-the-phone-is-locked.md) win: a hint of 300,000 ms then ends in the pause. The window, the cooldown and the wait of a lock can only move these times later. The stream has no hint, because the receiver reports no `ControlError`.
 
 ## Compatibility impact
 

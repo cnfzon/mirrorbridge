@@ -39,7 +39,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - ADR-0014, accepted: the first automatic attempt of the stream has no delay after a reported close. Not implemented yet.
 - Design of the automatic reconnects (step S5, not implemented), with a plan for each of its contracts, and proposed ADR-0024 to ADR-0026 about a locked phone, "healthy for 30 s" and the retry hint of a backend.
 - Designs for suspend and resume, a safe cancellation of a gesture, and turns that nobody reports. Not implemented.
-- The isolation check now runs a whole connection with a backend outside the workspace and without the test feature. No test had run the product configuration before.
+- The isolation check now runs a whole connection with a backend outside the workspace and without the test feature. No test had run the product configuration before. It also checks every package of the workspace, refuses code that exists only without the feature, and checks the forbidden lines in the release profile.
+- KI-36 is recorded: an unlock that is lost while control waits for it leaves control waiting for the user.
 
 ### Changed
 

@@ -24,7 +24,7 @@ No evidence for 2,000 ms: closed at once, `Dead` at 1,000 ms, reconnect at 2,000
 | 3. Initial state | Session active, stream `Live` with evidence E1, control `Ready`, newest evidence at 0, budget unused |
 | 4. Events | None. The phone stops answering. |
 | 5. Mock backend | Not used. The stream model answers no probe. |
-| 6. Virtual time | 250 ms: input closed. 1,000: `Dead`, the failure. 2,000: request and start. |
+| 6. Virtual time | 750 ms: the probe of 500 ms is slow, input closed, 850 ms at the latest. 1,000: `Dead`, the failure. 2,000: request and start. |
 | 7. Expected effects | At 2,000 ms exactly one `StartReceiver` with a new epoch, in the same transition as the request |
 | 8. Expected state | `Recovering`, session `Reconnecting`, one automatic start, control still `Ready` |
 | 9. Safety invariant | Input stays closed from the first slow evidence until the reopening rules of ADR-0002 hold |
@@ -73,7 +73,7 @@ No first frame for 5 s, ten times in a row.
 | 8. Expected state | `Discovering` each time, no charge, empty window, session `Discovering` |
 | 9. Safety invariant | A picture of an older sender never counts for a new one |
 | 10. Failure it finds | Waiting for the user costs an attempt, or the timer counts from the start of the session |
-| 11. Boundary tests | Picture at 4,999.999 ms and at 5,000 ms. Sender connects again at once. No evidence at all for 2,000 ms: that is a loss and costs one attempt. |
+| 11. Boundary tests | Picture at 4,999.999 ms and at 5,000 ms. Sender connects again at once. The timeout inside an automatic attempt: that start stays charged, and the next one has the delay of attempt 2. No evidence at all for 2,000 ms: that is a loss and costs one attempt. |
 | 12. Property tests | R3: random handshakes, the budget changes only with a loss |
 | 13. Mutation targets | The limit; the charge; the same epoch again; the timer after the first picture |
 | 14. With the actor | The timer wakes the actor without an event |
@@ -132,10 +132,10 @@ A failure every 100 ms for 10 minutes.
 | 1. Status | Not implemented |
 | 2. Decisions it needs | None |
 | 3. Initial state | Both sides healthy, for each side alone and for both together |
-| 4. Events | Whatever connects fails 100 ms later. The user retries whenever a side has given up, and starts a new session for the stream. |
+| 4. Events | Whatever connects fails 100 ms later. The user retries whenever a side has given up, and starts a new session for the stream. A second run without any action of the user. |
 | 5. Mock backend | `connect` succeeds, `Disconnected` after 100 ms |
-| 6. Virtual time | 600 s. The judge looks at every window (t − 60 s, t] that ends with an automatic start. |
-| 7. Expected effects | At most five automatic starts in each window. A start by the user is listed apart. |
+| 6. Virtual time | 600 s. The judge looks at every window (t − 60 s, t] that ends with an automatic start. It begins again at each action of the user, because ADR-0006 empties the window there. |
+| 7. Expected effects | At most five automatic starts in each window. Over an action of the user there can be more: a model gave up to 10 for control. The report lists them. |
 | 8. Expected state | One side `Failed` does not change the other |
 | 9. Safety invariant | No storm of connections |
 | 10. Failure it finds | The window is cleared by a reset, a new cycle or a charge |
@@ -153,7 +153,7 @@ Healthy for 29,999 ms and for 30,000 ms, then a failure.
 |---|---|
 | 1. Status | Not implemented |
 | 2. Decisions it needs | ADR-0025. Without a ruling, the test cannot say what is measured. |
-| 3. Initial state | Attempt 2 has just connected, so one attempt is charged after its end |
+| 3. Initial state | Attempt 1 failed and attempt 2 has just connected, so two are charged |
 | 4. Events | Good checks, then a loss. For the stream, evidence and then a close. |
 | 5. Mock backend | Health reports at chosen times |
 | 6. Virtual time | Last proof 29,999 or 30,000 ms after the first |

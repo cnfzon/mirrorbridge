@@ -501,6 +501,8 @@ Changed on 2026-12-29 for Master Task 007.4.2, after a decision of the maintaine
 - **The name `Portable core (Linux)` stayed,** so a rule that requires it later covers all of Linux. Today `main` has no protection and no ruleset (asked on 2026-12-29), so **no check is required by GitHub.** Someone can merge a red pull request.
 - **No new action.** `actions/checkout` stays pinned by its hash, `contents: read` is the only permission, and the summary has none.
 - `actionlint` finds nothing.
+- **Windows is not part of the summary.** If checks are required one day, both `Portable core (Linux)` and `Windows` are needed.
+- Each push to `main` has its own group, so a later push cannot replace a run that waits. For a pull request, a new push ends the old run.
 
 ### Before and after
 
@@ -515,7 +517,19 @@ Measured from the interface and the logs of GitHub. Minutes, Linux and Windows. 
 | `74d9d5b` | 41.2 | 60.7 | 102 |
 | `55081a6` | 63.7 | 55.5 | 120 |
 | `d09fc60` | 67.0 of 70 | 63.7 | 131 |
-@@AFTER@@
+
+After the split, [run 52459023755](https://github.com/cnfzon/mirrorbridge/actions/runs/52459023755) of `300a6a0`, with the product code of `d09fc60`. One run, so it shows no usual value.
+
+| Job | Minutes | Compiling | Tests |
+|---|---|---|---|
+| `Format and Clippy` | 0.5 | | |
+| `Linux tests (default)` | 22.7 | 2.7 | 19.8 |
+| `Linux tests (no default features)` | 24.6 | 2.6 | 21.7 |
+| `Linux tests (test-fixtures)` | 14.3 | 1.8 | 12.3 |
+| **All of Linux, from the start to the summary** | **24.8** | | |
+| All Linux runners together | 62.2 | 7.1 | 53.8 |
+
+**The three test jobs run the same programs, and one runner needed 1.7 times as long as another.** So the differences between the rows above come mostly from the runners.
 
 Where the time goes, run of `d09fc60`:
 
@@ -529,15 +543,15 @@ Where the time goes, run of `d09fc60`:
 
 | | Before | After | |
 |---|---|---|---|
-| Critical path | Linux or Windows, 50 to 67 min | Windows, 50 to 64 min | Measured |
-| Margin of the slowest Linux job | 4% of the limit | About half of the limit | Measured |
-| Compiling on Linux | Once | Three times, about 6 min more | Measured |
+| Critical path | Linux or Windows, 50 to 67 min | Windows, 50 to 64 min | Before: measured. After: from the older Windows runs, because its commands did not change. |
+| Margin of the slowest Linux job | 4% of the limit | 51% of the limit | Measured, one run |
+| Compiling on Linux | 2.7 min | 7.1 min, three times | Measured, one run |
 | Jobs at the same time | 3 | 5 | Measured |
-| Waiting for a runner | 2 to 17 s | @@QUEUE@@ | Measured |
+| Waiting for a runner | 2 to 17 s | 2 to 7 s | Measured |
 | Price | 0 | 0 | The repository is public, and [standard runners are free there](https://docs.github.com/en/billing/concepts/product-billing/github-actions) |
-| Price if it were private | 0.40 + 0.64 = 1.04 USD for `d09fc60` | About 0.05 USD more for each run | Estimated with the [rates](https://docs.github.com/en/billing/reference/actions-runner-pricing) of 0.006 (Linux) and 0.010 USD (Windows) for each minute, each job rounded up |
+| Price if it were private | 0.40 + 0.64 + 0.01 = 1.05 USD for `d09fc60` | About 0.03 USD more for each run | Estimated with the [rates](https://docs.github.com/en/billing/reference/actions-runner-pricing) of 0.006 (Linux) and 0.010 USD (Windows) for each minute, each job rounded up |
 
-**Limit of 50 minutes.** The slowest test run on Linux so far took 24.3 minutes with compiling. Twice that is 49. The target of 35 minutes for all of Linux is met by the measured runs, and it is no limit.
+**Limit of 50 minutes.** The slowest test job on Linux so far took 24.6 minutes. Twice that is 49. The first run met the target of 35 minutes for all of Linux with 24.8. The target is no limit.
 
 **Windows is the slowest path now.** 63.7 of 110 minutes.
 
@@ -564,8 +578,9 @@ Asked again and independently for CR-47, because `--no-default-features` sounds 
 | Is the feature in a product? | **No** | `cargo tree -e normal,build` has neither `test-fixtures` nor `proptest`. The isolation script checks it. |
 | Which tests run as a product would? | Those of `contracts` and `coord`, which have no features | Build output |
 | What checks the product configuration of `control` and `orchestrator`? | Clippy for the libraries, the release build, and the isolation script | Workflow |
-| Does something run there? | **Since this change, yes.** The script drives a connection to `Ready`, through a lost link and to a stop, with a backend of its own, and compares the calls with and without the feature. | Three mutants: two behave wrongly only without the feature or leak it, one always builds the mock. All are caught. The first was not caught by the old script. |
-| What is still not covered? | Rules that this program does not meet, and the release profile without overflow checks ([KI-35](known-issues.md)) | |
+| Does something run there? | **Since this change, yes.** The script drives a connection to `Ready`, through a lost link and to a stop, with a backend of its own, and compares the calls with and without the feature. | A mutant with another heartbeat only without the feature is caught, and the old script did not catch it. |
+| Can code hide that exists only without the feature, or only in a release build? | **No more.** The script refuses `not(feature …)` and `debug_assertions` in the sources, unknown or default features, and the feature in any package of the workspace, also in an application that is added later. | An independent review wrote 13 mutants. 8 escaped the script of that moment. One escapes now: a new public constructor without the feature. |
+| What is still not covered? | Every command: nothing in a product can confirm the target yet, so input never opens in that program. New ways to forge evidence under a name that the script does not know. The release profile without overflow checks. | [KI-35](known-issues.md) |
 
 The three runs stay, as the maintainer ordered. **They must not be reported as three different configurations.**
 

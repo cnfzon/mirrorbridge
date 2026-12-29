@@ -170,11 +170,12 @@ In review with [pull request 12](https://github.com/cnfzon/mirrorbridge/pull/12)
 | CR-45, CR-46, locked phone | Proposed | [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md) to [ADR-0026](adr/0026-retry-hint-of-a-backend.md) |
 | Design and test plan of S5 | Ready for the maintainer | [Design](phase-1b3-s5-design.md), [contracts](phase-1b3-s5-contracts.md) |
 | Suspend, safe cancel, unreported turns | Design only | [Plan](pre-device-safety.md) |
+| Review by four other AI contexts | Done | It is no human review. No P0 and no P1. It found one defect in the merged code, [KI-36](known-issues.md), and corrected the S5 design in 20 points. |
 | S5 and S6 | Not authorized | |
 
 ## Decisions waiting for the maintainer
 
-1. Before S5: [ADR-0024 to ADR-0026 and two questions](phase-1b3-s5-design.md#11-before-s5-can-start), then its authorization. Before S6 [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
+1. Before S5: [ADR-0024 to ADR-0026 and two questions](phase-1b3-s5-design.md#11-before-s5-can-start), then its authorization. Also whether [KI-36](known-issues.md) is fixed on its own or with S5. Before S6 [ADR-0012](adr/0012-release-ownership.md) and [ADR-0013](adr/0013-user-confirmed-recovery.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
 2. Before E1: approve its implementation.
 3. Before P2: evaluate ADR-0007 again.
 4. Before the first test with a device: [ADR-0022](adr/0022-gesture-that-never-ends.md) (a gesture that never ends), KI-30 and KI-32. Before a real backend: [ADR-0023](adr/0023-evidence-heard-late.md), KI-27 to KI-29 and KI-33. The directions are set, and the [plan](pre-device-safety.md) has the designs.

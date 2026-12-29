@@ -13,7 +13,9 @@
 
 **Problem.** The computer sleeps, or nobody polls the actor for a long time. A good report from before the gap is read after it. By ADR-0021 it counts, because it was made within its limit.
 
-**Rule to evaluate (option C).** The actor compares the times of two turns. If the gap is longer than a limit, for example 1,500 ms, it puts one event "gap" before everything else of the turn.
+**Rule to evaluate (option C).** The actor notices that it was woken **much later than it asked for**, for example by more than 1,500 ms, and puts one event "gap" into the turn. The time between two turns is no sign: the actor sleeps for minutes if nothing is due, and a `connect` may take 5 s. `Turn::late_us` has this lateness today for the deadlines of the state, and not for the limits of the calls. If no timer was set, only a notice of the operating system can tell.
+
+**Its place in the turn** is directly behind the ends of finished commands. In front of them, it would close input first and treat a command that has finished as one that still runs. The review of 2026-12-29 saw that as an `InternalDefect` in an experiment.
 
 | What the event does | What it never does |
 |---|---|
@@ -21,13 +23,14 @@
 | Input stays closed, or closes, until a check **asked for after the gap** succeeds | Ignore a lock, a lost link or a lost authorization. Bad news from before the gap counts. |
 | One check becomes due at once | Send an `Unknown` command again, or end its doubt |
 | Waiting commands past their deadline end as `NotSent`, as today | Remove `ReleasePending` |
+| A held gesture is released, as with every closed input | Shorten a command that still runs. Closing input gives it 500 ms today (ADR-0004), so a swipe of 5 s would become `Unknown`. **The ADR has to give this cause a grace time of its own,** at most the time that the command has left. |
 | | Count as a failure of the backend. Otherwise three pauses would end a healthy connection, which is the price of option B. |
 
 **Open: does the clock see the sleep?** The behavior of the monotonic clock of Windows during sleep, hibernation and modern standby is `UNVERIFIED` for this application. If the clock stands still, a comparison of times finds no gap, and the adapter needs a notice from the operating system. Such a notice belongs to the Windows adapter, and the core only gets the event. So the event must be possible from both sources, and twice for the same gap.
 
 **With S5.** A gap makes many times pass at once. There is still one start for each side at most, and the [healthy span](phase-1b3-s5-design.md#5-healthy-for-30-s) does not count a gap.
 
-**Tests.** A gap of 1 s, just below, at and just above the limit, 10 s and 10 minutes. In each of: idle, during `execute`, during a release, during a check, during a barrier, while locked, in doubt, during a wait for a retry. Three modes, zero to two failures before, with and without events. Orders: the finished command, the lock and the gap in one turn. Two notices for one gap. Property: with a judge that knows only the times of the calls, input never opens on a report from before the last gap. On Windows: M4-15 of the [plan](hardware-validation.md#m4-input-measurements), and 20 cycles of sleep for each kind.
+**Tests.** A gap of 1 s, just below, at and just above the limit, 10 s and 10 minutes. In each of: idle, during `execute`, during a release, during a check, during a barrier, while locked, in doubt, during a wait for a retry. Three modes, zero to two failures before, with and without events. Orders: the finished command, the lock and the gap in one turn. Two notices for one gap. A command that finished during the gap, and one that still runs after it. An idle wait of 30 s and a `connect` of 5 s without a sleep: no gap. Property: with a judge that knows only the times of the calls, input never opens on a report from before the last gap. On Windows: M4-15 of the [plan](hardware-validation.md#m4-input-measurements), and 20 cycles of sleep for each kind.
 
 ## 2. Safe cancellation of a gesture (KI-32)
 
@@ -35,17 +38,19 @@
 
 **Principle accepted by the maintainer:** if a modifier has not been delivered and the user ends the drag, an ordinary drop must not be assumed.
 
-**Condition.** All four are true: a press or drag is held on the phone; a modifier was pressed or released after its beginning; that change is waiting, was refused, or its delivery is `Unknown`; and the end arrives.
+**Why it is likely.** The modifier waits because the phone does not answer, and the same silence closes the gate about 750 ms after the last answer. In an experiment of the review with the mock, `Ctrl` ended as `GateClosed`, and `release_all` let go of the button 10 to 200 ms after the key. So the rule must cover the cleanup too, and not only the end that the user sends.
+
+**Condition.** All four are true: a press or drag is held on the phone; a modifier was pressed or released after its beginning; that change is waiting, was refused, or its delivery is `Unknown`; and the end arrives, or a cleanup begins.
 
 | Situation | Proposed |
 |---|---|
-| The modifier still waits, its deadline has not passed | Both wait, in order, up to the deadline of the modifier. If the answer arrives, both are sent as meant. The button is held for at most 200 ms longer. Cleanup still passes everything. |
+| The modifier still waits, its deadline has not passed | Both wait, in order, up to the deadline of the modifier. If the answer arrives, both are sent as meant. **The button is held longer than 200 ms:** the key has to be sent within its 200 ms, and may then run for up to 1,500 ms. The deadline of the end has to begin after it, or the end expires meanwhile and causes the same cleanup. |
 | The modifier has expired or was refused | **Cancel.** `CancelGesture` instead of the end |
-| The delivery of the modifier is `Unknown` | Nothing is sent after it (KI-14). The gate is closed and the cleanup runs, as today. |
+| The delivery of the modifier is `Unknown` | No new effect after it (KI-14). The gate is closed, and the cleanup of the last row runs. |
 | The backend has no `cancel_gesture` | `release_all`, and the report says that a drop may have happened |
-| The gate closes meanwhile | As today: one cleanup |
+| The gate closes meanwhile | One cleanup, as today, but `CancelGesture` goes before `release_all` if the backend has it. ADR-0003 allows that within one request. Without it, the report says that a drop may have happened. |
 
-The first row changes "an end never waits" (ADR-0002, D4). That is the point the new ADR has to decide. Without it, every such drag is cancelled, which is safe and annoying.
+The first row changes "an end never waits" (ADR-0002, D4) and what goes before an overdue check (ADR-0020, points 2 and 7). The last row uses ADR-0003. The new ADR has to decide all three. Without it, every such drag is cancelled, which is safe and annoying.
 
 **What a cancel means for each backend.** `CancelGesture` is supported or not, and no capability says what the phone does with it.
 
@@ -59,7 +64,7 @@ The first row changes "an end never waits" (ADR-0002, D4). That is the point the
 
 **Report.** The delivery of the parts stays as it is: press `Accepted`, modifier `NotSent`. The end gets `NotSent` with a refusal of its own, for example `GestureCancelled`, because `GestureEnded` does not say that the user's end was replaced. The caller learns whether the cancel was confirmed, and whether a drop may have happened.
 
-**Tests.** The modifier waits, expires 1 µs before and after the end, is refused, unknown, released during the drag, pressed twice, lost in the inbox. Two modifiers, one delivered. Both directions: pressed during, and held before and released during the drag. The answer to the probe before, with and after the end. With and without `cancel_gesture`, and a cancel that fails or hangs. Lock, `UserStop`, lost link and a new layout at each point. Property: the mock never sees an ordinary release of the button if a modifier of the same gesture did not arrive. Measurements M4-10 and M4-11, and the same for each backend with a mouse.
+**Tests.** The modifier waits, expires 1 µs before and after the end, is refused, unknown, released during the drag, pressed twice, lost in the inbox. Two modifiers, one delivered. Both directions: pressed during, and held before and released during the drag. The answer to the probe before, with and after the end. With and without `cancel_gesture`, and a cancel that fails or hangs. Lock, `UserStop`, lost link and a new layout at each point. Property: with a backend that can cancel, the mock never sees an ordinary release of the button if a modifier of the same gesture did not arrive. Without one, each such case is reported. Measurements M4-10 and M4-11, and the same for each backend with a mouse.
 
 ## 3. Turns that nobody reports (KI-33)
 

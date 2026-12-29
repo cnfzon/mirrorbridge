@@ -25,9 +25,9 @@ A lock is no failure of the transport. So it gets a pace and an end of its own.
 |---|---|---|
 | 1 | The connection exists and the backend reports events | Wait for the reported unlock, then a check that passes (ADR-0018). No attempt. |
 | 2 | The connection exists and the backend reports no events | The heartbeat asks (ADR-0016, ADR-0018). No attempt. |
-| 3 | No connection, and the last attempt was refused with `DeviceLocked` | The next automatic start is at least 30 s after the start of the refused one |
+| 3 | No connection, and the last attempt was refused with `DeviceLocked` | The next automatic start is at least 30 s after the start of the refused one. This limit comes on top of all others: delay, window, cooldown and hint ([ADR-0026](0026-retry-hint-of-a-backend.md)). |
 | 4 | What a refusal costs | The start stays in the rolling window. The number of the attempt and the cycle do not change. |
-| 5 | 5 minutes without a connection after the first refusal in a row, or 11 refusals in a row | No more automatic starts. Control waits for the user. |
+| 5 | 5 minutes after the first refusal in a row, or 11 refusals in a row | No more automatic starts, **whatever the last failure was**. An attempt that runs may end. If it fails, control waits for the user. |
 | 6 | `UserStop`, a lost authorization, a backend that is not supported, another target | End the schedule at once, in the same transition |
 
 **What counts as a refusal.** An attempt ends in exactly one of three ways, and the first one counts:
@@ -35,16 +35,26 @@ A lock is no failure of the transport. So it gets a pace and an end of its own.
 | End of an attempt | Examples | Cost |
 |---|---|---|
 | Refused by the lock | `connect` fails with `DeviceLocked`. The first release of the new connection fails with `DeviceLocked` and the connection ends. | The start in the window |
-| Failed or connected | Every other error that may be tried again. Also a connection that becomes `Ready`, or that works while the phone is locked. | The start in the window, and one attempt of the cycle |
+| Failed or connected | Every other error that may be tried again. Also a connection that works: the first good health report after its first release. It need not become `Ready`, so a lock, a doubt or missing metrics do not keep an attempt open. | The start in the window, and one attempt of the cycle |
 | Ended for good, or replaced | `AuthExpired`, `UserStop`, a new target, `RetryControl` | Nothing is counted any more: the schedule ends |
 
 The attempt is charged **when it ends and not when it starts**. Nothing is ever refunded, so it cannot be refunded twice. The state keeps the running attempt in one place and takes it out when it is charged. A later answer of the same attempt finds nothing to charge.
 
-**The 5 minutes** begin with the first refusal. Failures of the transport in between do not stop them. Only these end them: evidence by ADR-0018 that the phone is not locked, `RetryControl`, another target, or another session. A reported unlock is no such evidence. While control waits for it on an open connection (rule 1), no attempt runs, so that wait has no limit, and the 5 minutes begin again when it ends.
+**The 5 minutes** begin with the first refusal. Failures of the transport in between do not stop them. Only these end them and the count of refusals:
+
+- evidence by ADR-0018 that the phone is not locked. A reported unlock alone is none.
+- a connection that has been [healthy for 30 s](0025-healthy-for-thirty-seconds.md), also while the phone is locked. The next refusal begins new 5 minutes.
+- `RetryControl`, a new authorization, another target or another session. They also give a fresh budget and an empty window.
+
+While control waits for a reported unlock on an open connection (rule 1), no attempt runs, so that wait has no limit in time, and the 5 minutes begin again when it ends. The count of refusals goes on.
+
+**If events were lost during that wait,** the unlock may be among them. Then the wait ends and rule 3 applies: one attempt, at least 30 s after the refused one. Today nothing ends it ([KI-36](../known-issues.md)).
+
+**The budget is not renewed while the phone is known to be locked.** A locked phone that connects and drops every 31 s would otherwise be called all night. The span of ADR-0025 grows meanwhile, and the reset follows with the first proof without a lock.
 
 **The 11 refusals** `[ASSUMPTION]` are as many as fit into 5 minutes at the pace of rule 3. They matter only for a backend that reports an unlock each time and refuses again: without them it could go on for ever. The same things end the count, and nothing else does.
 
-**An unlock during the attempt.** If the backend reported an unlock while the refused call ran, nobody knows which was first. The refusal costs the same, but the next start need not wait for 30 s, only for the delay of ADR-0006 and the window. The 5 minutes go on.
+**An unlock during the attempt.** If the backend reported an unlock while the refused call ran, nobody knows which was first. The refusal costs the same, but the 30 s of rule 3 do not apply. All other limits do: delay, window, cooldown and hint. The 5 minutes go on.
 
 **The user** goes on with `RetryControl` at any time, also in the pause. It starts at once, with a fresh budget, an empty window and new 5 minutes. If the phone is still locked, rule 3 begins again. While the pause lasts, the window shows the lock (`DeviceLocked` has priority over other causes) and that a retry is needed. No new value of `ControlState` is needed: `Failed` means that only the user can go on.
 
@@ -52,11 +62,11 @@ The attempt is charged **when it ends and not when it starts**. Nothing is ever 
 
 ### No endless retries
 
-Between two resets of the budget, a start is either charged or refused by the lock. At most 10 are charged. A row has at most 11 refusals, and only a charged start can prove that the phone is not locked. So there are at most 10 + 11 × 11 = 131 starts, never more than 5 in 60 s, and then the user has to act. A [model](../phase-1b3-s5-design.md#10-what-was-checked) of the rules, not of the product, found at most 99 with regular patterns and 27 in 100,000 random runs.
+Between two resets of the budget, a start is either charged or refused by the lock. At most 10 are charged, and nothing starts after the tenth. Only a charged start can end a row of refusals, and after the eleventh refusal in a row nothing starts. So each charged start has at most 10 refusals before it: at most 10 × 11 = **110 starts**, never more than 5 in 60 s, and then the user has to act. The same number holds if the last row ends with an eleventh refusal instead. A [model](../phase-1b3-s5-design.md#10-what-was-checked) of the rules, not of the product, reaches 110 and never more.
 
 ### Transitions
 
-"Locked wait" is the wait of rule 3. All of these are for a connection that does not exist, unless the row says so.
+"Locked wait" is the wait of rule 3. **In every row, no start comes at or after the end of the 5 minutes.** All of these are for a connection that does not exist, unless the row says so.
 
 | State | Event | Next state | Window | Charged | Next start |
 |---|---|---|---|---|---|
@@ -65,13 +75,16 @@ Between two resets of the budget, a start is either charged or refused by the lo
 | `Recovering`, attempt runs | First release refused: locked, with events | Waits for the unlock on the open connection | Start stays | No | None |
 | `Recovering`, attempt runs | Connected, the check says "locked" | Connected and locked, heartbeats go on | Start stays | Yes | None |
 | `Recovering`, attempt runs | Error of the transport | Backoff | Start stays | Yes | ADR-0006 |
+| `Recovering`, attempt runs | 5 minutes passed | The attempt goes on. If it fails: pause. | — | At its end | None |
+| Backoff or cooldown | 5 minutes passed since a refusal | Pause: `Failed` | — | — | None |
 | Locked wait | 30 s passed, window has room | `Recovering`, attempt runs | One more | — | — |
 | Locked wait | 5 minutes passed | Pause: `Failed` | — | — | None |
 | Locked wait | `RetryControl` | `Pairing`, connects | Emptied | Fresh budget | At once, not automatic |
 | Locked wait | `UserStop`, authorization lost, other target | Ends | — | — | None |
 | Backoff | Attempt refused: locked | Locked wait. The number stays. | Start stays | No | Start + 30 s |
-| Waits for the unlock | Unlock reported | `Recovering`, or the pause after 11 refusals | — | — | Now, if the window has room |
-| Waits for the unlock | `Disconnected` | Backoff | — | — | ADR-0006 |
+| Waits for the unlock | Unlock reported | `Recovering`, or the pause after 11 refusals | — | — | The latest of delay, window, cooldown and hint |
+| Waits for the unlock | Events lost | Locked wait | — | — | Refused start + 30 s |
+| Waits for the unlock | `Disconnected` | Locked wait. The refused attempt is already settled. | — | No | The latest of refused start + 30 s and ADR-0006 |
 | Pause | Time, a late answer, a reported unlock | Pause | — | — | None |
 | Pause | `RetryControl` | `Pairing`, connects | Emptied | Fresh budget | At once |
 
@@ -98,11 +111,11 @@ Written with S5, if this record is accepted. They are counted apart from the 122
 | A24-01 | `connect` refused for 5 minutes | Starts at 30, 60, … 270. None at 300. `Failed`. |
 | A24-02 | 29,999 and 30,000 ms after a refused start | No start; one start |
 | A24-03 | 299,999 and 300,000 ms after the first refusal, a start due then | One start; pause |
-| A24-04 | Each refusal takes 5 s | The pace counts from the starts, and no two attempts overlap |
+| A24-04 | Each refusal takes 0 s, and 5 s | The pace counts from the starts, no two attempts overlap, and 11 refusals fit into 5 minutes only with the 5 s |
 | A24-05 | Three failures, one refusal, one failure | The delay after the last one is that of attempt 5 |
 | A24-06 | Lock and transport failure in turn, for one hour | Ends with the user, at most 5 starts in any 60 s |
 | A24-07 | First release refused, without events | Locked wait, `ReleasePending` stays, input closed |
-| A24-08 | First release refused, with events, and the unlock reported after 8 hours | No start before, then one |
+| A24-08 | First release refused, with events. The unlock is reported after 8 hours; is lost with other events; the link breaks after 1 s | No start before, then one; one after 30 s; one after 30 s |
 | A24-09 | Connected and locked, with and without events | No attempt for ten minutes |
 | A24-10 | Refusal, then a second answer of the same attempt | Charged once or not at all, one attempt |
 | A24-11 | Refusal and `Disconnected` in one batch, both orders | One attempt, the same result |
@@ -115,4 +128,9 @@ Written with S5, if this record is accepted. They are counted apart from the 122
 | A24-18 | The process sleeps for ten minutes during the wait | One transition, no start, pause |
 | A24-19 | A doubt and a pending release exist before the lock | Both are still there after every start and after the pause |
 | A24-20 | The stream fails and recovers meanwhile | Its budget and its starts are the same as without the lock |
+| A24-21 | Refused once, then failures of the transport until 300 s | No start at or after 300 s, `Failed` |
+| A24-22 | Refused, then healthy and locked for an hour, then lost | Automatic starts go on, with new 5 minutes at the next refusal |
+| A24-23 | Locked, connects and drops after 31 s, for eight hours | Ends with the user after 10 charged attempts |
+| A24-24 | Refused with a hint of 60 s, unlock after 1 s; refused with a hint of exactly 300 s | Start at 60 s; pause, because the 5 minutes are over |
+| A24-25 | Connected in doubt, or without metrics in the mode `Absolute` | Charged at the first good report. `RetryControl` is not refused because of the attempt. |
 | Property | Random locks, failures, unlocks and user actions, 100,000 cases | A judge of its own counts starts, charges and windows. At most one attempt at a time. |

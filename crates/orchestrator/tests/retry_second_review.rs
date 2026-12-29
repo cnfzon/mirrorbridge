@@ -239,6 +239,25 @@ fn in_doubt_an_old_check_does_not_undo_a_final_error_of_the_release() {
     }
 }
 
+/// The link stays for one report, and not for new calls: only the user can go on.
+#[test]
+fn in_doubt_a_kept_link_is_not_asked_for_its_metrics() {
+    for (result, reads) in [(Ok(()), 1), (Err(ErrorKind::PermissionDenied), 0)] {
+        let mut sim = Sim::active(CoordinateMode::Absolute);
+        sim.auto = NO_RELEASE;
+        sim.lose_a_command();
+        let (epoch, id, attempt) = sim.release();
+        sim.finish_cleanup(epoch, id, attempt, result);
+        sim.clear();
+        sim.set_picture(LANDSCAPE_FRAME);
+        sim.frame();
+        sim.run(S);
+        assert_eq!(disconnects(&sim), 0, "{result:?}");
+        let found = sim.count(|effect| matches!(effect, Effect::ReadGeometry { .. }));
+        assert_eq!(found.min(1), reads, "{result:?}: {found}");
+    }
+}
+
 /// A backend without events can never report the end of the operation, so nothing keeps its link.
 #[test]
 fn a_doubt_does_not_keep_the_link_of_a_backend_without_events() {

@@ -143,11 +143,19 @@ pub struct ControlJudge {
     last_closed: Option<u64>,
     is_releasing: bool,
     release_began: Option<u64>,
-    /// The last reported unlock.
+    /// The last reported unlock, and the last report that events are missing.
     unlocked: Option<u64>,
+    lost: Option<u64>,
+    /// The epoch of the link that the backend holds.
+    link: Option<u64>,
+    in_doubt: bool,
     is_commanding: bool,
     reports_events: bool,
     pub resets: u32,
+    /// Spans that began again because two reports were too far apart.
+    pub gaps: u32,
+    /// Hints of an old connection that came while the next start was planned already.
+    pub late_hints: u32,
     pub worst_run: usize,
     since_reset: usize,
 }
@@ -176,9 +184,14 @@ impl ControlJudge {
             is_releasing: false,
             release_began: None,
             unlocked: None,
+            lost: None,
+            link: None,
+            in_doubt: false,
             is_commanding: false,
             reports_events: true,
             resets: 0,
+            gaps: 0,
+            late_hints: 0,
             worst_run: 0,
             since_reset: 0,
         }
@@ -252,7 +265,7 @@ impl ControlJudge {
             }
             self.cycle = 2;
             self.charged.clear();
-            cooldown = now + 30 * S;
+            cooldown = failed + 30 * S;
         }
         let number = self.all_starts.len() as u64 + 1;
         let delay = BASES[self.charged.len()] * factor(self.seed, b"CONTROL1", number);
@@ -290,9 +303,16 @@ impl ControlJudge {
         }
         if link_works && self.reports_events && !is_unclear {
             self.connection = None;
+            if self.charged.len() == 5 && self.cycle == 2 {
+                return self.give_up();
+            }
             self.clock = None;
             let hinted = hint.map_or(0, |ms| now + ms * MS);
             self.waits = Some((now, floor, hinted));
+            // The unlock can be one of the events that were lost during the call.
+            if called.is_some_and(|at| self.lost.is_some_and(|lost| lost >= at)) {
+                self.end_wait(now, 0, false);
+            }
         } else {
             let floor = if began.is_some() { floor } else { 0 };
             self.fail(now, now, wait_end(now, hint), floor);
@@ -313,6 +333,11 @@ impl ControlJudge {
         }
     }
 
+    /// A check that began then says so. It counts like a report.
+    pub fn phone_was_unlocked(&mut self, began: u64) {
+        self.unlocked = self.unlocked.max(Some(began));
+    }
+
     pub fn hear(&mut self, now: u64, fact: Option<Fact>, is_locked: bool, in_doubt: bool) {
         // Evidence that the phone is not locked ends the row of refusals.
         if self.is_locked && !is_locked {
@@ -320,6 +345,10 @@ impl ControlJudge {
             self.clock = None;
         }
         self.is_locked = is_locked;
+        self.in_doubt = in_doubt;
+        if matches!(fact, Some(Fact::Gone | Fact::ConnectFailed(..))) {
+            self.link = None;
+        }
         let Some(fact) = fact else { return };
         if self.is_stopped {
             if fact == Fact::LinkClosed {
@@ -351,17 +380,22 @@ impl ControlJudge {
                     // The end of the link is a failure of its own.
                     self.end_wait(now, now, false);
                 } else if self.attempt.is_some() || self.connection.is_some() {
+                    // The failure that made the link useless counts with its hint.
+                    let hint = self.connection.as_ref().and_then(|link| link.hint);
                     self.charge(now);
-                    self.fail(now, now, None, 0);
+                    self.fail(now, now, hint, 0);
                 }
             }
             Fact::LinkClosed => self.is_closing = false,
             Fact::CommandEnded => self.is_commanding = false,
             Fact::Unlocked => {
-                self.unlocked = Some(now);
+                self.unlocked = self.unlocked.max(Some(now));
                 self.end_wait(now, 0, true);
             }
-            Fact::EventsLost => self.end_wait(now, 0, false),
+            Fact::EventsLost => {
+                self.lost = Some(now);
+                self.end_wait(now, 0, false);
+            }
             Fact::AuthorizationLost => self.give_up(),
             Fact::Retry | Fact::Authorized => {
                 self.reset_all();
@@ -385,7 +419,7 @@ impl ControlJudge {
     fn released(&mut self, now: u64, result: Result<(), Refusal>, in_doubt: bool) {
         self.is_releasing = false;
         let Some(connection) = &mut self.connection else {
-            return;
+            return self.fails_late(now, result.err());
         };
         connection.is_new = false;
         connection.has_released = result.is_ok();
@@ -401,9 +435,24 @@ impl ControlJudge {
         }
     }
 
+    /// The link ended while the call ran. Its answer can still say that only the user can go on,
+    /// or that the next start has to wait.
+    fn fails_late(&mut self, now: u64, refusal: Option<Refusal>) {
+        let Some((kind, hint)) = refusal else { return };
+        if self.by_user {
+            return;
+        }
+        if is_final(kind) {
+            self.give_up();
+        } else if self.rest.is_some() {
+            self.late_hints += u32::from(hint.is_some_and(|ms| ms > 0));
+            self.fail(now, now, wait_end(now, hint), 0);
+        }
+    }
+
     fn checked(&mut self, now: u64, result: Result<u64, Refusal>) {
         let Some(connection) = &mut self.connection else {
-            return;
+            return self.fails_late(now, result.err());
         };
         match result {
             Ok(observed) => {
@@ -411,6 +460,7 @@ impl ControlJudge {
                 let last = connection.proofs.last();
                 if last.is_some_and(|last| observed > last + 5 * S) {
                     connection.proofs.clear();
+                    self.gaps += 1;
                 }
                 let has_released = connection.has_released;
                 if has_released {
@@ -438,7 +488,8 @@ impl ControlJudge {
                 connection.proofs.clear();
                 connection.bad_checks += 1;
                 connection.own_hint = wait_end(now, hint);
-                if kind == ErrorKind::TransportLost || connection.bad_checks == 3 {
+                let is_gone = matches!(kind, ErrorKind::TransportLost | ErrorKind::StaleSession);
+                if is_gone || connection.bad_checks == 3 {
                     connection.hint = connection.hint.max(connection.own_hint).max(Some(0));
                 }
             }
@@ -472,13 +523,17 @@ impl ControlJudge {
         let expected = self.expected();
         let is_paused = self.rest.is_some() && self.pauses(now);
         let mut connects = 0;
+        let mut closes_now = false;
         for effect in effects {
             match effect {
-                Effect::Connect { .. } => {
+                Effect::Connect { control_epoch, .. } => {
                     connects += 1;
-                    if self.is_held() && !self.is_closing {
+                    // The user need not wait: the old link is closed first in the same moment.
+                    let is_closing = self.is_closing && !(self.by_user && closes_now);
+                    if self.is_releasing || self.is_commanding || is_closing {
                         return Err(format!("{now}: a connection too early"));
                     }
+                    self.link = Some(*control_epoch);
                 }
                 Effect::Disconnect { control_epoch, .. } => {
                     if self.last_closed == Some(*control_epoch) {
@@ -486,8 +541,11 @@ impl ControlJudge {
                     }
                     self.last_closed = Some(*control_epoch);
                     self.is_closing = true;
+                    self.link = None;
+                    closes_now = true;
                 }
-                Effect::Release { .. } => {
+                // The end of the link can be in the same batch.
+                Effect::Release { control_epoch, .. } if self.link == Some(*control_epoch) => {
                     self.is_releasing = true;
                     self.release_began = Some(now);
                 }
@@ -506,7 +564,7 @@ impl ControlJudge {
             if is_paused {
                 self.give_up();
             }
-            return Ok(());
+            return self.look_at_the_link(now);
         }
         if self.is_stopped {
             return Err(format!("{now}: a start after the end"));
@@ -539,6 +597,43 @@ impl ControlJudge {
             is_automatic,
         });
         Ok(())
+    }
+
+    /// Nobody keeps a link that nobody can use (KI-34).
+    fn look_at_the_link(&self, now: u64) -> Result<(), String> {
+        let is_useless = self.rest.is_some() || self.is_over;
+        let is_free = !self.is_releasing && !self.is_commanding && !self.is_stopped;
+        // The end of the operation can still be reported while the connection works.
+        let is_awaited = self.in_doubt && self.connection.is_some();
+        if self.link.is_some() && is_useless && is_free && !is_awaited {
+            return Err(format!("{now}: the old link stays open"));
+        }
+        Ok(())
+    }
+
+    /// Whether the user can do this now, if the judge can tell. `state` is what the window
+    /// showed, and `is_checking` says that a check may run.
+    pub fn accepts(&self, fact: Fact, state: ControlState, is_checking: bool) -> Option<bool> {
+        match fact {
+            Fact::Retry => {
+                let is_useful = match state {
+                    ControlState::Unauthorized => false,
+                    ControlState::Ready => self.is_locked,
+                    _ => true,
+                };
+                let is_releasing = self.is_releasing && self.connection.is_some();
+                let is_busy =
+                    self.attempt.is_some() || self.is_commanding || self.by_user || is_releasing;
+                if self.is_first || !is_useful || is_busy {
+                    return Some(false);
+                }
+                // The proof after an event goes first, and a heartbeat does not.
+                (!is_checking).then_some(true)
+            }
+            Fact::Authorized => Some(state == ControlState::Unauthorized),
+            Fact::Stopped => Some(true),
+            _ => None,
+        }
     }
 
     /// What the state shows has to say the same.
@@ -603,7 +698,8 @@ const fn is_final(kind: ErrorKind) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamFact {
     Sender,
-    Picture,
+    /// The time at which the picture arrived. It is evidence too.
+    Picture(u64),
     Evidence,
     Closed,
     Fatal,
@@ -631,6 +727,8 @@ pub struct StreamJudge {
     is_running: bool,
     pub waits: u32,
     pub resets: u32,
+    /// How often it stood still for so long that the span ended.
+    pub stalls: u32,
     /// A new receiver that is no automatic start.
     begins_again: bool,
     is_waiting: bool,
@@ -653,9 +751,16 @@ impl StreamJudge {
             is_running: false,
             waits: 0,
             resets: 0,
+            stalls: 0,
             begins_again: false,
             is_waiting: false,
         }
+    }
+
+    /// The last evidence is 1,000 ms old, so nobody knows whether the phone is still there.
+    fn is_dead(&self, now: u64) -> bool {
+        let newest = self.sender.as_ref().and_then(|times| times.last());
+        newest.is_some_and(|at| now >= at + S)
     }
 
     fn settle(&mut self, now: u64) {
@@ -716,6 +821,9 @@ impl StreamJudge {
         if !self.is_over {
             self.pass(now);
         }
+        if self.is_dead(now) {
+            self.live_since = None;
+        }
         match fact {
             Some(StreamFact::Stopped | StreamFact::Fatal) => {
                 self.end();
@@ -729,9 +837,9 @@ impl StreamJudge {
                 self.show_until = Some(now + 5 * S);
                 self.is_waiting = false;
             }
-            Some(StreamFact::Picture) if self.sender.is_some() => {
+            Some(StreamFact::Picture(received)) if self.sender.is_some() => {
                 if let Some(times) = &mut self.sender {
-                    times.push(now);
+                    times.push(times.last().copied().unwrap_or(0).max(received));
                 }
                 self.show_until = None;
                 self.settle(now);
@@ -753,7 +861,7 @@ impl StreamJudge {
         let Some(times) = &self.sender else { return };
         let newest = times.last().copied().unwrap_or(now);
         if self.stalled_since.is_some_and(|since| now >= since + S) {
-            self.live_since = None;
+            self.stalls += u32::from(self.live_since.take().is_some());
         }
         if live == Some(StreamState::Live) {
             self.stalled_since = None;

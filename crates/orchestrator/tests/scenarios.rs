@@ -433,7 +433,7 @@ fn a_recorded_trace_is_the_same_on_every_platform() {
     });
     assert_eq!(
         hash,
-        0x072A_BAB5_2113_05D1,
+        0x7C00_03CE_0D78_90D0,
         "{hash:#x}, {} effects",
         sim.log.len()
     );

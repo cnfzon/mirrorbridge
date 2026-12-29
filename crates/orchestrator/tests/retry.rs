@@ -15,14 +15,14 @@ mod support;
 use judge::factor;
 use line::{Act, Close, End, Line, Look, Seen, Try};
 use mirrorbridge_contracts::{
-    BackendEventKind, ControlState, ErrorKind, SessionLifecycle, StreamState,
+    BackendEventKind, ControlState, CoordinateMode, ErrorKind, SessionLifecycle, StreamState,
 };
 use mirrorbridge_orchestrator::{
-    reduce_batch, ClosingCause, ControlEvent, Effect, Event, State, StateReading, StreamEvent,
-    Subsystem, UserEvent,
+    reduce_batch, ClosingCause, ControlEvent, Effect, Event, PipelineHealth, State, StateReading,
+    StreamEvent, Subsystem, UserEvent,
 };
 use plan::*;
-use support::MS;
+use support::{Sim, ALL_VERIFIED, E1, E2, MS, NO_EVIDENCE};
 
 // --- RT-06-03 and ADR-0027 ------------------------------------------------------------
 
@@ -242,6 +242,44 @@ fn rt_06_06_five_failures_end_the_stream_and_not_control() {
     assert_eq!(line.times(Seen::Connect).len(), 1);
 }
 
+/// The third failure is one that no attempt can repair.
+#[test]
+fn rt_06_06_a_fatal_error_ends_the_row_early() {
+    let looks = vec![Look::lasts(0), Look::lasts(0), NO_STREAM, Look::GOOD];
+    let mut line = line(Vec::new(), looks);
+    run(&mut line, 600 * S);
+    assert_eq!(receivers(&line).len(), 2);
+    assert_eq!(
+        stream(&line).used_attempts,
+        2,
+        "it ended nothing but its own attempt"
+    );
+    assert_eq!(stream_state(&line), StreamState::Failed);
+    assert_eq!(control_state(&line), ControlState::Ready);
+}
+
+/// The end is reported once more after the fifth failure, for the last receiver and for an
+/// older one.
+#[test]
+fn rt_06_06_a_second_close_after_the_last_one_changes_nothing() {
+    let mut line = line(Vec::new(), vec![Look::lasts(0); 20]);
+    run(&mut line, 60 * S);
+    assert_eq!(stream_state(&line), StreamState::Failed);
+    let last = line.state().stream_epoch().expect("a session");
+    for stream_epoch in [last, last - 1] {
+        let close = Event::Stream {
+            session_id: line.sim.session,
+            stream_epoch,
+            event: StreamEvent::TransportClosed,
+        };
+        for events in [vec![close.clone()], vec![close.clone(), close]] {
+            let (state, effects) = batch(&line, events, line.now);
+            assert!(effects.is_empty(), "{effects:?}");
+            assert!(state.same_core(line.state()));
+        }
+    }
+}
+
 #[test]
 fn a14_01_a_close_after_health_starts_at_once_and_uses_one_attempt() {
     let mut line = line(Vec::new(), vec![Look::lasts(31 * S), Look::GOOD]);
@@ -273,6 +311,56 @@ fn a14_02_rt_06_14_the_stream_is_healthy_after_30_s_of_evidence() {
         let found = (all[2] - ended, stream(&line).used_attempts);
         assert_eq!(found, (wait, attempt), "{evidence_us}");
     }
+}
+
+/// The same limit for every kind of evidence: answers to probes, messages, or frames alone.
+#[test]
+fn rt_06_14_the_stream_is_healthy_whatever_the_evidence_is() {
+    for evidence in [E1, E2, NO_EVIDENCE] {
+        for (last_us, used) in [(29_999_999, 1), (30 * S, 0)] {
+            let mut sim = Sim::new(CoordinateMode::Relative);
+            sim.support = evidence;
+            sim.verify(ALL_VERIFIED);
+            sim.start(None);
+            sim.go_live();
+            sim.stream(StreamEvent::TransportClosed);
+            assert!(sim.reconnects(Subsystem::Stream), "at once");
+            sim.connect_sender(None);
+            sim.pipeline(PipelineHealth::Healthy);
+            sim.frame();
+            if evidence != NO_EVIDENCE {
+                show_evidence(&mut sim);
+            }
+            assert_eq!(sim.view().presentation.stream, StreamState::Live);
+            let live = sim.now;
+            while sim.now + 200 * MS < live + last_us {
+                sim.run(100 * MS);
+            }
+            assert_eq!(status_of(&sim).used_attempts, 1, "{evidence:?}");
+            // The last evidence comes exactly then.
+            sim.wait(live + last_us - sim.now);
+            show_evidence(&mut sim);
+            assert_eq!(sim.view().presentation.stream, StreamState::Live);
+            let found = status_of(&sim).used_attempts;
+            assert_eq!(found, used, "{evidence:?} {last_us}");
+        }
+    }
+}
+
+/// Evidence of this moment.
+fn show_evidence(sim: &mut Sim) {
+    if sim.support == E1 {
+        sim.probe(0);
+    } else if sim.support == E2 {
+        sim.prove(1);
+    } else {
+        sim.frame();
+    }
+}
+
+fn status_of(sim: &Sim) -> mirrorbridge_orchestrator::RetryStatus {
+    let status = sim.state.retry_status(Subsystem::Stream);
+    status.expect("a session")
 }
 
 #[test]
@@ -504,6 +592,42 @@ fn rt_06_13_never_more_than_five_starts_in_60_s() {
             if control_fails && with_user {
                 assert!(retries.len() > 3);
             }
+        }
+    }
+}
+
+/// The stream fails for ten minutes, and the user starts a new session whenever it has given up.
+/// Nothing of the old session counts in the new one, and in each one the limits hold.
+#[test]
+fn rt_06_13_a_new_session_for_a_stream_that_gave_up() {
+    let mut line = line(Vec::new(), vec![Look::lasts(100 * MS); 2_000]);
+    let end = line.now + 600 * S;
+    let mut sessions = vec![0];
+    while line.now < end {
+        run(&mut line, S);
+        if stream_state(&line) != StreamState::Failed {
+            continue;
+        }
+        let status = stream(&line);
+        assert_eq!((status.automatic_starts, status.used_attempts), (5, 5));
+        line.act(0, Act::Stop);
+        run(&mut line, 3 * S);
+        sessions.push(line.times(Seen::Receiver).len());
+        line.start_again();
+        let status = stream(&line);
+        assert_eq!((status.automatic_starts, status.used_attempts), (0, 0));
+    }
+    assert!(sessions.len() > 10, "{sessions:?}");
+    // The first receiver of a session is no automatic start.
+    let all = line.times(Seen::Receiver);
+    for bounds in sessions.windows(2) {
+        let automatic = &all[bounds[0] + 1..bounds[1]];
+        assert_eq!(automatic.len(), 5);
+        // The two sides of each start: its delay is that of the same start in every session.
+        let first = &all[1..6];
+        let since = |starts: &[u64], n: usize| starts[n] - starts[0];
+        for n in 1..5 {
+            assert_eq!(since(automatic, n), since(first, n));
         }
     }
 }

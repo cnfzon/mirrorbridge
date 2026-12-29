@@ -425,6 +425,7 @@ fn fit_user(session: &Session, event: &UserEvent, exhausted: bool) -> Fit {
                 // that waits for a failed release would wait for ever, so it counts for nothing.
                 // Neither does a heartbeat, which comes back every second.
                 let busy = control.connecting
+                    || (control.connected && control.retry.trial_began_us().is_some())
                     || control.running.is_some()
                     || matches!(
                         control.validation,
@@ -498,6 +499,28 @@ fn stream_accepts(session: &Session, event: &StreamEvent) -> bool {
         | StreamEvent::FramesMissing
         | StreamEvent::GeometryRevised { .. }
         | StreamEvent::TransportClosed => stream.liveness().is_some(),
+    }
+}
+
+/// The state after an error that only the user can remove (P-08). `None` for every other one.
+const fn final_state(kind: ErrorKind) -> Option<ControlState> {
+    match kind {
+        ErrorKind::AuthExpired => Some(ControlState::Unauthorized),
+        ErrorKind::PermissionDenied => Some(ControlState::Failed),
+        ErrorKind::HardwareUnsupported
+        | ErrorKind::ProtocolMismatch
+        | ErrorKind::UnsupportedOperation => Some(ControlState::Unsupported),
+        ErrorKind::DeviceLocked
+        | ErrorKind::Timeout
+        | ErrorKind::Transient
+        | ErrorKind::TransportLost
+        | ErrorKind::Cancelled
+        | ErrorKind::Internal
+        | ErrorKind::InvalidArgument
+        | ErrorKind::InvalidSequence
+        | ErrorKind::StaleSession
+        | ErrorKind::StaleGeometry
+        | ErrorKind::CapabilityChanged => None,
     }
 }
 
@@ -590,8 +613,13 @@ fn fit_answer(session: &Session, event: &ControlEvent) -> Fit {
                 cleanup_id: *cleanup_id,
                 attempt: *attempt,
             };
-            let is_late_lock = event.shows_lock() && session.cleanup.has_lost(call);
-            Fit::when(session.cleanup.awaits(call) || is_late_lock, Fit::Stale)
+            // The end of the link does not make a final error less final either.
+            let is_final = session.teardown.is_none()
+                && event
+                    .failure()
+                    .is_some_and(|it| final_state(it.kind).is_some());
+            let is_news = (event.shows_lock() || is_final) && session.cleanup.has_lost(call);
+            Fit::when(session.cleanup.awaits(call) || is_news, Fit::Stale)
         }
         ControlEvent::CommandFinished { sequence, .. } => {
             let running = control.running.map(|running| running.identity.sequence);
@@ -715,6 +743,18 @@ fn start(
         session_id,
         stream_epoch,
     });
+}
+
+/// The locked phone refused a call. What else was heard while the call ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockRefusal {
+    /// Nothing about the lock, so its end is still to come.
+    Plain,
+    /// An unlock, and nobody knows which one was first. No other report of it follows.
+    PerhapsOver,
+    /// Events were lost. If the unlock was one of them, no other report of it follows either
+    /// (KI-36). But a loss is no unlock.
+    PerhapsUnheard,
 }
 
 /// Which part of the control failed.
@@ -1055,7 +1095,11 @@ impl Step<'_> {
                     self.device_locked();
                     let control = &self.s.control;
                     let began_us = control.retry.trial_began_us();
-                    began_us.is_some_and(|at_us| control.was_unlocked_since(at_us))
+                    if began_us.is_some_and(|at_us| control.was_unlocked_since(at_us)) {
+                        LockRefusal::PerhapsOver
+                    } else {
+                        LockRefusal::Plain // Nobody waits for a report without a connection.
+                    }
                 });
                 self.control_failed(failure, Failed::Connect, refusal);
             }
@@ -1125,7 +1169,7 @@ impl Step<'_> {
                             return;
                         }
                         if is_proof && failure.kind == ErrorKind::CapabilityChanged {
-                            return self.not_proven_yet();
+                            return self.not_proven_yet(failure);
                         }
                         self.check_failed(failure, is_proof);
                     }
@@ -1359,9 +1403,10 @@ impl Step<'_> {
         if has_one || control.retry.request().is_some() || self.s.teardown.is_some() {
             return;
         }
-        if !control.retry.may_go_on(now_us) {
+        if !control.retry.may_go_on(failed_us, now_us) {
             return self.needs_user(ControlState::Failed);
         }
+        // Without a number, the whole session ends its input.
         if let Some(attempt_id) = self.next_request_id() {
             let retry = &mut self.s.control.retry;
             retry.plan(attempt_id, failed_us, now_us, false);
@@ -1402,34 +1447,27 @@ impl Step<'_> {
     /// The table of P-08, also used for the other calls of a connection. The caller remembers
     /// a lock, because only it knows since when.
     ///
-    /// `refusal` is present if the locked phone refused, and says whether an unlock may be the
-    /// newer news. That is not always visible in the kind.
-    fn control_failed(&mut self, failure: Failure, failed: Failed, refusal: Option<bool>) {
+    /// `refusal` is present if the locked phone refused, which is not always visible in the kind.
+    fn control_failed(&mut self, failure: Failure, failed: Failed, refusal: Option<LockRefusal>) {
         let kind = failure.kind;
-        let next = match kind {
-            ErrorKind::AuthExpired => ControlState::Unauthorized,
-            ErrorKind::PermissionDenied => ControlState::Failed,
-            ErrorKind::HardwareUnsupported
-            | ErrorKind::ProtocolMismatch
-            | ErrorKind::UnsupportedOperation => ControlState::Unsupported,
-            ErrorKind::DeviceLocked
-            | ErrorKind::Timeout
-            | ErrorKind::Transient
-            | ErrorKind::TransportLost
-            | ErrorKind::Cancelled
-            | ErrorKind::Internal => ControlState::Recovering,
+        if matches!(
+            kind,
             ErrorKind::InvalidArgument
-            | ErrorKind::InvalidSequence
-            | ErrorKind::StaleSession
-            | ErrorKind::StaleGeometry
-            | ErrorKind::CapabilityChanged => {
-                self.report(Report::InternalDefect);
-                ControlState::Recovering
-            }
-        };
+                | ErrorKind::InvalidSequence
+                | ErrorKind::StaleSession
+                | ErrorKind::StaleGeometry
+                | ErrorKind::CapabilityChanged
+        ) {
+            self.report(Report::InternalDefect);
+        }
+        let end = final_state(kind);
         // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
         let in_doubt = failed == Failed::Cleanup && self.core.doubt.is_some();
-        if in_doubt && next == ControlState::Recovering {
+        if in_doubt && end.is_none() {
+            if self.s.control.is_dying {
+                // This was its last release, so the connection ends now.
+                self.hear_hint(Some(failure));
+            }
             return;
         }
         self.s.control.end_connection();
@@ -1437,8 +1475,8 @@ impl Step<'_> {
         if self.s.control.is_leaving() {
             return; // Another connection follows anyway.
         }
-        if next != ControlState::Recovering {
-            return self.needs_user(next);
+        if let Some(end) = end {
+            return self.needs_user(end);
         }
         if self.s.control.needs_user() {
             return;
@@ -1448,7 +1486,10 @@ impl Step<'_> {
         let control = &mut self.s.control;
         let is_first = control.retry.trial_began_us().is_some();
         match refusal {
-            Some(saw_unlock) => control.retry.refused(now_us, saw_unlock),
+            Some(refusal) => {
+                let saw_unlock = refusal == LockRefusal::PerhapsOver;
+                control.retry.refused(now_us, saw_unlock);
+            }
             None => control.retry.charge(),
         }
         if control.retry.is_over(now_us) {
@@ -1457,15 +1498,23 @@ impl Step<'_> {
         // Without events nobody would ever hear of the unlock. A new connection asks.
         let is_open = control.link == Link::Open;
         if kind == ErrorKind::DeviceLocked && is_open && control.reports_events {
+            if !control.retry.has_next() {
+                // No unlock could help any more.
+                return self.needs_user(ControlState::Failed);
+            }
             if !is_first {
                 control.retry.pace_from(now_us);
             }
             control.retry.stop_lock_clock();
             control.refused_us = now_us;
-            control.set(next, Some(RecoveryReason::WaitingForUnlock));
+            let reason = RecoveryReason::WaitingForUnlock;
+            control.set(ControlState::Recovering, Some(reason));
+            if refusal == Some(LockRefusal::PerhapsUnheard) {
+                self.end_unlock_wait();
+            }
         } else {
             let reason = self.recovery_reason();
-            self.s.control.set(next, Some(reason));
+            self.s.control.set(ControlState::Recovering, Some(reason));
             self.need_attempt(now_us);
         }
     }
@@ -1534,6 +1583,9 @@ impl Step<'_> {
 
         // Nobody knows what is missing. It may have been a lock or a disconnect.
         self.is_urgent |= news.lost_events > 0;
+        if news.events_lost {
+            self.s.control.lost_us = Some(now_us);
+        }
 
         if news.operation_ended {
             // One operation ends once. A backend that says it again and again must not keep the
@@ -1666,15 +1718,13 @@ impl Step<'_> {
     /// The abilities changed while a check should prove them. The connection works, so it stays,
     /// and the next heartbeat proves them. Nobody asks again at once, because that could go on for
     /// ever. If not even the health part can end, the connection is over after three failures.
-    fn not_proven_yet(&mut self) {
+    fn not_proven_yet(&mut self, failure: Failure) {
         self.s.control.owes_proof = true;
         self.s.control.retry.end_span();
         if self.s.control.is_ready() {
             self.s.control.set(ControlState::Recovering, None);
         }
-        if self.s.control.heartbeat.failed() {
-            self.connection_failed();
-        }
+        self.heartbeat_failed(failure);
     }
 
     /// The answer to a read of the barrier. If it came after its limit, it can only show that the
@@ -2006,10 +2056,21 @@ impl Step<'_> {
                 *kind = ErrorKind::Transient;
             }
             // For the budget, it stays a refusal, unless the link failed before (ADR-0024).
-            refusal = (!control.is_dying).then_some(is_unclear);
+            refusal = (!control.is_dying).then_some(if is_unclear {
+                LockRefusal::PerhapsOver
+            } else if control.lost_us.is_some_and(|at_us| at_us >= began_us) {
+                LockRefusal::PerhapsUnheard
+            } else {
+                LockRefusal::Plain
+            });
         }
         if !self.s.cleanup.awaits(call) {
-            return self.s.cleanup.forget_lost();
+            self.s.cleanup.forget_lost();
+            let end = result.err().and_then(|failure| final_state(failure.kind));
+            if let Some(end) = end.filter(|_| self.is_running() && !self.s.control.is_leaving()) {
+                self.needs_user(end);
+            }
+            return;
         }
         match self.s.cleanup.returned(result.is_ok()) {
             Returned::Released => self.s.control.has_released = true,
@@ -2138,7 +2199,7 @@ impl Step<'_> {
         }
         stream.show_until_us = None;
         stream.retry.charge();
-        if !stream.retry.may_go_on(now_us) {
+        if !stream.retry.may_go_on(now_us, now_us) {
             return self.stream_gives_up();
         }
         // Only a sender that connected can still show something, and too late.
@@ -2157,7 +2218,10 @@ impl Step<'_> {
         };
         let evidence_us = liveness.evidence_us();
         let stalled_us = stream.stalled_since_us;
-        if stalled_us.is_some_and(|since_us| now_us >= since_us.saturating_add(STALL_US)) {
+        // `Dead` looks like `Stalled` from outside.
+        if liveness.is_dead(now_us)
+            || stalled_us.is_some_and(|since_us| now_us >= since_us.saturating_add(STALL_US))
+        {
             stream.retry.end_span();
         }
         if state != StreamState::Live {
@@ -2237,12 +2301,15 @@ impl Step<'_> {
             return;
         }
         stream.retry.charge();
-        if !stream.retry.may_go_on(now_us) {
+        if !stream.retry.may_go_on(failed_us, now_us) {
             return self.stream_gives_up();
         }
-        if let Some(attempt_id) = self.next_request_id() {
-            let retry = &mut self.s.stream.retry;
-            retry.plan(attempt_id, failed_us, now_us, is_reported);
+        match self.next_request_id() {
+            Some(attempt_id) => {
+                let retry = &mut self.s.stream.retry;
+                retry.plan(attempt_id, failed_us, now_us, is_reported);
+            }
+            None => self.stream_gives_up(),
         }
     }
 
@@ -2321,8 +2388,21 @@ impl Step<'_> {
     /// Nothing can be done with a link that failed, and the next connection may be minutes away
     /// or never come. So it is closed at once and not with the next one (KI-34). Only a link on
     /// which an unlock can still be reported stays.
+    ///
+    /// The same holds for a link that works, if only the user can go on, because that needs
+    /// another one. It stays for its last release, and while the end of an operation in doubt
+    /// can still be reported on it.
     fn close_old_link(&mut self) {
+        let is_busy = self.s.cleanup.is_calling() || self.s.control.running.is_some();
         let control = &mut self.s.control;
+        let may_hear = self.core.doubt.is_some_and(|doubt| {
+            let is_own = doubt.command().control_epoch == control.epoch;
+            is_own && control.reports_events && !doubt.end_reported
+        });
+        if control.connected && control.needs_user() && !is_busy && !may_hear {
+            control.end_connection();
+            self.s.cleanup.connection_lost();
+        }
         let is_useless = !control.connected
             && !control.connecting
             && control.recovery != Some(RecoveryReason::WaitingForUnlock);
@@ -2359,11 +2439,13 @@ impl Step<'_> {
             return;
         }
         if control.is_dying {
-            if !is_busy {
-                self.control_failed(ErrorKind::TransportLost.into(), Failed::Command, None);
+            if is_busy {
+                return;
             }
-            return;
+            // A start can be due already, if the link had ended before.
+            self.control_failed(ErrorKind::TransportLost.into(), Failed::Command, None);
         }
+        let control = &mut self.s.control;
         if control.state == ControlState::Offline {
             if self.s.stream.shown && may_connect {
                 control.set(ControlState::Pairing, None);
@@ -2377,6 +2459,9 @@ impl Step<'_> {
         }
         if let Some(request) = control.retry.request() {
             let by_user = request.by_user;
+            // The user need not wait: the actor closes the old link first. An automatic start
+            // counts from its connection on, so it begins only then.
+            let may_connect = may_connect && (by_user || control.link == Link::Closed);
             if may_connect && control.retry.is_due(now_us) {
                 self.core.exhausted |= !control.retry.start(now_us);
                 if !by_user {

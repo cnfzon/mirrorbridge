@@ -4,7 +4,7 @@
 //! The judges in `judge.rs` see the same facts and the effects, and nothing of the schedule.
 #![allow(dead_code)] // Each test binary uses only a part.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mirrorbridge_contracts::{
     BackendEventKind, CommandEnvelope, ControlCommand, ControlState, CoordinateMode, Delivery,
@@ -163,6 +163,14 @@ pub enum Act {
     Call,
     /// The next command ends with this delivery.
     Tap(Delivery),
+    /// Input is lost while it is open, so what may be pressed is released.
+    Release,
+    /// The backend reports that the link is gone, whatever the script says.
+    Break,
+    /// The picture stands still for this long.
+    Blur(u64),
+    /// No evidence of the phone comes for this long.
+    Silence(u64),
     /// The computer sleeps. Whatever became due comes afterwards, all at once.
     Sleep(u64),
 }
@@ -204,6 +212,71 @@ struct Link {
     is_dead: bool,
 }
 
+/// An event, and what the judges have to know about it.
+type News = (Event, Option<Fact>, Option<StreamFact>);
+
+/// The place of an event in a batch, from the text of `reduce_batch`.
+fn place(event: &Event, fact: Option<Fact>) -> u8 {
+    match event {
+        Event::Control { event, .. } => match event {
+            ControlEvent::CommandFinished { .. } => 0,
+            ControlEvent::Connected { .. } => 2,
+            ControlEvent::ConnectFailed(failure) if failure.kind == ErrorKind::DeviceLocked => 2,
+            ControlEvent::Observed(_) => 3,
+            _ => match fact {
+                // What the backend says about the lock or the end of the link closes input.
+                Some(Fact::Released(Err((ErrorKind::DeviceLocked, _)))) => 4,
+                Some(Fact::Checked(Err((kind, _)))) if closes(kind) => 4,
+                _ => 7,
+            },
+        },
+        Event::User { .. } => 1, // Only the end of the session comes with others.
+        Event::Ui { .. } => 5,
+        Event::Stream { .. } => 6,
+        _ => 8,
+    }
+}
+
+/// When a check began that found the phone not locked.
+fn saw_no_lock(event: &Event) -> Option<u64> {
+    let Event::Control {
+        event:
+            ControlEvent::StateRead {
+                began_us,
+                result: Ok(reading),
+                ..
+            },
+        ..
+    } = event
+    else {
+        return None;
+    };
+    (reading.health.device_locked == Some(false)).then_some(*began_us)
+}
+
+const fn is_answer(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Control {
+            event: ControlEvent::StateRead { .. },
+            ..
+        }
+    )
+}
+
+const fn closes(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::DeviceLocked
+            | ErrorKind::TransportLost
+            | ErrorKind::StaleSession
+            | ErrorKind::AuthExpired
+            | ErrorKind::PermissionDenied
+            | ErrorKind::HardwareUnsupported
+            | ErrorKind::ProtocolMismatch
+    )
+}
+
 /// The time, what the reducer got at once, and what it answered.
 pub type Taped = (u64, Vec<Event>, Vec<Effect>);
 
@@ -243,6 +316,14 @@ pub struct Line {
     pub reports_events: bool,
     /// How long `disconnect` takes.
     pub disconnect_us: u64,
+    /// How long `release_all` takes.
+    pub release_us: u64,
+    /// The answers to every later release of a connection. After the last one, all of them work.
+    pub later: Vec<Result<(), Error>>,
+    /// What happens in the middle of the next releases that fail.
+    pub crossing: Vec<Act>,
+    /// The actor wakes up late, by less than this. Whatever became ready comes in one batch.
+    pub late_us: u64,
     pub control: ControlJudge,
     pub stream: StreamJudge,
     pub seen: Vec<(u64, Seen)>,
@@ -253,14 +334,27 @@ pub struct Line {
     pub moments: Option<Vec<Moment>>,
     /// A hash over the time and the effects of every transition, if somebody wants it.
     pub trace: Option<u64>,
+    /// The most that happened while the computer slept.
+    pub crowd: usize,
+    /// What happened at least once, so that a property can prove that it does not miss it.
+    pub met: BTreeSet<&'static str>,
     queue: BTreeMap<(u64, u64), Next>,
     number: u64,
     link: Option<Link>,
     channel: Option<(BackendEventSender, BackendEventReceiver)>,
     delivery: Delivery,
     is_stopped: bool,
-    /// A check or `connect` runs until then.
+    /// `connect` runs until then.
     busy_until_us: u64,
+    /// A check runs, and the epoch and the number of the one that waits. Like the actor, the
+    /// world makes one after the other, and a newer one takes the place of one that waits.
+    is_reading: bool,
+    next_read: Option<(u64, u64)>,
+    /// The epoch and the number of the newest frame.
+    newest_frame: (u64, u64),
+    /// Collects one batch.
+    held: Option<Vec<News>>,
+    silent_until_us: u64,
 }
 
 impl Line {
@@ -279,6 +373,12 @@ impl Line {
             looked: 0,
             reports_events: true,
             disconnect_us: 20 * MS,
+            release_us: CALL_US,
+            later: Vec::new(),
+            crossing: Vec::new(),
+            late_us: 0,
+            held: None,
+            silent_until_us: 0,
             control: ControlJudge::new(seed),
             stream: StreamJudge::new(seed),
             seen: Vec::new(),
@@ -286,6 +386,8 @@ impl Line {
             tape: None,
             moments: None,
             trace: None,
+            crowd: 0,
+            met: BTreeSet::new(),
             queue: BTreeMap::new(),
             number: 0,
             link: None,
@@ -293,6 +395,9 @@ impl Line {
             delivery: Delivery::BackendAcknowledged,
             is_stopped: false,
             busy_until_us: 0,
+            is_reading: false,
+            next_read: None,
+            newest_frame: (0, 0),
         }
     }
 
@@ -312,6 +417,20 @@ impl Line {
             self.turn(vec![Event::Ui { session_id, event }], None, None)
                 .expect("a window");
         }
+    }
+
+    /// A new session after the end of the last one. The phone and the script go on.
+    pub fn start_again(&mut self) {
+        assert!(self.is_stopped, "the user has to stop first");
+        self.is_stopped = false;
+        self.sim.session += 1;
+        self.queue.clear();
+        (self.link, self.channel) = (None, None);
+        (self.is_reading, self.next_read) = (false, None);
+        self.newest_frame = (0, 0);
+        self.control = ControlJudge::new(self.control.seed());
+        self.stream = StreamJudge::new(self.control.seed());
+        self.start();
     }
 
     pub fn state(&self) -> &State {
@@ -353,6 +472,10 @@ impl Line {
             if at_us > end_us {
                 break;
             }
+            if self.late_us > 0 {
+                self.wake_late(at_us)?;
+                continue;
+            }
             self.now = self.now.max(at_us);
             // Whatever is due comes before the news of the same moment.
             if deadline.is_some_and(|at_us| at_us <= self.now) {
@@ -368,6 +491,48 @@ impl Line {
         self.turn(vec![Event::Tick], None, None)
     }
 
+    /// The actor should wake up now, and it does so a little later. Everything that became ready
+    /// until then comes in one batch, in any order.
+    fn wake_late(&mut self, at_us: u64) -> Result<(), String> {
+        let dice = super::judge::factor(self.control.seed(), b"LATENESS", self.steps) - 800;
+        // Often it is on time.
+        let late_us = if dice < 200 {
+            0
+        } else {
+            self.late_us * (dice - 200) / 201
+        };
+        self.now = self.now.max(at_us + late_us);
+        self.held = Some(Vec::new());
+        while let Some(entry) = self.queue.first_entry() {
+            // What the user does comes alone, except for the end.
+            let is_alone = matches!(
+                entry.get(),
+                Next::Act(
+                    Act::Retry | Act::Authorize | Act::Select(_) | Act::Tap(_) | Act::Sleep(_)
+                )
+            );
+            let is_full = self.held.as_ref().is_some_and(|held| held.len() >= 8);
+            if entry.key().0 > self.now || is_alone || is_full {
+                break;
+            }
+            let next = entry.remove();
+            self.happen(next)?;
+        }
+        let mut news = self.held.take().unwrap_or_default();
+        if news.is_empty() {
+            self.turn(vec![Event::Tick], None, None)?;
+            if let Some(entry) = self.queue.first_entry() {
+                if entry.key().0 <= self.now {
+                    let next = entry.remove();
+                    self.happen(next)?;
+                }
+            }
+            return Ok(());
+        }
+        news.push((Event::Tick, None, None));
+        self.batch(news)
+    }
+
     pub fn run(&mut self, duration: u64) -> Result<(), String> {
         self.run_until(self.now + duration)
     }
@@ -376,6 +541,9 @@ impl Line {
         match next {
             Next::Act(act) => self.perform(act),
             Next::Event(event) => {
+                if is_answer(&event) {
+                    self.is_reading = false;
+                }
                 let fact = self.fact(&event);
                 let stream_fact = self.stream_fact(&event);
                 self.turn(vec![*event], fact, stream_fact)
@@ -394,15 +562,35 @@ impl Line {
         }
     }
 
-    /// One transition, the judges and the answers of the world.
     fn turn(
         &mut self,
         events: Vec<Event>,
         fact: Option<Fact>,
         stream_fact: Option<StreamFact>,
     ) -> Result<(), String> {
+        let mut facts = Some((fact, stream_fact));
+        let news = events.into_iter().map(|event| {
+            let (fact, stream_fact) = facts.take().unwrap_or_default();
+            (event, fact, stream_fact)
+        });
+        if let Some(held) = &mut self.held {
+            held.extend(news);
+            return Ok(());
+        }
+        let news = news.collect();
+        self.batch(news)
+    }
+
+    /// One transition, the judges and the answers of the world.
+    fn batch(&mut self, mut news: Vec<News>) -> Result<(), String> {
+        let facts = news.iter().filter(|(_, a, b)| a.is_some() || b.is_some());
+        if facts.count() > 1 {
+            self.met.insert("a batch: several facts");
+        }
+        let is_single = news.iter().filter(|(e, ..)| *e != Event::Tick).count() <= 1;
         self.steps += 1;
         let before = self.sim.state.clone();
+        let events: Vec<_> = news.iter().map(|(event, ..)| event.clone()).collect();
         if let Some(tape) = &mut self.tape {
             tape.push((self.now, events.clone(), Vec::new()));
         }
@@ -421,29 +609,73 @@ impl Line {
         let after = &self.sim.state;
         check_invariants(after)?;
         check_transition(&before, after, &effects)?;
+        if self.steps.is_multiple_of(8) {
+            // Nothing that could be done now is left for later.
+            let again = reduce_batch(after, [], after.now_us());
+            if !again.effects.is_empty() || !again.next.same_core(after) {
+                return Err(format!("{}: a second look, {:?}", self.now, again.effects));
+            }
+        }
         let ignored = after.counters().ignored > before.counters().ignored;
         let has_lock = |state: &State| {
             let causes = state.closing_causes();
             causes.is_some_and(|causes| causes.contains(ClosingCause::DeviceLocked))
         };
         let is_locked = has_lock(after);
-        let fact = fact.filter(|fact| !(ignored && fact.is_of_user()));
-        // The rules of the evidence are those of S1.
-        let stream_fact = stream_fact.filter(|_| !ignored);
+        let user_fact = news.iter().find_map(|(_, fact, _)| *fact);
+        if let Some(fact) = user_fact.filter(|fact| is_single && fact.is_of_user()) {
+            let state = before.snapshot().map(|view| view.control.state);
+            let is_checking = self.is_busy();
+            let must = state.and_then(|state| self.control.accepts(fact, state, is_checking));
+            if must.is_some_and(|must| must == ignored) {
+                return Err(format!("{}: {fact:?} ignored: {ignored}", self.now));
+            }
+        }
         // A newer request replaced this release, and it goes on.
-        let is_repeated = effects.iter().any(|e| matches!(e, Effect::Release { .. }));
-        let fact = fact.filter(|fact| !(is_repeated && matches!(fact, Fact::Released(_))));
+        let is_repeated = |event: &Event| {
+            let Event::Control {
+                event: ControlEvent::CleanupFinished { cleanup_id: id, .. },
+                ..
+            } = event
+            else {
+                return false;
+            };
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Release { cleanup_id, .. } if cleanup_id == id))
+        };
+        for (event, fact, _) in &mut news {
+            fact.take_if(|fact| match fact {
+                // Whatever comes after the end is ignored too.
+                Fact::Stopped => false,
+                fact if fact.is_of_user() => ignored,
+                _ => is_repeated(event),
+            });
+        }
+        news.sort_by_key(|(event, fact, _)| place(event, *fact));
         if std::env::var_os("LINE").is_some() {
             let names: Vec<_> = effects.iter().map(|e| format!("{e:?}")).collect();
-            println!("{} {fact:?} {stream_fact:?} -> {names:?}", self.now);
+            let facts: Vec<_> = news.iter().map(|(_, a, b)| (a, b)).collect();
+            println!("{} {facts:?} -> {names:?}", self.now);
         }
-        self.control
-            .hear(self.now, fact, is_locked, after.doubt().is_some());
+        let in_doubt = after.doubt().is_some();
+        for (event, fact, _) in &news {
+            self.control.hear(self.now, *fact, is_locked, in_doubt);
+            if let (Some(Fact::Checked(Ok(_))), Some(began_us)) = (fact, saw_no_lock(event)) {
+                self.control.phone_was_unlocked(began_us);
+            }
+        }
         self.control.look(self.now, &effects)?;
         self.control
             .compare(self.now, after.retry_status(Subsystem::Control), after)?;
         let is_live = after.snapshot().map(|view| view.presentation.stream);
-        self.stream.hear(self.now, stream_fact, is_live);
+        // The judge decides by itself whether a fact still counts.
+        for (_, _, fact) in &news {
+            self.stream.hear(self.now, *fact, is_live);
+        }
+        let fact = news.iter().find_map(|(_, fact, _)| *fact);
+        let stream_fact = news.iter().find_map(|(.., fact)| *fact);
+        let stream_fact = stream_fact.filter(|_| !ignored);
         self.stream.look(self.now, &effects)?;
         self.stream
             .compare(after.retry_status(Subsystem::Stream), is_live)?;
@@ -454,6 +686,7 @@ impl Line {
         for effect in &effects {
             self.answer(effect);
         }
+        self.read_next();
         Ok(())
     }
 
@@ -543,7 +776,7 @@ impl Line {
         }
     }
 
-    fn stream_fact(&self, event: &Event) -> Option<StreamFact> {
+    fn stream_fact(&mut self, event: &Event) -> Option<StreamFact> {
         let Event::Stream {
             stream_epoch,
             event,
@@ -557,12 +790,60 @@ impl Line {
         }
         match event {
             StreamEvent::SenderConnected { .. } => Some(StreamFact::Sender),
-            StreamEvent::FramePresented(_) => Some(StreamFact::Picture),
+            StreamEvent::FramePresented(frame) => {
+                // Two calls can overlap, and an older frame shows nothing new.
+                let shown = (*stream_epoch, frame.frame_id);
+                let is_newer = shown > self.newest_frame;
+                self.newest_frame = self.newest_frame.max(shown);
+                is_newer.then_some(StreamFact::Picture(frame.received_us))
+            }
             StreamEvent::PeriodicMessage { .. } => Some(StreamFact::Evidence),
             StreamEvent::TransportClosed => Some(StreamFact::Closed),
             StreamEvent::Fatal => Some(StreamFact::Fatal),
             _ => None,
         }
+    }
+
+    /// Something would come while a check or `connect` runs, or in one batch with its answer.
+    fn is_busy(&self) -> bool {
+        let held = self.held.iter().flatten();
+        self.is_reading
+            || self.next_read.is_some()
+            || self.now <= self.busy_until_us
+            || held.clone().any(|(event, ..)| is_answer(event))
+    }
+
+    /// The next check begins when the one before has ended.
+    fn read_next(&mut self) {
+        if self.is_reading {
+            return;
+        }
+        let Some((control_epoch, request_id)) = self.next_read.take() else {
+            return;
+        };
+        self.is_reading = true;
+        let link = self.link.filter(|link| link.epoch == control_epoch);
+        let error: Option<Error> = match link {
+            None => Some(ErrorKind::TransportLost.into()),
+            Some(link) if link.is_dead => match link.end {
+                End::Check(error) => Some(error),
+                End::Checks(kind) => Some(kind.into()),
+                End::Never | End::Reported => Some(ErrorKind::TransportLost.into()),
+            },
+            Some(link) => {
+                self.sim.locked = Some(link.is_locked);
+                None
+            }
+        };
+        let mut reading = self.sim.state_reading();
+        reading.health.observed_us = self.now + CALL_US / 2;
+        let result = error.map_or(Ok(Box::new(reading)), |error| Err(error.into()));
+        let event = ControlEvent::StateRead {
+            request_id,
+            began_us: self.now,
+            result,
+        };
+        self.plan_control(CALL_US, control_epoch, event);
     }
 
     fn answer(&mut self, effect: &Effect) {
@@ -585,45 +866,39 @@ impl Line {
                 let result = match link {
                     None => Err(ErrorKind::TransportLost.into()),
                     Some(link) if link.is_dead => Err(ErrorKind::TransportLost.into()),
-                    Some(link) => link.release.take().unwrap_or(Ok(())),
+                    Some(link) => link.release.take().unwrap_or_else(|| {
+                        // The first release of a connection does not come here.
+                        let result = self.later.pop().unwrap_or(Ok(()));
+                        if result.is_err_and(|error| error.kind == ErrorKind::DeviceLocked) {
+                            self.met.insert("a later release: refused");
+                        }
+                        result
+                    }),
                 };
+                if result.is_err() {
+                    if let Some(act) = self.crossing.pop() {
+                        self.met.insert(match act {
+                            Act::Unlock => "a release that fails: an unlock",
+                            Act::LoseEvents => "a release that fails: a loss",
+                            Act::Break => "a release that fails: the link ends",
+                            _ => "a release that fails: something else",
+                        });
+                        self.act(self.release_us / 2, act);
+                    }
+                }
                 let event = ControlEvent::CleanupFinished {
                     cleanup_id,
                     attempt,
                     began_us: self.now,
                     result: result.map_err(Into::into),
                 };
-                self.plan_control(CALL_US, control_epoch, event);
+                self.plan_control(self.release_us, control_epoch, event);
             }
             Effect::ReadState {
                 control_epoch,
                 request_id,
                 ..
-            } => {
-                let link = self.link.filter(|link| link.epoch == control_epoch);
-                let error: Option<Error> = match link {
-                    None => Some(ErrorKind::TransportLost.into()),
-                    Some(link) if link.is_dead => match link.end {
-                        End::Check(error) => Some(error),
-                        End::Checks(kind) => Some(kind.into()),
-                        End::Never | End::Reported => Some(ErrorKind::TransportLost.into()),
-                    },
-                    Some(link) => {
-                        self.sim.locked = Some(link.is_locked);
-                        None
-                    }
-                };
-                let mut reading = self.sim.state_reading();
-                reading.health.observed_us = self.now + CALL_US / 2;
-                let result = error.map_or(Ok(Box::new(reading)), |error| Err(error.into()));
-                let event = ControlEvent::StateRead {
-                    request_id,
-                    began_us: self.now,
-                    result,
-                };
-                self.busy_until_us = self.now + CALL_US;
-                self.plan_control(CALL_US, control_epoch, event);
-            }
+            } => self.next_read = Some((control_epoch, request_id)),
             Effect::Disconnect { control_epoch, .. } => {
                 self.seen.push((self.now, Seen::Disconnect));
                 self.link.take_if(|link| link.epoch == control_epoch);
@@ -770,6 +1045,10 @@ impl Line {
                 return self.turn(vec![event], None, Some(fact));
             }
         }
+        if self.now < self.silent_until_us {
+            self.plan(self.silent_until_us, Next::Evidence { epoch, close });
+            return Ok(());
+        }
         let message = event(StreamEvent::PeriodicMessage {
             received_us: self.now,
         });
@@ -826,9 +1105,11 @@ impl Line {
                 | Act::LoseEvents
                 | Act::AuthorizationLost
                 | Act::Tap(_)
+                | Act::Release
+                | Act::Break
                 | Act::Sleep(_)
         );
-        if crosses && self.now <= self.busy_until_us {
+        if crosses && self.is_busy() {
             self.act(2 * MS, act);
             return Ok(());
         }
@@ -874,23 +1155,65 @@ impl Line {
                 Ok(())
             }
             Act::Tap(delivery) => self.tap(delivery),
+            Act::Release => {
+                if self.confirm()? {
+                    let event = Event::InputLost { session_id };
+                    self.turn(vec![event], None, None)?;
+                }
+                Ok(())
+            }
+            Act::Break => {
+                if let Some(link) = &mut self.link {
+                    link.is_dead = true;
+                }
+                self.report(Some(BackendEventKind::Disconnected))
+            }
+            // For a late actor it could last for 2 s, which is a failure of its own (ADR-0002),
+            // and the judge does not know when it began within a batch.
+            Act::Blur(us) if self.late_us == 0 => {
+                if let Some(epoch) = self.sim.state.stream_epoch() {
+                    let healthy = StreamEvent::PipelineChanged(PipelineHealth::Healthy);
+                    self.plan_stream(us, epoch, healthy);
+                    let impaired = StreamEvent::PipelineChanged(PipelineHealth::Impaired);
+                    self.plan_stream(0, epoch, impaired);
+                }
+                Ok(())
+            }
+            Act::Blur(_) => Ok(()),
+            Act::Silence(us) => {
+                self.silent_until_us = self.now + us;
+                Ok(())
+            }
             Act::Sleep(us) => {
                 self.now += us;
+                let missed = self
+                    .queue
+                    .keys()
+                    .take_while(|(at_us, _)| *at_us <= self.now);
+                self.crowd = self.crowd.max(missed.count());
                 Ok(())
             }
         }
     }
 
-    fn tap(&mut self, delivery: Delivery) -> Result<(), String> {
+    /// Returns whether input is open then.
+    fn confirm(&mut self) -> Result<bool, String> {
         let state = &self.sim.state;
         let (Some(stream), Some(control)) = (state.stream_epoch(), state.control_epoch()) else {
-            return Ok(());
+            return Ok(false);
         };
         let confirmation = TargetConfirmation::for_test(self.sim.session, stream, control);
         self.turn(vec![Event::TargetConfirmed(confirmation)], None, None)?;
-        if !self.sim.is_open() {
+        Ok(self.sim.is_open())
+    }
+
+    fn tap(&mut self, delivery: Delivery) -> Result<(), String> {
+        if !self.confirm()? {
             return Ok(());
         }
+        let Some(stream) = self.sim.state.stream_epoch() else {
+            return Ok(());
+        };
         // Something moved on the phone, so what the user aims at is fresh.
         let mut frame = self.sim.next_frame();
         frame.received_us = self.now;
@@ -899,7 +1222,7 @@ impl Line {
             stream_epoch: stream,
             event: StreamEvent::FramePresented(frame),
         };
-        self.turn(vec![event], None, Some(StreamFact::Picture))?;
+        self.turn(vec![event], None, Some(StreamFact::Picture(self.now)))?;
         // Input was open before the user began.
         self.now += 1;
         self.sim.now = self.now;

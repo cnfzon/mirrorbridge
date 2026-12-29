@@ -26,12 +26,12 @@ Both rules speak about an automatic start whose sender shows nothing. If the tim
 3. **A fatal error of the receiver** is final, in every case.
 4. **Epochs.** If a sender had connected, the receiver begins again with a new stream epoch when the stream goes back to `Discovering`. A frame of the old sender is then stale and can never be the first picture of the next one. If no sender had come, the receiver still waits, so it keeps its epoch and gets no second `StartReceiver`.
 5. **That new beginning is no automatic start.** It enters no window, takes no number of the random delays and costs no attempt. It happens at most once for each sender that connects.
-6. **A loss goes before the limit.** If the transport ends, or evidence is missing for 2,000 ms, before the 5,000 ms are over, that is a failure of the stream with its own reconnect (ADR-0002, ADR-0014), and the limit is dropped.
+6. **A loss goes before the limit.** If the transport ends, evidence is missing for 2,000 ms, or a picture came and stays broken for 2,000 ms (ADR-0002, point 4, rows 1 to 3), and all that before the 5,000 ms are over, it is a failure of the stream with its own reconnect (ADR-0002, ADR-0014). The limit is dropped. That reconnect is an automatic start, also if the user or the iPhone began. If a loss and the limit fall on the same microsecond, the loss goes first.
 
 | Attempt | No sender for 5,000 ms | Sender, no picture for 5,000 ms | Loss before the limit | Fatal |
 |---|---|---|---|---|
-| Not automatic | Waits without a limit | `Discovering`, no charge, new epoch | Reconnect, attempt 1 | `Failed` |
-| Automatic, 1 to 4 | `Discovering`, one charge, same epoch | `Discovering`, one charge, new epoch | Reconnect, one charge, next attempt | `Failed` |
+| Not automatic | Waits without a limit | `Discovering`, no charge, new epoch | Reconnect with the next number | `Failed` |
+| Automatic, 1 to 4 | `Discovering`, one charge, same epoch | `Discovering`, one charge, new epoch | One charge, reconnect with the next number | `Failed` |
 | Automatic, 5 | `Failed`, one charge | `Failed`, one charge | `Failed`, one charge | `Failed` |
 
 ### When the limit and an event meet
@@ -43,7 +43,7 @@ A transition processes every deadline that has passed at its own time, and only 
 | A valid frame, also one that was made 1 µs before | The attempt is over, and the frame belongs to the old epoch. A frame that is heard at 4,999.999 ms counts. |
 | `UserStop` | The attempt is over, and nothing starts, because starts wait for the end of the transition |
 | `Fatal` | The attempt is over, and the stream is `Failed`. Nothing starts. |
-| A second `SenderConnected` | Stale if the receiver began again |
+| A second `SenderConnected` | Stale if the receiver began again, and ignored if the stream is `Failed` |
 
 A second `SenderConnected` before the limit does not move it.
 

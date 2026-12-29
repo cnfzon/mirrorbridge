@@ -184,6 +184,8 @@ pub(crate) struct Control {
     pub has_released: bool,
     /// When the locked phone refused, while control waits for a reported unlock.
     pub refused_us: u64,
+    /// When the state last heard that events are missing.
+    pub lost_us: Option<u64>,
     /// When it tries again.
     pub retry: Retry,
 }
@@ -235,6 +237,7 @@ impl Control {
             running: None,
             has_released: false,
             refused_us: 0,
+            lost_us: None,
             retry: Retry::of_control(retry_seed),
         }
     }

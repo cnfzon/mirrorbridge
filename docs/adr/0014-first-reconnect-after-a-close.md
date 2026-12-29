@@ -108,7 +108,8 @@ They are written with S5. They are counted apart from the 122 contracts.
 
 ## Notes of the review for S5
 
-Added on 2026-12-29. They change no rule. Both come from reading the code after step S4.
+Added on 2026-12-29. They change no rule. They come from reading the code after step S4 and from the review of S5.
 
 - **"The close removes the rest of its delay" has no effect today.** Without a report, attempt 1 is requested 1,000 or 2,000 ms after the failure, and its delay is at most 600 ms. So nothing is left of it when it is requested. Only a full window can still hold it back, and a close does not empty the window. After an evidence timeout, the state also ignores a later `TransportClosed`, because no connected stream is left. The rule stays, for a delay that could become longer.
+- **"Counted from the close"** means the failure behind it. If the evidence was 1,000 ms old already, the transport was `Dead` before the close was reported, and the delay of the attempts 2 to 5 counts from then, as after an evidence timeout. That is at most 1,000 ms earlier.
 - **Limit 9 needs care.** A transition processes every deadline that has passed before it looks at the events, also before `UserStop`. A start that is tied to its deadline would therefore come before a stop in the same batch. S5 has to start attempts only at the end of a transition, after all events. See the [S5 design](../phase-1b3-s5-design.md#3-one-start).

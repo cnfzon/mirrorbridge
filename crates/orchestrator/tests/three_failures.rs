@@ -92,6 +92,45 @@ fn count(sim: &Sim, matches: impl Fn(&Effect) -> bool) -> usize {
     sim.log.iter().filter(|(_, e)| matches(e)).count()
 }
 
+/// One failure has planned the attempt. Another signal of the old connection comes 1 us before
+/// its start, or at the same time. There is still one start, at the same time.
+#[test]
+fn p1b2_p08_02_a_signal_just_before_the_start() {
+    let connect = |e: &Effect| matches!(e, Effect::Connect { .. });
+    for mode in MODES {
+        for (first, second) in [(2, 0), (2, 1), (0, 2), (0, 1), (1, 0), (1, 2)] {
+            for early_us in [1, 0] {
+                let context = format!("{mode:?} {first} {second} {early_us}");
+                let (mut sim, signals) = before_the_failures(mode, false);
+                sim.clear();
+                sim.auto.connect = false;
+                sim.send(signals[first].clone());
+                if first == 1 {
+                    // The third failed check leaves a last release, which is over at once.
+                    sim.send(signals[if second == 0 { 2 } else { 0 }].clone());
+                }
+                let status = sim.state.retry_status(Subsystem::Control);
+                let planned = status.and_then(|status| status.next_start_us);
+                let planned = planned.expect("a schedule");
+                sim.wait(planned - early_us - 1 - sim.now);
+                assert_eq!(count(&sim, connect), 0, "{context}");
+                sim.now += 1;
+                sim.send(signals[second].clone());
+                if early_us > 0 {
+                    assert_eq!(count(&sim, connect), 0, "{context}");
+                }
+                sim.wait(early_us);
+                assert_eq!(count(&sim, connect), 1, "{context}");
+                assert_eq!(sim.now, planned, "{context}");
+                sim.wait(4 * 1_000 * MS);
+                assert_eq!(count(&sim, connect), 1, "{context}");
+                let status = sim.state.retry_status(Subsystem::Control);
+                assert_eq!(status.expect("a session").automatic_starts, 1);
+            }
+        }
+    }
+}
+
 /// Level 1. Every order, in one transition or in three, each signal once or twice, with and
 /// without a doubt from before.
 #[test]

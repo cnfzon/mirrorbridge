@@ -211,22 +211,23 @@ impl Retry {
         self.request.is_some_and(|request| request.by_user)
     }
 
+    /// Whether the budget has another automatic attempt, in this cycle or in the next one.
+    pub const fn has_next(&self) -> bool {
+        self.charged < ATTEMPTS || self.cycle + 1 < self.cycles
+    }
+
     /// Whether another automatic attempt is allowed at all. After the last one of a cycle, the
-    /// next cycle begins with its cooldown.
+    /// next cycle begins with its cooldown, which counts from the failure.
     #[must_use]
-    pub fn may_go_on(&mut self, now_us: u64) -> bool {
-        if self.is_over(now_us) {
+    pub fn may_go_on(&mut self, failed_us: u64, now_us: u64) -> bool {
+        if self.is_over(now_us) || !self.has_next() {
             return false;
         }
-        if self.charged < ATTEMPTS {
-            return true;
+        if self.charged >= ATTEMPTS {
+            self.cycle += 1;
+            self.charged = 0;
+            self.cooldown_until_us = Some(failed_us.saturating_add(COOLDOWN_US));
         }
-        if self.cycle + 1 >= self.cycles {
-            return false;
-        }
-        self.cycle += 1;
-        self.charged = 0;
-        self.cooldown_until_us = Some(now_us.saturating_add(COOLDOWN_US));
         true
     }
 
@@ -517,7 +518,7 @@ mod tests {
 
     /// One automatic attempt that fails at once. Returns the start.
     fn fail_one(retry: &mut Retry, failed_us: u64) -> Option<u64> {
-        if !retry.may_go_on(failed_us) {
+        if !retry.may_go_on(failed_us, failed_us) {
             return None;
         }
         retry.plan(1, failed_us, failed_us, false);
@@ -604,7 +605,7 @@ mod tests {
         let mut retry = Retry::of_control(3);
         for second in 0..5 {
             retry.renew_budget();
-            assert!(retry.may_go_on(second * S));
+            assert!(retry.may_go_on(second * S, second * S));
             retry.plan(1, second * S, second * S, true);
             assert_eq!(retry.earliest_us(), Some(second * S), "at once");
             assert!(retry.start(second * S));
@@ -697,7 +698,7 @@ mod tests {
             retry.refused(at_us + 100, false);
             retry.refused(at_us + 200, false); // The same attempt again.
             assert_eq!(retry.status().refusals, count);
-            assert!(retry.may_go_on(at_us + 200));
+            assert!(retry.may_go_on(at_us + 200, at_us + 200));
             retry.plan(1, at_us + 200, at_us + 200, false);
             at_us += LOCK_PACE_US;
             // The pace counts from start to start, and the limit from the first refusal.
@@ -708,7 +709,7 @@ mod tests {
         assert_eq!((retry.charged, retry.starts()), (0, 10));
         retry.refused(at_us + 50, false);
         assert_eq!(retry.status().refusals, MAX_REFUSALS);
-        assert!(!retry.may_go_on(at_us + 50), "the eleventh");
+        assert!(!retry.may_go_on(at_us + 50, at_us + 50), "the eleventh");
     }
 
     #[test]

@@ -618,8 +618,11 @@ fn a_waiting_read_is_not_made_after_a_fatal_error() {
         assert_eq!(Meaning::User(state(&rig)), meaning(kind));
         live(&mut rig, 3 * S);
         let failed = rig.times(|m| m == Method::Metrics, Mark::Returned)[0];
-        let later = rig.times(|m| m != Method::Release, Mark::Called);
+        let is_question = |m| !matches!(m, Method::Release | Method::Disconnect);
+        let later = rig.times(is_question, Mark::Called);
         assert!(later.iter().all(|at| *at < failed), "{kind:?}: {later:?}");
+        // Only the user can go on, and that needs another link (KI-34).
+        assert_eq!(rig.calls(Method::Disconnect), 1, "{kind:?}");
         rig.check();
         rig.check_replay();
     }

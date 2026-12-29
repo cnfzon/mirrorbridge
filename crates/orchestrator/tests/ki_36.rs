@@ -12,7 +12,7 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::mock::{Fault, Outcome};
 use mirrorbridge_orchestrator::{ClosingCause, Subsystem, UiEvent};
-use rig::Rig;
+use rig::{Mark, Method, Rig};
 use support::{button, dpi, reconnects, MS};
 
 const S: u64 = 1_000 * MS;
@@ -84,6 +84,38 @@ fn ki_36_the_wait_does_not_last_for_ever() {
     rig.run(600 * S);
     let starts = rig.state().automatic_starts(Subsystem::Control);
     assert!(has_asked(&rig) || starts > 0, "nothing would ever happen");
+}
+
+/// The events are lost while the release still runs that is then refused. Nobody waits yet, but
+/// the unlock can be among them all the same.
+#[test]
+fn ki_36_events_lost_during_the_refused_release() {
+    for lost_after in [0, 1, 500, 999, 1_000, 1_001, 100 * MS] {
+        let mut rig = Rig::active(CoordinateMode::Relative, |script| {
+            script.cleanups = [Outcome::Succeed, Outcome::Fail(ErrorKind::DeviceLocked)].into();
+        });
+        rig.begin(Some(7), button(true));
+        rig.run(20 * MS);
+        rig.clear();
+        rig.ui(UiEvent::DpiChanged(dpi(144)));
+        rig.settle();
+        let called = rig.times(|m| m == Method::Release, Mark::Called)[0];
+        rig.run_until(called + lost_after);
+        rig.fault(Fault::EventsLost(1));
+        rig.run(20 * MS);
+        is_safe(&rig);
+        rig.run(600 * S);
+        let refused = rig.times(|m| m == Method::Release, Mark::Returned)[0];
+        let connects = rig.times(|m| m == Method::Connect, Mark::Called);
+        assert_eq!(
+            connects,
+            [refused + 30 * S],
+            "lost {lost_after} us after the call"
+        );
+        assert!(!rig.has(ClosingCause::ReleasePending), "the next one works");
+        rig.check();
+        rig.check_replay();
+    }
 }
 
 /// The other direction: while no event is lost, the report can still come, however long it takes.

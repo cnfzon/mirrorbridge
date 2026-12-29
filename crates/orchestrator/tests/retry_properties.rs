@@ -51,15 +51,21 @@ impl Counts {
     }
 }
 
-/// Runs the cases in four threads. Every condition has to be met often enough, or the property
-/// would prove nothing.
+/// A quarter of the cases has a late actor, and not every property looks at them. With so many
+/// percent more cases, each property still has all of its own.
+const LATE: u32 = 40;
+
+/// Runs the cases, and `extra` percent more, in four threads. Every condition has to be met
+/// often enough, or the property would prove nothing.
 fn check<T: std::fmt::Debug, S: Strategy<Value = T>>(
     name: &'static str,
+    extra: u32,
     strategy: impl Fn() -> S + Sync,
     test: impl Fn(T, &Counts) -> Result<(), TestCaseError> + Sync,
     least: &[(&'static str, u64)],
 ) {
     let cases = setting("RETRY_CASES", CASES);
+    let runs = cases + cases / 100 * extra;
     let seed = setting("RETRY_SEED", SEED);
     let mut sum = BTreeMap::new();
     std::thread::scope(|scope| {
@@ -72,7 +78,7 @@ fn check<T: std::fmt::Debug, S: Strategy<Value = T>>(
                         file!(),
                         seed + (u64::from(part) << 32),
                         &format!("{name}, part {part}"),
-                        cases.div_ceil(PARTS),
+                        runs.div_ceil(PARTS),
                         strategy(),
                         |case| test(case, &counts),
                     );
@@ -106,7 +112,12 @@ struct Case {
     acts: Vec<(u64, Act)>,
     reports_events: bool,
     disconnect_us: u64,
-    /// How long nobody looks at the schedule, and when that begins.
+    /// The later releases of each connection, and what comes while one of them fails.
+    release_us: u64,
+    later: Vec<Result<(), Error>>,
+    crossing: Vec<Act>,
+    /// The actor wakes up late, by less than this, and finds everything at once.
+    late_us: u64,
     lasts_us: u64,
 }
 
@@ -204,6 +215,8 @@ fn one_act() -> impl Strategy<Value = Act> {
         3 => Just(Act::Call),
         2 => select(vec![Delivery::BackendAcknowledged, Delivery::Unknown, Delivery::NotSent])
             .prop_map(Act::Tap),
+        2 => Just(Act::Release),
+        1 => select(vec![3 * S, 7 * S, 40 * S]).prop_map(Act::Sleep),
     ]
 }
 
@@ -276,7 +289,32 @@ fn command_case() -> impl Strategy<Value = Case> {
 }
 
 fn any_control_case() -> impl Strategy<Value = Case> {
-    prop_oneof![7 => control_case(8), 1 => locked_case(), 4 => command_case()]
+    with_crossings(prop_oneof![
+        7 => control_case(8),
+        1 => locked_case(),
+        4 => command_case(),
+        2 => release_case(),
+    ])
+}
+
+/// The stream works, and one release after the other is needed while input is open.
+fn release_case() -> impl Strategy<Value = Case> {
+    let act = prop_oneof![5 => Just(Act::Release), 1 => one_act()];
+    let lasts = prop_oneof![
+        3 => Just(Try::GOOD),
+        1 => (S..8 * S).prop_map(Try::lasts),
+        1 => one_try(8),
+    ];
+    (
+        any::<u64>(),
+        prop::collection::vec(lasts, 1..8),
+        Just(vec![Look::GOOD]),
+        prop::collection::vec((S..80 * S, act), 1..8),
+        prop::bool::weighted(0.7),
+        select(vec![0, 20 * MS, 799 * MS]),
+        Just(100 * S),
+    )
+        .prop_map(case)
 }
 
 /// Short connections around one that fills the budget again, so that the window counts.
@@ -301,7 +339,17 @@ fn window_case() -> impl Strategy<Value = Case> {
 }
 
 fn any_stream_case() -> impl Strategy<Value = Case> {
-    prop_oneof![9 => stream_case(), 1 => window_case()]
+    let cases = prop_oneof![9 => stream_case(), 1 => window_case()];
+    (cases, lateness()).prop_map(|(case, late_us)| Case { late_us, ..case })
+}
+
+/// The picture can stand still, and the phone can be silent for a moment.
+fn stream_act() -> impl Strategy<Value = Act> {
+    prop_oneof![
+        4 => Just(Act::Call),
+        1 => select(vec![999 * MS, S, 1_500 * MS]).prop_map(Act::Blur),
+        1 => (500 * MS..2_100 * MS).prop_map(Act::Silence),
+    ]
 }
 
 fn stream_case() -> impl Strategy<Value = Case> {
@@ -309,7 +357,7 @@ fn stream_case() -> impl Strategy<Value = Case> {
         any::<u64>(),
         Just(Vec::new()),
         prop::collection::vec(one_look(), 1..10),
-        prop::collection::vec((0..60 * S, Just(Act::Call)), 0..4),
+        prop::collection::vec((0..60 * S, stream_act()), 0..4),
         Just(true),
         Just(0),
         Just(60 * S),
@@ -318,6 +366,34 @@ fn stream_case() -> impl Strategy<Value = Case> {
 }
 
 type Parts = (u64, Vec<Try>, Vec<Look>, Vec<(u64, Act)>, bool, u64, u64);
+
+/// Releases of a connection that works are refused, and something comes while they run.
+fn refusals() -> impl Strategy<Value = (u64, Vec<Result<(), Error>>, Vec<Act>)> {
+    let later = prop_oneof![2 => Just(Ok(())), 1 => error(60).prop_map(Err)];
+    let crossing = select(vec![Act::Unlock, Act::LoseEvents, Act::Break, Act::Lock]);
+    let some = (
+        select(vec![MS, 900 * MS]),
+        prop::collection::vec(later, 1..5),
+        prop::collection::vec(crossing, 0..4),
+    );
+    prop_oneof![2 => Just((MS, Vec::new(), Vec::new())), 1 => some]
+}
+
+fn lateness() -> impl Strategy<Value = u64> {
+    prop_oneof![3 => Just(0), 1 => select(vec![3 * MS, 200 * MS, 2 * S])]
+}
+
+fn with_crossings(cases: impl Strategy<Value = Case>) -> impl Strategy<Value = Case> {
+    (cases, refusals(), lateness()).prop_map(|(case, (release_us, later, crossing), late_us)| {
+        Case {
+            release_us,
+            later,
+            crossing,
+            late_us,
+            ..case
+        }
+    })
+}
 
 fn case(parts: Parts) -> Case {
     let (seed, tries, looks, acts, reports_events, disconnect_us, lasts_us) = parts;
@@ -328,6 +404,10 @@ fn case(parts: Parts) -> Case {
         acts,
         reports_events,
         disconnect_us,
+        release_us: MS,
+        later: Vec::new(),
+        crossing: Vec::new(),
+        late_us: 0,
         lasts_us,
     }
 }
@@ -339,6 +419,10 @@ fn line(case: &Case, records: bool) -> Line {
         line.control.without_events();
     }
     line.disconnect_us = case.disconnect_us;
+    line.release_us = case.release_us;
+    line.later.clone_from(&case.later);
+    line.crossing.clone_from(&case.crossing);
+    line.late_us = case.late_us;
     line.moments = Some(Vec::new());
     line.tape = records.then(Vec::new);
     line.start();
@@ -428,7 +512,7 @@ fn p1_budget_of_the_stream(moments: &[Moment], counts: &Counts) -> Verdict {
     for moment in moments {
         match moment.stream_fact {
             Some(StreamFact::Sender) => sender_us = sender_us.or(Some(moment.at_us)),
-            Some(StreamFact::Evidence | StreamFact::Picture)
+            Some(StreamFact::Evidence | StreamFact::Picture(_))
                 if sender_us.is_some_and(|at_us| moment.at_us >= at_us + 30 * S) =>
             {
                 counts.count("P1: a stream worked for 30 s", run > 0);
@@ -458,7 +542,8 @@ fn p2_budget_of_control(moments: &[Moment], counts: &Counts) -> Verdict {
     for moment in moments {
         let is_healthy = proofs.is_healthy(moment);
         match moment.fact {
-            Some(fact) if fact.is_of_user() => run = 0,
+            // What the old connection still answers is of no interest any more.
+            Some(fact) if fact.is_of_user() => (run, is_open) = (0, false),
             Some(
                 Fact::ConnectFailed(ErrorKind::DeviceLocked, _)
                 | Fact::Released(Err((ErrorKind::DeviceLocked, _))),
@@ -694,7 +779,7 @@ fn p13_only_proofs_fill_the_budget(moments: &[Moment], counts: &Counts) -> Verdi
             counts.count("P13: a locked phone did not", is_kept);
         }
         match after.stream_fact {
-            Some(StreamFact::Picture) => shown_us = shown_us.or(Some(after.at_us)),
+            Some(StreamFact::Picture(_)) => shown_us = shown_us.or(Some(after.at_us)),
             Some(StreamFact::Closed) => shown_us = None,
             _ => {}
         }
@@ -812,7 +897,7 @@ fn p15_p16_p17_commands(moments: &[Moment], counts: &Counts) -> Verdict {
 }
 
 /// P18. After each transition, the next deadline is in the future, so nobody turns in circles.
-fn p18_time_goes_on(moments: &[Moment], counts: &Counts) -> Verdict {
+fn p18_time_goes_on(moments: &[Moment], crowd: usize, counts: &Counts) -> Verdict {
     for moment in moments {
         rule!(
             moment.deadline_us.is_none_or(|at_us| at_us > moment.at_us),
@@ -820,10 +905,12 @@ fn p18_time_goes_on(moments: &[Moment], counts: &Counts) -> Verdict {
             moment.at_us
         );
     }
-    // Several events can come at one time, but not without end.
+    // Several events can come at one time, but not without end. After sleep, whatever happened
+    // in the meantime comes at once, and a command takes five transitions.
     let most = moments.chunk_by(|a, b| a.at_us == b.at_us);
     let most = most.map(<[Moment]>::len).max().unwrap_or(0);
-    rule!(most <= 12, "P18: {most} transitions at one time");
+    let limit = 12 + 5 * crowd;
+    rule!(most <= limit, "P18: {most} transitions at one time");
     counts.count("P18: several at one time", most > 1);
     Ok(())
 }
@@ -832,7 +919,31 @@ fn moments(line: &Line) -> &[Moment] {
     line.moments.as_deref().unwrap_or_default()
 }
 
+/// With several events in one transition, only the judges know which one did what.
+fn some_properties(line: &Line, counts: &Counts) -> Verdict {
+    let moments = moments(line);
+    p3_window(moments, counts)?;
+    p7_p8_one_request_one_start(moments, counts)?;
+    p18_time_goes_on(moments, line.crowd, counts)?;
+    counts.count("a late actor", true);
+    Ok(())
+}
+
+fn count_what_happened(line: &Line, counts: &Counts) {
+    for what in &line.met {
+        counts.count(what, true);
+    }
+    counts.count("a gap between two reports", line.control.gaps > 0);
+    counts.count("a hint for a planned start", line.control.late_hints > 0);
+    counts.count("a long stall", line.stream.stalls > 0);
+}
+
 fn every_property(line: &Line, counts: &Counts) -> Verdict {
+    count_what_happened(line, counts);
+    if line.late_us > 0 {
+        return some_properties(line, counts);
+    }
+    counts.count("all properties", true);
     let moments = moments(line);
     p1_budget_of_the_stream(moments, counts)?;
     p2_budget_of_control(moments, counts)?;
@@ -844,7 +955,7 @@ fn every_property(line: &Line, counts: &Counts) -> Verdict {
     p13_only_proofs_fill_the_budget(moments, counts)?;
     p14_refusals(moments, counts)?;
     p15_p16_p17_commands(moments, counts)?;
-    p18_time_goes_on(moments, counts)
+    p18_time_goes_on(moments, line.crowd, counts)
 }
 
 #[test]
@@ -868,8 +979,17 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
         ("P16: a reconnect in doubt", 5_000),
         ("P17: a reconnect after a release", 50_000),
         ("P18: several at one time", 50_000),
+        ("all properties", 100_000),
+        ("a batch: several facts", 15_000),
+        ("a gap between two reports", 800),
+        ("a hint for a planned start", 300),
+        ("a late actor", 30_000),
+        ("a later release: refused", 2_000),
+        ("a release that fails: a loss", 2_000),
+        ("a release that fails: an unlock", 2_000),
+        ("a release that fails: the link ends", 2_000),
     ];
-    check("control", any_control_case, test, &least);
+    check("control", LATE, any_control_case, test, &least);
 }
 
 #[test]
@@ -883,8 +1003,12 @@ fn p1_p3_p7_p8_p10_p13_p18_the_stream_keeps_its_budget() {
         ("P8: a planned start came", 50_000),
         ("P13: a picture filled the budget", 20_000),
         ("P18: several at one time", 50_000),
+        ("all properties", 100_000),
+        ("a batch: several facts", 15_000),
+        ("a late actor", 30_000),
+        ("a long stall", 4_000),
     ];
-    check("stream", any_stream_case, test, &least);
+    check("stream", LATE, any_stream_case, test, &least);
 }
 
 /// The number of the next start, and its delay in milliseconds.
@@ -963,7 +1087,7 @@ fn p5_p6_the_jitter_is_deterministic_and_belongs_to_one_side() {
         ("P5: a delay near its upper end", 5_000),
         ("P6: both sides failed", 30_000),
     ];
-    check("jitter", strategy, test, &least);
+    check("jitter", 0, strategy, test, &least);
 }
 
 /// P9. Nothing of an older connection, receiver or request moves a plan, and nothing of it
@@ -988,7 +1112,7 @@ fn p9_what_is_old_starts_nothing() {
         ("P9: something old met a plan", 50_000),
         ("P9: something old met an attempt", 1_000),
     ];
-    check("old events", strategy, test, &least);
+    check("old events", 0, strategy, test, &least);
 }
 
 fn nothing_old_counts(state: &State, now_us: u64, counts: &Counts) -> Verdict {
@@ -1094,8 +1218,8 @@ fn p19_p20_the_sides_are_independent_and_a_replay_is_exact() {
         (stream_case(), tries, acts).prop_map(|(mut case, tries, acts)| {
             // The end of the session ends both sides, and that is right.
             let acts = acts.into_iter().filter(|(_, act)| *act != Act::Stop);
-            // A call and a picture before a command belong to the stream.
-            let is_of_control = |act: &Act| !matches!(act, Act::Call | Act::Tap(_));
+            // A call and a picture before a command belong to the stream, and sleep to both.
+            let is_of_control = |act: &Act| !matches!(act, Act::Call | Act::Tap(_) | Act::Sleep(_));
             let busy: Vec<_> = acts.filter(|(_, act)| is_of_control(act)).collect();
             case.lasts_us = 40 * S;
             (case, tries, busy)
@@ -1134,7 +1258,7 @@ fn p19_p20_the_sides_are_independent_and_a_replay_is_exact() {
         ("P19: both sides reconnected", 30_000),
         ("P20: a replay with a reconnect", 50_000),
     ];
-    check("both sides", strategy, test, &least);
+    check("both sides", 0, strategy, test, &least);
 }
 
 // --- Long replays ---------------------------------------------------------------------
@@ -1210,7 +1334,7 @@ fn an_hour_of_mixed_faults() {
     let report = long("an hour of faults", line, HOUR);
     assert!(report.connections > 200 && report.receivers > 5);
     // The same on Linux and Windows. A change of the rules may change it on purpose.
-    assert_eq!(report.trace, 0x21E3_7A78_1634_FA9B, "{:#x}", report.trace);
+    assert_eq!(report.trace, 0xCAF7_F211_0811_7CF7, "{:#x}", report.trace);
 }
 
 /// The phone locks and refuses for hours. Without the user, control ends after 11 refusals.
@@ -1334,6 +1458,16 @@ fn sixteen_hostile_sequences() {
         }
         line.disconnect_us = [0, 20 * MS, 799 * MS][usize::try_from(number % 3).expect("small")];
         line.moments = Some(Vec::new());
+        if number >= 8 {
+            let result = prop_oneof![1 => Just(Ok(())), 1 => error(60).prop_map(Err)];
+            let acts = select(vec![Act::Unlock, Act::LoseEvents, Act::Break, Act::Lock]);
+            line.release_us = 900 * MS;
+            line.later = runner::sample(seed, 2_000, &result);
+            line.crossing = runner::sample(seed, 2_000, &acts);
+        }
+        if number >= 12 {
+            line.late_us = [3 * MS, 200 * MS, 2 * S][usize::try_from(number % 3).expect("small")];
+        }
         line.start();
         let act = (
             0..200 * S,

@@ -539,6 +539,100 @@ fn cr_44_the_hint_of_a_harmless_error_has_no_effect() {
     finish(&rig);
 }
 
+/// The last release of a dying link ends the connection, so its hint counts. The delivery of the
+/// command before does not matter, although a doubt usually leaves the connection alone.
+#[test]
+fn cr_44_the_hint_of_the_last_release_of_a_dying_link() {
+    for delivery in [Delivery::NotSent, Delivery::Unknown] {
+        for hint in [60_000, 300_001] {
+            let mut rig = open();
+            let lost = ErrorKind::TransportLost;
+            let error = ControlError::new(lost, delivery);
+            rig.stage().errors.push_back(error);
+            plan(&rig, Method::Release, 1, &hinted(lost, Some(hint)));
+            rig.begin(None, motion());
+            rig.run(400 * S);
+            let released = heard(&rig, |event| {
+                matches!(
+                    event,
+                    Event::Control {
+                        event: ControlEvent::CleanupFinished { result: Err(_), .. },
+                        ..
+                    }
+                )
+            });
+            if hint > 300_000 {
+                assert_eq!(connects(&rig), [], "{delivery:?}");
+                assert_eq!(control(&rig), ControlState::Failed, "{delivery:?}");
+            } else {
+                assert_eq!(connects(&rig), [released[0] + 60 * S], "{delivery:?}");
+            }
+            finish(&rig);
+        }
+    }
+}
+
+/// Three failures in a row end the connection, and the last one brings the hint, whatever its
+/// kind is. The first `CapabilityChanged` is one of a heartbeat, which only asks for a proof.
+#[test]
+fn cr_44_the_hint_of_the_third_failed_check() {
+    for (kind, count) in [(ErrorKind::Timeout, 3), (ErrorKind::CapabilityChanged, 4)] {
+        for hint in [60_000, 300_001] {
+            let mut rig = open();
+            plan(&rig, Method::Health, count, &hinted(kind, Some(hint)));
+            rig.run(400 * S);
+            let failed = heard_failure(&rig, kind);
+            assert_eq!(failed.len(), count, "{kind:?}");
+            if hint > 300_000 {
+                assert_eq!(connects(&rig), [], "{kind:?}");
+                assert_eq!(control(&rig), ControlState::Failed, "{kind:?}");
+            } else {
+                let expected = failed[count - 1].0 + 60 * S;
+                assert_eq!(connects(&rig), [expected], "{kind:?}");
+            }
+            finish(&rig);
+        }
+    }
+}
+
+/// The release says that the authorization is gone, and the actor hears of the end of the link in
+/// the same turn. Nothing tries again by itself.
+#[test]
+fn cr_44_a_final_release_error_counts_although_the_link_ended() {
+    for ends in [false, true] {
+        let mut rig = open();
+        plan(
+            &rig,
+            Method::Release,
+            1,
+            &hinted(ErrorKind::AuthExpired, None),
+        );
+        rig.ui(UiEvent::DpiChanged(dpi(144)));
+        rig.settle();
+        let called = rig.times(|m| m == Method::Release, Mark::Called)[0];
+        rig.run_until(called + MS - 1);
+        if ends {
+            rig.fault(Fault::Disconnect);
+        }
+        rig.stall(1);
+        let heard_end = heard(&rig, |event| {
+            matches!(
+                event,
+                Event::Control {
+                    event: ControlEvent::Observed(_),
+                    ..
+                }
+            )
+        });
+        let (answered, _) = heard_failure(&rig, ErrorKind::AuthExpired)[0];
+        assert_eq!(heard_end.contains(&answered), ends, "one turn");
+        rig.run(HOUR);
+        assert_eq!(connects(&rig), [], "{ends}");
+        assert_eq!(control(&rig), ControlState::Unauthorized, "{ends}");
+        finish(&rig);
+    }
+}
+
 // --- One start, also when it is late or blocked ------------------------------------------------
 
 /// The process sleeps for a day with both starts due. Each side starts once, in one turn, and
@@ -679,6 +773,46 @@ fn ki_34_the_link_of_a_locked_phone_stays_for_its_report() {
     assert!(connects(&rig)[0] < unlocked + S);
     assert_eq!(control(&rig), ControlState::Ready);
     finish(&rig);
+}
+
+/// KI-34. A link that still works is closed too if only the user can go on, because that needs
+/// another one. In doubt it stays, because the end of the operation can still be reported on it.
+#[test]
+fn ki_34_a_working_link_closes_after_a_final_error() {
+    let refused = ControlError::not_sent(ErrorKind::PermissionDenied);
+    for (case, state) in [
+        (0, ControlState::Unauthorized),
+        (1, ControlState::Failed),
+        (2, ControlState::Unsupported),
+    ] {
+        for in_doubt in [false, true] {
+            let mut rig = open();
+            if in_doubt {
+                let error = ControlError::new(ErrorKind::Transient, Delivery::Unknown);
+                rig.stage().errors.push_back(error);
+                rig.begin(None, motion());
+                rig.run(100 * MS);
+                assert!(rig.state().doubt().is_some());
+            }
+            match case {
+                0 => rig.fault(Fault::AuthenticationExpired),
+                // No command goes out in doubt.
+                1 if in_doubt => plan(&rig, Method::Health, 1, &refused),
+                1 => {
+                    rig.stage().errors.push_back(refused);
+                    rig.begin(None, motion());
+                }
+                _ => rig.stage().health_fails = Some(ErrorKind::HardwareUnsupported),
+            }
+            rig.run(HOUR);
+            assert_eq!(control(&rig), state, "{case}");
+            assert_eq!(connects(&rig), [], "{case}");
+            let closed = usize::from(!in_doubt);
+            assert_eq!(disconnects(&rig).len(), closed, "{case}, {in_doubt}");
+            assert_eq!(rig.state().doubt().is_some(), in_doubt);
+            finish(&rig);
+        }
+    }
 }
 
 // --- CR-48 -------------------------------------------------------------------------------------

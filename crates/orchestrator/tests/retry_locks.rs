@@ -136,9 +136,10 @@ fn a24_08_with_events_the_open_connection_waits_for_the_unlock() {
     assert_eq!(connects(&line).len(), 1);
     assert_eq!(control_state(&line), ControlState::Recovering);
     line.act(0, Act::Unlock);
-    run(&mut line, 0);
-    // The delay counts from the refusal, so it is over.
-    assert_eq!(connects(&line), [first, line.now]);
+    let closed = line.now + line.disconnect_us;
+    run(&mut line, S);
+    // The delay counts from the refusal, so it is over, and only the old link has to close.
+    assert_eq!(connects(&line), [first, closed]);
     // The unlock is lost with other events (KI-36). Early, the pace decides.
     let (mut line, first) = start(End::Never, 0);
     line.act(S, Act::LoseEvents);

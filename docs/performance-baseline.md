@@ -281,3 +281,5 @@ Before it (`55081a6`) and after it (`9d881f8`), measured on 2026-12-28 on the sa
 - **The actor is about 2% slower in the median and 11% in the P99**, over all 28 rows (median: 0.98 to 1.08 times the old value, P99: 0.94 to 1.51). It is higher in 20 and 23 of the rows and in both orders of the runs, so it is probably not only noise. In absolute terms it is at most 0.3 µs in the median and mostly less than 2 µs in the P99.
 - The likely reason is the larger state, which each transition copies `[ASSUMPTION]`: `State` has 2,128 bytes (2,080 before), because the barrier remembers what it has heard. The future of the actor has 6,144 (6,048), and `Event` still has 128.
 - The 16 rows of the reducer, five runs: 1.00 times the old value, between 0.79 and 1.04.
+
+**Master Task 007.4.2 (2026-12-29) changes no product code,** so these numbers stay and were not measured again. How long CI takes is in [testing.md](testing.md#before-and-after). The [design of S5](phase-1b3-s5-design.md#8-bounds) expects about 260 more bytes of `State`, to be measured then.

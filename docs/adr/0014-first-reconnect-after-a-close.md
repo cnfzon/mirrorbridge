@@ -1,12 +1,28 @@
 # ADR-0014: The first reconnect after a reported close
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-29, by the maintainer in Master Task 007.4.2, option B, with the [limits](#limits-of-the-acceptance) below
 - Date: 2026-12-27
-- Would amend: [ADR-0006](0006-session-derivation.md), the base delay of the first attempt of the stream
+- Amends: [ADR-0006](0006-session-derivation.md), the base delay of the first attempt of the stream
 - Resolves: KI-22
 - Classification: Conflict between two accepted records
 
-Not accepted, and nothing here is implemented. The maintainer agreed with the direction on 2026-12-27 (Master Task 007.2.1) and asked for this analysis. S5 of P1B-3 builds the scheduler, not before.
+The decision is in force, and nothing here is implemented. S5 of P1B-3 builds the scheduler, not before. The maintainer had agreed with the direction on 2026-12-27 (Master Task 007.2.1).
+
+## Limits of the acceptance
+
+1. Only for a stream whose close was reported explicitly.
+2. Only attempt 1 has a base delay of 0.
+3. It still uses one automatic start of the budget.
+4. The rolling window does not change.
+5. Attempts 2 to 5 follow ADR-0006.
+6. The reconnect of control does not change.
+7. An evidence timeout keeps option A of KI-21.
+8. A failure of the pipeline keeps the rules of KI-20.
+9. `UserStop` always has priority.
+10. A close that is reported twice starts nothing twice.
+11. A recovery that is already pending gets no second task.
+12. It never opens the input gate earlier.
 
 ## Original requirement
 
@@ -21,7 +37,7 @@ For an evidence timeout there is no conflict. The failure counts from the newest
 
 Today nothing starts a reconnect, so no user is affected.
 
-## Proposed change
+## Decision
 
 One rule, for the **stream** only:
 
@@ -41,7 +57,7 @@ The change says when a reconnect may **begin**. Input stays closed until all clo
 
 ### Cases
 
-| Case | Today's text | Proposed result |
+| Case | Text before | Result |
 |---|---|---|
 | Explicit close, attempt 1 | Contradiction: 0 ms or 400 to 600 ms | At once |
 | Explicit close, attempt 2 to 5 | The delay of that attempt | Unchanged, counted from the close |
@@ -68,7 +84,7 @@ ADR-0002 stays as it is. In ADR-0006 only the first base delay of the stream get
 | | Alternative | For | Against |
 |---|---|---|---|
 | A | The delay of ADR-0006 always applies | One rule for all | Contradicts ADR-0002. The user looks at an old picture for half a second longer without a benefit. |
-| **B** | **No delay for the first attempt after a report (proposed)** | Fulfils both records. The delay exists to protect against repeated failures, and the first one is not repeated. | One more value in the state |
+| **B** | **No delay for the first attempt after a report (accepted)** | Fulfils both records. The delay exists to protect against repeated failures, and the first one is not repeated. | One more value in the state |
 | C | A short fixed delay, such as 100 ms | Gives a receiver time to free its port | A new number without evidence. If a receiver needs it, the adapter should wait for its own port. `[VERIFY_ON_DEVICE]` in P2. |
 | D | No delay after any report | Simple | A sender that closes at once would use all five attempts within a second |
 
@@ -76,7 +92,7 @@ The random factor also spreads the load of many clients. Here one PC talks to on
 
 ## Required regression tests
 
-They are written with S5, if this record is accepted. They are counted apart from the 122 contracts.
+They are written with S5. They are counted apart from the 122 contracts.
 
 | ID | Situation | Expected |
 |---|---|---|
@@ -89,3 +105,10 @@ They are written with S5, if this record is accepted. They are counted apart fro
 | A14-07 | A sender that closes after each connection, for 10 minutes | `Faulted` after five attempts, and never more than 5 starts in 60 s |
 | A14-08 | The control connection is lost | The delays of ADR-0006 |
 | A14-09 | `Fatal`, before and after a close | No start |
+
+## Notes of the review for S5
+
+Added on 2026-12-29. They change no rule. Both come from reading the code after step S4.
+
+- **"The close removes the rest of its delay" has no effect today.** Without a report, attempt 1 is requested 1,000 or 2,000 ms after the failure, and its delay is at most 600 ms. So nothing is left of it when it is requested. Only a full window can still hold it back, and a close does not empty the window. After an evidence timeout, the state also ignores a later `TransportClosed`, because no connected stream is left. The rule stays, for a delay that could become longer.
+- **Limit 9 needs care.** A transition processes every deadline that has passed before it looks at the events, also before `UserStop`. A start that is tied to its deadline would therefore come before a stop in the same batch. S5 has to start attempts only at the end of a transition, after all events. See the [S5 design](../phase-1b3-s5-design.md#3-one-start).

@@ -1,6 +1,6 @@
 # Phase 1B-3 plan
 
-The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. It authorized **step S4** (Master Task 007.4) on 2026-12-28. **S5 and S6 are not authorized.** Status of 2026-12-28. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
+The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. It authorized **step S4** (Master Task 007.4) on 2026-12-28. **S5 and S6 are not authorized.** Status of 2026-12-29: S1 to S4 are merged. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
 
 P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effects, sends probes and health checks, queues commands and starts reconnects. It still uses the mock and virtual time. It contains no real backend, receiver, window or file.
 
@@ -126,7 +126,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is merged: 10 contracts `PASS`. S3 is merged: 6 contracts `PASS`, and RT-04-06 `PARTIAL` until S6 recovers. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. S4 is in review: 3 contracts `PASS`, see its [record](phase-1b3-s4-design.md). S5 is a [design](phase-1b3-s5-design.md), and no part of it is implemented.
+S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconnects. S2 is merged: 10 contracts `PASS`. S3 is merged: 6 contracts `PASS`, and RT-04-06 `PARTIAL` until S6 recovers. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. S4 is merged: 3 contracts `PASS`, see its [record](phase-1b3-s4-design.md). S5 is a [design](phase-1b3-s5-design.md) with a [plan of its contracts](phase-1b3-s5-contracts.md), and no part of it is implemented. Where section 7 above differs from the design, the design wins.
 
 ## Exit criteria
 
@@ -145,12 +145,12 @@ S1 is merged: 9 contracts `PASS`, and RT-02-02 `PARTIAL` until S5 starts reconne
 
 ## Needed from the maintainer
 
-The eight decisions about the heartbeat were made on 2026-12-28 (Master Task 007.4) and are in ADR-0016 to ADR-0018. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) is accepted. Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`). In Master Task 007.3.1 the maintainer also ruled on the grace time, the limits of the calls, `InputLost` and four deferrals, see the [record of S3](phase-1b3-s3-design.md#1-decisions-of-the-maintainer).
+The eight decisions about the heartbeat were made on 2026-12-28 (Master Task 007.4) and are in ADR-0016 to ADR-0018. [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md) and [ADR-0014](adr/0014-first-reconnect-after-a-close.md) are accepted. Already ruled on 2026-12-27: KI-14 ([eight rules](spec-amendments.md#ruling-on-ki-14-for-step-s3)), KI-23 (50 ms and D4 stay, measured in M4), and several ready events in one transition (`reduce_batch()`). In Master Task 007.3.1 the maintainer also ruled on the grace time, the limits of the calls, `InputLost` and four deferrals, see the [record of S3](phase-1b3-s3-design.md#1-decisions-of-the-maintainer).
 
 | Decision | Before | Without it |
 |---|---|---|
 | Authorize S5 and S6, one after the other | Each step | No start |
 | [Open points of S4](phase-1b3-s4-design.md#12-open-points-for-the-maintainer) | With the review of S4, or before P4 | The safe side of each |
-| [ADR-0014](adr/0014-first-reconnect-after-a-close.md): no delay for the first attempt after a reported close (KI-22) | S5 | ADR-0002 and ADR-0006 contradict each other |
+| [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md), [ADR-0025](adr/0025-healthy-for-thirty-seconds.md), [ADR-0026](adr/0026-retry-hint-of-a-backend.md), and two smaller questions | S5 | See [what S5 needs](phase-1b3-s5-design.md#11-before-s5-can-start) |
 | [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
 | [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

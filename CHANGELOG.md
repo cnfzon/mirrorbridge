@@ -35,11 +35,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - Orchestrator: the heartbeat (step S4). One check each second, three failures end the connection, and a check that has waited for 1,000 ms goes before new commands. Metrics that are only missing limit input and never end the connection. An error that says more than that counts by its kind, whichever call finds it. Only the held gesture and what ends something go before an overdue check. Good news from after the limit of a check proves nothing.
 - Orchestrator: `ControlEvent::HealthChecked`, `Refusal::CheckIsDue`, and `ReadRefusal` for what a read of the geometry says about the connection.
 - Control: `CommandValidator::continues_gesture`.
-- ADR-0015 to ADR-0018, accepted: the grace time of each closing cause, the schedule of the heartbeat, metrics after lost events, and what proves that the phone is unlocked. ADR-0014 about the first reconnect after a reported close is proposed.
-- Design of the automatic reconnects (step S5, not implemented).
+- ADR-0015 to ADR-0018, accepted: the grace time of each closing cause, the schedule of the heartbeat, metrics after lost events, and what proves that the phone is unlocked.
+- ADR-0014, accepted: the first automatic attempt of the stream has no delay after a reported close. Not implemented yet.
+- Design of the automatic reconnects (step S5, not implemented), with a plan for each of its contracts, and proposed ADR-0024 to ADR-0026 about a locked phone, "healthy for 30 s" and the retry hint of a backend.
+- Designs for suspend and resume, a safe cancellation of a gesture, and turns that nobody reports. Not implemented.
+- The isolation check now runs a whole connection with a backend outside the workspace and without the test feature. No test had run the product configuration before. It also checks every package of the workspace, refuses code that exists only without the feature, and checks the forbidden lines in the release profile.
+- KI-36 is recorded: an unlock that is lost while control waits for it leaves control waiting for the user.
 
 ### Changed
 
+- CI runs the three test configurations on Linux in jobs of their own. No command, test or case was removed. Windows is unchanged.
 - Orchestrator: a result names its command by session and number (`InputIdentity`). A command of a session that nobody knows gets no result.
 - Orchestrator: `ProbeSent` and `PeriodicMessage` carry the time at which it happened. A time in the future is refused.
 - Orchestrator: only the queue can record a dispatch. `ControlEvent::CommandDispatched` exists only for tests.

@@ -99,6 +99,24 @@ Record for each run: the backend and receiver with their versions, the Wi-Fi ban
 
 **What the numbers decide.** If the P95 of M4-1 is below 40 ms, KI-23 is rare and nothing has to change. If it is higher, the maintainer decides about an ADR with the data of M4-3 to M4-5. No limit changes before that.
 
+### Control backend measurements (KI-30)
+
+For E1, P4A and P4B, with each real backend. In the mock phase nothing changes (strategy A). Strategy C of the [analysis](phase-1b3-s4-design.md#13-what-interrupted-checks-cost-a-backend) stays the candidate if the numbers are bad. Every result is `UNVERIFIED`.
+
+| ID | Measurement | Method `[ASSUMPTION]` | Report |
+|---|---|---|---|
+| C-1 | Duration of `health_check` | 1,000 checks, idle and during input | P50, P95, P99, maximum |
+| C-2 | What a dropped future does | Drop a check after 1, 5, 20 and 100 ms | Whether the request is sent, stopped, or goes on |
+| C-3 | Lifetime of the work on the other side | From the drop until the phone or server is done | P50, P95, P99, maximum |
+| C-4 | Requests that pile up | Continuous input for 10 minutes | Largest number of open requests, and whether it grows |
+| C-5 | False disconnects | Healthy phone, continuous input, 1 hour | Connections given up. **Expected: 0** |
+| C-6 | Checks that end | The same | Share of the due ones, longest time without an answer |
+| C-7 | Command latency beside checks | With and without a heartbeat | Difference at P50, P95, P99 |
+| C-8 | Gestures that are cancelled | 100 drags each of 1, 5 and 30 s | Share, and the cause |
+| C-9 | Budget used up by a healthy phone | C-5 with S5 | Automatic starts, and whether control became `Failed`. **Expected: 0** |
+
+**A backend that goes on with dropped work does not meet the requirements for real control** until that is solved.
+
 ## W: WebDriverAgent
 
 Prerequisites: iOS 18 or later, Apple's device drivers, Node.js for Appium, and a signed WDA build. The probe reports the Apple service under `appleSupport`. The build needs a Mac with Xcode, your own or a hosted one.

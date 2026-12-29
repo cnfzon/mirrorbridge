@@ -27,9 +27,10 @@ for rule in "${rules[@]}"; do
     [.packages[] | select(.name == $crate)]
     | if length == 1 then .[0] else error("crate not found: " + $crate) end
     | [.dependencies[] | select(.kind != "dev") | .name] | join(" ")
-  ' <<<"$metadata")
-  if indirect=$(cargo tree --locked --package "$crate" --edges normal,build \
-    --target all --prefix none | grep -E "$forbidden"); then
+  ' <<<"$metadata" | tr -d '\r')
+  # On a line of its own, so that a failure of cargo ends the script.
+  tree=$(cargo tree --locked --package "$crate" --edges normal,build --target all --prefix none)
+  if indirect=$(grep -E "$forbidden" <<<"$tree"); then
     echo "error: $crate must not reach: $indirect" >&2
     status=1
   fi
@@ -43,7 +44,7 @@ done
 
 # Every core crate needs a rule.
 for crate in $(jq -r '.packages[]
-  | select(.manifest_path | gsub("\\\\"; "/") | contains("/crates/")) | .name' <<<"$metadata"); do
+  | select(.manifest_path | gsub("\\\\"; "/") | contains("/crates/")) | .name' <<<"$metadata" | tr -d '\r'); do
   if [[ " ${rules[*]%%:*} " != *" $crate "* ]]; then
     echo "error: $crate has no dependency rule" >&2
     status=1

@@ -11,11 +11,11 @@ cargo build --workspace --release --locked
 ./scripts/check-production-isolation.sh
 ```
 
-CI runs all six on Linux. The scripts need `bash` and `jq`. On Windows it runs Clippy, the tests, the release build, the isolation check and a smoke test of the probe script.
+CI runs all six on Linux, in [several jobs](#structure-of-ci). The scripts need `bash` and `jq`. On Windows it runs Clippy, the tests, the release build, the isolation check and a smoke test of the probe script.
 
-**Time limits of CI.** The limits are 70 minutes for Linux and 110 for Windows. They were 40 and 75 until 2026-12-28, when a run on Linux was cancelled after 40 minutes without a failed test. The same tests had taken 28 minutes for the same product code earlier that day. A comparison of both logs shows that every long suite took 1.3 to 1.9 times as long, also those that had not changed since step S1, so the hosted runner was slower. Nothing hung. The limits now allow for about twice the usual time: 28 minutes on Linux and 57 on Windows. No test, case or assertion was removed.
+**Time limits of CI.** 50 minutes for each test job on Linux, 110 for Windows, 15 for the lints and 5 for the summary. Reasons and measurements are [below](#structure-of-ci). A run that reaches a limit is `BLOCKED` and never `PASS`.
 
-The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux and Windows. The feature `test-fixtures` contains the mock backend in `mirrorbridge-control`, and the constructors of test evidence in `mirrorbridge-orchestrator`. The tests of each crate turn it on by themselves. A further Clippy run checks the libraries without it, as a product uses them.
+The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux and Windows. The feature `test-fixtures` contains the mock backend in `mirrorbridge-control`, and the constructors of test evidence in `mirrorbridge-orchestrator`. The tests of each crate turn it on by themselves, so the three runs [use the same programs](#what-the-three-configurations-prove). A further Clippy run checks the libraries without it, as a product uses them.
 
 ## Levels
 
@@ -486,32 +486,103 @@ Run on 2026-12-28 in copies outside the repository. Each mutant ran against the 
 | Two about values that the barrier has already heard | What it has heard is also what it knows, so the first comparison finds every difference. The line is gone. |
 | A connection without authorization is checked | As [in S4](#mutation-tests-of-p1b-3-step-s4) |
 
-## How CI can grow
+## Structure of CI
 
-Analysis for Master Task 007.4.1. **The workflow and its limits did not change.** The numbers are from [run 52331654404](https://github.com/cnfzon/mirrorbridge/actions/runs/52331654404) of 2026-12-28 (`55081a6`), a slow runner on Linux: 63 min 42 s of 70, and 55 min 32 s of 110 on Windows. The run before took 41 min 12 s and 60 min 40 s for nearly the same code.
+Changed on 2026-12-29 for Master Task 007.4.2, after a decision of the maintainer (option B). No command, test, case or seed was removed.
 
-| Part | Linux | Windows |
+| Job | Commands | Limit |
 |---|---|---|
-| The three test runs | 22.7, 20.4 and 20.2 min | 20.5, 16.6 and 17.2 min |
-| Compiling, all steps | 2.5 min, 4% | 4.2 min, 8% |
-| Tests that run | 60.9 min, 96% | 50.4 min, 91% |
-| Longest test programs, share of the test time | `actor_properties` 20%, `queue_properties` 14%, `heartbeat_properties` 12%, `actor_overflow` 12% | 20%, 13%, 14%, 14% |
+| `Format and Clippy` | Format, dependency rules, isolation script, both Clippy runs, release build | 15 min |
+| `Linux tests (default)`, `(no default features)`, `(test-fixtures)` | One of the three test runs each. A failure of one does not stop the others. | 50 min |
+| `Portable core (Linux)` | Nothing of its own. It passes only if the four jobs above report `success`. | 5 min |
+| `Windows` | All commands in one job, as before | 110 min |
 
-**The three test runs execute the same programs.** The development dependencies of `control` and `orchestrator` turn `test-fixtures` on, and Cargo unites the features. So `--no-default-features` and `--features test-fixtures` build nothing new: the second and the third step compile for 0.02 s, and the 72 test programs are the same files with the same content (checked on 2026-12-28). The product without the fixtures is checked by the Clippy step for the libraries, the release build and the isolation script, and by no test run. The specification asks for these runs, so only the maintainer can change them.
+- **A result that is missing is a failure.** The summary runs with `if: always()` and compares each result with `success`. All 25 combinations of `success`, `failure`, `cancelled`, `skipped` and an empty value were given to its script: only two times `success` passes. A job that reaches its limit counts as `failure` or `cancelled`.
+- **The name `Portable core (Linux)` stayed,** so a rule that requires it later covers all of Linux. Today `main` has no protection and no ruleset (asked on 2026-12-29), so **no check is required by GitHub.** Someone can merge a red pull request.
+- **No new action.** `actions/checkout` stays pinned by its hash, `contents: read` is the only permission, and the summary has none.
+- `actionlint` finds nothing.
+- **Windows is not part of the summary.** If checks are required one day, both `Portable core (Linux)` and `Windows` are needed.
+- Each push to `main` has its own group, so a later push cannot replace a run that waits. For a pull request, a new push ends the old run.
 
-| Option | Time until the result, Linux | Minutes of all runners | Remarks |
+### Before and after
+
+Measured from the interface and the logs of GitHub. Minutes, Linux and Windows. The code grew between the rows, so they do not show the speed of the runners alone.
+
+| Run of | Linux, one job | Windows | All runners |
 |---|---|---|---|
-| A. One job, as it is | 41 to 64 min | 1 × | 6 min below the limit on a slow runner |
-| B. One job for each configuration | About 25 min on the slow runner | 1.1 ×: compiling and set-up three times | No test is lost. Three required checks instead of one, if checks are ever required. |
-| C. Long properties apart from everything else | About 45 min for the properties, a few minutes for the rest | 1.05 × | Quick news about ordinary mistakes. The long job stays long, because it runs three times too. |
-| B and C together | About 20 min | 1.2 × | Six jobs for each system |
-| D. A build cache | At most 2.5 min less on Linux and 4 min on Windows | 0.95 × | Compiling is not the problem. A cache is one more action to trust. Hits and misses: `UNVERIFIED`. |
+| `8a54f8a` | 28.6 | 49.6 | 79 |
+| `aa9f055` | 28.4 | 57.3 | 86 |
+| `53394a6` | 27.3 | 58.2 | 86 |
+| `c28b475` | 48.1 | 54.1 | 103 |
+| `74d9d5b` | 41.2 | 60.7 | 102 |
+| `55081a6` | 63.7 | 55.5 | 120 |
+| `d09fc60` | 67.0 of 70 | 63.7 | 131 |
 
-The values for B to D are calculated from the table above and not measured.
+After the split, [run 52459023755](https://github.com/cnfzon/mirrorbridge/actions/runs/52459023755) of `300a6a0`, with the product code of `d09fc60`. One run, so it shows no usual value.
 
-- **Required checks:** `main` has no branch protection and no ruleset (asked on 2026-12-28), so new names of jobs break nothing today.
-- **Quota and price:** `UNVERIFIED`. The interface reports 0 billable minutes for the run. The [rules of GitHub](https://docs.github.com/en/billing/concepts/product-billing/github-actions) decide what a private repository pays.
-- **Recommendation:** B now, because it costs little and keeps every run. Later, the maintainer can decide whether three runs of the same programs are worth two thirds of the time, or whether the second and third should become a test of the libraries without the fixtures. Neither is done here.
+| Job | Minutes | Compiling | Tests |
+|---|---|---|---|
+| `Format and Clippy` | 0.5 | | |
+| `Linux tests (default)` | 22.7 | 2.7 | 19.8 |
+| `Linux tests (no default features)` | 24.6 | 2.6 | 21.7 |
+| `Linux tests (test-fixtures)` | 14.3 | 1.8 | 12.3 |
+| **All of Linux, from the start to the summary** | **24.8** | | |
+| All Linux runners together | 62.2 | 7.1 | 53.8 |
+
+**The three test jobs run the same programs, and one runner needed 1.7 times as long as another.** So the differences between the rows above come mostly from the runners.
+
+Where the time goes, run of `d09fc60`:
+
+| | Linux | Windows |
+|---|---|---|
+| Compiling before the first test run | 2.7 min | 4.0 min |
+| Compiling before the second and third | 0.02 s | 0.1 s |
+| Tests of the three runs | 21.6, 21.2, 21.2 min | 19.6, 19.2, 19.5 min |
+| Of these, files with properties | 82% | 81% |
+| Longest programs of one run | `actor_properties` 252 s, `queue_properties` 172 s, `heartbeat_properties` 154 s, `actor_overflow` 151 s | 248 s, 151 s, 157 s, 127 s |
+
+| | Before | After | |
+|---|---|---|---|
+| Critical path | Linux or Windows, 50 to 67 min | Windows, 50 to 64 min | Before: measured. After: from the older Windows runs, because its commands did not change. |
+| Margin of the slowest Linux job | 4% of the limit | 51% of the limit | Measured, one run |
+| Compiling on Linux | 2.7 min | 7.1 min, three times | Measured, one run |
+| Jobs at the same time | 3 | 5 | Measured |
+| Waiting for a runner | 2 to 17 s | 2 to 7 s | Measured |
+| Price | 0 | 0 | The repository is public, and [standard runners are free there](https://docs.github.com/en/billing/concepts/product-billing/github-actions) |
+| Price if it were private | 0.40 + 0.64 + 0.01 = 1.05 USD for `d09fc60` | About 0.03 USD more for each run | Estimated with the [rates](https://docs.github.com/en/billing/reference/actions-runner-pricing) of 0.006 (Linux) and 0.010 USD (Windows) for each minute, each job rounded up |
+
+**Limit of 50 minutes.** The slowest test job on Linux so far took 24.6 minutes. Twice that is 49. The first run met the target of 35 minutes for all of Linux with 24.8. The target is no limit.
+
+**Windows is the slowest path now.** 63.7 of 110 minutes.
+
+### Next steps, not done
+
+| Proposal | Effect | Price | Kind |
+|---|---|---|---|
+| Three Windows jobs, as on Linux | 25 to 30 min instead of 50 to 64 | About 10 more runner minutes for compiling and set-up | Estimated |
+| Long properties in parts, for example `actor_properties` and `queue_properties` in jobs of their own | A few minutes less for each job | More jobs and names. The cases and seeds must stay the same. | Estimated |
+| The second and third run become tests of the libraries without the fixtures | A third of the time, and a proof that is missing today | The specification asks for the three runs, so the maintainer decides | Assumption |
+| A build cache | At most 2.7 min on Linux and 4 on Windows for each job | One more action to trust. Hits and misses `UNVERIFIED`. | Estimated |
+
+**Recommendation:** split Windows the same way with the next change of the workflow, when its slowest run passes 80 minutes or the waiting time disturbs the work. It is not done here, because the maintainer kept Windows unchanged.
+
+### What the three configurations prove
+
+Asked again and independently for CR-47, because `--no-default-features` sounds like a product build.
+
+| Question | Answer | Evidence |
+|---|---|---|
+| Do the three test runs use different programs? | **No.** The 72 programs are the same files | Second and third build: 0 s, every artifact fresh, equal paths |
+| Do they run different tests? | No. 1,031 tests with the same names in each | Logs of `d09fc60`, Linux and Windows |
+| Why? | `control` and `orchestrator` list themselves as development dependencies with `test-fixtures`. Cargo unites the features of one build. | `cargo metadata`, unit graph |
+| Is the feature in a product? | **No** | `cargo tree -e normal,build` has neither `test-fixtures` nor `proptest`. The isolation script checks it. |
+| Which tests run as a product would? | Those of `contracts` and `coord`, which have no features | Build output |
+| What checks the product configuration of `control` and `orchestrator`? | Clippy for the libraries, the release build, and the isolation script | Workflow |
+| Does something run there? | **Since this change, yes.** The script drives a connection to `Ready`, through a lost link and to a stop, with a backend of its own, and compares the calls with and without the feature. | A mutant with another heartbeat only without the feature is caught, and the old script did not catch it. |
+| Can code hide that exists only without the feature, or only in a release build? | **Not in the usual forms.** The script refuses `not(…)` in a `cfg`, `cfg!`, `debug_assertions` and `overflow_checks` in the sources of every package, unknown or default features, and the feature in any package of the workspace, also in an application that is added later. | An independent review wrote 13 mutants. 8 escaped the script of that moment. One escapes now: a new public constructor without the feature. |
+| What is still not covered? | Every command: nothing in a product can confirm the target yet, so input never opens in that program. New ways to forge evidence under a name that the script does not know. The release profile without overflow checks. | [KI-35](known-issues.md) |
+
+The three runs stay, as the maintainer ordered. **They must not be reported as three different configurations.**
 
 ## GPU benchmark plan for P2
 

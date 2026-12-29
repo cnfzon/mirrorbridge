@@ -9,7 +9,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A push to `main` has a group of its own. In a shared one, a second push would replace
+  # a run that still waits, and one commit would stay without a result.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -32,29 +34,57 @@ jobs:
       - name: No test evidence and no mock in a product build
         run: ./scripts/check-production-isolation.sh
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Without development dependencies, so without the mock, as in a product.
+      - run: cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
+      - run: cargo build --workspace --release --locked
 
-  portable-core:
-    name: Portable core (Linux)
+  linux-tests:
+    name: Linux tests (${{ matrix.name }})
     runs-on: ubuntu-latest
-    # The property tests run three times, with 100,000 cases for each property. This takes
-    # 28 minutes, and up to 1.9 times as long on a slow hosted runner. See docs/testing.md.
-    timeout-minutes: 70
+    # The property tests run 100,000 cases each. One test run took 10 to 25 minutes, depending on
+    # the hosted runner. The limit is twice the slowest one. See docs/testing.md.
+    timeout-minutes: 50
+    strategy:
+      # Every configuration reports its own result, also if another one fails.
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            features: ""
+          - name: no default features
+            features: --no-default-features
+          - name: test-fixtures
+            features: --features test-fixtures
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - run: cargo test --workspace --locked
-      - run: cargo test --workspace --no-default-features --locked
-      - run: cargo test --workspace --features test-fixtures --locked
-      # Without development dependencies, so without the mock, as in a product.
-      - run: cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
-      - run: cargo build --workspace --release --locked
+      - run: cargo test --workspace ${{ matrix.features }} --locked
+
+  # One result for everything on Linux, under the name that the single job had before.
+  portable-core:
+    name: Portable core (Linux)
+    needs: [lint, linux-tests]
+    # Without this, a failure above would skip the job, and GitHub counts a skipped check
+    # as passed. `!cancelled()` would skip it after a cancellation.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job above has succeeded
+        env:
+          LINT: ${{ needs.lint.result }}
+          TESTS: ${{ needs.linux-tests.result }}
+        run: |
+          echo "lint: $LINT, tests: $TESTS"
+          [[ "$LINT" == success && "$TESTS" == success ]]
 
   windows:
     name: Windows
     runs-on: windows-latest
-    # 57 minutes, with the same allowance for a slow runner as on Linux.
+    # It took 50 to 64 minutes. The limit is 1.7 times the slowest run.
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

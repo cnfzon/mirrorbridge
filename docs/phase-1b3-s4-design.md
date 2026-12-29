@@ -1,6 +1,6 @@
 # Phase 1B-3, step S4: heartbeat and recovery of the metrics
 
-Status of 2026-12-28: implemented on the branch `feat/control-heartbeat`, authorized by Master Task 007.4 and hardened under Master Task 007.4.1. The rules are in [ADR-0016](adr/0016-heartbeat-schedule.md) to [ADR-0018](adr/0018-evidence-of-an-unlock.md), corrected by [ADR-0019](adr/0019-errors-of-the-metrics-call.md) to [ADR-0021](adr/0021-evidence-after-the-limit.md). This page says how the code does it, what proves it, and what is open. It replaces the readiness review that stood here.
+Merged with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11) on 2026-12-29. Authorized by Master Task 007.4 and hardened under Master Task 007.4.1. The rules are in [ADR-0016](adr/0016-heartbeat-schedule.md) to [ADR-0018](adr/0018-evidence-of-an-unlock.md), corrected by [ADR-0019](adr/0019-errors-of-the-metrics-call.md) to [ADR-0021](adr/0021-evidence-after-the-limit.md). This page says how the code does it, what proves it, and what is open. It replaces the readiness review that stood here.
 
 S4 checks the control connection while it is in use. Not part of it: connecting again (S5) and every way out of a doubt (S6). S4 only asks for one attempt through `needed_attempt()`.
 

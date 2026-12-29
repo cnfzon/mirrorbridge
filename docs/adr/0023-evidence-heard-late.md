@@ -29,6 +29,8 @@ None yet. Options:
 
 **Recommendation:** A until a real backend exists, then decide between A and C with measurements of sleep and resume on Windows `[VERIFY_ON_DEVICE]`.
 
+**Direction of the maintainer, 2026-12-29 (Master Task 007.4.2). The status stays `Proposed`.** Option C is evaluated first, before a real backend: after a long suspend of Windows, or a long time in which nobody polled the actor, new positive evidence is required. It must never drop the real result of a command that finished, ignore a lock, a lost link or a lost authorization, send an `Unknown` command again, clear `ReleasePending`, or open input without new evidence. The [plan](../pre-device-safety.md#1-suspend-and-resume-adr-0023) has the design and the tests.
+
 ## Compatibility impact
 
 None while it is proposed.

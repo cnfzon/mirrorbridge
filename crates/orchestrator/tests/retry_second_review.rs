@@ -499,6 +499,108 @@ fn the_hint_of_a_lost_read_of_the_barrier_moves_the_plan() {
     assert_eq!(status(&sim).next_start_us, Some(sim.now + 20 * S));
 }
 
+/// Control waits for a reported unlock, and a read of the barrier is still open. Its hint comes
+/// after the unlock. The limit of 300 s counts from the refusal, which was the first failure of
+/// this wait, and not from the unlock (ADR-0026, point 6).
+#[test]
+fn the_limit_of_a_late_hint_counts_from_the_refusal() {
+    // The hint is heard 20 ms after the refusal.
+    for (hint_ms, is_over) in [(299_980, false), (299_981, true)] {
+        let mut sim = Sim::active(CoordinateMode::Absolute);
+        sim.auto = Auto {
+            read_geometry: false,
+            release: false,
+            ..Auto::ALL
+        };
+        sim.clear();
+        sim.set_picture(LANDSCAPE_FRAME);
+        sim.frame();
+        sim.run(200 * MS);
+        let request_id = sim.geometry_request();
+        sim.set_picture(PORTRAIT_FRAME);
+        let mut reading = sim.geometry_reading();
+        reading.metrics = None;
+        let refused = finish_release(&sim, sim.now, Err(LOCKED.into()));
+        sim.control(refused);
+        let refused_us = sim.now;
+        assert_eq!(
+            sim.view().control.recovery,
+            Some(RecoveryReason::WaitingForUnlock)
+        );
+        sim.now += 10 * MS;
+        report(&mut sim, Some(BackendEventKind::DeviceUnlocked));
+        assert!(status(&sim).next_start_us.is_some());
+        sim.now += 10 * MS;
+        reading.refusal = Some(ReadRefusal {
+            failure: hinted(LOST, hint_ms).into(),
+            began_us: refused_us,
+        });
+        sim.control(ControlEvent::GeometryRead {
+            request_id,
+            reading,
+        });
+        let next = (!is_over).then_some(refused_us + 300_000 * MS);
+        assert_eq!(status(&sim).next_start_us, next, "{hint_ms}");
+        let is_failed = sim.view().control.state == ControlState::Failed;
+        assert_eq!(is_failed, is_over, "{hint_ms}");
+    }
+}
+
+/// The link of an automatic attempt fails while its first release runs, and then the locked phone
+/// refuses that release. The attempt failed with its link, so it is charged, and no pace of 30 s
+/// follows (ADR-0024).
+#[test]
+fn a_refusal_on_a_link_that_failed_before_is_charged() {
+    let mut sim = Sim::active(CoordinateMode::Absolute);
+    sim.auto = Auto {
+        read_geometry: false,
+        release: false,
+        ..Auto::ALL
+    };
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    sim.run(2 * S);
+    let found = status(&sim);
+    assert_eq!((found.used_attempts, found.is_trying), (0, true));
+    let refused = finish_release(&sim, sim.now, Err(LOCKED.into()));
+    let request_id = sim.geometry_request();
+    let mut reading = sim.geometry_reading();
+    reading.metrics = None;
+    reading.refusal = Some(ReadRefusal {
+        failure: LOST.into(),
+        began_us: sim.now,
+    });
+    sim.control(ControlEvent::GeometryRead {
+        request_id,
+        reading,
+    });
+    sim.control(refused);
+    let found = status(&sim);
+    assert_eq!((found.used_attempts, found.is_trying), (1, false));
+    let next = found.next_start_us.expect("a plan") - sim.now;
+    assert!((800 * MS..=1_200 * MS).contains(&next), "{next}");
+}
+
+/// The check has ended with its first answer, so a second one is nothing new, whatever it says.
+#[test]
+fn a_second_answer_of_a_check_brings_no_hint() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    let request_id = until_check(&mut sim);
+    check_fails(
+        &mut sim,
+        request_id,
+        hinted(ErrorKind::Timeout, 20_000).into(),
+    );
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    let next = status(&sim).next_start_us;
+    assert!(next.is_some_and(|at_us| at_us < sim.now + S), "{next:?}");
+    check_fails(
+        &mut sim,
+        request_id,
+        hinted(ErrorKind::Timeout, 20_000).into(),
+    );
+    assert_eq!(status(&sim).next_start_us, next);
+}
+
 // --- The healthy span of control (ADR-0025) ---------------------------------------------
 
 const MODES: [CoordinateMode; 3] = [
@@ -635,6 +737,54 @@ fn in_doubt_the_choice_of_the_user_survives_a_final_release() {
             assert!(!status(&sim).is_trying, "{kind:?}: its check has answered");
         }
     }
+}
+
+/// The release was lost with its link, and its final error arrives in the same moment as the new
+/// choice of the user. It is about the old connection, so the choice stands.
+#[test]
+fn the_choice_of_the_user_survives_the_final_error_of_a_lost_release() {
+    let choices = [
+        UserEvent::RetryControl,
+        UserEvent::SelectControl(second_target()),
+    ];
+    for choice in choices {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto = NO_RELEASE;
+        sim.clear();
+        sim.ui(UiEvent::DpiChanged(dpi(144)));
+        let answer = finish_release(&sim, sim.now, Err(ErrorKind::PermissionDenied.into()));
+        report(&mut sim, Some(BackendEventKind::Disconnected));
+        let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+        sim.auto = Auto::ALL;
+        sim.send_batch(vec![
+            Event::User {
+                session_id,
+                event: choice,
+            },
+            Event::Control {
+                session_id,
+                control_epoch,
+                event: answer,
+            },
+        ]);
+        assert_eq!(sim.connects(), 1, "{choice:?}");
+        assert!(!sim.view().control.state.eq(&ControlState::Failed));
+    }
+}
+
+/// The session stops, so the final error of a release that was lost before is not news any more.
+#[test]
+fn a_stopping_session_ignores_the_final_error_of_a_lost_release() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto = Auto::NONE;
+    sim.ui(UiEvent::DpiChanged(dpi(144)));
+    let answer = finish_release(&sim, sim.now, Err(ErrorKind::PermissionDenied.into()));
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    sim.user(UserEvent::Stop);
+    let (state, stale) = (sim.view().control.state, sim.state.counters().stale);
+    sim.control(answer);
+    assert_eq!(sim.view().control.state, state);
+    assert_eq!(sim.state.counters().stale, stale + 1);
 }
 
 /// The first release of an automatic attempt begins at 0 and is refused after 10 ms. `during` and

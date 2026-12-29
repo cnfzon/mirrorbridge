@@ -62,14 +62,14 @@ While control waits for a reported unlock on an open connection (rule 1), no att
 **An unlock during the attempt.** If the backend reported an unlock while the refused call ran, nobody knows which was first. The refusal costs the same, but the 30 s of rule 3 do not apply. All other limits do: delay, window, cooldown and hint. The 5 minutes go on. Three details:
 
 - A check that began while the call ran and says "not locked" counts like such a report.
-- The time in the report counts, and not the time at which it is heard. An unlock that is older than the refused call but heard after it ends the wait of rule 1. The 30 s still apply, because the refusal is newer. An unlock from the start of the call on ends the 30 s, whenever it is heard, also on a link that closes already.
+- The time in the report counts, and not the time at which it is heard. An unlock that is older than the refused call but heard after it ends the wait of rule 1. The 30 s still apply, because the refusal is newer. An unlock from the start of the call on ends the 30 s, whenever it is heard, also on a link that closes already. So does a report that a wrong clock dates in the future: the 11 refusals and the window still bound the attempts.
 - If events were lost while the refused call ran, the unlock may be among them, and no other report may follow. Then control does not begin to wait, and rule 3 applies at once. No wait has begun, so the 5 minutes go on.
 
 **The old connection closes first.** A start after a reported unlock waits until `disconnect()` has returned, at most 800 ms.
 
 **The end of the budget.** The cooldown after the fifth attempt counts from the failure, so it goes on while control waits for the unlock. If ten attempts are charged and a later release is refused, control is `Failed` at once: no attempt is left that an unlock could start.
 
-**The user** goes on with `RetryControl` at any time, also in the pause. It starts at once, with a fresh budget, an empty window and new 5 minutes. A check of the old connection that still runs counts for nothing any more, except that it can say that the phone is locked. The next connection begins with a check of its own. If the phone is still locked, rule 3 begins again. While the pause lasts, the window shows the lock (`DeviceLocked` has priority over other causes) and that a retry is needed. No new value of `ControlState` is needed: `Failed` means that only the user can go on.
+**The user** goes on with `RetryControl` at any time, also in the pause. It starts at once, with a fresh budget, an empty window and new 5 minutes. A check of the old connection that still runs can no longer make control `Ready`, and it plans nothing. The next connection begins with a check of its own, so it also finds the lock again if there is one. If the phone is still locked, rule 3 begins again. While the pause lasts, the window shows the lock (`DeviceLocked` has priority over other causes) and that a retry is needed. No new value of `ControlState` is needed: `Failed` means that only the user can go on.
 
 **How the application learns of an unlock without a connection.** It does not. Neither the picture nor time proves it. Only an attempt finds out, so an unlock can stay unnoticed for up to 30 s, or until the user retries after the pause.
 
@@ -111,7 +111,7 @@ Eight things are kept apart, and no event clears all of them by accident. "—" 
 | Event | Number and cycle | Window | Refusals in a row | 5 minutes | Healthy span | Planned attempt | Running attempt | Only the user can go on |
 |---|---|---|---|---|---|---|---|---|
 | Proof that the phone is not locked: a good check by ADR-0018 | — | — | 0 | End | Grows | — | Charged | — |
-| Reported unlock, no proof yet | — | — | — | Begin again if control waited for it | — | Planned if control waited for it. The 30 s of rule 3 do not apply if the unlock is newer than the refusal. | — | — |
+| Reported unlock, no proof yet | — | — | — | Begin again if control waited for it | — | Planned if control waited for it. The 30 s of rule 3 do not apply if the unlock is from the start of the refused call or later. | — | — |
 | Events lost | — | — | — | Begin again if control waited for an unlock | Nothing is added | Planned if control waited, at least 30 s after the refused start | — | — |
 | `DeviceLocked` refuses the attempt | — | — | One more | Begin if they do not run. Stand still while control waits for a report. | Ends | Planned, or a wait for the report | Ends without a charge | At 5 minutes or 11 refusals |
 | Connected, and the check says "locked" | — | — | — | — | Grows | — | Charged | — |

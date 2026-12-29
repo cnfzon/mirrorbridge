@@ -431,6 +431,8 @@ impl ControlJudge {
                 self.lost = Some(now);
                 self.end_wait(now, 0);
             }
+            // After a choice of the user it is about a backend that no longer matters.
+            Fact::AuthorizationLost if self.by_user => {}
             Fact::AuthorizationLost => self.give_up(),
             Fact::Retry | Fact::Authorized => {
                 self.reset_all();
@@ -548,6 +550,12 @@ impl ControlJudge {
         // closes its link in the same moment (KI-34).
         let closes = |effect: &Effect| matches!(effect, Effect::Disconnect { .. });
         if effects.iter().any(closes) {
+            if self.waits.is_some() && !self.is_over && !self.by_user {
+                // Nobody could report the unlock any more.
+                return Err(format!(
+                    "{now}: a closed link during the wait for the unlock"
+                ));
+            }
             if let Some(connection) = self.connection.take() {
                 self.charge(now);
                 self.fail(now, now, connection.hint.max(connection.own_hint), None);

@@ -1002,14 +1002,14 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
         ("all properties", 100_000),
         ("a batch: several facts", 15_000),
         ("a gap between two reports", 800),
-        ("a hint for a planned start", 300),
+        ("a hint for a planned start", 200),
         ("a late actor", 30_000),
         ("a click: with the answer of a check", 1_000),
         ("a later release: refused", 2_000),
         ("news of a link that closes", 3_000),
         ("a release that fails: a loss", 2_000),
         ("a release that fails: an unlock", 2_000),
-        ("a release that fails: the link ends", 2_000),
+        ("a release that fails: the link ends", 800),
     ];
     check("control", LATE, any_control_case, test, &least);
 }

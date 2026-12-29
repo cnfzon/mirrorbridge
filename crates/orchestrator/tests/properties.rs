@@ -289,19 +289,20 @@ fn p4_the_same_steps_give_the_same_trace() {
     });
 }
 
-/// A caller that serves deadlines late gets the same result as a punctual one, until the retry
-/// scheduler starts something. A start is an act of the present: a late caller gets it once, at
-/// the time of its call, and with the new epoch everything after it is different.
+/// A caller that serves deadlines late gets the same result as a punctual one. The start of a
+/// receiver or of a connection is an act of the present: a late caller gets it once, at the time of
+/// its call, and with the new epoch everything after it is different. So the punctual caller of
+/// this test is late too from the first start on. Then the state and all effects are the same.
 #[test]
 fn p4_late_deadlines_give_the_same_trace() {
     let several = Met::new("several deadlines had passed at once");
     let started = Met::new("a start was among them");
-    let starts = |effects: &[Effect]| {
-        [
-            |e: &Effect| matches!(e, Effect::StartReceiver { .. }),
-            |e: &Effect| matches!(e, Effect::Connect { .. }),
-        ]
-        .map(|is_start| effects.iter().filter(|effect| is_start(effect)).count())
+    let served_before = Met::new("a deadline before the start was served on time");
+    let is_start = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::StartReceiver { .. } | Effect::Connect { .. }
+        )
     };
     check(
         "P4 late deadlines",
@@ -314,6 +315,11 @@ fn p4_late_deadlines_give_the_same_trace() {
             let (mut state, mut effects, mut served) = (sim.state.clone(), Vec::new(), 0);
             while let Some(at) = next_deadline(&state).filter(|at| *at <= end) {
                 let step = reduce(&state, Event::Tick, at);
+                if step.effects.iter().any(is_start) {
+                    started.count(true);
+                    served_before.count(served > 0);
+                    break;
+                }
                 state = step.next;
                 effects.extend(step.effects);
                 served += 1;
@@ -321,11 +327,11 @@ fn p4_late_deadlines_give_the_same_trace() {
             let last = reduce(&state, Event::Tick, end);
             effects.extend(last.effects);
             prop_assert!(at_once.effects.len() <= MAX_EFFECTS);
-            let punctual = starts(&effects);
-            if punctual != [0, 0] {
-                started.count(true);
-                prop_assert_eq!(starts(&at_once.effects), punctual.map(|count| count.min(1)));
-                return Ok(());
+            for is_kind in [
+                |e: &&Effect| matches!(e, Effect::StartReceiver { .. }),
+                |e: &&Effect| matches!(e, Effect::Connect { .. }),
+            ] {
+                prop_assert!(at_once.effects.iter().filter(is_kind).count() <= 1);
             }
             prop_assert_eq!(at_once.next, last.next);
             prop_assert_eq!(at_once.effects, effects);
@@ -335,6 +341,7 @@ fn p4_late_deadlines_give_the_same_trace() {
     );
     several.at_least(CASES / 5);
     started.at_least(CASES / 100);
+    served_before.at_least(CASES / 100);
 }
 
 #[test]

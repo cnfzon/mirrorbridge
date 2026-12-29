@@ -1,5 +1,5 @@
-//! What the second independent review of S5 found, at the level of the reducer. Each test failed
-//! before its fix, or covers a rule that no other test noticed when it was taken out.
+//! What the second and the third independent review of S5 found, at the level of the reducer. Each
+//! test failed before its fix, or covers a rule that no other test noticed when it was taken out.
 #[path = "support/judge.rs"]
 mod judge;
 #[path = "support/line.rs"]
@@ -20,8 +20,8 @@ use mirrorbridge_orchestrator::{
 };
 use plan::*;
 use support::{
-    dpi, key, portrait, target, Auto, Sim, ALL_VERIFIED, ERROR_KINDS, LANDSCAPE_FRAME, MS,
-    PORTRAIT_FRAME,
+    dpi, key, other_target, portrait, second_target, target, Auto, Sim, ALL_VERIFIED, ERROR_KINDS,
+    LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
 };
 
 fn status(sim: &Sim) -> RetryStatus {
@@ -507,7 +507,8 @@ const MODES: [CoordinateMode; 3] = [
     CoordinateMode::Absolute,
 ];
 
-/// In every mode, 30 s of heartbeats renew the budget, and 29 s do not.
+/// In every mode, heartbeats renew the budget, and not before about 30 s. The exact limit has tests
+/// of its own.
 #[test]
 fn control_earns_its_budget_in_every_mode() {
     for mode in MODES {
@@ -606,4 +607,133 @@ fn a_planned_reconnect_has_no_limit_for_the_first_picture() {
         }
     }
     assert_eq!(longest, 4);
+}
+
+/// In doubt, the user chooses another target while the release runs, and the release ends with an
+/// error that only the user can resolve. It is about the old backend, so the choice stands.
+#[test]
+fn in_doubt_the_choice_of_the_user_survives_a_final_release() {
+    for next in [other_target(), second_target()] {
+        for kind in [
+            ErrorKind::AuthExpired,
+            ErrorKind::PermissionDenied,
+            ErrorKind::HardwareUnsupported,
+        ] {
+            let mut sim = Sim::active(CoordinateMode::Relative);
+            sim.auto = NO_RELEASE;
+            sim.clear();
+            sim.lose_a_command();
+            let (epoch, id, attempt) = sim.release();
+            sim.user(UserEvent::SelectControl(next));
+            assert_eq!(sim.connects(), 0, "the release still runs");
+            sim.auto = Auto::ALL;
+            sim.finish_cleanup(epoch, id, attempt, Err(kind));
+            sim.run(5 * S);
+            assert_eq!(sim.connects(), 1, "{kind:?}");
+            let state = sim.view().control.state;
+            assert_eq!(state, ControlState::Recovering, "{kind:?}");
+            assert!(!status(&sim).is_trying, "{kind:?}: its check has answered");
+        }
+    }
+}
+
+/// The first release of an automatic attempt begins at 0 and is refused after 10 ms. `during` and
+/// `later` are the news before and after the refusal: the time of an unlock relative to the start
+/// of the release, or `None` for a lost event. Returns the time from the refusal to the next start.
+fn after_the_first_release(during: &[Option<i64>], later: &[Option<i64>]) -> u64 {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.run(S);
+    sim.auto = NO_RELEASE;
+    sim.clear();
+    report(&mut sim, Some(BackendEventKind::Disconnected));
+    while sim.releases() == 0 {
+        sim.run(MS);
+    }
+    let began_us = sim.now;
+    let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+    let mut hear = |sim: &mut Sim, news: &[Option<i64>]| {
+        for unlock in news {
+            sim.now += MS;
+            match unlock {
+                None => sender.report_lost(1),
+                Some(at) => {
+                    let at_us = began_us.saturating_add_signed(*at);
+                    sender.send(BackendEventKind::DeviceUnlocked, at_us);
+                }
+            }
+            sim.control(ControlEvent::Observed(Box::new(receiver.read())));
+        }
+    };
+    hear(&mut sim, during);
+    sim.now = began_us + 10 * MS;
+    let refused_us = sim.now;
+    let refused = finish_release(&sim, began_us, Err(LOCKED.into()));
+    sim.control(refused);
+    assert_eq!(status(&sim).refusals, 1);
+    hear(&mut sim, later);
+    status(&sim).next_start_us.expect("a plan") - refused_us
+}
+
+/// The time in the report counts for the first release of an attempt too, and not only for a later
+/// one: from the start of the refused call on, the unlock ends the 30 s.
+#[test]
+fn an_unlock_during_the_refused_first_release_counts_by_its_time() {
+    for at in [0, 1, 5_000, 9_999] {
+        let wait = after_the_first_release(&[], &[Some(at)]);
+        assert!(wait < 2 * S, "{at}: {wait}");
+    }
+    let wait = after_the_first_release(&[], &[Some(-1)]);
+    assert!(wait > 25 * S, "an older one: {wait}");
+}
+
+/// An unlock and a loss while the refused call runs. The unlock was reported, so the 30 s do not
+/// apply, whatever else is missing.
+#[test]
+fn a_loss_does_not_hide_an_unlock_of_the_same_call() {
+    for news in [[None, Some(500)], [Some(500), None]] {
+        let wait = after_the_first_release(&news, &[]);
+        assert!(wait < 2 * S, "{news:?}: {wait}");
+    }
+    assert!(after_the_first_release(&[None], &[]) > 25 * S);
+}
+
+/// A backend with a wrong clock dates the unlock a minute ahead. It counts like one of this moment.
+#[test]
+fn an_unlock_from_the_future_ends_the_pace() {
+    let wait = after_the_first_release(&[], &[Some(60_000_000)]);
+    assert!(wait < 2 * S, "{wait}");
+}
+
+/// The authorization of the old backend ends after the user has chosen another target, and before
+/// the old link is free. The next backend has an authorization of its own.
+#[test]
+fn the_choice_of_the_user_survives_the_lost_authorization_of_the_old_backend() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto = NO_RELEASE;
+    sim.clear();
+    sim.ui(UiEvent::DpiChanged(dpi(144)));
+    let (epoch, id, attempt) = sim.release();
+    let lost = heard_at(&sim, Some(BackendEventKind::AuthorizationLost), sim.now);
+    sim.user(UserEvent::SelectControl(other_target()));
+    assert_eq!(sim.connects(), 0, "the release still runs");
+    sim.control(lost);
+    sim.auto = Auto::ALL;
+    sim.finish_cleanup(epoch, id, attempt, Ok(()));
+    sim.run(5 * S);
+    assert_eq!(sim.connects(), 1);
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+}
+
+/// The same in the random world, with its judge. No random run of 4,000 cases met this sequence,
+/// and the full size did.
+#[test]
+fn the_judge_knows_that_the_user_has_chosen() {
+    let mut line = line(vec![Try::GOOD, Try::GOOD], vec![Look::GOOD]);
+    run(&mut line, 3 * S);
+    line.release_us = 900 * MS;
+    line.act(0, Act::Release);
+    line.act(100 * MS, Act::Select(1));
+    line.act(200 * MS, Act::AuthorizationLost);
+    assert_eq!(line.run(5 * S), Ok(()));
+    assert_eq!(line.sim.view().control.state, ControlState::Ready);
 }

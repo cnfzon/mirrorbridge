@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 79190343743aabc04bd32a0d6f073425a4e9bb62ebe21a71d38abdfbd97ff442 # shrinks to Case { seed: 0, tries: [Fails { error: Error { kind: TransportLost, hint_ms: None }, after_us: 1000 }], looks: [Shows { after_us: 1000, lasts_us: 1000, close: Fatal }], acts: [(104359720, AuthorizationLost), (104759221, AuthorizationLost)], reports_events: true, disconnect_us: 799000, release_us: 1000, later: [Ok(())], crossing: [Select(1)], late_us: 0, lasts_us: 150000000 }

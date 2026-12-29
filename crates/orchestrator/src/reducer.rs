@@ -1474,7 +1474,7 @@ impl Step<'_> {
             self.report(Report::InternalDefect);
         }
         let end = final_state(kind);
-        // In doubt, ADR-0004 decides when the connection is rebuilt (P1B-3).
+        // In doubt, a failed release alone does not rebuild the connection (ADR-0004, point 5).
         if failed == Failed::Cleanup && self.core.doubt.is_some() {
             let control = &self.s.control;
             match end {

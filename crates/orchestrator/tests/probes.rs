@@ -1109,8 +1109,15 @@ fn a_recovered_picture_cancels_the_reconnect() {
         .expect("attempt 4 waits for 3.2 s or more");
     assert_eq!((needed.failed_us, needed.requested_us), (start, sim.now));
     let epoch = sim.stream_epoch();
+    let status = |sim: &Sim| sim.state.retry_status(Subsystem::Stream);
+    let planned = status(&sim).expect("a session");
     sim.frame();
     assert_eq!(sim.state.stream_reconnect(), None);
+    let after = status(&sim).expect("a session");
+    // An attempt that never started costs nothing.
+    assert_eq!(after.used_attempts, planned.used_attempts);
+    assert_eq!(after.automatic_starts, planned.automatic_starts);
+    assert!(after.next_start_us.is_none() && planned.next_start_us.is_some());
     sim.send(Event::AttemptDue {
         session_id: sim.session,
         subsystem: Subsystem::Stream,

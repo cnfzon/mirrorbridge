@@ -44,6 +44,14 @@
 //! short to wait. Three failures in a row end the connection. What a check finds out for
 //! certain, such as a locked phone, counts at once (ADR-0016).
 //!
+//! # Retries
+//!
+//! The stream and control each have a budget and a schedule in the state. An automatic
+//! start is decided at the end of a transition, after everything that arrived with it. It
+//! sends no command again and ends no doubt, no owed release and no lock.
+//! [`State::retry_status`] shows a copy of the schedule (ADR-0006, ADR-0014, ADR-0024 to
+//! ADR-0027).
+//!
 //! # Limits
 //!
 //! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
@@ -58,9 +66,8 @@
 //!
 //! # Not implemented yet
 //!
-//! Delays between reconnects and every way out of a [`Doubt`] belong to later steps of
-//! P1B-3. Until then, the state only says which reconnect is needed, and a doubt keeps input
-//! closed.
+//! Every way out of a [`Doubt`] belongs to the next step of P1B-3. Until then, a doubt keeps
+//! input closed until the process ends, also after a reconnect.
 
 mod actor;
 mod admission;

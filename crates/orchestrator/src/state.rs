@@ -38,7 +38,7 @@ pub(crate) struct Identifiers {
 /// A command whose result is unknown. It may still run on the phone (ADR-0004,
 /// point 5, and D4).
 ///
-/// It belongs to the process and not to a session. Nothing in P1B-2 ends it.
+/// It belongs to the process and not to a session. Nothing ends it yet.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Doubt {
     pub(crate) command: RunningCommand,

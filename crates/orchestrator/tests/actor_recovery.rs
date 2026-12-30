@@ -17,10 +17,11 @@ use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockScript, Outcome, RemoteBehavior, TraceStep,
 };
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlTarget, DeviceHandle, Effect, Obstacle, Path, RecoveryQuestion, Refusal,
-    ReleaseOwner, Report, Subsystem, UserEvent, Way, PATH_A_US,
+    ClosingCause, ControlTarget, DeviceHandle, Effect, Obstacle, Path, PipelineHealth,
+    RecoveryQuestion, Refusal, ReleaseOwner, Report, StreamEvent, Subsystem, UserEvent, Way,
+    PATH_A_US,
 };
-use rig::{Mark, Method, Note, Rig};
+use rig::{Mark, Method, Note, Point, Rig, Shared};
 use std::time::Duration;
 use support::{button, capabilities, key, other_target, target, MS, NO, SESSION, YES};
 
@@ -768,6 +769,66 @@ fn rt_04_17_the_release_after_the_report_is_enough() {
         assert_eq!((owner(&rig), ended(&rig)), (None, vec![Path::ReportedEnd]));
         done(&rig);
     }
+}
+
+/// Input closes at 1,400 ms, so the release waits for the command. The thread sleeps, and one
+/// turn hears the unknown result and the report. The second release would fail, but nobody needs
+/// it.
+#[test]
+fn rt_04_17_a_release_that_waited_for_the_command() {
+    let mut rig = open(LOST, |script| {
+        script.longest_operation = None;
+        let next = Outcome::Fail(ErrorKind::Transient);
+        script.cleanups = [Outcome::Succeed, Outcome::Succeed, next].into();
+    });
+    rig.begin(None, key(true));
+    rig.run(1_400 * MS);
+    rig.stream(StreamEvent::PipelineChanged(PipelineHealth::Impaired));
+    rig.run(MS);
+    assert_eq!(rig.calls(Method::Release), 0, "it waits for the command");
+    rig.fault(Fault::OperationEnded {
+        command_sequence: 1,
+    });
+    rig.stall(200 * MS);
+    rig.run(S);
+    assert_eq!(rig.calls(Method::Release), 1);
+    assert_eq!((owner(&rig), ended(&rig)), (None, vec![Path::ReportedEnd]));
+    done(&rig);
+}
+
+/// The state has decided to send the command, and before the call, the backend says that it is
+/// over. So its word about this number is worth nothing, and nobody makes the call.
+#[test]
+fn rt_04_17_a_report_between_the_decision_and_the_call() {
+    let mut rig = open(late(5 * S), |script| script.longest_operation = None);
+    let mut is_done = false;
+    rig.stage().hook = Some(Box::new(move |point, shared: &Shared| {
+        if point != Point::Transitioned || is_done {
+            return;
+        }
+        let stage = shared.lock().expect("no panic");
+        if !stage.dispatches.is_empty() {
+            is_done = true;
+            let phone = stage.phones.last().expect("a phone").clone();
+            drop(stage);
+            phone.inject(Fault::OperationEnded {
+                command_sequence: 1,
+            });
+        }
+    }));
+    let id = rig.begin(None, key(true));
+    rig.stage().hook = None;
+    rig.run(10 * MS);
+    assert_eq!(rig.delivery(id), Some(Delivery::NotSent));
+    assert_eq!(
+        rig.withheld(id),
+        Some(Refusal::Rejected(ErrorKind::InvalidSequence))
+    );
+    rig.run(TIMEOUT + 10 * S);
+    assert_eq!((in_doubt(&rig), ended(&rig)), (None, vec![]));
+    // The next one has another number.
+    works(&mut rig);
+    done(&rig);
 }
 
 /// The user stops while the command runs, and the release takes 600 ms. It works, whether the

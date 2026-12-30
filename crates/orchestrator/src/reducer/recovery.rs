@@ -11,7 +11,7 @@ use super::{Moment, Step};
 use crate::control::{EndReport, RunningCommand};
 use crate::effect::{Effect, Report};
 use crate::recovery::{
-    is_original, is_rebuilt, must_rebuild, wanted, Clearing, Obligation, Path,
+    is_original, is_rebuilt, must_rebuild, proof, wanted, Clearing, Obligation, Path,
     RecoveryConfirmation, RecoveryQuestion,
 };
 use crate::state::Doubt;
@@ -82,9 +82,17 @@ impl Step<'_> {
         if self.takes_end() {
             // Whatever the old operation pressed last came before the report, but perhaps after
             // the release that runs or has ended. So another one follows (KI-38), also if only
-            // the user can go on after that. A call that this turn asks for has not begun.
-            let asks = |effect: &Effect| matches!(effect, Effect::Release { .. });
-            let is_later = self.s.cleanup.is_calling() && self.effects.iter().any(asks);
+            // the user can go on after that.
+            //
+            // A release begins only after the turn that asks for it, and after the turn that
+            // brings the result of the command. So in such a turn it has not begun.
+            let shows_that = |effect: &Effect| {
+                matches!(
+                    effect,
+                    Effect::Release { .. } | Effect::Report(Report::UnknownResult)
+                )
+            };
+            let is_later = self.s.cleanup.is_calling() && self.effects.iter().any(shows_that);
             self.begin_path_a(is_later);
         }
     }
@@ -125,16 +133,14 @@ impl Step<'_> {
             }
         }
         let control = &mut self.s.control;
-        if control.needs_user() || control.is_leaving() {
-            return; // This connection gets no check any more.
+        if !control.can_be_checked() {
+            return;
         }
         control.need_proof();
         self.withdraw_question();
-        self.s.recovery.clearing = Some(Clearing {
-            doubt: Some(Path::ReportedEnd),
-            obligation: false,
-            released_us: None,
-        });
+        let clearing = self.s.recovery.clearing.get_or_insert_default();
+        clearing.doubt = Some(Path::ReportedEnd);
+        clearing.released_us = None;
     }
 
     /// Path C: the user answered the question that is open. Nothing ends yet.
@@ -171,23 +177,20 @@ impl Step<'_> {
             origin.is_some_and(|origin| obligation.origin.is_same(origin))
         });
         let now_us = self.core.now_us;
-        let is_proof = self.is_running() && is_rebuilt(self.core, &self.s);
+        // What the backend proves stays true, so every release of this connection after it is
+        // enough. It is better than what the user says.
+        let proof = proof(self.core, &self.s);
         let clearing = &mut self.s.recovery.clearing;
-        if is_proof {
-            // Path B: the old operation cannot reach this connection.
-            clearing.get_or_insert(Clearing {
-                doubt: Some(Path::Isolation),
-                obligation: false,
-                released_us: None,
-            });
+        if let Some(path) = proof {
+            clearing.get_or_insert_default().doubt = Some(path);
         }
         if let Some(clearing) = clearing {
             clearing.released_us = Some(now_us);
         }
     }
 
-    /// Without the release, the evidence is worth nothing. A new question or another connection
-    /// has to follow.
+    /// Without a release, nothing ends. Another one follows only if the user answers a new
+    /// question, or on another connection.
     pub(super) fn release_was_refused(&mut self) {
         self.s.recovery.clearing = None;
     }
@@ -251,11 +254,9 @@ impl Step<'_> {
     /// the question needed.
     fn check_clearing(&mut self) {
         let control = &self.s.control;
-        if !self.is_running() || !control.connected || control.is_dying {
+        if !self.is_running() || !control.can_be_checked() {
             self.s.recovery.clearing = None;
         } else if self.core.exhausted
-            || control.needs_user()
-            || control.is_leaving()
             || control.locked
             || !control.target_confirmed
             || self.s.stream.liveness().is_none()
@@ -264,11 +265,14 @@ impl Step<'_> {
         }
     }
 
+    /// What the backend has proved stays.
     fn forget_answer(&mut self) {
-        self.s
-            .recovery
-            .clearing
-            .take_if(|clearing| clearing.is_users());
+        let clearing = &mut self.s.recovery.clearing;
+        if let Some(clearing) = clearing {
+            clearing.obligation = false;
+            clearing.doubt.take_if(|path| *path == Path::User);
+        }
+        clearing.take_if(|clearing| clearing.doubt.is_none());
     }
 
     fn withdraw_question(&mut self) {

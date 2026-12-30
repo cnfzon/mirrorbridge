@@ -317,7 +317,7 @@ impl RecoveryConfirmation {
 }
 
 /// What the next good check of this connection ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Clearing {
     /// The doubt, on this path.
     pub doubt: Option<Path>,
@@ -326,13 +326,6 @@ pub(crate) struct Clearing {
     /// When the release succeeded that began after the evidence. Only a check that begins then
     /// or later counts.
     pub released_us: Option<u64>,
-}
-
-impl Clearing {
-    /// It rests on what the user said.
-    pub fn is_users(&self) -> bool {
-        self.obligation || self.doubt == Some(Path::User)
-    }
 }
 
 /// The part of the session. It ends with its connection.
@@ -358,7 +351,8 @@ pub(crate) fn hears_end(core: &Core, s: &Session) -> bool {
         && is_original(core, s)
         && s.teardown.is_none()
         && control.reports_events
-        && !(core.exhausted || control.is_dying || control.needs_user() || control.is_leaving())
+        && control.can_be_checked()
+        && !core.exhausted
 }
 
 /// The operation in doubt cannot reach a new connection to this target (path B). Both ends need
@@ -377,6 +371,20 @@ pub(crate) fn is_isolated(core: &Core, control: &Control) -> bool {
 /// This connection is the new one of path B.
 pub(crate) fn is_rebuilt(core: &Core, s: &Session) -> bool {
     s.control.connected && !is_original(core, s) && is_isolated(core, &s.control)
+}
+
+/// What the backend shows about the doubt, so that a release of this connection and a check
+/// after it end it: the end of the operation (path A), or that it cannot reach this connection
+/// (path B).
+pub(crate) fn proof(core: &Core, s: &Session) -> Option<Path> {
+    let is_over = core.doubt.is_some_and(|doubt| doubt.end_reported());
+    if s.teardown.is_some() || !s.control.can_be_checked() {
+        None
+    } else if is_over && is_original(core, s) {
+        Some(Path::ReportedEnd)
+    } else {
+        is_rebuilt(core, s).then_some(Path::Isolation)
+    }
 }
 
 /// Path B has to begin: the original connection had its time.

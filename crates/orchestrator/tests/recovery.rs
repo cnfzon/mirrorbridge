@@ -106,6 +106,25 @@ fn news(sim: &Sim, kind: BackendEventKind) -> Event {
     }
 }
 
+/// The unknown result and the report of the end, in one turn of the actor.
+fn end_with_the_result(sim: &mut Sim, sequence: u64) {
+    let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+    let snapshot = sim.end_of(session_id, control_epoch, sequence);
+    let result = ControlEvent::CommandFinished {
+        sequence,
+        delivery: Delivery::Unknown,
+        error: None,
+        longest_us: sim.longest_us,
+    };
+    let events = [result, ControlEvent::Observed(Box::new(snapshot))];
+    let events = events.map(|event| Event::Control {
+        session_id,
+        control_epoch,
+        event,
+    });
+    sim.send_batch(events.into());
+}
+
 /// The user looks at the new connection and confirms its phone. A new picture completes the
 /// barrier of the geometry.
 fn look(sim: &mut Sim) {
@@ -440,7 +459,113 @@ fn rt_04_17_a_release_after_the_report_counts() {
     }
 }
 
-/// The same release fails. The evidence is used up with it, as on every other path.
+/// The release was asked for while the command ran, so it waits for the command. One turn brings
+/// the unknown result and the report. The call begins after that turn, so it counts.
+#[test]
+fn rt_04_17_a_release_that_waited_for_the_command() {
+    let mut sim = ready(|sim| sim.longest_us = None);
+    sim.auto.release = false;
+    let sequence = sim.dispatch(None, key(true));
+    sim.clear();
+    sim.pipeline(PipelineHealth::Impaired);
+    assert_eq!(sim.releases(), 1);
+    sim.wait(100 * MS);
+    end_with_the_result(&mut sim, sequence);
+    sim.answer_release(Ok(()));
+    assert_eq!(sim.releases(), 1);
+    assert_eq!(sim.state.release_owner(), None);
+    sim.run(1_000 * MS);
+    assert_eq!(ended(&sim), [Path::ReportedEnd]);
+}
+
+/// The same with a stop. One release that works is enough, with the report as without it.
+#[test]
+fn rt_04_17_a_stop_and_the_report_with_the_result() {
+    for is_reported in [false, true] {
+        let mut sim = ready(|sim| sim.longest_us = None);
+        sim.auto.release = false;
+        sim.auto.disconnect = false;
+        let sequence = sim.dispatch(None, key(true));
+        sim.clear();
+        sim.user(UserEvent::Stop);
+        if is_reported {
+            end_with_the_result(&mut sim, sequence);
+        } else {
+            sim.finish(sequence, Delivery::Unknown);
+        }
+        sim.wait(600 * MS);
+        sim.answer_release(Ok(()));
+        assert_eq!(sim.releases(), 1, "{is_reported}");
+        assert_eq!(sim.state.release_owner(), None, "{is_reported}");
+        assert_eq!(ended(&sim), []);
+    }
+}
+
+/// The reported end stays true, whatever happens to the release after it. So the next release on
+/// this connection that works is enough, also if the user had asked for it (ADR-0004, point 5).
+#[test]
+fn rt_04_17_a_later_release_completes_the_reported_end() {
+    let (mut sim, command, _) = doubtful(|_| {});
+    sim.auto.release = false;
+    sim.report_end(command.control_epoch, command.sequence);
+    sim.answer_release(Err(ErrorKind::Transient));
+    sim.auto.release = true;
+    sim.run(LIMIT);
+    assert!(is_closed(&sim, command), "nobody releases again by itself");
+    sim.locked = Some(true);
+    sim.confirm_recovery();
+    sim.run(100 * MS);
+    assert!(
+        is_closed(&sim, command),
+        "the first check says that it is locked"
+    );
+    sim.locked = Some(false);
+    let unlock = news(&sim, BackendEventKind::DeviceUnlocked);
+    sim.send(unlock);
+    sim.run(2_000 * MS);
+    assert_eq!(ended(&sim), [Path::ReportedEnd]);
+}
+
+/// Locked, and this backend cannot tell in a check whether the phone is. Nothing ends before the
+/// unlock.
+#[test]
+fn rt_04_17_no_end_on_a_locked_phone() {
+    let (mut sim, command, _) = doubtful(|sim| sim.longest_us = None);
+    let (sender, mut receiver) = backend_events(sim.session, command.control_epoch);
+    let mut say = |sim: &mut Sim, kind| {
+        sender.send(kind, sim.now);
+        sim.observe(receiver.read());
+    };
+    say(&mut sim, BackendEventKind::DeviceLocked);
+    sim.locked = None;
+    let command_sequence = command.sequence;
+    say(
+        &mut sim,
+        BackendEventKind::OperationEnded { command_sequence },
+    );
+    sim.run(10_000 * MS);
+    assert!(is_closed(&sim, command));
+    say(&mut sim, BackendEventKind::DeviceUnlocked);
+    sim.run(2_000 * MS);
+    assert_eq!(ended(&sim), [Path::ReportedEnd]);
+}
+
+/// With absolute positions, a check needs the metrics. Nothing ends before they are there.
+#[test]
+fn rt_04_17_no_end_without_the_metrics() {
+    let mut sim = Sim::active_with(CoordinateMode::Absolute, |sim| sim.longest_us = None);
+    let sequence = sim.lose_a_command();
+    let metrics = sim.metrics.take();
+    sim.report_end(sim.control_epoch(), sequence);
+    sim.run(5_000 * MS);
+    assert_eq!(ended(&sim), []);
+    assert!(sim.state.doubt().is_some());
+    sim.metrics = metrics;
+    sim.run(2_000 * MS);
+    assert_eq!(ended(&sim), [Path::ReportedEnd]);
+}
+
+/// The same release fails, and nobody asks for another one.
 #[test]
 fn rt_04_17_the_release_after_the_report_fails() {
     let mut sim = ready(|sim| sim.longest_us = None);

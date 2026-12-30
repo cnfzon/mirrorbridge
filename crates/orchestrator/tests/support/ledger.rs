@@ -4,10 +4,12 @@
 //! It keeps its own books from the events and the effects. It reads from the state only what
 //! the state claims: a doubt, a pending release, and the open question.
 
-use mirrorbridge_contracts::{BackendEventKind, CommandIdentity, Delivery, OperationIsolation};
+use mirrorbridge_contracts::{
+    BackendEventKind, CommandIdentity, Delivery, ErrorKind, OperationIsolation,
+};
 use mirrorbridge_orchestrator::{
-    ControlEvent, ControlTarget, Effect, Event, Path, ReleaseOwner, Report, State, Statements,
-    UserEvent,
+    ControlEvent, ControlTarget, Effect, Event, Path, ReleaseOwner, Report, State, StateReading,
+    Statements, UserEvent,
 };
 
 /// Which target something was pressed on. The number grows with every choice of the user.
@@ -43,8 +45,10 @@ struct Evidence {
     /// The release that began after it.
     release: Option<(u64, u32)>,
     released_us: Option<u64>,
-    /// The good checks that began after that release.
+    /// The checks that began after that release: all without a sign of a lock, and those that
+    /// must have been good enough.
     checks: u32,
+    good_checks: u32,
 }
 
 impl Evidence {
@@ -55,6 +59,7 @@ impl Evidence {
             release: None,
             released_us: None,
             checks: 0,
+            good_checks: 0,
         }
     }
 
@@ -77,6 +82,9 @@ pub struct Ledger {
     sent: Option<(CommandIdentity, bool)>,
     /// The last release that was asked for and has not answered.
     release: Option<(u64, u64, u32)>,
+    /// A release that begins after this step, because it waited for the command that has just
+    /// ended.
+    waited: Option<(u64, u32)>,
     /// The doubt, the connection it began on, and everything that could end it.
     doubt: Option<(CommandIdentity, Option<Link>)>,
     proofs: Vec<Evidence>,
@@ -89,6 +97,9 @@ pub struct Ledger {
     /// What the state said last. If a test replaced the state, the books begin again.
     seen: Seen,
     is_lost: bool,
+    /// Something said that the phone was locked, and no command was sent since. The books do not
+    /// follow how a lock ends, so they do not claim that a check is good enough then.
+    was_locked: bool,
     /// How often each path ended a doubt, and how often each way ended an obligation.
     pub ends: [u64; 3],
     pub releases: [u64; 2],
@@ -100,6 +111,12 @@ type Seen = (Option<CommandIdentity>, Option<ReleaseOwner>);
 fn seen(state: &State) -> Seen {
     let doubt = state.doubt().map(|doubt| doubt.command());
     (doubt, state.release_owner())
+}
+
+/// Absolute positions need the metrics, so a check without them is not complete.
+fn has_metrics(reading: &StateReading) -> bool {
+    let needs_them = reading.capabilities.coordinate_mode.accepts_absolute();
+    !needs_them || (reading.metrics.is_some() && !reading.are_metrics_late)
 }
 
 /// A test can send a command without the queue.
@@ -144,6 +161,7 @@ impl Ledger {
             self.is_lost = false;
         }
         self.old_link = self.link;
+        self.waited = None;
         let is_refused = effects.contains(&Effect::Report(Report::InternalDefect));
         for event in events {
             if let (Some(command), false) = (sent_by(event), is_refused) {
@@ -211,7 +229,30 @@ impl Ledger {
         }
     }
 
+    fn hear_lock(&mut self, event: &ControlEvent) {
+        self.was_locked |= match event {
+            ControlEvent::Observed(snapshot) => snapshot.lock.latest.is_some(),
+            ControlEvent::StateRead {
+                result: Ok(reading),
+                ..
+            } => reading.health.device_locked == Some(true),
+            ControlEvent::StateRead {
+                result: Err(failure),
+                ..
+            }
+            | ControlEvent::CleanupFinished {
+                result: Err(failure),
+                ..
+            }
+            | ControlEvent::ConnectFailed { failure, .. } => {
+                failure.kind == ErrorKind::DeviceLocked
+            }
+            _ => false,
+        };
+    }
+
     fn hear_control(&mut self, event: &ControlEvent, link: Link, now: u64) {
+        self.hear_lock(event);
         match event {
             ControlEvent::CommandFinished {
                 sequence,
@@ -226,12 +267,13 @@ impl Ledger {
                 // Whether the state had sent it is checked by the invariants.
                 if self.doubt.is_none() && self.seen.0 == Some(command) {
                     self.doubt = Some((command, Some(link)));
+                    // A release that was asked for in the meantime had to wait for the command,
+                    // so it begins after this step.
+                    let release = self.release.filter(|(epoch, ..)| *epoch == link.epoch);
+                    self.waited = release.map(|(_, id, attempt)| (id, attempt));
                     if self.sent == Some((command, true)) {
-                        // A release that was asked for in the meantime had to wait for the
-                        // command, so it begins now.
-                        let release = self.release.filter(|(epoch, ..)| *epoch == link.epoch);
                         self.proofs.push(Evidence {
-                            release: release.map(|(_, id, attempt)| (id, attempt)),
+                            release: self.waited,
                             ..Evidence::new(Path::ReportedEnd, link.epoch)
                         });
                     }
@@ -255,8 +297,10 @@ impl Ledger {
                 }
                 let is_asked = self.seen.0 == Some(command) || self.is_about(command);
                 if is_asked {
-                    self.proofs
-                        .push(Evidence::new(Path::ReportedEnd, link.epoch));
+                    self.proofs.push(Evidence {
+                        release: self.waited,
+                        ..Evidence::new(Path::ReportedEnd, link.epoch)
+                    });
                 }
             }
             ControlEvent::Connected { isolation, .. } => {
@@ -309,9 +353,12 @@ impl Ledger {
                 result: Ok(reading),
                 ..
             } if reading.health.device_locked != Some(true) => {
+                let is_good = !self.was_locked && has_metrics(reading);
                 for evidence in self.proofs.iter_mut().chain(&mut self.words) {
                     let is_later = evidence.released_us.is_some_and(|at| at <= *began_us);
-                    evidence.checks += u32::from(is_later && evidence.epoch == link.epoch);
+                    let is_later = is_later && evidence.epoch == link.epoch;
+                    evidence.checks += u32::from(is_later);
+                    evidence.good_checks += u32::from(is_later && is_good);
                 }
             }
             _ => {}
@@ -324,7 +371,10 @@ impl Ledger {
 
     fn see(&mut self, effect: &Effect) {
         match *effect {
-            Effect::Dispatch(command) => self.sent = Some((command, false)),
+            Effect::Dispatch(command) => {
+                self.sent = Some((command, false));
+                self.was_locked = false;
+            }
             Effect::Connect {
                 session_id,
                 control_epoch,
@@ -388,7 +438,7 @@ impl Ledger {
             // Something new can make one check worthless, for example an unlock. What the user
             // said is used up by the first one, whatever it says.
             let mut proofs = self.proofs.iter().filter(|proof| proof.path != Path::User);
-            let unused = proofs.find(|proof| proof.checks >= MANY_CHECKS);
+            let unused = proofs.find(|proof| proof.good_checks >= MANY_CHECKS);
             rule!(
                 unused.is_none(),
                 "{command:?} should have ended: {unused:?}"

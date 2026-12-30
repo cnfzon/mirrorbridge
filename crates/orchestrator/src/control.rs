@@ -473,6 +473,11 @@ impl Control {
         )
     }
 
+    /// This connection works, and no other one follows. So it still gets its checks.
+    pub fn can_be_checked(&self) -> bool {
+        self.connected && !self.is_dying && !self.needs_user() && !self.is_leaving()
+    }
+
     pub fn set(&mut self, state: ControlState, recovery: Option<RecoveryReason>) {
         self.state = state;
         self.recovery = recovery;

@@ -504,6 +504,12 @@ impl State {
     pub(crate) fn may_start(&self, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal> {
         let closed = Refusal::Rejected(ErrorKind::StaleSession);
         let session = self.core.session.as_ref().ok_or(closed)?;
+        let running = session.control.running.as_ref();
+        if running.is_some_and(|running| running.end != EndReport::None) {
+            // The backend says that this command is over, and has not got it yet. So nobody could
+            // believe what it says about this number later.
+            return Err(Refusal::Rejected(ErrorKind::InvalidSequence));
+        }
         admit_again(session, envelope, now_us.max(self.core.now_us))
     }
 

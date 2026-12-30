@@ -474,6 +474,14 @@ impl State {
         admit_again(session, envelope, now_us.max(self.core.now_us))
     }
 
+    /// Whether `connect` may still be called for the connection that the state has asked for.
+    /// Between that decision and this moment, time can have passed, and every automatic start
+    /// has an end (ADR-0024, rule 5).
+    pub(crate) fn may_connect(&self, now_us: u64) -> bool {
+        let session = self.core.session.as_ref();
+        session.is_some_and(|session| session.control.retry.may_call(now_us))
+    }
+
     /// The commands that wait, in their order.
     pub fn queued(&self) -> impl Iterator<Item = &QueuedCommand> {
         let session = self.core.session.iter();

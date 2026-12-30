@@ -203,6 +203,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 continue;
             };
             let mut device_ref = String::new();
+            let mut look_us = None;
             if let Purpose::Connect { target, .. } = purpose {
                 if backend.as_ref().is_none_or(|(old, _)| *old != target) {
                     // The old one is disconnected, so it goes before the new one comes.
@@ -217,12 +218,16 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                     }
                 }
                 device_ref = core.ports.device_ref(&target);
+                look_us = core.last_look(purpose);
+                if look_us.is_none() {
+                    continue;
+                }
             }
             let Some((_, device)) = &mut backend else {
                 core.answer_without_backend(purpose);
                 continue;
             };
-            let command = core.begin(purpose);
+            let command = core.begin(purpose, look_us);
             {
                 let call = pin!(perform(device.as_mut(), purpose, command, device_ref));
                 let mut call: Running<'_> = call;
@@ -696,8 +701,29 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         inbox.events || channel || self.must_stop()
     }
 
-    /// The call begins. Returns its command.
-    fn begin(&mut self, purpose: Purpose) -> Option<Box<CommandEnvelope>> {
+    /// The last look at the clock before `connect`. Returns its time, or `None` if the state does
+    /// not want the call any more: an automatic start must not begin at the end of the five
+    /// minutes or later (ADR-0024, rule 5). Then the state hears that nobody made the call.
+    ///
+    /// It comes after everything that the application does for the call, and nothing reads the
+    /// clock between the two. If the thread sleeps there, the call comes late, and no check of
+    /// this process can prevent that (KI-40).
+    fn last_look(&mut self, purpose: Purpose) -> Option<u64> {
+        let now_us = self.clock.now_us();
+        if self.state.may_connect(now_us) {
+            return Some(now_us);
+        }
+        self.places.remove(purpose);
+        if let Purpose::Connect { link, .. } = purpose {
+            let event = ControlEvent::ConnectWithheld;
+            self.answers.push(control(link, event));
+        }
+        None
+    }
+
+    /// The call begins. Returns its command. `look_us` is the time of the last look at the clock,
+    /// if there was one for this call.
+    fn begin(&mut self, purpose: Purpose, look_us: Option<u64>) -> Option<Box<CommandEnvelope>> {
         let command = match purpose {
             Purpose::Execute(identity) => self.places.take_command(identity),
             _ => {
@@ -722,7 +748,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let (began_us, until_us) = match purpose.limit_us() {
             Some(limit_us) => {
                 let check = self.check.as_ref();
-                let began_us = check.map_or_else(|| self.clock.now_us(), |check| check.began_us);
+                let known_us = check.map(|check| check.began_us).or(look_us);
+                let began_us = known_us.unwrap_or_else(|| self.clock.now_us());
                 (began_us, began_us.saturating_add(limit_us))
             }
             // The state limits a command. Nothing comes between the last look and its call, not
@@ -1239,7 +1266,7 @@ mod tests {
         core.events = Some(((7, 2), receiver));
         core.perform(attempt(), &mut None);
         let purpose = core.next_call().expect("the attempt");
-        core.begin(purpose);
+        core.begin(purpose, None);
         assert!(core.events.is_none());
     }
 
@@ -1382,7 +1409,7 @@ mod tests {
             Effect::Dispatch(command(4).identity()),
             &mut Some(command(4)),
         );
-        let begun = core.begin(Purpose::Execute(command(4).identity()));
+        let begun = core.begin(Purpose::Execute(command(4).identity()), None);
         assert_eq!(begun, Some(command(4)));
         core.perform(
             Effect::Dispatch(command(5).identity()),
@@ -1447,7 +1474,7 @@ mod tests {
             let (_sender, mut core) = core();
             let identity = command(4).identity();
             core.perform(Effect::Dispatch(identity), &mut Some(command(4)));
-            core.begin(Purpose::Execute(identity));
+            core.begin(Purpose::Execute(identity), None);
             core.current.as_mut().expect("it began").is_started = is_started;
             assert!(!core.gives_up());
             core.perform(Effect::DropCommand(identity), &mut None);

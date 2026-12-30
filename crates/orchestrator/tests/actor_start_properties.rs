@@ -74,6 +74,8 @@ enum Outcome {
 enum Place {
     /// The state has asked for the connection.
     Decision,
+    /// The application prepares the call.
+    Preparing,
     /// The actor has looked at the clock for the last time before the call.
     Look,
 }
@@ -121,6 +123,7 @@ fn follow(rig: &Rig, calls: Vec<Call>) {
                     sleep(Place::Decision);
                 }
             }
+            Point::Preparing => sleep(Place::Preparing),
             Point::Calling => sleep(Place::Look),
             Point::Called(Method::Connect) => {
                 number += 1;
@@ -324,8 +327,12 @@ struct Quiet {
 }
 
 fn quiet_case() -> impl Strategy<Value = Quiet> {
+    quiet(calls())
+}
+
+fn quiet(calls: impl Strategy<Value = Vec<Call>>) -> impl Strategy<Value = Quiet> {
     let stream = prop::collection::vec((0..20 * S, 1..5 * S), 0..5);
-    (any::<u64>(), calls(), any::<bool>(), stream).prop_map(
+    (any::<u64>(), calls, any::<bool>(), stream).prop_map(
         |(seed, calls, reports_events, stream)| {
             let calls = calls.into_iter().map(|call| {
                 let outcome = match call.outcome {
@@ -408,6 +415,8 @@ struct Plan {
     cycle: u32,
     refusals: u32,
     first_refusal: Option<u64>,
+    /// For every call, the end of the five minutes at that time, if they ran.
+    ends: Vec<Option<u64>>,
 }
 
 /// An attempt that failed.
@@ -423,6 +432,11 @@ struct Failed {
 }
 
 impl Plan {
+    /// Only the user goes on: after 11 refusals, or five minutes after the first one.
+    fn is_paused(&self, at: u64) -> bool {
+        self.refusals == 11 || self.first_refusal.is_some_and(|f| at >= f + LOCK_PAUSE)
+    }
+
     /// When the next call has to come, if one has to.
     fn next(&mut self, failed: Failed, counts: &Counts) -> Option<u64> {
         let Failed {
@@ -449,10 +463,7 @@ impl Plan {
             self.charged += usize::from(is_automatic);
         }
         let mut cooldown = 0;
-        let is_paused = |at: u64| {
-            self.refusals == 11 || self.first_refusal.is_some_and(|f| at >= f + LOCK_PAUSE)
-        };
-        if is_paused(failed) {
+        if self.is_paused(failed) {
             return None;
         }
         if self.charged == 5 {
@@ -473,13 +484,13 @@ impl Plan {
         counts.count("the pace of the lock decided", pace == due);
         counts.count("the clean-up decided", free > due);
         let at = due.max(free);
-        (!is_paused(at)).then_some(at)
+        (!self.is_paused(at)).then_some(at)
     }
 }
 
 /// Every call comes in the microsecond in which the text wants it, and no other one comes. So no
 /// limit is too short, and nobody waits longer than he has to.
-fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Verdict {
+fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Result<Plan, TestCaseError> {
     let calls = seen(&rig.stage().journal);
     let of = |method| move |seen: &&Seen| seen.method == method;
     let connects: Vec<_> = calls.iter().filter(of(Method::Connect)).collect();
@@ -490,15 +501,17 @@ fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Verdict {
         cycle: 1,
         refusals: 0,
         first_refusal: None,
+        ends: Vec::new(),
     };
     rule!(!connects.is_empty(), "control never began");
     let mut due = Some(connects[0].called);
     for (index, connect) in connects.iter().enumerate() {
+        plan.ends.push(plan.first_refusal.map(|at| at + LOCK_PAUSE));
         if calls
             .last()
             .is_some_and(|last| last.end.is_none() && last.index >= connect.index)
         {
-            return Ok(()); // The world ends while the backend is busy with it.
+            return Ok(plan); // The world ends while the backend is busy with it.
         }
         let call = case.calls.get(index).copied().unwrap_or(Call::LAST);
         let late = call
@@ -515,13 +528,16 @@ fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Verdict {
             plan.starts.push(connect.called);
             counts.count("a late thread", late_us > 0);
         }
-        let until = connects.get(index + 1).map_or(NEVER, |next| next.called);
-        let own = |seen: &&&Seen| seen.called >= connect.called && seen.called <= until;
+        // By their order, because two calls can have the same time.
+        let until = connects
+            .get(index + 1)
+            .map_or(usize::MAX, |next| next.index);
+        let own = |seen: &&&Seen| (connect.index..until).contains(&seen.index);
         let releases = calls.iter().filter(of(Method::Release));
         let release = releases.clone().find(|seen| own(&seen));
         let outcome = match call.outcome {
             // It was called so late that its time was over before.
-            Outcome::Fails { .. } if connect.was_dropped() => Outcome::Hangs,
+            _ if connect.was_dropped() => Outcome::Hangs,
             outcome => outcome,
         };
         let (failed, kind, hint_ms) = match outcome {
@@ -529,6 +545,7 @@ fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Verdict {
                 // The time runs from the last look at the clock before the call.
                 let before = late.filter(|(place, _)| *place == Place::Look);
                 let ends = connect.called - before.map_or(0, |(_, us)| us) + CONNECT;
+                let ends = ends.max(connect.called); // Its time can be over before it begins.
                 rule!(
                     connect.was_dropped() && connect.ended() == ends,
                     "{connect:?}"
@@ -581,6 +598,18 @@ fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Verdict {
             }
         }
         due = plan.next(attempt, counts);
+        // The actor looks at the clock before the call. If the thread has slept until the five
+        // minutes are over, nobody makes the call (CR-54). What it sleeps after that look, nobody
+        // can see (KI-40).
+        let next = case.calls.get(index + 1).copied().unwrap_or(Call::LAST);
+        if let (Some(at), Some((place, us))) = (due, next.late) {
+            if plan.is_paused(at + us) {
+                let is_seen = place != Place::Look;
+                counts.count("a start came too late, and nobody called", is_seen);
+                counts.count("nobody could see that it came too late", !is_seen);
+                due = due.filter(|_| !is_seen);
+            }
+        }
         if due.is_none() {
             rule!(index + 1 == connects.len(), "a call after the last one");
             counts.count("control gave up", true);
@@ -592,7 +621,7 @@ fn every_call_is_on_time(case: &Quiet, rig: &Rig, counts: &Counts) -> Verdict {
     for six in plan.starts.windows(6) {
         rule!(six[5] - six[0] >= WINDOW, "six calls in 60 s: {six:?}");
     }
-    Ok(())
+    Ok(plan)
 }
 
 #[test]
@@ -620,8 +649,128 @@ fn every_call_comes_when_the_text_says() {
         ("a healthy span", 2_500),
         ("control gave up", 50_000),
         ("a stream beside it", 13_000),
+        ("a start came too late, and nobody called", 25),
+        ("nobody could see that it came too late", 25),
     ];
     runner::check_in_parts(file!(), "on time", 0, quiet_case, test, &least);
+}
+
+// --- The end of the five minutes ---------------------------------------------------------------
+
+/// A phone that stays locked for most of the calls. Before one of them the thread sleeps until the
+/// five minutes are over, or almost.
+#[derive(Debug, Clone)]
+struct End {
+    quiet: Quiet,
+    /// Which of the calls that can be too late.
+    chosen: usize,
+    place: Place,
+    /// When the thread wakes up, from the end of the five minutes on.
+    wakes: i64,
+}
+
+fn end_case() -> impl Strategy<Value = End> {
+    let first = prop_oneof![1 => Just(Outcome::Hangs), 2 => outcome(60, 1)];
+    let rest = prop::collection::vec(outcome(90, 1), 0..14);
+    let one = |outcome| (Just(outcome), closes_us());
+    let calls = (first, rest).prop_flat_map(move |(first, rest)| {
+        let all: Vec<_> = std::iter::once(first).chain(rest).map(one).collect();
+        all.prop_map(|all| {
+            let calls = all.into_iter().map(|(outcome, closes_us)| Call {
+                outcome,
+                closes_us,
+                late: None,
+            });
+            calls.collect()
+        })
+    });
+    let wakes = prop_oneof![
+        3 => -2..=2_i64,
+        1 => -900_000..900_000_i64,
+        1 => 0..3_600_000_000_i64,
+    ];
+    let place = select(vec![Place::Decision, Place::Preparing, Place::Look]);
+    (quiet(calls), 0..12_usize, place, wakes).prop_map(|(quiet, chosen, place, wakes)| End {
+        quiet: Quiet {
+            stream: Vec::new(),
+            ..quiet
+        },
+        chosen,
+        place,
+        wakes,
+    })
+}
+
+/// The first run finds the calls and the end of the five minutes, and in the second one the thread
+/// sleeps before one of them.
+fn no_call_after_the_end(end: &End, counts: &Counts) -> Verdict {
+    let mut case = end.quiet.clone();
+    let quiet = Counts::default();
+    let rig = play(&case, true);
+    let plan = every_call_is_on_time(&case, &rig, &quiet)?;
+    let connects = |rig: &Rig| -> Vec<u64> {
+        let calls = seen(&rig.stage().journal);
+        let calls = calls.iter().filter(|c| c.method == Method::Connect);
+        calls.map(|c| c.called).collect()
+    };
+    let before = connects(&rig);
+    let ends = plan.ends.iter().enumerate();
+    let ends: Vec<_> = ends.filter_map(|(at, end)| Some((at, (*end)?))).collect();
+    let Some((index, limit)) = ends.get(end.chosen % ends.len().max(1)).copied() else {
+        return Ok(()); // Nobody refused, or only the last one.
+    };
+    let wakes = limit.saturating_add_signed(end.wakes);
+    let Some(late_us) = wakes.checked_sub(before[index]).filter(|us| *us > 0) else {
+        return Ok(()); // The call comes in the last moment anyway.
+    };
+    case.calls
+        .resize(case.calls.len().max(index + 1), Call::LAST);
+    case.calls[index].late = Some((end.place, late_us));
+    let mut rig = play(&case, true);
+    every_call_is_on_time(&case, &rig, &quiet)?;
+    let after = connects(&rig);
+    rule!(after[..index] == before[..index], "another past");
+    let is_called = after.len() > index;
+    if end.place == Place::Look {
+        rule!(is_called && after[index] == wakes, "{after:?}, {wakes}");
+        counts.count("only the last gap is left", end.wakes >= 0);
+        return Ok(());
+    }
+    rule!(
+        is_called == (end.wakes < 0),
+        "{} calls, call {index} at {wakes}, the end at {limit}",
+        after.len()
+    );
+    if is_called {
+        rule!(after[index] == wakes, "{after:?}, {wakes}");
+        counts.count("a call in the last microsecond", end.wakes == -1);
+        return Ok(());
+    }
+    counts.count("no call at the end", end.wakes == 0);
+    counts.count("no call after the end", end.wakes > 0);
+    counts.count("not even the eleventh one", index == 10);
+    // Only the user goes on, and for him nothing is too late.
+    let status = rig.state().retry_status(Subsystem::Control);
+    let is_planned = status.is_some_and(|status| status.next_start_us.is_some());
+    rule!(!is_planned, "another start");
+    rig.user(UserEvent::RetryControl);
+    rig.settle();
+    rule!(connects(&rig).len() == index + 1, "the user waits");
+    Ok(())
+}
+
+/// CR-54, for whatever comes before the end.
+#[test]
+fn no_call_begins_at_the_end_or_later() {
+    let least = [
+        ("a call in the last microsecond", 1_000),
+        ("no call at the end", 1_000),
+        ("no call after the end", 1_000),
+        ("not even the eleventh one", 1_000),
+        ("only the last gap is left", 1_000),
+    ];
+    let test = |case: End, counts: &Counts| no_call_after_the_end(&case, counts);
+    runner::check_in_parts(file!(), "the end", 0, end_case, test, &least);
 }
 
 // --- The receivers of the stream ---------------------------------------------------------------
@@ -927,6 +1076,7 @@ fn the_backend_is_left_in_peace(
         .filter(|c| c.method == Method::Connect)
         .collect();
     let (mut starts, mut attempts, mut refusals) = (Vec::new(), 0, 0);
+    let mut first_refusal = None;
     for (number, connect) in connects.iter().enumerate() {
         let call = case.calls.get(number).copied().unwrap_or(Call::LAST);
         let from = number.checked_sub(1).map_or(0, |last| connects[last].index);
@@ -937,7 +1087,17 @@ fn the_backend_is_left_in_peace(
         if number == 0 || is_of_user {
             starts.clear();
             (attempts, refusals) = (0, 0);
+            first_refusal = None;
         } else {
+            // What the thread sleeps after its last look at the clock, nobody can see (KI-40).
+            let unseen = call.late.filter(|(place, _)| *place == Place::Look);
+            let looked = connect.called - unseen.map_or(0, |(_, us)| us);
+            rule!(
+                first_refusal.is_none_or(|first| looked < first + LOCK_PAUSE),
+                "a call at {looked}, first refused at {first_refusal:?}"
+            );
+            let is_long = first_refusal.is_some_and(|first| looked > first + LOCK_PAUSE / 2);
+            counts.count("a long lock", is_long);
             starts.push(connect.called);
             attempts += 1;
             if let [.., first, _, _, _, _, last] = starts[..] {
@@ -965,9 +1125,15 @@ fn the_backend_is_left_in_peace(
         if is_refused {
             refusals += 1;
             attempts -= i32::from(attempts > 0);
+            first_refusal = first_refusal.or(Some(connect.ended()));
+            // The five minutes begin again after a wait for a reported unlock.
+            if case.reports_events && call.outcome == Outcome::Refuses {
+                first_refusal = None;
+            }
         } else if connect.worked() {
             // What counts from here on is a rule of the other property.
             (attempts, refusals) = (0, 0);
+            first_refusal = None;
         }
         rule!(attempts <= 10, "{attempts} attempts in a row");
         rule!(refusals <= 11, "{refusals} refusals in a row");
@@ -1119,6 +1285,7 @@ fn the_limits_hold_whatever_happens() {
         ("an unlock ended the wait", 1_000),
         ("events were lost, and the 30 s stayed", 5_000),
         ("a void check, and the 30 s stayed", 150),
+        ("a long lock", 1_000),
     ];
     runner::check_in_parts(file!(), "whatever happens", 0, loud_case, test, &least);
 }

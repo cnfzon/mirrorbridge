@@ -19,10 +19,10 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{
-    ClosingCause, Effect, Event, RetryStatus, StreamEvent, Subsystem, UiEvent, UserEvent,
+    ClosingCause, Effect, Event, RetryStatus, StreamEvent, Subsystem, Turn, UiEvent, UserEvent,
 };
 use plan::{stream_delay, BASES, S, SEED};
-use rig::{Mark, Method, Point, Rig};
+use rig::{Mark, Method, Point, Rig, Shared};
 use support::{area, dpi, motion, MS};
 
 /// The limit of one `connect()` and of one `disconnect()`.
@@ -759,4 +759,498 @@ fn cr_52_a_stop_does_not_wait_for_a_link_that_is_gone() {
     assert_eq!(ends, [now]);
     assert!(disconnects(&rig).is_empty());
     finish(&rig);
+}
+
+// --- The end of the five minutes ---------------------------------------------------------------
+
+/// The five minutes of ADR-0024, from the first refusal on.
+const LOCK_PAUSE: u64 = 300 * S;
+
+/// How the last automatic start comes to be due 1 ms before the end of the five minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// The phone refuses at the pace of 30 s, and each answer takes 1 ms (CR-54A).
+    Pace,
+    /// The first refusal asks to wait for that long (CR-54B).
+    Hint,
+    /// The transport fails after the first refusal and asks for the rest. The limit does not care
+    /// what the last failure was.
+    Transport,
+}
+
+impl Way {
+    const ALL: [Self; 3] = [Self::Pace, Self::Hint, Self::Transport];
+
+    /// The number of that start.
+    fn last(self) -> usize {
+        match self {
+            Self::Pace => 11,
+            Self::Hint => 2,
+            Self::Transport => 3,
+        }
+    }
+
+    /// What the attempts before it cost.
+    fn used(self) -> u8 {
+        u8::from(self == Self::Transport)
+    }
+
+    fn plan(self, rig: &Rig) {
+        let with_hint = |kind, ms| {
+            let mut error = ControlError::not_sent(kind);
+            error.retry_after_ms = Some(ms);
+            (Method::Connect, Err(error))
+        };
+        match self {
+            Self::Pace => {}
+            Self::Hint => {
+                let first = with_hint(ErrorKind::DeviceLocked, 299_999);
+                rig.stage().planned.push(first);
+            }
+            Self::Transport => {
+                plan_errors(rig, Method::Connect, 1, ErrorKind::DeviceLocked);
+                // It is called 30 s after the first one and fails 30 s after the refusal.
+                let second = with_hint(ErrorKind::Transient, 269_999);
+                rig.stage().planned.push(second);
+            }
+        }
+        plan_errors(rig, Method::Connect, 20, ErrorKind::DeviceLocked);
+    }
+}
+
+/// Before the automatic start with this number is made, the thread of the actor sleeps once, at
+/// `place`. Meanwhile something else can happen.
+fn oversleep(
+    rig: &mut Rig,
+    number: usize,
+    place: Point,
+    sleep: u64,
+    mut meanwhile: impl FnMut(&Shared) + Send + 'static,
+) {
+    rig.is_strict = false;
+    let clock = rig.clock.clone();
+    let (mut is_decided, mut is_done) = (false, false);
+    rig.stage().hook = Some(Box::new(move |point, shared| {
+        if point == Point::Transitioned && !is_decided {
+            let state = shared.lock().expect("no panic").state.clone();
+            let status = state.retry_status(Subsystem::Control);
+            is_decided = status.is_some_and(|it| it.automatic_starts == number as u64);
+        }
+        if is_decided && point == place && !std::mem::replace(&mut is_done, true) {
+            clock.advance_by(sleep);
+            meanwhile(shared);
+        }
+    }));
+}
+
+/// The rig right before the last automatic start, and when that is due.
+fn before_the_last_start(seed: u64, way: Way) -> (Rig, u64) {
+    let (mut rig, _) = first_hangs(seed, Closing::Takes(MS));
+    way.plan(&rig);
+    rig.run(S);
+    let refused = rig.times(|m| m == Method::Connect, Mark::Returned)[0];
+    let due = refused + LOCK_PAUSE - MS;
+    rig.run_until(due - 1);
+    assert_eq!(connects(&rig).len(), way.last() - 1, "{way:?}");
+    (rig, due)
+}
+
+/// CR-54. The actor looks at the clock right before the call. A start that comes to that look at
+/// the end of the five minutes or later is not made, and the user has to go on. One that comes
+/// before is made. It does not matter where the time has passed.
+#[test]
+fn cr_54_no_call_begins_at_the_end_of_the_five_minutes() {
+    let sleeps = [0, 999, 1_000, 1_001, 100 * MS, HOUR, 24 * HOUR];
+    let places = [Point::Transitioned, Point::Preparing, Point::Clock];
+    for seed in SEEDS {
+        for (way, place, sleep) in Way::ALL.into_iter().flat_map(|way| {
+            let of = move |place| sleeps.map(|sleep| (way, place, sleep));
+            places.into_iter().flat_map(of)
+        }) {
+            let story = format!("{seed:#x} {way:?} {place:?} {sleep}");
+            let (mut rig, due) = before_the_last_start(seed, way);
+            oversleep(&mut rig, way.last(), place, sleep, |_| {});
+            rig.run_until(due);
+            let is_made = sleep < MS;
+            if !is_made {
+                assert_eq!(control(&rig), ControlState::Failed, "{story}: at once");
+            }
+            rig.run(2 * MS);
+            let calls = connects(&rig);
+            assert_eq!(calls.len(), way.last() - usize::from(!is_made), "{story}");
+            if is_made {
+                assert_eq!(calls.last(), Some(&(due + sleep)), "{story}");
+            }
+            // What was not made was no start, no refusal and no failure.
+            let end = status(&rig);
+            assert_eq!(end.automatic_starts, calls.len() as u64, "{story}");
+            let refusals = calls.len() - usize::from(way.used());
+            assert_eq!(usize::from(end.refusals), refusals, "{story}");
+            assert_eq!(end.used_attempts, way.used(), "{story}");
+            assert_eq!((end.is_trying, end.next_start_us), (false, None), "{story}");
+            assert_eq!(control(&rig), ControlState::Failed, "{story}");
+            assert!(rig.has(ClosingCause::DeviceLocked), "{story}");
+            let stage = rig.stage();
+            let now = |turn: &&Turn| turn.now_us == due + sleep;
+            let turns = stage.turns.iter().filter(now).count();
+            assert!(turns <= 4, "{story}: a hot loop, {turns}");
+            drop(stage);
+
+            // Time alone brings no other one, and nothing has to be closed. The user goes on.
+            rig.run(HOUR);
+            assert_eq!(connects(&rig).len(), calls.len(), "{story}");
+            assert_eq!(disconnects(&rig), [], "{story}");
+            rig.stage().planned.clear();
+            let clicked = rig.now();
+            rig.user(UserEvent::RetryControl);
+            rig.run(S);
+            assert_eq!(connects(&rig).last(), Some(&clicked), "{story}");
+            assert_eq!(control(&rig), ControlState::Ready, "{story}");
+            finish(&rig);
+        }
+    }
+}
+
+/// What nobody can prevent: the thread sleeps between its last look at the clock and the backend.
+/// The call is made, once and late. Its answer still ends the row, and nothing follows (KI-40).
+#[test]
+fn cr_54_the_last_look_cannot_see_what_comes_after_it() {
+    for way in Way::ALL {
+        for sleep in [999, 1_000, 100 * MS, HOUR] {
+            let (mut rig, due) = before_the_last_start(SEED, way);
+            oversleep(&mut rig, way.last(), Point::Calling, sleep, |_| {});
+            rig.run(2 * HOUR);
+            let calls = connects(&rig);
+            assert_eq!(calls.len(), way.last(), "{way:?} {sleep}");
+            assert_eq!(calls.last(), Some(&(due + sleep)), "{way:?} {sleep}");
+            assert_eq!(status(&rig).automatic_starts, calls.len() as u64);
+            assert_eq!(control(&rig), ControlState::Failed, "{way:?} {sleep}");
+            finish(&rig);
+        }
+    }
+}
+
+/// A call that has begun may end after the five minutes. If it works, control is ready. If not,
+/// the user has to go on, and only a failure costs an attempt.
+#[test]
+fn cr_54_a_call_that_began_in_time_may_end() {
+    for way in Way::ALL {
+        for (kind, sleep) in [
+            None,
+            Some(ErrorKind::Transient),
+            Some(ErrorKind::DeviceLocked),
+        ]
+        .into_iter()
+        .flat_map(|kind| [0, 999].map(|sleep| (kind, sleep)))
+        {
+            let story = format!("{way:?} {kind:?} {sleep}");
+            let (mut rig, due) = before_the_last_start(SEED, way);
+            rig.stage().planned.clear();
+            if let Some(kind) = kind {
+                plan_errors(&rig, Method::Connect, 5, kind);
+                rig.stage().planned_us = 4 * S;
+            }
+            oversleep(&mut rig, way.last(), Point::Transitioned, sleep, |_| {});
+            rig.run(HOUR);
+            let calls = connects(&rig);
+            assert_eq!(calls.len(), way.last(), "{story}");
+            assert_eq!(calls.last(), Some(&(due + sleep)), "{story}");
+            let ended = rig.times(|m| m == Method::Connect, Mark::Returned);
+            let end = due + MS;
+            assert!(ended.last() >= Some(&end), "{story}: {ended:?}");
+            let expected = match kind {
+                None => ControlState::Ready,
+                Some(_) => ControlState::Failed,
+            };
+            assert_eq!(control(&rig), expected, "{story}");
+            let failed = kind == Some(ErrorKind::Transient);
+            let used = way.used() + u8::from(failed);
+            assert_eq!(
+                status(&rig).used_attempts,
+                if kind.is_none() { 0 } else { used }
+            );
+            finish(&rig);
+        }
+    }
+}
+
+/// The limit is about automatic starts. A start that the user asked for is made however late the
+/// thread is, and it begins new five minutes.
+#[test]
+fn cr_54_the_user_is_never_too_late() {
+    for is_retry in [true, false] {
+        for sleep in [100 * MS, HOUR] {
+            let (mut rig, _) = before_the_last_start(SEED, Way::Hint);
+            rig.is_strict = false;
+            let clock = rig.clock.clone();
+            let mut is_done = false;
+            rig.stage().hook = Some(Box::new(move |point, _| {
+                if point == Point::Transitioned && !std::mem::replace(&mut is_done, true) {
+                    clock.advance_by(sleep);
+                }
+            }));
+            rig.clear();
+            rig.user(if is_retry {
+                UserEvent::RetryControl
+            } else {
+                UserEvent::SelectControl(support::other_target())
+            });
+            let first = rig.now() + sleep;
+            rig.run(sleep + HOUR);
+            let expected: Vec<_> = (0..11).map(|count| first + count * 30 * S).collect();
+            assert_eq!(connects(&rig), expected, "{is_retry} {sleep}");
+            assert_eq!(status(&rig).refusals, 11);
+            finish(&rig);
+        }
+    }
+}
+
+/// While the thread sleeps before the last start, the user acts. His events wait in the inbox, so
+/// the actor learns of them in its next turn: after the call if there is one, and together with
+/// the end of the five minutes if there is none.
+#[test]
+fn cr_54_the_user_acts_while_the_thread_sleeps() {
+    for way in Way::ALL {
+        for (action, sleep) in [
+            UserEvent::Stop,
+            UserEvent::SelectControl(support::other_target()),
+            UserEvent::RetryControl,
+        ]
+        .into_iter()
+        .flat_map(|action| [500, MS, HOUR].map(|sleep| (action, sleep)))
+        {
+            let story = format!("{way:?} {action:?} {sleep}");
+            let (mut rig, due) = before_the_last_start(SEED, way);
+            let session_id = rig.session;
+            let outbox = rig.outbox.clone();
+            oversleep(
+                &mut rig,
+                way.last(),
+                Point::Transitioned,
+                sleep,
+                move |_| {
+                    let event = Event::User {
+                        session_id,
+                        event: action,
+                    };
+                    outbox.send(event).expect("the inbox takes it");
+                },
+            );
+            rig.clear();
+            rig.stage().stuck.connect = true; // So the answer cannot come before the event.
+            rig.run_until(due);
+            rig.run_until(due + sleep + MS);
+            let is_made = sleep < MS;
+            let first = is_made.then_some(due + sleep);
+            assert_eq!(
+                connects(&rig).first().copied(),
+                first.or(match action {
+                    UserEvent::SelectControl(_) => Some(due + sleep),
+                    _ => None,
+                }),
+                "{story}"
+            );
+            // Only a call that was made has something to close, and it is closed at once.
+            let is_retry = action == UserEvent::RetryControl;
+            let closed = first.filter(|_| !is_retry);
+            assert_eq!(disconnects(&rig), Vec::from_iter(closed), "{story}");
+            rig.stage().stuck.connect = false;
+            rig.stage().planned.clear();
+            rig.run(10 * S);
+            match action {
+                UserEvent::Stop => {
+                    assert!(!rig.is_live(), "{story}");
+                    assert_eq!(connects(&rig).len(), usize::from(is_made), "{story}");
+                }
+                UserEvent::RetryControl => {
+                    // The window showed an attempt that ran, so the click means nothing.
+                    assert_eq!(control(&rig), ControlState::Failed, "{story}");
+                    assert_eq!(connects(&rig).len(), usize::from(is_made), "{story}");
+                    rig.user(action);
+                    rig.run(S);
+                    assert_eq!(control(&rig), ControlState::Ready, "{story}");
+                }
+                _ => {}
+            }
+            assert_eq!(rig.executions(), 0, "{story}");
+            finish(&rig);
+        }
+    }
+}
+
+/// The last start is not made while a command has an unknown result and a release is still owed.
+/// Both stay, the stream goes on, and nothing is sent again, not even when the user goes on.
+#[test]
+fn cr_54_a_start_that_is_not_made_settles_no_obligation() {
+    for sleep in [999, MS, 100 * MS, HOUR] {
+        let mut rig = Rig::active(CoordinateMode::Relative, |_| {});
+        let lost = ControlError::new(ErrorKind::TransportLost, Delivery::Unknown);
+        rig.stage().errors.push_back(lost);
+        plan_errors(&rig, Method::Release, 1, ErrorKind::TransportLost);
+        let mut locked = ControlError::not_sent(ErrorKind::DeviceLocked);
+        locked.retry_after_ms = Some(299_999);
+        rig.stage().planned.push((Method::Connect, Err(locked)));
+        rig.begin(None, motion());
+        rig.clear();
+        rig.run(S);
+        let doubt = *rig.state().doubt().expect("a doubt");
+        let refused = rig.times(|m| m == Method::Connect, Mark::Returned)[0];
+        let due = refused + LOCK_PAUSE - MS;
+        rig.run_until(due - 1);
+        assert_eq!(connects(&rig).len(), 1, "{sleep}");
+        let epoch = rig.state().stream_epoch();
+        rig.clear();
+        oversleep(&mut rig, 2, Point::Preparing, sleep, |_| {});
+        rig.run_until(due + 1);
+        let is_made = sleep < MS;
+        if !is_made {
+            assert_eq!(control(&rig), ControlState::Failed, "{sleep}");
+            for _ in 0..2 {
+                assert_eq!(rig.state().doubt(), Some(&doubt), "{sleep}");
+                assert!(rig.has(ClosingCause::ReleasePending), "{sleep}");
+                assert!(!rig.is_open(), "{sleep}");
+                assert_eq!(connects(&rig), [], "{sleep}");
+                assert_eq!(rig.calls(Method::Release), 0, "no link, no release");
+                assert_eq!(disconnects(&rig), [], "{sleep}");
+                rig.run(HOUR);
+            }
+            rig.user(UserEvent::RetryControl);
+        }
+        rig.run(5 * S);
+        assert_eq!(connects(&rig).len(), 1, "{sleep}");
+        let first = |method| rig.times(|m| m == method, Mark::Called)[0];
+        assert!(first(Method::Release) < first(Method::Health), "{sleep}");
+        assert!(!rig.has(ClosingCause::ReleasePending), "{sleep}");
+        assert_eq!(rig.state().doubt(), Some(&doubt), "S6");
+        assert!(!rig.is_open(), "{sleep}");
+        assert_eq!(rig.executions(), 0, "nothing is sent again");
+        // The stream heard nothing of all that. Only when nobody listens to the phone for an hour,
+        // it begins again for a reason of its own.
+        if sleep < S {
+            assert_eq!(rig.state().stream_epoch(), epoch, "{sleep}");
+            assert_eq!(stream(&rig), StreamState::Live, "{sleep}");
+            assert_eq!(receivers(&rig), [], "{sleep}");
+        }
+        finish(&rig);
+    }
+}
+
+// --- What else can come between the decision and the call (KI-40) ------------------------------
+
+/// A rig right before an automatic start, and when that is due. `is_last`: the one at the end of
+/// the five minutes.
+fn before_a_start(is_last: bool) -> (Rig, usize, u64) {
+    if is_last {
+        let (rig, due) = before_the_last_start(SEED, Way::Pace);
+        return (rig, Way::Pace.last(), due);
+    }
+    let (mut rig, gave_up) = first_hangs(SEED, Closing::Takes(MS));
+    let due = gave_up + delay(SEED, 1, 1);
+    rig.run_until(due - 1);
+    assert_eq!(connects(&rig), []);
+    (rig, 1, due)
+}
+
+/// The first of three cases: the actor hears of the stop together with the time of the start, in
+/// one batch. Then nobody calls the backend.
+#[test]
+fn ki_40_a_stop_in_the_batch_of_the_decision() {
+    for is_last in [false, true] {
+        let (mut rig, _, due) = before_a_start(is_last);
+        rig.clear();
+        rig.user(UserEvent::Stop);
+        rig.stall(1);
+        assert_eq!(rig.now(), due);
+        assert!(!rig.is_live(), "{is_last}: nothing to wait for");
+        rig.run(HOUR);
+        assert_eq!((connects(&rig), disconnects(&rig)), (vec![], vec![]));
+        finish(&rig);
+    }
+}
+
+/// The other two cases: the stop comes after the decision. Before the last look at the clock it
+/// waits in the inbox, where the actor could find it, and after that nobody could. Today both end
+/// in the same way. The backend is called once, the actor hears of the stop with the next turn, and
+/// the link is closed at once. No input goes out, and the session ends.
+#[test]
+fn ki_40_a_stop_after_the_decision() {
+    for (is_last, place, hangs) in [false, true].into_iter().flat_map(|is_last| {
+        let places = [
+            Point::Transitioned,
+            Point::Preparing,
+            Point::Clock,
+            Point::Calling,
+            Point::Called(Method::Connect),
+        ];
+        let of = move |place| [false, true].map(|hangs| (is_last, place, hangs));
+        places.into_iter().flat_map(of)
+    }) {
+        let story = format!("{is_last} {place:?} {hangs}");
+        let (mut rig, number, due) = before_a_start(is_last);
+        rig.stage().planned.clear();
+        rig.stage().stuck.connect = hangs;
+        rig.clear();
+        let session_id = rig.session;
+        let outbox = rig.outbox.clone();
+        oversleep(&mut rig, number, place, 0, move |_| {
+            let event = Event::User {
+                session_id,
+                event: UserEvent::Stop,
+            };
+            outbox.send(event).expect("the inbox takes it");
+        });
+        rig.run(HOUR);
+        assert_eq!(connects(&rig), [due], "{story}");
+        assert_eq!(disconnects(&rig), [due], "{story}");
+        assert!(!rig.is_live(), "{story}");
+        let ended = rig.stage().ends.last().expect("an end").0;
+        assert!(ended <= due + 2 * MS, "{story}: {ended}");
+        assert_eq!(rig.executions(), 0, "{story}");
+        assert_eq!(receivers(&rig), [], "{story}");
+        finish(&rig);
+    }
+}
+
+/// While a start is decided there is no link, so no channel can report that the authorization is
+/// lost. Only the answer of `connect` can. Then the user has to act, and a start that is not made
+/// asks nobody.
+#[test]
+fn ki_40_a_lost_authorization_after_the_decision() {
+    for (is_last, sleep) in [
+        (false, 0),
+        (false, HOUR),
+        (true, 0),
+        (true, 999),
+        (true, MS),
+    ] {
+        let story = format!("{is_last} {sleep}");
+        let (mut rig, number, due) = before_a_start(is_last);
+        rig.stage().planned.clear();
+        plan_errors(&rig, Method::Connect, 2, ErrorKind::AuthExpired);
+        rig.clear();
+        oversleep(&mut rig, number, Point::Transitioned, sleep, |shared| {
+            let phone = shared.lock().expect("no panic").phones.last().cloned();
+            phone
+                .expect("a backend")
+                .inject(Fault::AuthenticationExpired);
+        });
+        rig.run(2 * HOUR);
+        let is_made = !is_last || sleep < MS;
+        let (calls, state) = if is_made {
+            (vec![due + sleep], ControlState::Unauthorized)
+        } else {
+            (vec![], ControlState::Failed)
+        };
+        assert_eq!(connects(&rig), calls, "{story}");
+        assert_eq!(control(&rig), state, "{story}");
+        assert_eq!(disconnects(&rig), [], "{story}");
+        assert_eq!(rig.executions(), 0, "{story}");
+        if !is_made {
+            rig.user(UserEvent::RetryControl);
+            rig.run(S);
+            assert_eq!(control(&rig), ControlState::Unauthorized, "{story}");
+            assert_eq!(connects(&rig).len(), 1, "{story}");
+        }
+        finish(&rig);
+    }
 }

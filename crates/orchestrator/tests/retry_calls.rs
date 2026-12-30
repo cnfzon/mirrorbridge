@@ -14,8 +14,8 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
-    reduce_batch, ClosingCause, ControlEvent, Effect, Event, Report, RetryStatus, StreamEvent,
-    Subsystem, TestCounter, UserEvent, RELEASE_LIMIT_US,
+    reduce_batch, ClosingCause, ControlEvent, Effect, Event, Failure, Report, RetryStatus,
+    StreamEvent, Subsystem, TestCounter, UserEvent, RELEASE_LIMIT_US,
 };
 use plan::{control_delay, LOCKED, LOST, S};
 use support::{connect_failed, other_target, target, Auto, Sim, MS};
@@ -547,6 +547,167 @@ fn cr_52_an_unlock_is_compared_with_the_reported_call() {
         assert_eq!(next, Some(called + 30 * S), "{before_us}");
         assert!(sim.has(ClosingCause::DeviceLocked));
     }
+}
+
+// --- When nobody called ------------------------------------------------------------------------
+
+/// The phone refused the first attempt, and its hint ends 1 ms before the five minutes do. The
+/// state asks for the second one now. Returns when the first one was refused.
+fn last_start() -> (Sim, u64) {
+    let mut sim = asked();
+    let refused = sim.now;
+    let mut failure = Failure::from(LOCKED);
+    failure.retry_after_ms = Some(299_999);
+    sim.control(ControlEvent::ConnectFailed {
+        called_us: refused,
+        failure,
+    });
+    sim.wait(299_999 * MS);
+    assert_eq!((sim.connects(), sim.now), (2, refused + 299_999 * MS));
+    assert_eq!(
+        (status(&sim).automatic_starts, status(&sim).is_trying),
+        (1, true)
+    );
+    (sim, refused)
+}
+
+fn control_state(sim: &Sim) -> Option<ControlState> {
+    sim.state.snapshot().map(|view| view.control.state)
+}
+
+/// The actor did not call the backend, because the five minutes were over. So there was no start,
+/// no failure and no link, and the user has to go on. The lock is as true as before.
+#[test]
+fn cr_54_a_start_without_a_call_was_none() {
+    let (mut sim, refused) = last_start();
+    sim.wait(MS);
+    assert_eq!(sim.now, refused + 300 * S);
+    let epoch = sim.control_epoch();
+    let effects = sim.control(ControlEvent::ConnectWithheld);
+    assert_eq!(effects, [], "nobody closes what never was");
+    let end = status(&sim);
+    assert_eq!((end.automatic_starts, end.used_attempts), (0, 0));
+    assert_eq!((end.refusals, end.cycle), (1, 1));
+    assert_eq!((end.is_trying, end.next_start_us), (false, None));
+    assert_eq!(control_state(&sim), Some(ControlState::Failed));
+    assert!(sim.has(ClosingCause::DeviceLocked));
+    sim.wait(1_000 * S);
+    assert_eq!((sim.connects(), disconnects(&sim)), (2, vec![]));
+
+    // The user goes on at once, with a new connection and an empty window.
+    sim.user(UserEvent::RetryControl);
+    assert_eq!(sim.connects(), 3);
+    assert_eq!(sim.control_epoch(), epoch + 1);
+    sim.control(connect_failed(LOST));
+    assert_eq!(status(&sim).automatic_starts, 0);
+    assert!(status(&sim).next_start_us.is_some());
+}
+
+/// It is about one connection that was asked for, and it can come once. Anything else is ignored.
+#[test]
+fn cr_54_only_the_newest_attempt_can_stay_without_a_call() {
+    let is_ignored = |sim: &mut Sim, event: Event| {
+        let before = sim.state.clone();
+        let count = before.counters().ignored + before.counters().stale;
+        let effects = sim.send(event);
+        let counters = sim.state.counters();
+        effects.is_empty()
+            && counters.ignored + counters.stale == count + 1
+            && sim.state.retry_status(Subsystem::Control) == before.retry_status(Subsystem::Control)
+            && control_state(sim) == before.snapshot().map(|view| view.control.state)
+    };
+    let withheld = |session_id, control_epoch| Event::Control {
+        session_id,
+        control_epoch,
+        event: ControlEvent::ConnectWithheld,
+    };
+    let (mut sim, _) = last_start();
+    sim.wait(MS);
+    let (session, epoch) = (sim.session, sim.control_epoch());
+    for (session, epoch) in [
+        (session, epoch - 1),
+        (session, epoch + 1),
+        (session + 1, epoch),
+    ] {
+        let event = withheld(session, epoch);
+        assert!(is_ignored(&mut sim, event), "{session} {epoch}");
+    }
+    sim.control(ControlEvent::ConnectWithheld);
+    assert_eq!(control_state(&sim), Some(ControlState::Failed));
+    let event = withheld(session, epoch);
+    assert!(is_ignored(&mut sim, event), "again");
+    // Nor when the connection has its answer, or works.
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    let event = withheld(sim.session, sim.control_epoch());
+    assert!(is_ignored(&mut sim, event), "it works");
+    assert_eq!(control_state(&sim), Some(ControlState::Ready));
+}
+
+/// The same batch can bring what the user did meanwhile. The missing call comes first, so a stop
+/// finds no link, another target starts at once, and a retry answers a window that still showed an
+/// attempt.
+#[test]
+fn cr_54_the_user_acts_in_the_turn_of_the_missing_call() {
+    for is_first in [false, true] {
+        for action in [
+            UserEvent::Stop,
+            UserEvent::SelectControl(other_target()),
+            UserEvent::RetryControl,
+        ] {
+            let (mut sim, _) = last_start();
+            sim.wait(MS);
+            let mut batch = vec![
+                Event::Control {
+                    session_id: sim.session,
+                    control_epoch: sim.control_epoch(),
+                    event: ControlEvent::ConnectWithheld,
+                },
+                Event::User {
+                    session_id: sim.session,
+                    event: action,
+                },
+            ];
+            if is_first {
+                batch.reverse();
+            }
+            sim.send_batch(batch);
+            assert_eq!(disconnects(&sim), [], "{action:?}");
+            match action {
+                UserEvent::Stop => {
+                    assert!(!is_running(&sim), "nothing to wait for");
+                    assert_eq!(sim.connects(), 2);
+                    continue;
+                }
+                UserEvent::RetryControl => {
+                    assert_eq!(control_state(&sim), Some(ControlState::Failed));
+                    assert_eq!((sim.connects(), sim.state.counters().ignored), (2, 1));
+                    sim.user(action);
+                    assert_eq!(sim.connects(), 3);
+                }
+                _ => {
+                    assert_eq!(sim.connects(), 3);
+                    assert_eq!(status(&sim).refusals, 0);
+                }
+            }
+            assert_eq!(status(&sim).automatic_starts, 0, "{action:?}");
+        }
+    }
+}
+
+/// No actor says so before the end of the five minutes. If one did, control would only try again,
+/// and the start would not count.
+#[test]
+fn cr_54_a_missing_call_before_the_end_is_tried_again() {
+    let mut sim = first_start();
+    let first = sim.now;
+    sim.control(ControlEvent::ConnectWithheld);
+    let now = status(&sim);
+    assert_eq!((now.automatic_starts, now.used_attempts), (0, 0));
+    assert_eq!(control_state(&sim), Some(ControlState::Recovering));
+    assert_eq!(now.next_start_us, Some(first + control_delay(1, 1)));
+    let again = until_connect(&mut sim);
+    assert_eq!(status(&sim).automatic_starts, 1);
+    assert!(again >= first + control_delay(1, 1));
 }
 
 // --- When a receiver started -------------------------------------------------------------------

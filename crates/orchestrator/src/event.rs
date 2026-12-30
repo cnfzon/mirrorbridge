@@ -204,8 +204,9 @@ impl Event {
         match self {
             // A session has to exist before anything of it counts.
             Self::Start { .. } => 0,
+            // Nothing was called, so a stop in the same batch has nothing to close.
             Self::Control {
-                event: ControlEvent::CommandFinished { .. },
+                event: ControlEvent::CommandFinished { .. } | ControlEvent::ConnectWithheld,
                 ..
             } => 1,
             Self::User {
@@ -462,6 +463,10 @@ pub enum ControlEvent {
         /// the state closes it like any other (KI-39).
         failure: Failure,
     },
+    /// The actor did not call `connect` for an automatic attempt, and it will not: the five
+    /// minutes of a locked phone were over at its last look at the clock (ADR-0024, rule 5). So
+    /// nothing failed, and nothing has to be closed.
+    ConnectWithheld,
     /// One read of the backend's event receiver.
     Observed(Box<EventSnapshot>),
     /// The first part of the answer to [`Effect::ReadState`](crate::Effect::ReadState): the

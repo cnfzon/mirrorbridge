@@ -132,7 +132,8 @@ pub struct RetryStatus {
     pub used_attempts: u8,
     /// The cycle, beginning with 1.
     pub cycle: u8,
-    /// Automatic starts since the session began.
+    /// Automatic starts since the session began. One that was decided counts at once, and no
+    /// more if the backend was not called for it in time (ADR-0024, rule 5).
     pub automatic_starts: u64,
     /// An attempt was started, and nobody knows yet whether it works.
     pub is_trying: bool,
@@ -409,6 +410,28 @@ impl Retry {
             let last = &mut self.window[WINDOW_STARTS - 1];
             *last = (*last).max(Some(at_us));
         }
+    }
+
+    /// Whether the last start can still be performed at this time. The five minutes of a locked
+    /// phone end every automatic start, also one that was decided before and has not reached the
+    /// backend (ADR-0024, rule 5). The user is never too late.
+    pub fn may_call(&self, now_us: u64) -> bool {
+        !(self.awaits_call && self.is_over(now_us))
+    }
+
+    /// Nobody will perform the last start, so it was none. It costs no attempt. If it was an
+    /// automatic one, its number and its place in the window are free again. The entry that had to
+    /// leave the window for it was 60 s old then, so nothing needs it any more.
+    pub fn take_back(&mut self) {
+        self.trial = None;
+        if !std::mem::take(&mut self.awaits_call) {
+            return;
+        }
+        self.window[WINDOW_STARTS - 1] = None;
+        self.window.rotate_right(1);
+        let before = self.starts.last().saturating_sub(1);
+        self.starts = Counter::new();
+        let _ = self.starts.advance_by(before);
     }
 
     /// Something else starts that is no automatic attempt. What [`called`](Self::called) reports
@@ -777,6 +800,76 @@ mod tests {
         assert!(retry.is_over(S));
         retry.forget_refusals();
         assert!(!retry.is_over(S));
+    }
+
+    /// CR-54. A start that was decided in time can still be too late for its call. The limit is
+    /// exact, and the user has none.
+    #[test]
+    fn the_five_minutes_also_end_a_start_that_was_decided_in_time() {
+        let mut retry = Retry::of_control(3);
+        retry.begin_first(0);
+        retry.refused(7, 0, false);
+        let end_us = LOCK_LIMIT_US + 7;
+        assert!(retry.may_call(end_us), "the first connection is the user's");
+        retry.plan(1, 7, 7, false);
+        assert!(retry.start(end_us - 1));
+        assert!(retry.may_call(end_us - 1));
+        assert!(!retry.may_call(end_us) && !retry.may_call(u64::MAX));
+        // The call was made, so nobody asks any more.
+        retry.called(end_us - 1);
+        assert!(retry.may_call(end_us));
+        // The same for a start of the user, whatever the schedule says.
+        retry.plan_for_user(2, end_us);
+        assert!(retry.start(end_us));
+        retry.lock = Some(Refusals {
+            count: MAX_REFUSALS,
+            since_us: Some(0),
+        });
+        assert!(retry.is_over(end_us) && retry.may_call(end_us));
+    }
+
+    /// CR-54. Whoever takes a start back has the schedule from before it, except for the plan.
+    #[test]
+    fn a_start_without_a_call_was_none() {
+        for earlier in 0..8 {
+            let mut retry = Retry::of_control(3);
+            let mut at_us = 100 * S;
+            for _ in 0..earlier {
+                at_us = fail_one(&mut retry, at_us).expect("a start");
+                retry.called(at_us);
+            }
+            assert!(retry.may_go_on(at_us, at_us));
+            let mut before = retry;
+            retry.plan(1, at_us, at_us, false);
+            let due_us = retry.earliest_us().expect("a plan");
+            assert!(retry.start(due_us));
+            assert_eq!(retry.starts(), earlier + 1);
+            retry.take_back();
+            // What left the window for that start does not come back.
+            for at_us in before.window.iter_mut().filter(|_| earlier >= 5).take(1) {
+                assert!(at_us.is_some_and(|at_us| at_us + WINDOW_US <= due_us));
+                *at_us = None;
+            }
+            before.cooldown_until_us = None;
+            assert_eq!(retry, before, "{earlier}");
+            // Again, and later reports, change nothing.
+            retry.take_back();
+            retry.called(due_us + S);
+            retry.charge();
+            assert_eq!(retry, before, "{earlier}");
+        }
+    }
+
+    /// The start of a user has no place in the window and no number.
+    #[test]
+    fn a_start_of_the_user_without_a_call_takes_nothing_else_with_it() {
+        let mut retry = Retry::of_control(3);
+        let first = fail_one(&mut retry, S).expect("a start");
+        let window = retry.window;
+        retry.begin_first(first + S);
+        retry.take_back();
+        assert_eq!((retry.window, retry.starts()), (window, 1));
+        assert!(!retry.status().is_trying);
     }
 
     #[test]

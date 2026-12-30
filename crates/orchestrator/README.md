@@ -249,7 +249,7 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/actor_retry.rs` | The same with the actor and the mock |
 | `tests/three_failures.rs`, `tests/actor_three_failures.rs` | P1B2-P08-02: a lost heartbeat, a failed release and a disconnect at once |
 | `tests/retry_review.rs`, `tests/retry_second_review.rs`, `tests/ki_36.rs` | What the reviews of S5 found, and KI-36 |
-| `tests/actor_starts.rs`, `tests/retry_calls.rs` | The limits of the reconnects, from the calls that the backend saw (CR-52) |
+| `tests/actor_starts.rs`, `tests/retry_calls.rs` | The limits of the reconnects, from the calls that the backend saw (CR-52, CR-54) |
 | `tests/actor_start_properties.rs` | The same with random runs of the actor, and two judges that read only the calls |
 | `tests/retry_properties.rs` | P1 to P20 and long replays. The judge is `support/judge.rs`, the random world `support/line.rs`. |
 | `benches/reducer.rs`, `benches/actor.rs`, `benches/retry.rs` | CPU time |

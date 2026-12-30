@@ -92,10 +92,11 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
 ///    more, however late the caller is. A command that finished never becomes `Unknown`.
 /// 2. Every deadline up to now is processed at its own time.
 /// 3. The events follow, all of them at `now_us` and in a fixed order: the end of the
-///    running command, `UserStop`, a new connection, what the backend reported, everything
-///    else that can close input, and then what can open it. Commands come last. So the order
-///    in which the caller found the events of different sources cannot change the result.
-///    The events of one source keep the order in which it sent them.
+///    running command or a connection that was not made, `UserStop`, a new connection, what the
+///    backend reported, everything else that can close input, and then what can open it.
+///    Commands come last. So the order in which the caller found the events of different
+///    sources cannot change the result. The events of one source keep the order in which it
+///    sent them.
 /// 4. After the last event, another backend may take the place of the old one, and at most
 ///    one command is dispatched. So everything in the batch is still about the old backend.
 ///
@@ -581,7 +582,9 @@ fn only_brings_a_hint(session: &Session, event: &ControlEvent) -> bool {
 fn fit_answer(session: &Session, event: &ControlEvent) -> Fit {
     let control = &session.control;
     match event {
-        ControlEvent::Connected { .. } | ControlEvent::ConnectFailed { .. } => Fit::when(
+        ControlEvent::Connected { .. }
+        | ControlEvent::ConnectFailed { .. }
+        | ControlEvent::ConnectWithheld => Fit::when(
             control.connecting && session.teardown.is_none(),
             Fit::Ignored,
         ),
@@ -1131,6 +1134,15 @@ impl Step<'_> {
                     }
                 });
                 self.control_failed(failure, Failed::Connect, refusal);
+            }
+            ControlEvent::ConnectWithheld => {
+                let control = &mut self.s.control;
+                control.retry.take_back();
+                control.connecting = false;
+                // An automatic start waits until the old link is closed, so there is none.
+                control.link = Link::Closed;
+                // The schedule decides again, and now it finds the end of the five minutes.
+                self.need_attempt(self.core.now_us);
             }
             ControlEvent::Observed(snapshot) => self.observe(&snapshot),
             ControlEvent::HealthChecked {

@@ -512,6 +512,8 @@ fn p2_budget_of_control(moments: &[Moment], counts: &Counts) -> Verdict {
                 Fact::ConnectFailed(ErrorKind::DeviceLocked, _)
                 | Fact::Released(Err((ErrorKind::DeviceLocked, _))),
             ) => run -= u32::from(std::mem::take(&mut is_open)),
+            // The backend was not called, so it was no attempt.
+            Some(Fact::Withheld) => run -= u32::from(std::mem::take(&mut is_open)),
             Some(Fact::Checked(_) | Fact::ConnectFailed(..) | Fact::Released(Err(_))) => {
                 is_open = false;
             }
@@ -547,9 +549,11 @@ fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
             is_late.clear();
         }
         if asked.is_automatic(moment) {
-            let called_us = moment.called_us.unwrap_or(moment.at_us);
-            is_late.push(called_us > moment.at_us);
-            control.push(called_us);
+            // Without a call, no place is taken.
+            if let Some(called_us) = moment.called_us {
+                is_late.push(called_us > moment.at_us);
+                control.push(called_us);
+            }
         }
         if moment.receives.is_some() {
             if is_running && moment.stream.is_some_and(|status| status.is_trying) {
@@ -640,20 +644,24 @@ fn p7_p8_one_request_one_start(moments: &[Moment], counts: &Counts) -> Verdict {
             rule!(new > receiver, "P8: receiver {new} after {receiver}");
             receiver = new;
         }
+        // A start of control that never became a call was none.
+        let is_withheld = after.fact == Some(Fact::Withheld);
         let sides = [
-            (before.control, after.control, is_automatic),
+            (before.control, after.control, is_automatic, is_withheld),
             (
                 before.stream,
                 after.stream,
                 after.receives.is_some() && after.stream.is_some_and(|status| status.is_trying),
+                false,
             ),
         ];
-        for (old, new, is_start) in sides {
+        for (old, new, is_start, is_withheld) in sides {
             let (Some(old), Some(new)) = (old, new) else {
                 continue;
             };
             rule!(
-                new.automatic_starts == old.automatic_starts + u64::from(is_start),
+                new.automatic_starts + u64::from(is_withheld)
+                    == old.automatic_starts + u64::from(is_start),
                 "P7: {old:?}, {new:?} at {at_us}"
             );
             if is_start {
@@ -667,6 +675,7 @@ fn p7_p8_one_request_one_start(moments: &[Moment], counts: &Counts) -> Verdict {
                 rule!(new.next_start_us.is_none(), "P7: another plan at {at_us}");
                 counts.count("P8: a planned start came", is_due);
             }
+            counts.count("P7: a start without a call was none", is_withheld);
             let is_repeated = old.next_start_us.is_some()
                 && old.next_start_us == new.next_start_us
                 && (after.fact.is_some() || after.stream_fact.is_some());
@@ -858,6 +867,24 @@ fn p14_refusals(moments: &[Moment], counts: &Counts) -> Verdict {
         } else if matches!(after.fact, Some(Fact::Connected)) {
             // What follows has its own rules, and the judge knows them.
             (refusals, first_us, paced) = (0, None, None);
+        }
+        if after.fact == Some(Fact::Withheld) {
+            // Only the user goes on, and nothing was charged.
+            let state = after.control_state;
+            rule!(
+                state == Some(mirrorbridge_contracts::ControlState::Failed),
+                "P14: {state:?} at {}",
+                after.at_us
+            );
+            if let (Some(old), Some(new)) = (before.control, after.control) {
+                rule!(
+                    (old.used_attempts, old.refusals) == (new.used_attempts, new.refusals)
+                        && new.next_start_us.is_none()
+                        && !new.is_trying,
+                    "P14: {old:?}, {new:?} at {}",
+                    after.at_us
+                );
+            }
         }
         if after.connects.is_some() {
             // The state cannot know better before it hears of the call.

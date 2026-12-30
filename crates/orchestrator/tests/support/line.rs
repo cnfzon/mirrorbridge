@@ -224,7 +224,7 @@ type News = (Event, Option<Fact>, Option<StreamFact>);
 fn place(event: &Event, fact: Option<Fact>) -> u8 {
     match event {
         Event::Control { event, .. } => match event {
-            ControlEvent::CommandFinished { .. } => 0,
+            ControlEvent::CommandFinished { .. } | ControlEvent::ConnectWithheld => 0,
             ControlEvent::Connected { .. } => 2,
             ControlEvent::ConnectFailed { failure, .. }
                 if failure.kind == ErrorKind::DeviceLocked =>
@@ -346,7 +346,7 @@ pub struct Moment {
     pub fact: Option<Fact>,
     pub stream_fact: Option<StreamFact>,
     pub connects: Option<u64>,
-    /// When the backend was called for this connection.
+    /// When the backend was called for this connection, if it was.
     pub called_us: Option<u64>,
     pub connect_count: usize,
     pub receives: Option<u64>,
@@ -919,6 +919,7 @@ impl Line {
             ControlEvent::ConnectFailed { failure, .. } => {
                 Some(Fact::ConnectFailed(failure.kind, failure.retry_after_ms))
             }
+            ControlEvent::ConnectWithheld => Some(Fact::Withheld),
             ControlEvent::CleanupFinished { result, .. } => Some(Fact::Released(
                 result.map_err(|failure| (failure.kind, failure.retry_after_ms)),
             )),
@@ -1144,6 +1145,12 @@ impl Line {
         self.is_connecting = false;
         let late_us = self.lateness(b"THE_CALL", self.tried as u64);
         let called_us = self.now + late_us;
+        if self.control.is_too_late(called_us) {
+            // The actor looks at the clock before the call (CR-54).
+            self.tried -= 1;
+            self.met.insert("a start: withheld");
+            return self.plan_control(late_us, epoch, ControlEvent::ConnectWithheld);
+        }
         if let Some(moment) = self.moments.as_mut().and_then(|all| all.last_mut()) {
             moment.called_us = Some(called_us);
         }

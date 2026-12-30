@@ -60,6 +60,8 @@ type Refusal = (ErrorKind, Option<u64>);
 pub enum Fact {
     Connected,
     ConnectFailed(ErrorKind, Option<u64>),
+    /// Nobody called the backend, because the five minutes were over.
+    Withheld,
     Released(Result<(), Refusal>),
     /// The time of the report, or the error.
     Checked(Result<u64, Refusal>),
@@ -380,6 +382,22 @@ impl ControlJudge {
         }
     }
 
+    /// The automatic start that was just decided would reach the backend at this time, which is
+    /// the end of the five minutes or later. Then nobody makes the call (CR-54).
+    pub fn is_too_late(&self, at: u64) -> bool {
+        let is_automatic = self.attempt.is_some_and(|attempt| attempt.is_automatic);
+        is_automatic && self.pauses(at)
+    }
+
+    /// The backend never heard of the last start, so it was none.
+    fn take_back(&mut self) {
+        if self.attempt.take().is_some_and(|a| a.is_automatic) {
+            self.starts.pop();
+            self.all_starts.pop();
+            self.since_reset -= 1;
+        }
+    }
+
     pub fn hear(&mut self, now: u64, fact: Option<Fact>, is_locked: bool, in_doubt: bool) {
         // Evidence that the phone is not locked ends the row of refusals.
         if self.is_locked && !is_locked {
@@ -391,7 +409,7 @@ impl ControlJudge {
         // Nobody knows what a call left behind that ran out of time, so its link has to close.
         let has_no_link = match fact {
             Some(Fact::ConnectFailed(kind, _)) => kind != ErrorKind::Timeout,
-            fact => fact == Some(Fact::Gone),
+            fact => matches!(fact, Some(Fact::Gone | Fact::Withheld)),
         };
         if has_no_link {
             self.link = None;
@@ -419,6 +437,10 @@ impl ControlJudge {
                     self.fail(now, now, wait_end(now, hint), None);
                 }
             },
+            Fact::Withheld => {
+                self.take_back();
+                self.fail(now, now, None, None);
+            }
             Fact::Released(result) => self.released(now, result, in_doubt),
             Fact::Checked(result) => self.checked(now, result),
             Fact::Gone => {

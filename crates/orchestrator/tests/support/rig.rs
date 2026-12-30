@@ -319,6 +319,8 @@ pub type Change = fn(u64, &mut HealthReport);
 /// A place in the code of the actor at which something else can happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Point {
+    /// The application prepares the call of `connect`. The last look at the clock follows.
+    Preparing,
     /// The actor has looked at the clock and is about to call `connect`.
     Calling,
     /// A call of the backend is about to begin.
@@ -863,6 +865,7 @@ impl Ports for Desk {
     }
 
     fn device_ref(&mut self, _: &ControlTarget) -> String {
+        reach(&self.shared, Point::Preparing);
         "synthetic-device".into()
     }
 

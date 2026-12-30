@@ -193,6 +193,7 @@ fn a_command_that_finished_keeps_its_result() {
                 sequence: sim.sequence,
                 delivery: Delivery::BackendAcknowledged,
                 error: None,
+                longest_us: None,
             },
         };
         let batch = events.into_iter().chain([finished]);

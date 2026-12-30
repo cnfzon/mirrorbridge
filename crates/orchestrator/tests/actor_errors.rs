@@ -536,6 +536,7 @@ fn cr_16_an_older_unlock_does_not_open_a_locked_phone() {
             sequence,
             delivery: Delivery::BackendAcknowledged,
             error: Some(ErrorKind::DeviceLocked.into()),
+            longest_us: None,
         });
         assert!(sim.has(ClosingCause::DeviceLocked));
         let observed_us = if unlock_is_later {
@@ -598,6 +599,7 @@ fn cr_16_a_late_or_repeated_error_is_stale() {
                         sequence,
                         delivery,
                         error: Some(kind.into()),
+                        longest_us: None,
                     },
                 );
                 assert!(sim.state.same_core(&before), "{kind:?} {delivery:?}");
@@ -619,6 +621,7 @@ fn cr_16_an_error_counts_once_in_a_batch() {
             sequence,
             delivery: Delivery::Unknown,
             error: Some(ErrorKind::TransportLost.into()),
+            longest_us: None,
         },
     };
     let batch = vec![end.clone(), end];

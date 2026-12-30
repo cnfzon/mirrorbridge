@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, CommandIdentity, ControlCommand, CoordinateMode, Delivery,
@@ -291,8 +292,9 @@ impl World {
             script.cleanups = [0, 0, 300, 0, 900, 0, 0]
                 .map(|ms| Outcome::SucceedAfterUs(MS + ms * MS))
                 .into();
+            script.longest_operation = Some(Duration::from_secs(10));
         });
-        rig.stage().journal.clear();
+        rig.stage().forget_journal();
         rig.stage().turns.clear();
         let mut world = Self {
             rig,
@@ -552,9 +554,6 @@ impl World {
             });
         }
         self.rig.run(300 * MS);
-        if self.rig.state().doubt().is_some() {
-            return; // Nothing ends it before S6.
-        }
         if !self.rig.is_live() {
             self.rig.session += 1;
             self.rig.input_id = 0;
@@ -584,6 +583,20 @@ impl World {
             self.rig.confirm();
         }
         self.rig.run(50 * MS);
+        if self.rig.state().recovery().is_some() {
+            self.confirm_recovery();
+        }
+    }
+
+    /// The user waits until nothing can still act, looks at the phone and answers.
+    fn confirm_recovery(&mut self) {
+        for _ in 0..12 {
+            self.rig.run(1_000 * MS);
+            if self.rig.question().is_some() {
+                self.rig.confirm_recovery();
+                return self.rig.run(1_500 * MS);
+            }
+        }
     }
 
     /// Lets everything end that can end.
@@ -801,7 +814,9 @@ impl World {
         let mut is_blocked = false;
         let mut is_useless = false; // The reason leaves no grace time.
         let mut is_gap = false;
-        let mut has_unknown = false;
+        let past = stage
+            .judge_past()
+            .map_err(|broken| format!("P3/P8: {broken}"))?;
         let mut last_cleanup: Option<(u64, u32)> = None;
         let mut is_new_request = true;
         let mut is_clean = false;
@@ -809,7 +824,7 @@ impl World {
         // The backend was done with this command before the actor looked again.
         let mut done = None;
         let mut has_operation_ended = false;
-        for (at, note) in &stage.journal {
+        for (index, (at, note)) in stage.journal.iter().enumerate() {
             let at = *at;
             let was_gap = std::mem::take(&mut is_gap);
             match note {
@@ -818,7 +833,7 @@ impl World {
                     active = Some(*method);
                     if let Method::Execute(identity) = method {
                         rule!(executed.insert(*identity), "P2: {identity:?} runs again");
-                        rule!(!has_unknown, "P3: a command after a doubt");
+                        rule!(!past.is_in_doubt(index), "P3: a command in doubt");
                         rule!(
                             !is_blocked || was_gap,
                             "P11: {identity:?} starts at {at} although input has to close"
@@ -935,7 +950,6 @@ impl World {
                         (*delivery, *kind) == expected,
                         "P4/P5: {delivery:?} {kind:?} instead of {expected:?} for {identity:?}"
                     );
-                    has_unknown |= *delivery == Delivery::Unknown;
                     tally.unknown += u64::from(*delivery == Delivery::Unknown);
                     tally.not_sent += u64::from(*delivery == Delivery::NotSent);
                 }
@@ -963,7 +977,7 @@ impl World {
                     rule!(waiting.remove(input), "P12: a second result for {input:?}");
                     if let Some(identity) = sent {
                         rule!(dispatched.insert(*identity), "P2: {identity:?} twice");
-                        rule!(!has_unknown, "P3: a dispatch after a doubt");
+                        rule!(!past.is_in_doubt(index), "P3: a dispatch in doubt");
                     }
                 }
                 Note::Test(Deed::Submitted(input)) => {
@@ -994,6 +1008,10 @@ impl World {
                     done = running.as_ref().map(|running| running.identity);
                 }
                 Note::Test(Deed::Gone) => is_gap = was_gap,
+                Note::Test(Deed::Answered) => {
+                    is_gap = was_gap;
+                    is_new_request = true;
+                }
                 Note::Test(Deed::Stop(session)) => {
                     is_gap = was_gap;
                     let is_new = !open_stops.contains_key(session);

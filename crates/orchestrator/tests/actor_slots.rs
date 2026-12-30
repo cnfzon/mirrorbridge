@@ -175,16 +175,18 @@ fn case_08_an_overwritten_end_does_not_end_the_doubt() {
         assert_eq!(rig.delivery(id), Some(Delivery::Unknown));
         let doubt = *rig.state().doubt().expect("a doubt");
         assert!(!doubt.end_reported(), "nobody knows the end yet");
+        // The backend only claims it. The phone never saw the command.
+        rig.stage().is_untrue = true;
         rig.fault(Fault::OperationEnded {
             command_sequence: first,
         });
         rig.fault(Fault::OperationEnded {
             command_sequence: second,
         });
-        rig.run(100 * MS);
-        let doubt = *rig.state().doubt().expect("no recovery before S6");
-        assert_eq!(doubt.end_reported(), ends);
-        assert!(!rig.is_open());
+        rig.run(500 * MS);
+        // Path A begins only with the report about this command.
+        assert_eq!(rig.state().doubt().is_none(), ends);
+        assert_eq!(rig.is_open(), ends);
         rig.check();
         rig.check_replay();
     }

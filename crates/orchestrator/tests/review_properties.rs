@@ -318,6 +318,7 @@ impl World {
                     sequence,
                     delivery,
                     error: None,
+                    longest_us: None,
                 },
             });
         }

@@ -672,8 +672,12 @@ fn news_during_the_gesture_count_at_once() {
                 );
             }
             assert_eq!(rig.executions(), before, "{context}");
-            let releases = rig.calls(Method::Release);
-            assert_eq!(releases, usize::from(!is_gone), "{context}");
+            // One more follows the reported end of a movement that was lost (KI-38).
+            let ended = |(_, note): &&(u64, Note)| matches!(note, Note::OperationEnded);
+            let ends = rig.stage().journal.iter().filter(ended).count();
+            assert!(ends <= 1, "{context}");
+            let expected = usize::from(!is_gone) + ends;
+            assert_eq!(rig.calls(Method::Release), expected, "{context}");
             rig.check();
         }
     }

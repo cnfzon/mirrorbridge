@@ -1204,6 +1204,7 @@ fn a_result_without_a_command_changes_nothing() {
         sequence,
         delivery,
         error: None,
+        longest_us: None,
     });
     assert!(sim.state.same_core(&before));
 }

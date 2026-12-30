@@ -10,7 +10,8 @@ mod plan;
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendEventKind, ControlState, CoordinateMode, ErrorKind, RecoveryReason, StreamState,
+    BackendEventKind, ControlState, CoordinateMode, ErrorKind, OperationIsolation, RecoveryReason,
+    StreamState,
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
@@ -426,6 +427,7 @@ fn cr_52_the_pace_of_a_refused_release_counts_from_the_reported_call() {
         capabilities: Box::new(sim.capabilities.clone()),
         reports_events: false,
         called_us: called,
+        isolation: OperationIsolation::NotGuaranteed,
     });
     let (epoch, id, attempt) = sim.release();
     sim.wait(100 * MS);
@@ -446,6 +448,7 @@ fn cr_52_an_impossible_time_of_a_connection_that_works() {
             capabilities: Box::new(sim.capabilities.clone()),
             reports_events: false,
             called_us,
+            isolation: OperationIsolation::NotGuaranteed,
         });
         let (epoch, id, attempt) = sim.release();
         sim.finish_cleanup(epoch, id, attempt, Err(LOST));

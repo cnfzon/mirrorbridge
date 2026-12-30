@@ -533,8 +533,13 @@ fn judge(world: &World) -> Result<Tally, String> {
     }
 
     // H4: nothing but the recovery of S6 ends a doubt, and it stays about its first command.
+    let past = stage
+        .judge_past()
+        .map_err(|broken| format!("H4: {broken}"))?;
     let doubt = stage.state.doubt().map(|doubt| doubt.command());
-    rule!(doubt == unknown, "H4: {doubt:?} instead of {unknown:?}");
+    rule!(doubt == past.doubt(), "H4: {doubt:?} instead of {past:?}");
+    let first = past.doubts.first().map(|doubt| doubt.what);
+    rule!(first == unknown, "H4: {first:?} instead of {unknown:?}");
 
     // H7: one start or one refusal for each dispatched command, after four deferrals at most.
     let starts: HashMap<_, _> = stage
@@ -788,6 +793,7 @@ fn h4_a_doubt_survives_everything() {
     let errors = Cell::new(0_u64);
     let sessions = Cell::new(0_u64);
     let started = Cell::new(0_u64);
+    let proven = Cell::new(0_u64);
     let case = (
         random::mode(),
         0..8_u8,
@@ -816,7 +822,13 @@ fn h4_a_doubt_survives_everything() {
             };
             started.set(started.get() + 1);
             for step in later {
+                let proofs = room.sim.ledger.ends;
                 room.apply(step);
+                if room.sim.ledger.ends != proofs {
+                    // S6: only with a proof that `Sim` finds in its own books.
+                    proven.set(proven.get() + 1);
+                    break;
+                }
                 let doubt = room.sim.state.doubt().map(|doubt| doubt.command());
                 prop_assert_eq!(doubt, Some(first), "{:?}", step);
                 prop_assert!(!room.sim.is_open(), "{step:?} opens the gate");
@@ -835,8 +847,9 @@ fn h4_a_doubt_survives_everything() {
         },
     );
     println!(
-        "  {} doubts, {} steps, {} errors, {} new sessions",
+        "  {} doubts, {} proofs, {} steps, {} errors, {} new sessions",
         started.get(),
+        proven.get(),
         after.get(),
         errors.get(),
         sessions.get()

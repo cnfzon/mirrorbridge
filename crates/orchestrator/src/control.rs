@@ -1,15 +1,16 @@
 //! The control connection as the reducer sees it.
 
 use mirrorbridge_contracts::{
-    BackendEventKind, BackendKind, Capabilities, CommandIdentity, ControlState, CoordinateMode,
-    RecoveryReason,
+    BackendEventKind, Capabilities, CommandIdentity, ControlState, CoordinateMode,
+    OperationIsolation, RecoveryReason,
 };
 use mirrorbridge_control::{CommandValidator, EventSnapshot, SlotReading};
 
-use crate::event::{ControlTarget, DeviceHandle};
+use crate::event::ControlTarget;
 use crate::heartbeat::Heartbeat;
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
+use crate::recovery::Origin;
 use crate::retry::Retry;
 
 /// An event that nobody read for so long counts as lost (ADR-0004, point 7).
@@ -40,8 +41,10 @@ pub(crate) enum Validation {
 pub(crate) struct RunningCommand {
     pub identity: CommandIdentity,
     pub duration_ms: u32,
-    pub backend: BackendKind,
-    pub device: Option<DeviceHandle>,
+    pub origin: Origin,
+    /// What the backend had declared for its connection. Nothing that it or another one says
+    /// later replaces this.
+    pub isolation: OperationIsolation,
     /// It changes what is pressed.
     pub holds: bool,
     /// Something may be pressed on the phone while it runs: by itself, or since before. No
@@ -129,6 +132,8 @@ pub(crate) struct Control {
     pub target: Option<ControlTarget>,
     /// The target to use as soon as the old backend cleaned up.
     pub replacement: Option<ControlTarget>,
+    /// The number of the choice of `target`. Every choice has a new one, also of the same target.
+    pub selection: u64,
     pub state: ControlState,
     pub recovery: Option<RecoveryReason>,
     pub was_ready: bool,
@@ -142,6 +147,8 @@ pub(crate) struct Control {
     /// A command said that the connection is gone. Only a last release may still use it.
     pub is_dying: bool,
     pub capabilities: Option<Capabilities>,
+    /// What the backend declares for this connection.
+    pub isolation: OperationIsolation,
     /// The backend says by itself when the phone is locked and unlocked.
     pub reports_events: bool,
     /// Oldest capability revision that a read may report.
@@ -191,10 +198,11 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub const fn new(target: Option<ControlTarget>, retry_seed: u64) -> Self {
+    pub const fn new(target: Option<ControlTarget>, selection: u64, retry_seed: u64) -> Self {
         Self {
             target,
             replacement: None,
+            selection,
             state: match target {
                 Some(_) => ControlState::Offline,
                 None => ControlState::Disabled,
@@ -207,6 +215,7 @@ impl Control {
             connected: false,
             is_dying: false,
             capabilities: None,
+            isolation: OperationIsolation::NotGuaranteed,
             reports_events: false,
             min_revision: 0,
             validator: None,
@@ -248,14 +257,33 @@ impl Control {
     /// unlock of a phone that was left, and a target need not name its phone. So once a locked
     /// phone was left, a health check that cannot tell is not enough for any target. Neither
     /// is an unlock from before the change, which may have been another phone.
-    pub fn change_target(&mut self, next: ControlTarget, now_us: u64) {
+    pub fn change_target(&mut self, next: ControlTarget, selection: u64, now_us: u64) {
         self.left_locked |= self.locked;
         self.locked = self.left_locked;
         self.awaits_unlock = self.left_locked;
         self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
         self.target = Some(next);
+        self.selection = selection;
         self.replacement = None;
         self.target_confirmed = false;
+    }
+
+    /// Where everything comes from that this connection presses. `None` without control.
+    pub fn origin(&self) -> Option<Origin> {
+        self.target.map(|target| Origin {
+            backend: target.backend,
+            device: target.device,
+            selection: self.selection,
+        })
+    }
+
+    /// The state of the connection still has to be proven.
+    pub const fn is_unproven(&self) -> bool {
+        self.owes_proof
+            || matches!(
+                self.validation,
+                Validation::Needed | Validation::Reading { is_proof: true, .. }
+            )
     }
 
     /// This is the answer to the last health check, and nothing happened since that makes it
@@ -400,6 +428,7 @@ impl Control {
         self.connected = false;
         self.is_dying = false;
         self.capabilities = None;
+        self.isolation = OperationIsolation::NotGuaranteed;
         self.validator = None;
         self.keys.clear();
         self.validation = Validation::NotNeeded;

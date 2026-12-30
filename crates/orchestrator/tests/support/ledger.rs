@@ -1,0 +1,380 @@
+//! An independent model of what is left of the past, for the tests of the reducer alone
+//! (ADR-0004, point 5, ADR-0012, ADR-0013 and ADR-0028).
+//!
+//! It keeps its own books from the events and the effects. It reads from the state only what
+//! the state claims: a doubt, a pending release, and the open question.
+
+use mirrorbridge_contracts::{BackendEventKind, CommandIdentity, Delivery, OperationIsolation};
+use mirrorbridge_orchestrator::{
+    ControlEvent, ControlTarget, Effect, Event, Path, ReleaseOwner, Report, State, Statements,
+    UserEvent,
+};
+
+/// Which target something was pressed on. The number grows with every choice of the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Origin {
+    target: ControlTarget,
+    choice: u64,
+}
+
+impl Origin {
+    fn is_same(&self, other: &Self) -> bool {
+        let (own, other_target) = (self.target, other.target);
+        let is_known = own.device.is_some() && own.device == other_target.device;
+        self.choice == other.choice || (own.backend == other_target.backend && is_known)
+    }
+}
+
+/// A connection, and whether it proves that an old operation cannot reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Link {
+    session: u128,
+    epoch: u64,
+    origin: Origin,
+    is_isolated: bool,
+}
+
+/// Something that allows an end, and how far the release and the check have come since then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Evidence {
+    path: Path,
+    /// The connection on which it counts.
+    epoch: u64,
+    /// The release that began after it.
+    release: Option<(u64, u32)>,
+    released_us: Option<u64>,
+    is_checked: bool,
+}
+
+impl Evidence {
+    const fn new(path: Path, epoch: u64) -> Self {
+        Self {
+            path,
+            epoch,
+            release: None,
+            released_us: None,
+            is_checked: false,
+        }
+    }
+
+    const fn is_complete(&self) -> bool {
+        self.released_us.is_some() && self.is_checked
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ledger {
+    choice: u64,
+    target: Option<ControlTarget>,
+    link: Option<Link>,
+    /// The doubt, the connection it began on, and everything that could end it.
+    doubt: Option<(CommandIdentity, Option<Link>)>,
+    proofs: Vec<Evidence>,
+    /// What has to be released, and by whom.
+    owed: Option<(Origin, u64)>,
+    /// The user said that nothing is pressed any more.
+    words: Vec<Evidence>,
+    /// Releases that were asked for after input had closed.
+    asked: Vec<(u64, u64, u32)>,
+    /// What the state said last. If a test replaced the state, the books begin again.
+    seen: Seen,
+    is_lost: bool,
+    /// How often each path ended a doubt, and how often each way ended an obligation.
+    pub ends: [u64; 3],
+    pub releases: [u64; 2],
+}
+
+/// The entries of the past that the state shows.
+type Seen = (Option<CommandIdentity>, Option<ReleaseOwner>);
+
+fn seen(state: &State) -> Seen {
+    let doubt = state.doubt().map(|doubt| doubt.command());
+    (doubt, state.release_owner())
+}
+
+macro_rules! rule {
+    ($holds:expr, $($text:tt)+) => {
+        if !$holds {
+            return Err(format!($($text)+));
+        }
+    };
+}
+
+impl Ledger {
+    /// One transition: everything that came in, and everything that came out.
+    pub fn step(
+        &mut self,
+        (before, after): (&State, &State),
+        events: &[Event],
+        effects: &[Effect],
+        now: u64,
+    ) -> Result<(), String> {
+        if seen(before) != self.seen {
+            self.is_lost = seen(before) != (None, None);
+            (self.doubt, self.owed) = (None, None);
+        }
+        self.seen = seen(after);
+        if self.is_lost && self.seen == (None, None) {
+            self.is_lost = false;
+        }
+        for event in events {
+            self.hear(event, before, now);
+        }
+        for effect in effects {
+            self.see(effect);
+        }
+        if self.is_lost {
+            return Ok(());
+        }
+        self.ends(seen(before), effects)?;
+        self.begins(effects)
+    }
+
+    fn hear(&mut self, event: &Event, before: &State, now: u64) {
+        match event {
+            Event::Start { control, .. } if before.session_inputs().is_none() => {
+                self.choice += 1;
+                self.target = *control;
+            }
+            Event::User {
+                event: UserEvent::SelectControl(target),
+                ..
+            } => {
+                self.choice += 1;
+                self.target = Some(*target);
+            }
+            Event::RecoveryConfirmed(answer) => {
+                let question = before.recovery().and_then(|status| status.question);
+                let epoch = before.control_epoch();
+                let (Some(question), Some(epoch)) = (question, epoch) else {
+                    return;
+                };
+                if *answer.question() != question {
+                    return;
+                }
+                let is_complete = |own: Statements| own.is_affected_phone && own.has_stopped;
+                let (operation, release) = answer.statements();
+                let (operation, release) = (is_complete(operation), is_complete(release));
+                let command = question.operation().map(|asked| asked.command);
+                if operation && command.is_some() && command == self.doubt.map(|(own, _)| own) {
+                    self.proofs.push(Evidence::new(Path::User, epoch));
+                }
+                let owner = question.release().map(|asked| asked.owner.control_epoch);
+                if release && owner.is_some() && owner == self.owed.map(|(_, epoch)| epoch) {
+                    self.words.push(Evidence::new(Path::User, epoch));
+                }
+            }
+            Event::Control {
+                session_id,
+                control_epoch,
+                event,
+            } => {
+                let link = self
+                    .link
+                    .filter(|link| (link.session, link.epoch) == (*session_id, *control_epoch));
+                if let Some(link) = link {
+                    self.hear_control(event, link, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hear_control(&mut self, event: &ControlEvent, link: Link, now: u64) {
+        match event {
+            ControlEvent::CommandFinished {
+                sequence,
+                delivery: Delivery::Unknown,
+                ..
+            } => {
+                let command = CommandIdentity {
+                    session_id: link.session,
+                    control_epoch: link.epoch,
+                    sequence: *sequence,
+                };
+                // Whether the state had sent it is checked by the invariants.
+                if self.doubt.is_none() && self.seen.0 == Some(command) {
+                    self.doubt = Some((command, Some(link)));
+                }
+            }
+            ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
+                let kind = snapshot.operation.latest.map(|event| event.kind);
+                let Some(BackendEventKind::OperationEnded { command_sequence }) = kind else {
+                    return;
+                };
+                let command = CommandIdentity {
+                    session_id: link.session,
+                    control_epoch: link.epoch,
+                    sequence: command_sequence,
+                };
+                let is_asked = self.seen.0 == Some(command) || self.is_about(command);
+                if is_asked {
+                    self.proofs
+                        .push(Evidence::new(Path::ReportedEnd, link.epoch));
+                }
+            }
+            ControlEvent::Connected { isolation, .. } => {
+                let is_isolated = *isolation == OperationIsolation::Verified;
+                let link = Link {
+                    is_isolated,
+                    ..link
+                };
+                self.link = Some(link);
+                let old = self.doubt.and_then(|(_, old)| old);
+                let proves = old.is_some_and(|old| {
+                    old.epoch != link.epoch
+                        && old.is_isolated
+                        && is_isolated
+                        && old.origin.is_same(&link.origin)
+                });
+                if proves {
+                    self.proofs.push(Evidence::new(Path::Isolation, link.epoch));
+                }
+            }
+            ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                result,
+                ..
+            } => {
+                let own = (link.epoch, *cleanup_id, *attempt);
+                let was_asked = self.asked.contains(&own);
+                if result.is_err() || !was_asked {
+                    return;
+                }
+                for evidence in self.proofs.iter_mut().chain(&mut self.words) {
+                    if evidence.release == Some((*cleanup_id, *attempt)) {
+                        evidence.released_us = Some(now);
+                    }
+                }
+                if let Some((origin, _)) = self.owed {
+                    if origin.is_same(&link.origin) {
+                        self.words.push(Evidence {
+                            released_us: Some(now),
+                            is_checked: true,
+                            ..Evidence::new(Path::Release, link.epoch)
+                        });
+                    }
+                }
+            }
+            ControlEvent::StateRead {
+                began_us,
+                result: Ok(reading),
+                ..
+            } if reading.health.device_locked != Some(true) => {
+                for evidence in self.proofs.iter_mut().chain(&mut self.words) {
+                    let is_later = evidence.released_us.is_some_and(|at| at <= *began_us);
+                    evidence.is_checked |= is_later && evidence.epoch == link.epoch;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_about(&self, command: CommandIdentity) -> bool {
+        self.doubt.is_some_and(|(own, _)| own == command)
+    }
+
+    fn see(&mut self, effect: &Effect) {
+        match *effect {
+            Effect::Connect {
+                session_id,
+                control_epoch,
+                target,
+            } => {
+                self.link = Some(Link {
+                    session: session_id,
+                    epoch: control_epoch,
+                    origin: Origin {
+                        target,
+                        choice: self.choice,
+                    },
+                    is_isolated: false,
+                });
+                // Nothing of an old connection counts on a new one.
+                self.proofs.clear();
+                self.words.retain(|word| word.path == Path::Release);
+            }
+            Effect::Release {
+                control_epoch,
+                cleanup_id,
+                attempt,
+                ..
+            } => {
+                self.asked.push((control_epoch, cleanup_id, attempt));
+                if self.asked.len() > 8 {
+                    self.asked.remove(0);
+                }
+                for evidence in self.proofs.iter_mut().chain(&mut self.words) {
+                    if evidence.epoch == control_epoch && evidence.released_us.is_none() {
+                        evidence.release = Some((cleanup_id, attempt));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ends(&mut self, before: Seen, effects: &[Effect]) -> Result<(), String> {
+        let after = self.seen;
+        if let Some(command) = before.0.filter(|_| before.0 != after.0) {
+            let path = effects.iter().find_map(|effect| match effect {
+                Effect::Report(Report::DoubtEnded(path)) => Some(*path),
+                _ => None,
+            });
+            let path = path.ok_or("a doubt ended without a word")?;
+            let is_proven = self
+                .proofs
+                .iter()
+                .any(|proof| proof.path == path && proof.is_complete());
+            rule!(
+                is_proven,
+                "{command:?} ended on {path:?}: {:?}",
+                self.proofs
+            );
+            self.doubt = None;
+            self.proofs.clear();
+            self.ends[path as usize] += 1;
+        }
+        if let Some(owner) = before.1.filter(|_| before.1 != after.1) {
+            let is_users = effects.contains(&Effect::Report(Report::ReleaseConfirmed));
+            let path = if is_users { Path::User } else { Path::Release };
+            let is_proven = self
+                .words
+                .iter()
+                .any(|word| word.path == path && word.is_complete());
+            rule!(is_proven, "{owner:?} ended on {path:?}: {:?}", self.words);
+            self.owed = None;
+            self.words.clear();
+            self.releases[usize::from(is_users)] += 1;
+        }
+        if before.1.is_none() {
+            self.words.clear();
+        }
+        Ok(())
+    }
+
+    fn begins(&mut self, effects: &[Effect]) -> Result<(), String> {
+        if let (Some(command), None) = (self.seen.0, self.doubt) {
+            // The state gave up on it: the target changed, or the session ended.
+            self.doubt = Some((command, self.link));
+        }
+        if let (Some(owner), None) = (self.seen.1, self.owed) {
+            let link = self.link.ok_or("nobody pressed anything")?;
+            rule!(
+                owner.control_epoch <= link.epoch,
+                "{owner:?} presses in the future"
+            );
+            self.owed = Some((link.origin, owner.control_epoch));
+            // An older release says nothing about what was pressed since then.
+            let is_new = |own: &(u64, u64, u32)| {
+                effects.iter().any(|effect| {
+                    matches!(*effect, Effect::Release { control_epoch, cleanup_id, attempt, .. }
+                        if (control_epoch, cleanup_id, attempt) == *own)
+                })
+            };
+            self.asked.retain(is_new);
+        }
+        Ok(())
+    }
+}

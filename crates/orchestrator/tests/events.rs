@@ -6,7 +6,7 @@ mod support;
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, ControlState, CoordinateMode, Delivery, ErrorKind, InputGate,
-    RecoveryReason, SessionState,
+    OperationIsolation, RecoveryReason, SessionState,
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
@@ -248,6 +248,7 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
             capabilities: Box::new(sim.capabilities.clone()),
             reports_events: true,
             called_us: 0,
+            isolation: OperationIsolation::NotGuaranteed,
         },
         connect_failed(ErrorKind::Timeout),
         ControlEvent::StateRead {
@@ -281,6 +282,7 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
             sequence: 1,
             delivery: Delivery::Unknown,
             error: None,
+            longest_us: None,
         },
         ControlEvent::Disconnected,
     ];
@@ -452,6 +454,7 @@ fn rt_06_10_every_callback_with_an_old_identity_changes_nothing() {
             sequence: 1,
             delivery: Delivery::Unknown,
             error: None,
+            longest_us: None,
         },
     ] {
         let before = sim.state.clone();
@@ -495,6 +498,7 @@ fn rt_06_12_a_second_ready_in_one_epoch_has_no_effect() {
         capabilities: Box::new(sim.capabilities.clone()),
         reports_events: true,
         called_us: 0,
+        isolation: OperationIsolation::NotGuaranteed,
     };
     assert!(sim.control(connected).is_empty());
     assert!(sim.state.same_core(&before));
@@ -567,8 +571,9 @@ fn an_end_among_lost_events_or_on_a_lost_connection_proves_nothing() {
         if ended {
             sender.send(BackendEventKind::Disconnected, sim.now);
         }
+        sim.auto.release = false;
         sim.observe(receiver.read());
-        let doubt = sim.state.doubt().expect("nothing ends it");
+        let doubt = sim.state.doubt().expect("nothing ends it before a release");
         assert_eq!(doubt.end_reported(), expected, "{lost} {ended}");
     }
 }

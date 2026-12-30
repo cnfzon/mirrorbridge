@@ -115,6 +115,7 @@ impl Scene {
                 sequence: self.sequence,
                 delivery: self.delivery,
                 error: self.error.map(Into::into),
+                longest_us: None,
             })),
             Timeout => Some(Event::Tick),
             UserStop => Some(Event::User {

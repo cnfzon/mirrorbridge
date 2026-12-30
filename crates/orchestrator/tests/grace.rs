@@ -177,6 +177,7 @@ fn a_command_that_ends_with_its_grace_time_keeps_its_result() {
             sequence,
             delivery,
             error: None,
+            longest_us: None,
         });
         assert_eq!(dropped(&sim, 0), [], "{late}");
         assert!(sim.state.doubt().is_none(), "it finished");
@@ -197,6 +198,7 @@ fn a_command_that_ends_with_its_own_limit_keeps_its_result() {
             sequence,
             delivery,
             error: None,
+            longest_us: None,
         });
         assert_eq!(dropped(&sim, 0), [], "{late}");
         assert!(sim.state.doubt().is_none(), "it finished");
@@ -224,6 +226,7 @@ fn a_command_that_ends_with_the_session_keeps_its_result() {
                 sequence: sim.sequence,
                 delivery,
                 error: None,
+                longest_us: None,
             },
         };
         let end = reduce_batch(&sim.state, [Event::Tick, finished], sim.now + MS).next;
@@ -307,6 +310,7 @@ fn rt_04_06_the_limit_closes_drops_and_releases_in_one_transition() {
         sequence,
         delivery,
         error: None,
+        longest_us: None,
     });
     assert!(sim.state.doubt().is_some());
     assert_eq!(sim.releases(), 1);
@@ -403,6 +407,7 @@ fn taking_the_command_changes_no_replay() {
             sequence: sim.sequence,
             delivery: Delivery::Submitted,
             error: None,
+            longest_us: None,
         },
     };
     let mut states: [State; 2] = [kept, taken];
@@ -438,6 +443,7 @@ fn only_the_end_of_the_running_command_counts() {
             sequence,
             delivery: Delivery::BackendAcknowledged,
             error: None,
+            longest_us: None,
         },
     };
     let sequence = 1;

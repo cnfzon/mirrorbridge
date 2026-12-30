@@ -1,6 +1,7 @@
 //! The reducer. See the description of one transition in the crate documentation.
 
 mod dispatch;
+mod recovery;
 
 use mirrorbridge_contracts::{
     CommandEnvelope, ControlState, CoordinateMode, Counter, Delivery, DeviceMetrics, ErrorKind,
@@ -11,7 +12,7 @@ use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
 #[cfg(feature = "test-fixtures")]
 use crate::admission::admit_to;
 use crate::admission::Refusal;
-use crate::cleanup::{Call, Cleanup, ReleaseOwner, Returned};
+use crate::cleanup::{Call, Cleanup, Returned};
 use crate::control::{Control, Link, RunningCommand, Validation};
 use crate::effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 #[cfg(feature = "test-fixtures")]
@@ -27,9 +28,10 @@ use crate::geometry::{
 use crate::heartbeat::CHECK_LIMIT_US;
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
+use crate::recovery::{self as past, Recovery};
 use crate::retry::{PROOF_GAP_US, STALL_US};
 use crate::state::{
-    Core, Doubt, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase, Teardown,
+    Core, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase, Teardown,
 };
 
 /// How long the teardown waits for a release. `[ASSUMPTION]`
@@ -100,8 +102,8 @@ pub fn reduce(state: &State, event: Event, now_us: u64) -> Transition<State, Eff
 /// 4. After the last event, another backend may take the place of the old one, and at most
 ///    one command is dispatched. So everything in the batch is still about the old backend.
 ///
-/// A confirmed target and "authorized again" are answers of the user to what the window
-/// showed. So they count only if they also fit the state before the batch.
+/// A confirmed target, a confirmed recovery, a retry and "authorized again" are answers of the
+/// user to what the window showed. So they count only if they also fit the state before the batch.
 ///
 /// If the next session starts in the batch, whatever ends the old one comes before the
 /// start.
@@ -326,6 +328,7 @@ fn deadline(state: &State, command_ended: bool) -> Option<u64> {
         .chain(heartbeat)
         .chain(retries)
         .chain(command.map(RunningCommand::drop_at_us))
+        .chain(past::deadlines(&state.core, session))
         .chain(stream)
         .chain(geometry)
         .chain(session.queue_deadlines())
@@ -353,6 +356,7 @@ fn fit(state: &State, event: &Event) -> Fit {
         #[cfg(feature = "test-fixtures")]
         Event::AttemptDue { session_id, .. } => *session_id,
         Event::TargetConfirmed(confirmation) => confirmation.session_id,
+        Event::RecoveryConfirmed(confirmation) => confirmation.session_id(),
         Event::Command { envelope, .. } => envelope.session_id,
     };
     let Some(session) = core.session.as_ref().filter(|session| session.id == id) else {
@@ -404,6 +408,13 @@ fn fit(state: &State, event: &Event) -> Fit {
             // The user has chosen another target since, so this one is not meant any more.
             let is_leaving = session.control.is_leaving();
             Fit::when(both_present && !is_leaving, Fit::Ignored)
+        }
+        Event::RecoveryConfirmed(confirmation) => {
+            // The question is gone as soon as anything that it depends on is different.
+            if !confirmation.answers(session.recovery.question.as_ref()) {
+                return Fit::Stale;
+            }
+            Fit::when(confirmation.parts() != (false, false), Fit::Ignored)
         }
         // A command with an old epoch is refused with a reason.
         Event::Command { .. }
@@ -728,9 +739,13 @@ fn start(
     effects: &mut Vec<Effect>,
 ) {
     let ids = &mut core.identifiers;
-    let (Some(stream_epoch), Some(geometry_epoch)) =
-        (ids.stream_epoch.advance(), ids.geometry_epoch.advance())
-    else {
+    // Without control, there is no choice that needs a number.
+    let selection = control.map_or(Some(0), |_| ids.selection.advance());
+    let (Some(stream_epoch), Some(geometry_epoch), Some(selection)) = (
+        ids.stream_epoch.advance(),
+        ids.geometry_epoch.advance(),
+        selection,
+    ) else {
         core.exhausted = true;
         return;
     };
@@ -739,9 +754,10 @@ fn start(
         revision: Counter::new(),
         teardown: None,
         stream: Stream::new(stream_epoch, retry_seed),
-        control: Control::new(control, retry_seed),
+        control: Control::new(control, selection, retry_seed),
         geometry: Geometry::new(geometry_epoch, core.now_us),
         cleanup: Cleanup::new(),
+        recovery: Recovery::default(),
         causes: ClosingCauses::new(),
         opened_us: core.now_us,
         queue: CommandQueue::default(),
@@ -800,7 +816,8 @@ impl Step<'_> {
             Event::Tick | Event::Start { .. } => {}
             Event::InputLost { .. } => self.input_lost(),
             Event::User { event, .. } => self.apply_user(event),
-            Event::TargetConfirmed(_) => self.s.control.target_confirmed = true,
+            Event::TargetConfirmed(_) => self.target_confirmed(),
+            Event::RecoveryConfirmed(confirmation) => self.recovery_confirmed(&confirmation),
             Event::Ui { event, .. } => self.apply_ui(event),
             Event::Command {
                 stream_epoch,
@@ -907,9 +924,14 @@ impl Step<'_> {
         control.retry.renew();
         control.validation = Validation::NotNeeded;
         if control.epoch == 0 {
+            let Some(selection) = self.core.identifiers.selection.advance() else {
+                self.core.exhausted = true;
+                return;
+            };
             // Nothing was connected yet. The first picture starts the connection,
             // and the first connection may use the current frame (D3).
             control.target = Some(target);
+            control.selection = selection;
             control.set(ControlState::Offline, None);
             return;
         }
@@ -1087,6 +1109,7 @@ impl Step<'_> {
             ControlEvent::Connected {
                 capabilities,
                 reports_events,
+                isolation,
                 called_us,
             } => {
                 let (id, control) = (self.s.id, &mut self.s.control);
@@ -1100,6 +1123,7 @@ impl Step<'_> {
                 control.connected = true;
                 control.capabilities = Some(*capabilities);
                 control.reports_events = reports_events;
+                control.isolation = isolation;
                 control.validator = Some(validator);
                 control.heartbeat.begin(self.core.now_us);
                 // Without authorization, only the user can go on.
@@ -1177,44 +1201,8 @@ impl Step<'_> {
                 began_us,
                 result,
             } => {
-                let control = &mut self.s.control;
-                control.check_ended(request_id);
-                let is_proof = matches!(
-                    control.validation,
-                    Validation::Reading { is_proof: true, .. }
-                );
-                // Without absolute positions, a check has one part, so this answer brings its own
-                // report. What an interrupted run said before does not matter.
-                let has_parts = result
-                    .as_ref()
-                    .is_ok_and(|reading| reading.capabilities.coordinate_mode.accepts_absolute());
-                let is_useless = has_parts && control.is_useless();
-                let saw_unlock = control.saw_unlock();
-                control.validation = Validation::NotNeeded;
-                control.heartbeat.finished(began_us, self.core.now_us);
-                match result {
-                    Ok(reading) => {
-                        let is_good = !is_useless && self.is_fresh(&reading.health, began_us);
-                        // Whatever else is wrong with the connection, the phone is locked.
-                        if reading.health.device_locked == Some(true) {
-                            self.locked_by_answer(began_us, saw_unlock);
-                        }
-                        self.state_read(*reading, began_us, is_proof, is_good);
-                    }
-                    Err(failure) => {
-                        if failure.kind == ErrorKind::DeviceLocked {
-                            // The connection works, and the next check finds out.
-                            self.s.control.owes_proof = is_proof;
-                            self.s.control.retry.charge();
-                            self.locked_by_answer(began_us, saw_unlock);
-                            return;
-                        }
-                        if is_proof && failure.kind == ErrorKind::CapabilityChanged {
-                            return self.not_proven_yet(failure);
-                        }
-                        self.check_failed(failure, is_proof);
-                    }
-                }
+                self.check_answered(request_id, began_us, result);
+                self.answer_was_used();
             }
             ControlEvent::GeometryRead {
                 request_id,
@@ -1251,11 +1239,14 @@ impl Step<'_> {
                 }
             }
             ControlEvent::CommandFinished {
-                delivery, error, ..
+                delivery,
+                error,
+                longest_us,
+                ..
             } => {
                 if let Some(command) = self.s.control.running.take() {
                     match delivery {
-                        Delivery::Unknown => self.enter_doubt(command),
+                        Delivery::Unknown => self.enter_doubt(command, longest_us),
                         Delivery::NotSent => self.not_sent(command),
                         // It was handed over and failed. Nobody knows which part of it the
                         // phone did, so everything is released.
@@ -1278,6 +1269,53 @@ impl Step<'_> {
                 }
             }
             ControlEvent::Disconnected => self.connection_ended(),
+        }
+    }
+
+    /// The answer to the check that the state waits for.
+    fn check_answered(
+        &mut self,
+        request_id: u64,
+        began_us: u64,
+        result: Result<Box<StateReading>, Failure>,
+    ) {
+        let control = &mut self.s.control;
+        control.check_ended(request_id);
+        let is_proof = matches!(
+            control.validation,
+            Validation::Reading { is_proof: true, .. }
+        );
+        // Without absolute positions, a check has one part, so this answer brings its own
+        // report. What an interrupted run said before does not matter.
+        let has_parts = result
+            .as_ref()
+            .is_ok_and(|reading| reading.capabilities.coordinate_mode.accepts_absolute());
+        let is_useless = has_parts && control.is_useless();
+        let saw_unlock = control.saw_unlock();
+        control.validation = Validation::NotNeeded;
+        control.heartbeat.finished(began_us, self.core.now_us);
+        match result {
+            Ok(reading) => {
+                let is_good = !is_useless && self.is_fresh(&reading.health, began_us);
+                // Whatever else is wrong with the connection, the phone is locked.
+                if reading.health.device_locked == Some(true) {
+                    self.locked_by_answer(began_us, saw_unlock);
+                }
+                self.state_read(*reading, began_us, is_proof, is_good);
+            }
+            Err(failure) => {
+                if failure.kind == ErrorKind::DeviceLocked {
+                    // The connection works, and the next check finds out.
+                    self.s.control.owes_proof = is_proof;
+                    self.s.control.retry.charge();
+                    self.locked_by_answer(began_us, saw_unlock);
+                    return;
+                }
+                if is_proof && failure.kind == ErrorKind::CapabilityChanged {
+                    return self.not_proven_yet(failure);
+                }
+                self.check_failed(failure, is_proof);
+            }
         }
     }
 
@@ -1356,12 +1394,12 @@ impl Step<'_> {
         let is_pressed =
             control.validator.as_ref().is_none_or(|v| !v.is_idle()) || !control.keys.is_empty();
         let duration_ms = envelope.command.duration_ms();
-        if let Some(target) = control.target {
+        if let Some(origin) = control.origin() {
             control.running = Some(RunningCommand {
                 identity: envelope.identity(),
                 duration_ms: duration_ms.unwrap_or(0),
-                backend: target.backend,
-                device: target.device,
+                origin,
+                isolation: control.isolation,
                 holds: envelope.holds(),
                 may_hold: is_pressed || envelope.holds() || duration_ms.is_some(),
                 gesture_move: envelope.gesture_move(),
@@ -1370,26 +1408,6 @@ impl Step<'_> {
                 grace_until_us: None,
                 is_dropped: false,
             });
-        }
-    }
-
-    /// The result of a command is unknown. Nothing in P1B-2 ends this.
-    fn enter_doubt(&mut self, command: RunningCommand) {
-        self.core.doubt.get_or_insert(Doubt {
-            command,
-            since_us: self.core.now_us,
-            end_reported: false,
-        });
-        self.report(Report::UnknownResult);
-        if matches!(
-            self.s.control.state,
-            ControlState::Ready | ControlState::Recovering
-        ) && self.s.control.recovery != Some(RecoveryReason::WaitingForUnlock)
-        {
-            self.s.control.set(
-                ControlState::Recovering,
-                Some(RecoveryReason::UnknownOperation),
-            );
         }
     }
 
@@ -1434,7 +1452,8 @@ impl Step<'_> {
             if !command.is_dropped {
                 self.effects.push(Effect::DropCommand(command.identity));
             }
-            self.enter_doubt(command);
+            // Nobody can ask the backend any more what it had declared.
+            self.enter_doubt(command, None);
         }
     }
 
@@ -1505,8 +1524,7 @@ impl Step<'_> {
             self.report(Report::InternalDefect);
         }
         let end = final_state(kind);
-        // In doubt, a failed release alone does not rebuild the connection (ADR-0004, point 5).
-        if failed == Failed::Cleanup && self.core.doubt.is_some() {
+        if failed == Failed::Cleanup && self.keeps_failed_release() {
             let control = &self.s.control;
             match end {
                 None => {
@@ -1640,12 +1658,7 @@ impl Step<'_> {
         }
 
         if news.operation_ended {
-            // One operation ends once. A backend that says it again and again must not keep the
-            // release going for ever.
-            let doubt = self.core.doubt.as_mut();
-            if doubt.is_some_and(|doubt| !std::mem::replace(&mut doubt.end_reported, true)) {
-                self.s.cleanup.repeat();
-            }
+            self.operation_ended();
         }
         // The channel keeps the order, so an unlock after a lock can have the same time.
         if let Some(at_us) = news.locked_us {
@@ -2007,6 +2020,9 @@ impl Step<'_> {
         self.renew_if_healthy();
 
         let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
+        if !metrics_needed || metrics.is_some() {
+            self.nothing_is_left(began_us);
+        }
         let control = &mut self.s.control;
         if self.core.doubt.is_some() {
             let reason = RecoveryReason::UnknownOperation;
@@ -2063,11 +2079,9 @@ impl Step<'_> {
         if control.is_ready() && control.is_overdue(self.core.now_us) {
             control.set(ControlState::Recovering, None);
         }
-        let Some(target) = control.target else { return };
-        let owner = ReleaseOwner {
-            backend: target.backend,
-            control_epoch: control.epoch,
-        };
+        if control.target.is_none() {
+            return;
+        }
         let id = if control.connected {
             let id = self.core.identifiers.cleanup_id.advance();
             self.core.exhausted |= id.is_none();
@@ -2075,7 +2089,7 @@ impl Step<'_> {
         } else {
             None
         };
-        if let Some(call) = self.s.cleanup.begin(owner, id) {
+        if let Some(call) = self.s.cleanup.begin(id) {
             self.release(call);
         }
     }
@@ -2127,10 +2141,14 @@ impl Step<'_> {
             return;
         }
         match self.s.cleanup.returned(result.is_ok()) {
-            Returned::Released => self.s.control.has_released = true,
+            Returned::Released => {
+                self.s.control.has_released = true;
+                self.released();
+            }
             Returned::Failed => {
                 self.s.control.has_released = false;
                 self.s.control.retry.end_span();
+                self.release_was_refused();
                 let failure = result.err().unwrap_or(ErrorKind::Internal.into());
                 self.control_failed(failure, Failed::Cleanup, refusal);
             }
@@ -2162,11 +2180,13 @@ impl Step<'_> {
         self.expire_commands();
         self.limit_command(moment);
         if was_open && (!self.s.is_open() || self.needs_cleanup) {
+            self.owe_release();
             self.begin_cleanup();
         }
         if self.is_running() {
             self.advance_control(moment);
         }
+        self.advance_recovery(moment);
         self.stop_if_exhausted();
         self.assign_causes();
         if !was_open && self.s.is_open() {
@@ -2487,7 +2507,11 @@ impl Step<'_> {
             // Whatever else is in the batch is about the old connection, and it can still show
             // something that the next one has to know: a locked phone, or one that turned.
             if may_connect {
-                control.change_target(next, now_us);
+                let Some(selection) = self.core.identifiers.selection.advance() else {
+                    self.core.exhausted = true;
+                    return;
+                };
+                control.change_target(next, selection, now_us);
                 control.retry.begin_first(now_us);
                 self.connect();
             }
@@ -2527,6 +2551,10 @@ impl Step<'_> {
             }
             return;
         }
+        if may_connect && self.rebuild_for_isolation() {
+            return;
+        }
+        let control = &mut self.s.control;
         let is_useful = !(control.is_ready() && control.awaits_unlock);
         let is_needed = control.validation == Validation::Needed && is_useful;
         // A heartbeat also goes on while a release is missing, and only the call has priority:
@@ -2556,9 +2584,14 @@ impl Step<'_> {
         let s = &mut self.s;
         let control = &s.control;
         let has_control = control.target.is_some();
+        // What this connection has to release, or what another one still owes.
+        let is_owed = has_control && self.core.obligation.is_some();
         // ValidationActive belongs to P4B.
         for (cause, present) in [
-            (ClosingCause::ReleasePending, s.cleanup.is_pending()),
+            (
+                ClosingCause::ReleasePending,
+                s.cleanup.is_pending() || is_owed,
+            ),
             (ClosingCause::DeviceLocked, control.locked),
             (
                 ClosingCause::AuthorizationRequired,
@@ -2621,7 +2654,8 @@ impl Step<'_> {
             return false;
         }
         self.abandon_command();
-        if self.s.cleanup.is_pending() {
+        let is_owed = self.s.control.target.is_some() && self.core.obligation.is_some();
+        if self.s.cleanup.is_pending() || is_owed {
             self.report(Report::ReleaseUnconfirmed);
         }
         true

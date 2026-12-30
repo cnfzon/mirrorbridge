@@ -10,7 +10,7 @@ use mirrorbridge_contracts::{
 };
 
 use crate::admission::{admit_again, Refusal};
-use crate::cleanup::{Cleanup, ReleaseOwner};
+use crate::cleanup::Cleanup;
 use crate::control::{Control, RunningCommand};
 use crate::event::{DeviceHandle, Subsystem};
 use crate::evidence::{OrientationRecords, Versions};
@@ -21,6 +21,10 @@ use crate::liveness::EvidenceView;
 use crate::liveness::{Liveness, PipelineFault, StreamAssessment, StreamConditions};
 use crate::pace::dispatch_rate;
 use crate::queue::{CommandQueue, CommandResult, QueuedCommand};
+use crate::recovery::{
+    is_original, way_of_doubt, way_of_release, Obligation, Recovery, RecoveryStatus, ReleaseOwner,
+    PATH_A_US,
+};
 use crate::retry::{Retry, RetryStatus};
 use crate::session::SessionInputs;
 
@@ -33,16 +37,24 @@ pub(crate) struct Identifiers {
     pub cleanup_id: Counter,
     pub request_id: Counter,
     pub probe_id: Counter,
+    /// The choices of a control target (ADR-0012, point 2).
+    pub selection: Counter,
 }
 
 /// A command whose result is unknown. It may still run on the phone (ADR-0004,
 /// point 5, and D4).
 ///
-/// It belongs to the process and not to a session. Nothing ends it yet.
+/// It belongs to the process and not to a session. Only one of the three [`Path`](crate::Path)s
+/// ends it, and no time does. What the caller heard about the command stays
+/// [`Unknown`](mirrorbridge_contracts::Delivery::Unknown) also after that, and nothing sends it
+/// again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Doubt {
     pub(crate) command: RunningCommand,
     pub(crate) since_us: u64,
+    /// When the operation can no longer act, by what its backend declared when the command was
+    /// handed over. `None` if it declared nothing, or if no clock can show that time.
+    pub(crate) limit_us: Option<u64>,
     pub(crate) end_reported: bool,
 }
 
@@ -56,19 +68,31 @@ impl Doubt {
     /// Category of the backend that ran it.
     #[must_use]
     pub const fn backend(&self) -> BackendKind {
-        self.command.backend
+        self.command.origin.backend
     }
 
     /// The affected device, or `None` if it was not identified. Never log it.
     #[must_use]
     pub const fn device(&self) -> Option<DeviceHandle> {
-        self.command.device
+        self.command.origin.device
     }
 
     /// When the result became unknown, in monotonic microseconds.
     #[must_use]
     pub const fn since_us(&self) -> u64 {
         self.since_us
+    }
+
+    /// From this time on, the operation can no longer act, as its backend declared. `None` if
+    /// nobody knows. This time alone ends nothing.
+    #[must_use]
+    pub const fn limit_us(&self) -> Option<u64> {
+        self.limit_us
+    }
+
+    /// Until when the original connection only waits for the reported end.
+    pub(crate) const fn waits_until_us(&self) -> u64 {
+        self.since_us.saturating_add(PATH_A_US)
     }
 
     /// The planned length of the command.
@@ -91,8 +115,9 @@ impl fmt::Debug for Doubt {
         f.debug_struct("Doubt")
             .field("control_epoch", &self.command.identity.control_epoch)
             .field("sequence", &self.command.identity.sequence)
-            .field("backend", &self.command.backend)
+            .field("backend", &self.command.origin.backend)
             .field("since_us", &self.since_us)
+            .field("limit_us", &self.limit_us)
             .field("end_reported", &self.end_reported)
             .finish_non_exhaustive()
     }
@@ -207,6 +232,7 @@ pub(crate) struct Session {
     pub control: Control,
     pub geometry: Geometry,
     pub cleanup: Cleanup,
+    pub recovery: Recovery,
     pub causes: ClosingCauses,
     /// When the gate opened last. Older commands are refused.
     pub opened_us: u64,
@@ -304,6 +330,7 @@ pub(crate) struct Core {
     /// A counter ended. Input stays closed until the process ends.
     pub exhausted: bool,
     pub doubt: Option<Doubt>,
+    pub obligation: Option<Obligation>,
     pub records: Option<OrientationRecords>,
     pub versions: Option<Versions>,
     pub session: Option<Session>,
@@ -540,6 +567,32 @@ impl State {
         self.core.doubt.as_ref()
     }
 
+    /// How a doubt or a release from before can end, and what stands in the way. `None` if there
+    /// is neither. The window shows it, because nothing else says why input stays closed.
+    #[must_use]
+    pub fn recovery(&self) -> Option<RecoveryStatus> {
+        let core = &self.core;
+        let session = core.session.as_ref();
+        let (doubt, release) = (way_of_doubt(core, session), way_of_release(core, session));
+        if doubt.is_none() && release.is_none() {
+            return None;
+        }
+        let hears_end = session.is_some_and(|session| {
+            let is_silent = core.doubt.is_none_or(|doubt| doubt.end_reported);
+            is_original(core, session)
+                && session.teardown.is_none()
+                && session.control.reports_events
+                && !session.control.is_dying
+                && !is_silent
+        });
+        Some(RecoveryStatus {
+            doubt,
+            release,
+            hears_end,
+            question: session.and_then(|session| session.recovery.question),
+        })
+    }
+
     /// The automatic reconnect that a side asks for and that has not started.
     #[must_use]
     pub fn needed_attempt(&self, subsystem: Subsystem) -> Option<u64> {
@@ -602,10 +655,12 @@ impl State {
         session.map_or(0, |session| session.retry(subsystem).starts())
     }
 
-    /// The connection on which something may still be pressed.
+    /// The connection on which something may still be pressed, also after its session. It keeps
+    /// input closed until the same origin has released everything, or until the user has
+    /// confirmed it (ADR-0012).
     #[must_use]
     pub fn release_owner(&self) -> Option<ReleaseOwner> {
-        self.core.session.as_ref()?.cleanup.owner()
+        self.core.obligation.map(|obligation| obligation.owner())
     }
 
     /// The closing cause is set.
@@ -631,6 +686,8 @@ pub enum TestCounter {
     RequestId,
     /// Probes.
     ProbeId,
+    /// Choices of a control target.
+    Selection,
     /// Revision of the current session's snapshot.
     Revision,
     /// Sequence of the commands of the current connection.
@@ -650,6 +707,7 @@ impl State {
             TestCounter::CleanupId => &mut ids.cleanup_id,
             TestCounter::RequestId => &mut ids.request_id,
             TestCounter::ProbeId => &mut ids.probe_id,
+            TestCounter::Selection => &mut ids.selection,
             TestCounter::Sequence => {
                 if let Some(session) = &mut self.core.session {
                     session.control.last_sequence = u64::MAX - remaining;

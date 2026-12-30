@@ -24,15 +24,15 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_orchestrator::{
     next_deadline, reduce, ClosingCause, ClosingCauses, ControlEvent, Effect, Event,
-    GeometryReading, PipelineHealth, StreamEvent, Subsystem, TargetConfirmation, UiEvent,
-    UserEvent, MAX_EFFECTS, STOP_LIMIT_US,
+    GeometryReading, PipelineHealth, RecoveryConfirmation, StreamEvent, Subsystem,
+    TargetConfirmation, UiEvent, UserEvent, MAX_EFFECTS, STOP_LIMIT_US,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use random::{mode, step, Step, World};
 use runner::Met;
-use support::{acknowledgement, connect_failed, dpi, key, other_target, Sim, MS};
+use support::{acknowledgement, connect_failed, dpi, key, other_target, Sim, MS, YES};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B02;
@@ -80,6 +80,8 @@ fn acts(effect: &Effect) -> bool {
         Effect::ReadState { .. }
             | Effect::ReadGeometry { .. }
             | Effect::PresentGeometry(_)
+            | Effect::AskRecovery(_)
+            | Effect::WithdrawRecovery { .. }
             | Effect::Report(_)
     )
 }
@@ -237,6 +239,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
             sequence: u64::MAX,
             delivery: Delivery::Unknown,
             error: None,
+            longest_us: None,
         },
     ] {
         events.push(Event::Control {
@@ -441,11 +444,13 @@ fn p7_an_old_acknowledgement_never_ends_a_new_barrier() {
     old.at_least(CASES / 10);
 }
 
-/// P8 and P1B2-D4-01.
+/// P8 and P1B2-D4-01. Since S6, a doubt can end, but only with a proof that [`Sim`] finds in
+/// its own books. Until then, nothing works.
 #[test]
 fn p8_a_doubt_never_ends_by_itself() {
     let restarted = Met::new("another session ran after the doubt");
     let reconnected = Met::new("another control connection was opened after the doubt");
+    let proven = Met::new("a proof ended the doubt");
     let steps = (mode(), vec(step(), 1..=MAX_STEPS));
     check("P8 unknown result", steps, |(mode, steps)| {
         let mut world = World::new(mode, true);
@@ -453,13 +458,23 @@ fn p8_a_doubt_never_ends_by_itself() {
         let command = world.sim.state.doubt().map(|d| d.command());
         let (session, epoch) = (world.sim.session, world.sim.control_epoch());
         for step in steps {
+            let proofs = world.sim.ledger.ends;
             world.apply(step);
+            if world.sim.ledger.ends != proofs {
+                proven.count(true);
+                return Ok(());
+            }
             prop_assert_eq!(world.sim.state.doubt().map(|d| d.command()), command);
             prop_assert!(!world.sim.is_open());
             prop_assert_ne!(world.sim.view().control.state, ControlState::Ready);
         }
         // Also not if everything else works again.
+        let proofs = world.sim.ledger.ends;
         world.recover();
+        if world.sim.ledger.ends != proofs {
+            proven.count(true);
+            return Ok(());
+        }
         prop_assert_eq!(world.sim.state.doubt().map(|d| d.command()), command);
         prop_assert!(!world.sim.is_open());
         restarted.count(world.sim.session != session);
@@ -468,6 +483,7 @@ fn p8_a_doubt_never_ends_by_itself() {
     });
     restarted.at_least(CASES / 20);
     reconnected.at_least(CASES / 5);
+    proven.at_least(CASES / 200);
 }
 
 const ALL_CAUSES: [ClosingCause; 8] = [
@@ -585,6 +601,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
             sequence: sim.sequence,
             delivery: Delivery::Unknown,
             error: None,
+            longest_us: None,
         }),
     ];
     for event in [
@@ -607,6 +624,10 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
                 attempt_id,
             });
         }
+    }
+    if let Some(question) = sim.question() {
+        let answer = RecoveryConfirmation::new(question, YES, YES);
+        events.push(Event::RecoveryConfirmed(Box::new(answer)));
     }
     if sim.releases() > 0 {
         let (_, cleanup_id, attempt) = sim.release();
@@ -637,6 +658,13 @@ fn p10_a_repeated_event_has_no_second_effect() {
                 "{:?} causes {:?}",
                 event,
                 twice.effects
+            );
+            // Only the user can make a question new, by confirming the target again (UC-07).
+            let asks = |effect: &Effect| matches!(effect, Effect::AskRecovery(_));
+            prop_assert!(
+                !twice.effects.iter().any(asks) || matches!(event, Event::TargetConfirmed(_)),
+                "{:?} asks again",
+                event
             );
         }
         Ok(())

@@ -48,14 +48,25 @@
 //!
 //! The stream and control each have a budget and a schedule in the state. An automatic
 //! start is decided at the end of a transition, after everything that arrived with it. It
-//! sends no command again and ends no doubt, no owed release and no lock.
+//! sends no command again, and by itself it ends no doubt, no owed release and no lock.
 //! [`State::retry_status`] shows a copy of the schedule (ADR-0006, ADR-0014, ADR-0024 to
 //! ADR-0027).
 //!
+//! # What is left of the past
+//!
+//! After an unknown result, input stays closed until one of three things has happened, and
+//! after it a new release and a new good check. The backend reports the end of the operation on
+//! the same connection, or a new connection is provably out of its reach, or the user answers
+//! [`Effect::AskRecovery`]. Time alone never does it, and no command is sent again. Something
+//! that may still be pressed is a second entry with its own end: only the backend that pressed
+//! it can release it, or the user has to say so. [`State::recovery`] shows both (ADR-0012,
+//! ADR-0013, ADR-0028).
+//!
 //! # Limits
 //!
-//! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
-//!   reused and never wrap. When one ends, control fails and input stays closed.
+//! - Epochs, cleanup IDs, probe IDs, choices of a target and request IDs belong to the
+//!   process. They are never reused and never wrap. When one ends, control fails and input
+//!   stays closed.
 //! - At most [`MAX_QUEUED`] commands with [`MAX_QUEUED_BYTES`] bytes of variable data
 //!   wait. The queue owns no more memory for that data than its size, whatever the
 //!   window allocated. At most [`MAX_PRESSED_KEYS`] keys are pressed. The backend's abilities
@@ -66,8 +77,8 @@
 //!
 //! # Not implemented yet
 //!
-//! Every way out of a [`Doubt`] belongs to the next step of P1B-3. Until then, a doubt keeps
-//! input closed until the process ends, also after a reconnect.
+//! Nothing here survives the end of the process: a [`Doubt`] or a pending release that is left
+//! then is lost (KI-17).
 
 mod actor;
 mod admission;
@@ -85,6 +96,7 @@ mod inbox;
 mod liveness;
 mod pace;
 mod queue;
+mod recovery;
 mod reducer;
 mod retry;
 mod session;
@@ -92,7 +104,6 @@ mod state;
 
 pub use actor::{Actor, Ports, Timer, Turn};
 pub use admission::{admit, may_dispatch, Refusal};
-pub use cleanup::ReleaseOwner;
 pub use coalesce::merge_relative;
 pub use effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 pub use event::{
@@ -118,6 +129,10 @@ pub use pace::MAX_DISPATCH_RATE_HZ;
 pub use queue::{
     CommandOutcome, CommandResult, InputIdentity, QueuedCommand, EVIDENCE_WAIT_US,
     MAX_PRESSED_KEYS, MAX_QUEUED, MAX_QUEUED_BYTES, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
+};
+pub use recovery::{
+    AskedOperation, AskedRelease, Obstacle, Path, RecoveryConfirmation, RecoveryQuestion,
+    RecoveryStatus, ReleaseOwner, Statements, Way, PATH_A_US,
 };
 pub use reducer::{
     next_deadline, reduce, reduce_batch, Transition, GRACE_US, RELEASE_LIMIT_US, STOP_LIMIT_US,

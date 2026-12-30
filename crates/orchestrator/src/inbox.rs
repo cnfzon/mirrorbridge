@@ -47,10 +47,10 @@ use crate::queue::{discard_spare_memory, Rules, MAX_QUEUED, MAX_QUEUED_BYTES};
 /// that the reducer is about to start, and the one that waits to be started.
 const SESSIONS: usize = 3;
 /// Places for the events of one session, without its commands: `UserStop`, two chosen
-/// targets, two other decisions of the user, the lost input, the confirmed target, the area
-/// and the scaling with one earlier value each, the picture that was shown, and two
-/// reconnects.
-const PER_SESSION: usize = 1 + 2 + 2 + 1 + 1 + 2 + 2 + 1 + 2;
+/// targets, two other decisions of the user, the lost input, the confirmed target, the
+/// confirmed recovery, the area and the scaling with one earlier value each, the picture that
+/// was shown, and two reconnects.
+const PER_SESSION: usize = 1 + 2 + 2 + 1 + 1 + 1 + 2 + 2 + 1 + 2;
 /// Places for the events of the current stream, as in [`Kind::rule`]. Two senders, a
 /// revision, two of each kind of pipeline report before and after each sender, one gap, one
 /// periodic message, four frames, four probes, four answers and three kinds of end.
@@ -384,6 +384,7 @@ enum Kind {
     Reauthorized,
     InputLost,
     Confirmed,
+    Recovery,
     Area,
     Dpi,
     Presented,
@@ -436,6 +437,7 @@ impl Kind {
             },
             Event::InputLost { .. } => Self::InputLost,
             Event::TargetConfirmed(_) => Self::Confirmed,
+            Event::RecoveryConfirmed(_) => Self::Recovery,
             Event::Ui { event, .. } => match event {
                 UiEvent::AreaChanged(_) => Self::Area,
                 UiEvent::DpiChanged(_) => Self::Dpi,
@@ -477,6 +479,7 @@ impl Kind {
             | Self::Retry
             | Self::Reauthorized
             | Self::Confirmed
+            | Self::Recovery
             | Self::Presented
             | Self::Revision
             | Self::Missing
@@ -697,7 +700,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::liveness::{EvidenceSupport, PipelineReport};
     use crate::{
-        ControlEvent, ControlTarget, Crop, SenderAppearance, TargetConfirmation, Versions,
+        ControlEvent, ControlTarget, Crop, RecoveryConfirmation, RecoveryQuestion,
+        SenderAppearance, Statements, TargetConfirmation, Versions,
     };
 
     const SESSION: u128 = 7;
@@ -787,6 +791,13 @@ pub(crate) mod tests {
         }
     }
 
+    fn confirmed(session_id: u128, request_id: u64) -> Event {
+        let question = RecoveryQuestion::for_test(request_id, session_id, (EPOCH, 1), None, None);
+        let nothing = Statements::default();
+        let answer = RecoveryConfirmation::new(question, nothing, nothing);
+        Event::RecoveryConfirmed(Box::new(answer))
+    }
+
     /// Every event that has a place, with a value that differs in every round.
     fn everything(session_id: u128, round: u64) -> Vec<Event> {
         let user = |event| Event::User { session_id, event };
@@ -813,6 +824,7 @@ pub(crate) mod tests {
                 stream_epoch: EPOCH,
                 control_epoch: round,
             }),
+            confirmed(session_id, round),
             ui(UiEvent::AreaChanged(Some(content))),
             ui(UiEvent::DpiChanged(
                 Dpi::new(96 + round as u32).expect("valid"),

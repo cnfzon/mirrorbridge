@@ -106,6 +106,7 @@ fn rt_04_26_busy_the_command_is_given_up_and_released_before_the_read() {
     for (gesture, command) in [(Some(1), long_press()), (None, tap()), (None, motion())] {
         let mut rig = ready(CoordinateMode::Both);
         rig.stage().is_manual = true;
+        let is_reported = matches!(command, ControlCommand::LongPress { .. });
         let id = rig.begin(gesture, command);
         rig.run(20 * MS);
         rig.clear();
@@ -121,7 +122,16 @@ fn rt_04_26_busy_the_command_is_given_up_and_released_before_the_read() {
         );
         assert_eq!(rig.calls(Method::Release), 1, "one is enough");
         rig.run(5_000 * MS);
-        assert!(rig.state().doubt().is_some() && !rig.is_open());
+        // The long press ends later, and the phone reports it (path A). The others had ended
+        // before the call was given up, so nobody ever says it.
+        let releases = 1 + usize::from(is_reported);
+        assert_eq!(
+            rig.calls(Method::Release),
+            releases,
+            "one more after the end"
+        );
+        assert_eq!(rig.state().doubt().is_none(), is_reported);
+        assert_eq!(opens_again(&mut rig), is_reported);
         assert_eq!(rig.executions(), 0, "nothing is sent again");
         rig.check();
         rig.check_replay();

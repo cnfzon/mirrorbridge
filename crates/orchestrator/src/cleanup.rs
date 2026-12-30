@@ -2,21 +2,9 @@
 //!
 //! One invalidation creates one request, and one request has at most one call of
 //! `release_all()` in progress. Only the success of the newest attempt ends it.
-
-use mirrorbridge_contracts::BackendKind;
-
-/// The connection on which something may still be pressed.
-///
-/// ADR-0003 lets the cleanup of the next connection end the request, also after
-/// a backend switch. This value makes that case visible (KI-18). It decides
-/// nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReleaseOwner {
-    /// Category of the backend.
-    pub backend: BackendKind,
-    /// Its control epoch.
-    pub control_epoch: u64,
-}
+//!
+//! A request belongs to one connection. Whether something that was pressed before is still
+//! owed is another question, see [`Obligation`](crate::recovery::Obligation) (ADR-0012).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -56,7 +44,8 @@ pub(crate) enum Returned {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cleanup {
     step: Step,
-    owner: Option<ReleaseOwner>,
+    /// The newest call of this connection that returned.
+    last: Option<Call>,
     /// This call had not returned when the connection ended. Its result does not count, but it
     /// can still show that the phone is locked.
     lost: Option<Call>,
@@ -66,7 +55,7 @@ impl Cleanup {
     pub const fn new() -> Self {
         Self {
             step: Step::Clean,
-            owner: None,
+            last: None,
             lost: None,
         }
     }
@@ -81,15 +70,10 @@ impl Cleanup {
         matches!(self.step, Step::Pending { .. })
     }
 
-    pub const fn owner(&self) -> Option<ReleaseOwner> {
-        self.owner
-    }
-
     /// Starts a request, because an open gate closed or a new control epoch is
     /// connected. `cleanup_id` is `None` if no connection can be used, and the
     /// next control epoch has to clean up.
-    pub fn begin(&mut self, owner: ReleaseOwner, cleanup_id: Option<u64>) -> Option<Call> {
-        self.owner.get_or_insert(owner);
+    pub fn begin(&mut self, cleanup_id: Option<u64>) -> Option<Call> {
         let Some(id) = cleanup_id else {
             self.step = Step::WaitsForEpoch;
             return None;
@@ -117,6 +101,7 @@ impl Cleanup {
         if self.is_pending() {
             self.step = Step::WaitsForEpoch;
         }
+        self.last = None;
     }
 
     /// Whether this call had not returned when the connection ended.
@@ -141,6 +126,27 @@ impl Cleanup {
         }
     }
 
+    /// The same, also if the last call has returned already, whatever its result was (KI-38).
+    /// Returns the call to make now. `None` if it has to wait for the running one, or if this
+    /// connection has made none.
+    pub fn again(&mut self) -> Option<Call> {
+        if self.is_calling() {
+            self.repeat();
+            return None;
+        }
+        let last = self.last?;
+        let call = Call {
+            cleanup_id: last.cleanup_id,
+            attempt: last.attempt.saturating_add(1),
+        };
+        self.step = Step::Pending {
+            id: call.cleanup_id,
+            attempt: call.attempt,
+            calling: call.attempt,
+        };
+        Some(call)
+    }
+
     /// Whether this call belongs to the current request and has not returned yet.
     pub fn awaits(&self, call: Call) -> bool {
         matches!(self.step, Step::Pending { id, calling, .. }
@@ -162,9 +168,14 @@ impl Cleanup {
                     attempt: *attempt,
                 });
             }
+            self.last = Some(Call {
+                cleanup_id: *id,
+                attempt: *attempt,
+            });
         }
         if success {
-            *self = Self::new();
+            self.step = Step::Clean;
+            self.lost = None;
             Returned::Released
         } else {
             self.step = Step::WaitsForEpoch;

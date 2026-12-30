@@ -13,8 +13,8 @@
 | [0009](0009-event-sender-guarantee.md) | What an event sender guarantees | **Accepted** 2026-12-26 | First real backend, E1 or P4 |
 | [0010](0010-scroll-position-by-coordinate-mode.md) | Scroll position by coordinate mode | **Accepted** 2026-12-26 | P1B-2 |
 | [0011](0011-late-probe-answers.md) | What a late probe answer changes | **Accepted** 2026-12-27, option 1 | P1B-3 |
-| [0012](0012-release-ownership.md) | A pending release belongs to the backend that caused it | Proposed. Direction approved. | A second real backend |
-| [0013](0013-user-confirmed-recovery.md) | Recovery confirmed by the user, also in a later session | Proposed. Design accepted with constraints. | P1B-3, path C |
+| [0012](0012-release-ownership.md) | A pending release belongs to the backend that caused it | **Accepted** 2026-12-30, with 0013 | P1B-3, step S6 |
+| [0013](0013-user-confirmed-recovery.md) | Recovery confirmed by the user, also in a later session | **Accepted** 2026-12-30, with 0012 | P1B-3, step S6 |
 | [0014](0014-first-reconnect-after-a-close.md) | The first reconnect after a reported close | **Accepted** 2026-12-29, option B | P1B-3, step S5 |
 | [0015](0015-grace-time-of-unlisted-causes.md) | Grace time of closing causes that ADR-0004 does not list | **Accepted** 2026-12-28 | P1B-3, step S3 |
 | [0016](0016-heartbeat-schedule.md) | When the control connection is checked, and who waits for whom | **Accepted** 2026-12-28 | P1B-3, step S4 |
@@ -29,6 +29,7 @@
 | [0025](0025-healthy-for-thirty-seconds.md) | What "healthy for 30 seconds" means | **Accepted** 2026-12-29, option D | P1B-3, step S5 |
 | [0026](0026-retry-hint-of-a-backend.md) | How long a backend may ask to wait | **Accepted** 2026-12-29, option D | P1B-3, step S5 |
 | [0027](0027-stream-attempt-without-a-picture.md) | A stream attempt that brings no sender or no picture | **Accepted** 2026-12-29 | P1B-3, step S5 |
+| [0028](0028-no-rebuild-without-isolation.md) | No rebuild after 2,000 ms without isolation | **Accepted** 2026-12-30 | P1B-3, step S6 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

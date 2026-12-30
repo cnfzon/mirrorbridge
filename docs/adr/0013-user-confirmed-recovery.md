@@ -1,11 +1,13 @@
 # ADR-0013: Recovery confirmed by the user, also in a later session
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-30, by the maintainer in Master Task 007.6, rulings D1 and D3, as a pair with [ADR-0012](0012-release-ownership.md). The [ruling](#ruling) says what was added.
 - Date: 2026-12-26
-- Amends: [ADR-0004](0004-control-contract-amendments.md), point 5, path C
+- Amends: [ADR-0004](0004-control-contract-amendments.md), point 5, path C; [ADR-0012](0012-release-ownership.md), point 4, for the answer of the user
+- Amended by: [ADR-0028](0028-no-rebuild-without-isolation.md), which says when path A has given no proof (condition 2)
 - Classification: Missing requirement
 
-Not accepted. The maintainer accepted the design with safety constraints on 2026-12-26. This record writes them down and lists the [changes to ADR-0004](#changes-to-adr-0004) for a formal ruling. P1B-3 implements it, not before.
+The maintainer accepted the design with safety constraints on 2026-12-26 and the record on 2026-12-30, with all five [changes to ADR-0004](#changes-to-adr-0004). Step S6 of P1B-3 implements it.
 
 It covers one process. A doubt from an earlier process is [ADR-0008](0008-unknown-operation-persistence.md), which stays proposed.
 
@@ -143,3 +145,14 @@ Mock backend and virtual time, in P1B-3. Counted apart from the 122 contracts. R
 | UC-15 | `OperationEnded` arrives while the question is open | Path A ends the doubt, the question is withdrawn |
 | UC-16 | User keeps mirroring, or stops the session | Input closed, doubt stays |
 | UC-17 | `Debug` output of request and answer | No device reference or content |
+
+## Ruling
+
+The maintainer decided on 2026-12-30:
+
+1. **`longest_operation` is accepted** with the signature and the default of point 1. It is the only new method of the trait. Every real backend keeps `None` until P4A or P4B has evidence that can be reviewed. The mock may declare a limit.
+2. **The value belongs to the command.** It is read when the command is dispatched, counts from the moment when the result became unknown, and is never replaced by the value of another backend. A missing value, one that cannot be represented, an overflow of the time, or a doubt about the origin means: path C is not available. The nominal length of a gesture, the timeout of `execute`, a guess and the largest measured value are no replacement.
+3. **A question can have a second part for an obligation**, and can consist of that part alone. Conditions 3 and 5 of point 1 hold for it as well. Conditions 1, 2 and 4 are about a doubt and do not. Its identity is that of ADR-0012, and it is compared like the fields of point 3.
+4. **The statements** are "This is the affected phone" and "The earlier operation has stopped, and no key or touch is still held". Each part needs both.
+5. **An answer counts only for a question that was shown before.** A question that is created in the same batch as the answer cannot be the one that the user saw.
+6. **If a valid `OperationEnded` arrives while the question is open,** the question is withdrawn and path A goes on. There is one cleanup for it and no second one for the question.

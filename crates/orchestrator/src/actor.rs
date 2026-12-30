@@ -1218,8 +1218,7 @@ mod tests {
         let purpose = core.next_call().expect("the disconnect");
         core.answer_without_backend(purpose);
         assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
-        core.answers.clear();
-        assert!(core.next_call().is_none());
+        assert!(core.places.is_empty(), "nobody answers it twice");
     }
 
     /// The state hears of the end, and the backend hears nothing.

@@ -1008,6 +1008,7 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
         ("P3: the window counted from a late call", 700),
         ("P4: a cooldown ended with a start", 10_000),
         ("P7: an event met a plan and left it", 500_000),
+        ("P7: a start without a call was none", 50),
         ("P8: a planned start came", 200_000),
         ("P10: an error for the user", 5_000),
         ("P11: the user stopped a session", 3_000),

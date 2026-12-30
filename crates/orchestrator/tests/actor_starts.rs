@@ -22,7 +22,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, Effect, Event, RetryStatus, StreamEvent, Subsystem, Turn, UiEvent, UserEvent,
 };
 use plan::{stream_delay, BASES, S, SEED};
-use rig::{Mark, Method, Point, Rig, Shared};
+use rig::{Mark, Method, Note, Point, Rig, Shared};
 use support::{area, dpi, motion, MS};
 
 /// The limit of one `connect()` and of one `disconnect()`.
@@ -1251,6 +1251,38 @@ fn ki_40_a_lost_authorization_after_the_decision() {
             assert_eq!(control(&rig), ControlState::Unauthorized, "{story}");
             assert_eq!(connects(&rig).len(), 1, "{story}");
         }
+        finish(&rig);
+    }
+}
+
+/// Nobody can know when a call has returned before the next look at the clock. So the five minutes
+/// begin when the state hears of the first refusal. If the thread sleeps before that, they begin
+/// later, and end later.
+#[test]
+fn ki_40_the_five_minutes_begin_when_the_refusal_is_heard() {
+    for sleep in [0, MS, 10 * S] {
+        let (mut rig, _) = first_hangs(SEED, Closing::Takes(MS));
+        rig.is_strict = false;
+        Way::Hint.plan(&rig);
+        let clock = rig.clock.clone();
+        let mut is_done = false;
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            let has_refused = || {
+                let stage = shared.lock().expect("no panic");
+                let returned = Note::Call(Method::Connect, Mark::Returned);
+                stage.journal.iter().any(|(_, note)| *note == returned)
+            };
+            if point == Point::Clock && !is_done && has_refused() {
+                is_done = true;
+                clock.advance_by(sleep);
+            }
+        }));
+        rig.run(HOUR);
+        let refused = rig.times(|m| m == Method::Connect, Mark::Returned)[0];
+        let calls = connects(&rig);
+        // The hint is a lower limit from the same moment on, 1 ms shorter.
+        assert_eq!(calls[1..], [refused + sleep + LOCK_PAUSE - MS], "{sleep}");
+        assert_eq!(control(&rig), ControlState::Failed, "{sleep}");
         finish(&rig);
     }
 }

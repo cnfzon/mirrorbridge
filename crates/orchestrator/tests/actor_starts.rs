@@ -15,7 +15,7 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    ControlError, ControlState, CoordinateMode, Delivery, ErrorKind, StreamState,
+    Clock, ControlError, ControlState, CoordinateMode, Delivery, ErrorKind, StreamState,
 };
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{
@@ -908,6 +908,42 @@ fn cr_54_no_call_begins_at_the_end_of_the_five_minutes() {
             assert_eq!(control(&rig), ControlState::Ready, "{story}");
             finish(&rig);
         }
+    }
+}
+
+/// Between the decision and the backend, the actor looks at the clock once. So no look can find the
+/// end of the five minutes without preventing the call. The next ones come when the call has begun.
+#[test]
+fn cr_54_no_look_at_the_clock_comes_between_the_last_one_and_the_call() {
+    for (way, number) in Way::ALL
+        .into_iter()
+        .flat_map(|way| [0, 1, 2].map(|number| (way, number)))
+    {
+        let (mut rig, due) = before_the_last_start(SEED, way);
+        let clock = rig.clock.clone();
+        let mut looks = None;
+        rig.is_strict = false;
+        rig.stage().hook = Some(Box::new(move |point, _| match point {
+            Point::Transitioned if looks.is_none() && clock.now_us() == due => looks = Some(0),
+            Point::Clock => {
+                if looks == Some(number) {
+                    clock.advance_by(MS);
+                }
+                looks = looks.map(|count| count + 1);
+            }
+            _ => {}
+        }));
+        rig.run_until(due);
+        rig.run(MS);
+        let calls = connects(&rig);
+        let is_made = number > 0;
+        assert_eq!(
+            calls.len(),
+            way.last() - usize::from(!is_made),
+            "{way:?} {number}"
+        );
+        assert_eq!(calls.last() == Some(&due), is_made, "{way:?} {number}");
+        finish(&rig);
     }
 }
 

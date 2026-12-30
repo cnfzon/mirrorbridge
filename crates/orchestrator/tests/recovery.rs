@@ -14,8 +14,9 @@ use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     next_deadline, AskedOperation, AskedRelease, ClosingCause, CommandOutcome, ControlEvent,
     ControlTarget, DeviceHandle, Effect, Event, Obstacle, Path, PipelineHealth,
-    RecoveryConfirmation, RecoveryQuestion, Refusal, ReleaseOwner, Report, Statements, StreamEvent,
-    Subsystem, TargetConfirmation, TestCounter, UiEvent, UserEvent, Way, PATH_A_US,
+    RecoveryConfirmation, RecoveryQuestion, Refusal, ReleaseOwner, Report, SameDeviceProof,
+    Statements, StreamEvent, Subsystem, TargetConfirmation, TestCounter, UiEvent, UserEvent, Way,
+    PATH_A_US,
 };
 use support::{
     button, connect_failed, empty_snapshot, key, motion, other_target, scroll, second_target, tap,
@@ -714,6 +715,63 @@ fn rt_04_17_a_report_that_another_one_replaced() {
     assert_eq!(ended(&sim), [Path::ReportedEnd]);
 }
 
+/// The state promises no end that could not lead anywhere: the backend reports nothing, the link
+/// has only its last release left, or the session ends.
+#[test]
+fn rt_04_17_no_promise_without_a_way_to_keep_it() {
+    let hears_end = |sim: &Sim| sim.state.recovery().expect("a doubt").hears_end;
+    let mut sim = ready(|sim| sim.reports_events = false);
+    sim.lose_a_command();
+    assert!(!hears_end(&sim), "no events");
+    for is_dying in [false, true] {
+        let mut sim = ready(|_| {});
+        sim.auto.release = false;
+        let sequence = sim.dispatch(None, key(true));
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::Unknown,
+            error: is_dying.then(|| ErrorKind::TransportLost.into()),
+            longest_us: sim.longest_us,
+        });
+        assert_eq!(hears_end(&sim), !is_dying);
+        sim.user(UserEvent::Stop);
+        assert_eq!(disconnects(&sim), 0, "the release still runs");
+        assert!(!hears_end(&sim), "the session ends");
+    }
+}
+
+/// The unlock lets the release go out again, and in the same turn the backend reports the end. That
+/// release has not begun yet, so it is the one after the end, and no other one follows.
+#[test]
+fn rt_04_17_an_unlock_and_the_end_in_one_turn_need_one_release() {
+    let mut sim = ready(|_| {});
+    sim.auto.release = false;
+    let sequence = sim.lose_a_command();
+    sim.answer_release(Err(ErrorKind::DeviceLocked));
+    sim.wait(100 * MS);
+    sim.clear();
+    let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+    let (sender, mut receiver) = backend_events(session_id, control_epoch);
+    sender.send(BackendEventKind::DeviceUnlocked, sim.now);
+    let unlock = receiver.read();
+    sender.send(
+        BackendEventKind::OperationEnded {
+            command_sequence: sequence,
+        },
+        sim.now,
+    );
+    let events = [unlock, receiver.read()].map(|snapshot| Event::Control {
+        session_id,
+        control_epoch,
+        event: ControlEvent::Observed(Box::new(snapshot)),
+    });
+    sim.send_batch(events.into());
+    assert_eq!(sim.releases(), 1);
+    sim.auto.release = true;
+    sim.answer_release(Ok(()));
+    assert_eq!((sim.releases(), ended(&sim)), (1, vec![Path::ReportedEnd]));
+}
+
 /// Only the user can go on, and that needs another connection. So the reported end leads
 /// nowhere, and the state does not promise it. What it is still good for is one more release.
 #[test]
@@ -1147,6 +1205,36 @@ fn ro_04_another_phone_does_not_end_it() {
     }
 }
 
+/// Two sessions, and in both the user chooses a phone before anything is connected. Nobody
+/// identified either phone, so only the number of the choice tells them apart.
+#[test]
+fn ro_04_a_choice_before_the_first_connection_is_a_new_one() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    let mut owner = None;
+    for _ in 0..2 {
+        sim.start(None);
+        sim.user(UserEvent::SelectControl(mock(None)));
+        sim.go_live();
+        look(&mut sim);
+        assert_eq!(sim.is_open(), owner.is_none(), "{:?}", sim.causes());
+        assert_eq!(sim.state.release_owner(), owner);
+        if owner.is_none() {
+            sim.perform(Some(1), button(true));
+            sim.auto.release = false;
+        }
+        sim.clear();
+        sim.user(UserEvent::Stop);
+        sim.run(3_000 * MS);
+        assert_eq!(sim.view().lifecycle, SessionLifecycle::Stopped);
+        // The second session has cleaned up, and still leaves what the first one owes.
+        assert_eq!(sim.reports(Report::ReleaseUnconfirmed), 1);
+        owner = sim.state.release_owner();
+        assert!(owner.is_some());
+        sim.auto = Auto::ALL;
+        sim.session += 1;
+    }
+}
+
 /// From A to B, to C and back, with failures on the way. There is one entry, and it is A's.
 #[test]
 fn ro_05_one_entry_whatever_the_user_chooses() {
@@ -1456,7 +1544,7 @@ fn ro_12_uc_17_nothing_prints_a_device_or_a_content() {
 #[test]
 fn uc_01_every_condition_is_needed() {
     type Change = fn(&mut Sim);
-    let cases: [(&str, Change, Obstacle); 9] = [
+    let cases: [(&str, Change, Obstacle); 10] = [
         ("the link is gone", lose_the_link, Obstacle::NotConnected),
         (
             "nothing is controlled",
@@ -1517,6 +1605,16 @@ fn uc_01_every_condition_is_needed() {
                 let question = sim.question().expect("a question");
                 sim.answer_recovery(question, YES, NO);
                 sim.confirm(); // That takes the answer back, and the release still runs.
+            },
+            Obstacle::Checking,
+        ),
+        (
+            "a check runs",
+            |sim| {
+                sim.auto.read_state = false;
+                let question = sim.question().expect("a question");
+                sim.answer_recovery(question, YES, NO);
+                sim.confirm(); // The release has worked, and its check is missing.
             },
             Obstacle::Checking,
         ),
@@ -1784,6 +1882,72 @@ fn uc_07_a_change_takes_the_question_back() {
     }
 }
 
+/// Something that the question needed was gone for a moment, after the answer and before its
+/// release has worked. The user has said nothing about the time since, so the answer is worth
+/// nothing, also if everything looks as before.
+#[test]
+fn uc_07_the_answer_ends_with_what_the_question_needed() {
+    for is_lock in [true, false] {
+        let (mut sim, question) = asked(|_| {});
+        let command = question.operation().expect("a command").command;
+        sim.auto.release = false;
+        sim.answer_recovery(question, YES, NO);
+        if is_lock {
+            let (session_id, control_epoch) = (sim.session, sim.control_epoch());
+            let (sender, mut receiver) = backend_events(session_id, control_epoch);
+            for kind in [
+                BackendEventKind::DeviceLocked,
+                BackendEventKind::DeviceUnlocked,
+            ] {
+                sender.send(kind, sim.now);
+                sim.observe(receiver.read());
+                sim.wait(MS);
+            }
+        } else {
+            sim.stream(StreamEvent::TransportClosed);
+            sim.reconnect_stream(Some(SameDeviceProof::for_test()));
+        }
+        sim.auto.release = true;
+        sim.answer_release(Ok(()));
+        sim.run(1_500 * MS);
+        assert!(is_closed(&sim, command), "lock: {is_lock}");
+        assert_eq!(ended(&sim), [], "lock: {is_lock}");
+        let next = sim.question().expect("everything is there again");
+        assert!(next.request_id() > question.request_id());
+        sim.confirm_recovery();
+        sim.run(100 * MS);
+        assert_eq!(ended(&sim), [Path::User], "lock: {is_lock}");
+    }
+}
+
+/// The limit passes, and the same turn takes away what the question needs. No window gets a
+/// question that is over already.
+#[test]
+fn uc_07_no_question_in_the_middle_of_a_turn() {
+    let (mut sim, _, since_us) = doubtful(|_| {});
+    sim.run(LIMIT - 200 * MS);
+    sim.prove(1);
+    let session_id = sim.session;
+    let stream_epoch = sim.stream_epoch();
+    sim.now = since_us + LIMIT;
+    sim.clear();
+    sim.send_batch(vec![
+        Event::Ui {
+            session_id,
+            event: UiEvent::DpiChanged(support::dpi(120)),
+        },
+        Event::Stream {
+            session_id,
+            stream_epoch,
+            event: StreamEvent::TransportClosed,
+        },
+    ]);
+    let asks = |effect: &Effect| matches!(effect, Effect::AskRecovery(_));
+    assert_eq!((sim.count(asks), withdrawn(&sim)), (0, vec![]));
+    let no_picture = Some(Way::Unavailable(Obstacle::NoPicture));
+    assert_eq!(sim.ways().0, no_picture);
+}
+
 /// An answer that nobody could give yet: the question goes out in the same turn.
 #[test]
 fn uc_07_nobody_answers_a_question_that_no_window_showed() {
@@ -1991,7 +2155,7 @@ fn uc_11_the_end_of_a_doubt_confirms_no_phone() {
                 sim.isolation = VERIFIED;
             }
         });
-                sim.stream(StreamEvent::TransportClosed);
+        sim.stream(StreamEvent::TransportClosed);
         sim.reconnect_stream(None);
         assert!(sim.has(ClosingCause::TargetUnconfirmed));
         if path == Path::ReportedEnd {
@@ -2346,6 +2510,43 @@ fn a28_03_one_rebuild_with_isolation() {
     // It is over. No second one follows.
     sim.run(60_000 * MS);
     assert_eq!((disconnects(&sim), sim.connects()), (1, 1));
+}
+
+/// The rebuild has one place in the window of five, like any other automatic start. With two of
+/// them, the last attempt of the cycle would have to wait for a minute.
+#[test]
+fn a28_03_a_rebuild_takes_one_place_in_the_window() {
+    let (mut sim, ..) = doubtful(|sim| sim.isolation = VERIFIED);
+    sim.auto.connect = false;
+    sim.clear();
+    let mut starts = Vec::new();
+    while starts.len() < 5 {
+        let connects = sim.connects();
+        while sim.connects() == connects {
+            sim.run(MS);
+        }
+        starts.push(sim.now);
+        sim.control(connect_failed(ErrorKind::Transient));
+    }
+    assert!(starts[4] - starts[0] < 30_000 * MS, "{starts:?}");
+    let status = sim.state.retry_status(Subsystem::Control).expect("control");
+    assert_eq!((status.cycle, status.automatic_starts), (2, 5));
+}
+
+/// One charge for each rebuild, on top of what the budget has lost already (D4).
+#[test]
+fn a28_03_every_rebuild_is_charged_once() {
+    let mut sim = ready(|sim| sim.isolation = VERIFIED);
+    let status = |sim: &Sim| sim.state.retry_status(Subsystem::Control).expect("control");
+    lose_the_link(&mut sim);
+    for used in 1..=4 {
+        sim.run(PATH_A_US + 8_000 * MS);
+        assert!(sim.is_open(), "{used}: {:?}", sim.causes());
+        let found = status(&sim);
+        assert_eq!((found.used_attempts, found.is_trying), (used, false));
+        assert_eq!(found.automatic_starts, u64::from(used));
+        sim.lose_a_command();
+    }
 }
 
 /// The last automatic attempt has brought this connection. Isolation ends no doubt then, because

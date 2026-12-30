@@ -797,9 +797,16 @@ fn rt_04_17_a_release_that_waited_for_the_command() {
 }
 
 /// The state has decided to send the command, and before the call, the backend says that it is
-/// over. So its word about this number is worth nothing, and nobody makes the call.
+/// over. So its word about this number is worth nothing, and nobody makes the call, also if
+/// events were lost beside it.
 #[test]
 fn rt_04_17_a_report_between_the_decision_and_the_call() {
+    for has_losses in [false, true] {
+        a_report_before_the_call(has_losses);
+    }
+}
+
+fn a_report_before_the_call(has_losses: bool) {
     let mut rig = open(late(5 * S), |script| script.longest_operation = None);
     let mut is_done = false;
     rig.stage().hook = Some(Box::new(move |point, shared: &Shared| {
@@ -814,18 +821,23 @@ fn rt_04_17_a_report_between_the_decision_and_the_call() {
             phone.inject(Fault::OperationEnded {
                 command_sequence: 1,
             });
+            if has_losses {
+                phone.inject(Fault::EventsLost(1));
+            }
         }
     }));
     let id = rig.begin(None, key(true));
     rig.stage().hook = None;
     rig.run(10 * MS);
     assert_eq!(rig.delivery(id), Some(Delivery::NotSent));
-    assert_eq!(
-        rig.withheld(id),
-        Some(Refusal::Rejected(ErrorKind::InvalidSequence))
-    );
+    // A loss closes input, so the state has taken the command back before anybody asked.
+    let reason = (!has_losses).then_some(Refusal::Rejected(ErrorKind::InvalidSequence));
+    assert_eq!(rig.withheld(id), reason);
     rig.run(TIMEOUT + 10 * S);
     assert_eq!((in_doubt(&rig), ended(&rig)), (None, vec![]));
+    if has_losses {
+        look(&mut rig); // Perhaps the phone was turned.
+    }
     // The next one has another number.
     works(&mut rig);
     done(&rig);

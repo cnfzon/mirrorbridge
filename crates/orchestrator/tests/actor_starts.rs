@@ -869,6 +869,7 @@ fn cr_54_no_call_begins_at_the_end_of_the_five_minutes() {
         }) {
             let story = format!("{seed:#x} {way:?} {place:?} {sleep}");
             let (mut rig, due) = before_the_last_start(seed, way);
+            let before = rig.state().counters();
             oversleep(&mut rig, way.last(), place, sleep, |_| {});
             rig.run_until(due);
             let is_made = sleep < MS;
@@ -880,6 +881,10 @@ fn cr_54_no_call_begins_at_the_end_of_the_five_minutes() {
             assert_eq!(calls.len(), way.last() - usize::from(!is_made), "{story}");
             if is_made {
                 assert_eq!(calls.last(), Some(&(due + sleep)), "{story}");
+            }
+            if sleep < S {
+                // One answer, and it counts. After an hour, one of the stream is ignored.
+                assert_eq!(rig.state().counters(), before, "{story}");
             }
             // What was not made was no start, no refusal and no failure.
             let end = status(&rig);
@@ -897,7 +902,7 @@ fn cr_54_no_call_begins_at_the_end_of_the_five_minutes() {
             drop(stage);
 
             // Time alone brings no other one, and nothing has to be closed. The user goes on.
-            rig.run(HOUR);
+            rig.run(2 * LOCK_PAUSE);
             assert_eq!(connects(&rig).len(), calls.len(), "{story}");
             assert_eq!(disconnects(&rig), [], "{story}");
             rig.stage().planned.clear();

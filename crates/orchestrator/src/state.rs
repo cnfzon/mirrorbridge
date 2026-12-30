@@ -11,7 +11,7 @@ use mirrorbridge_contracts::{
 
 use crate::admission::{admit_again, Refusal};
 use crate::cleanup::Cleanup;
-use crate::control::{Control, RunningCommand};
+use crate::control::{Control, EndReport, RunningCommand};
 use crate::event::{DeviceHandle, Subsystem};
 use crate::evidence::{OrientationRecords, Versions};
 use crate::gate::{ClosingCause, ClosingCauses};
@@ -55,6 +55,7 @@ pub struct Doubt {
     /// When the operation can no longer act, by what its backend declared when the command was
     /// handed over. `None` if it declared nothing, or if no clock can show that time.
     pub(crate) limit_us: Option<u64>,
+    /// Path A has begun. What the backend said is in `command`.
     pub(crate) end_reported: bool,
 }
 
@@ -88,6 +89,11 @@ impl Doubt {
     #[must_use]
     pub const fn limit_us(&self) -> Option<u64> {
         self.limit_us
+    }
+
+    /// The end can still be reported.
+    pub(crate) fn awaits_end(&self) -> bool {
+        self.command.end == EndReport::None
     }
 
     /// Until when the original connection only waits for the reported end.
@@ -578,12 +584,12 @@ impl State {
             return None;
         }
         let hears_end = session.is_some_and(|session| {
-            let is_silent = core.doubt.is_none_or(|doubt| doubt.end_reported);
-            is_original(core, session)
+            let is_awaited = core.doubt.is_some_and(|doubt| doubt.awaits_end());
+            is_awaited
+                && is_original(core, session)
                 && session.teardown.is_none()
                 && session.control.reports_events
                 && !session.control.is_dying
-                && !is_silent
         });
         Some(RecoveryStatus {
             doubt,

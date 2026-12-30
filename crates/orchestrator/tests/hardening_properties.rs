@@ -814,7 +814,13 @@ fn h4_a_doubt_survives_everything() {
             room.apply(random::Step::Dispatch(kind));
             let session = room.sim.session;
             let stale = room.sim.state.counters().stale;
+            let proofs = room.sim.ledger.ends;
             room.apply(random::Step::Fail(Delivery::Unknown, error));
+            if room.sim.ledger.ends != proofs {
+                // The backend had reported the end before, and `Sim` knows the proof.
+                proven.set(proven.get() + 1);
+                return Ok(());
+            }
             let Some(first) = room.sim.state.doubt().map(|doubt| doubt.command()) else {
                 // Only an answer that belongs to no command leaves no doubt.
                 prop_assert!(room.sim.state.counters().stale > stale, "{error:?}");

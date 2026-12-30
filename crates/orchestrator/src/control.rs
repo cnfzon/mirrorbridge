@@ -36,6 +36,17 @@ pub(crate) enum Validation {
     },
 }
 
+/// What the backend has said about the end of a command on the phone. One operation ends once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EndReport {
+    #[default]
+    None,
+    /// Events were lost beside the report, so it does not count.
+    AmongLosses,
+    /// The first part of path A, also if the result is not known yet.
+    Valid,
+}
+
 /// A command that was handed to the backend and has not ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RunningCommand {
@@ -60,6 +71,8 @@ pub(crate) struct RunningCommand {
     pub grace_until_us: Option<u64>,
     /// The actor was told to give up on it. Its result is still to come.
     pub is_dropped: bool,
+    /// The end can be reported while the call still waits for an answer.
+    pub end: EndReport,
 }
 
 impl RunningCommand {
@@ -117,9 +130,8 @@ pub(crate) struct News {
     pub capabilities: Option<u64>,
     pub geometry: bool,
     pub events_lost: bool,
-    /// The snapshot proves the end of the command in doubt, and nothing in it
-    /// casts doubt on that proof.
-    pub operation_ended: bool,
+    /// What the snapshot newly says about the end of the command that runs or is in doubt.
+    pub end: EndReport,
     /// Events of other connections.
     pub stale: u64,
     pub dropped_notices: u64,
@@ -467,12 +479,13 @@ impl Control {
         self.was_ready |= state == ControlState::Ready;
     }
 
-    /// Compares a snapshot with everything that was seen before.
+    /// Compares a snapshot with everything that was seen before. `command` is the one that runs
+    /// or is in doubt. There is never one of each.
     pub fn observe(
         &mut self,
         snapshot: &EventSnapshot,
         session_id: u128,
-        doubt: Option<CommandIdentity>,
+        command: Option<CommandIdentity>,
         now_us: u64,
     ) -> News {
         let epoch = self.epoch;
@@ -547,11 +560,15 @@ impl Control {
         news.events_lost = news.lost_events > 0 || (newer && slots.into_iter().any(is_old));
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
-        // that reports it still exists.
-        news.operation_ended = operations > 0
-            && !news.events_lost
+        // that reports it still exists. A report that waited is as true as before.
+        let is_end = operations > 0
             && !news.ended
-            && doubt.is_some_and(|command| snapshot.proves_end_of(command));
+            && command.is_some_and(|command| snapshot.proves_end_of(command));
+        news.end = match is_end {
+            false => EndReport::None,
+            true if news.lost_events > 0 => EndReport::AmongLosses,
+            true => EndReport::Valid,
+        };
 
         let foreign = snapshot.stale.counter.saturating_sub(seen.stale);
         seen.stale = seen.stale.max(snapshot.stale.counter);

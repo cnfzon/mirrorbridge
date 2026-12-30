@@ -294,6 +294,8 @@ pub struct Stage {
     /// What the backend declares from now on instead of the word of its script. One object can
     /// serve several connections.
     pub isolation_is: Option<OperationIsolation>,
+    /// The same for the longest time of each command.
+    pub limit_of: Option<fn(&ControlCommand) -> Option<Duration>>,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -674,7 +676,11 @@ impl ControlBackend for Watched {
     }
 
     fn longest_operation(&self, command: &ControlCommand) -> Option<Duration> {
-        self.inner.longest_operation(command)
+        let other = enter(&self.shared).limit_of;
+        other.map_or_else(
+            || self.inner.longest_operation(command),
+            |limit_of| limit_of(command),
+        )
     }
 }
 
@@ -1133,7 +1139,14 @@ fn learned(event: &Event) -> Option<Fact> {
             delivery: Delivery::Unknown,
             ..
         } => Some(Fact::Unknown(identity(*sequence))),
-        ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
+        ControlEvent::StateRead {
+            result: Ok(reading),
+            ..
+        } if reading.health.device_locked == Some(true) => Some(Fact::FoundLocked),
+        // Among lost events, the report is no proof.
+        ControlEvent::Observed(snapshot)
+            if snapshot.operation.new_events > 0 && snapshot.lost_events == 0 =>
+        {
             match snapshot.operation.latest?.kind {
                 BackendEventKind::OperationEnded { command_sequence } => {
                     Some(Fact::Reported(identity(command_sequence)))

@@ -21,8 +21,10 @@ pub enum Fact {
     Connected(OperationIsolation),
     /// Nobody knows whether this command ran.
     Unknown(CommandIdentity),
-    /// The backend said that this command is over.
+    /// The backend said that this command is over, perhaps before its result was known.
     Reported(CommandIdentity),
+    /// A check answered, and the phone is locked.
+    FoundLocked,
     /// The window shows this question, or not any more.
     Asked(RecoveryQuestion),
     Withdrawn(u64),
@@ -195,7 +197,19 @@ impl Judge<'_> {
                     || self.is_call(*i, Method::Health, Mark::Returned)
                     || self.is_call(*i, Method::Health, Mark::Dropped)
             });
-            end.is_some_and(|end| self.is_call(end, Method::Health, Mark::Returned))
+            // Its answer comes after the call and before the next one.
+            let next = |end: usize| {
+                let mut calls = end + 1..until;
+                let next = calls.find(|i| self.is_call(*i, Method::Health, Mark::Called));
+                next.unwrap_or(until)
+            };
+            let is_locked = |end: usize| {
+                let mut past = self.stage.past.iter();
+                past.any(|e| e.fact == Fact::FoundLocked && end < e.index && e.index <= next(end))
+            };
+            end.is_some_and(|end| {
+                self.is_call(end, Method::Health, Mark::Returned) && !is_locked(end)
+            })
         };
         begins.into_iter().any(is_good)
     }
@@ -266,10 +280,10 @@ impl Judge<'_> {
         let from = match path {
             Path::ReportedEnd => {
                 rule!(reconnect.is_none(), "A: not the original connection");
-                let mut entries = past.iter().filter(|entry| within(entry));
+                let mut entries = past.iter().filter(|entry| entry.turn <= end.turn);
                 let reported = entries.find(|entry| entry.fact == Fact::Reported(command));
                 let reported = reported.ok_or_else(|| format!("A: nobody said it: {command:?}"))?;
-                reported.index
+                reported.index.max(began.index)
             }
             Path::Isolation => {
                 let reconnect = reconnect.ok_or("B: no new connection")?;
@@ -345,8 +359,11 @@ impl Judge<'_> {
             origin.is_same(&now),
             "release: {now:?} ends what {origin:?} owes"
         );
-        // The backend that pressed it was called after input had closed.
-        let release = self.release(began, end.index);
+        // The backend that pressed it was called after input had closed, on the connection of now.
+        let from = self
+            .connect(began, end.index)
+            .map_or(began, |at| at.max(began));
+        let release = self.release(from, end.index);
         rule!(release.is_some(), "release: none has worked");
         Ok(Path::Release)
     }

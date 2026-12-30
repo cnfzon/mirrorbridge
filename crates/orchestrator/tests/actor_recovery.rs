@@ -9,9 +9,9 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendEvent, BackendEventKind, BackendKind, CommandIdentity, ControlError, ControlState,
-    CoordinateMode, Delivery, ErrorKind, InputGate, OperationIsolation, SessionLifecycle,
-    SessionState, StreamState,
+    BackendEvent, BackendEventKind, BackendKind, CommandIdentity, ControlCommand, ControlError,
+    ControlState, CoordinateMode, Delivery, ErrorKind, InputGate, OperationIsolation,
+    SessionLifecycle, SessionState, StreamState,
 };
 use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockScript, Outcome, RemoteBehavior, TraceStep,
@@ -710,10 +710,49 @@ fn ro_11_a_failed_first_cleanup_owes_nothing() {
     done(&rig);
 }
 
+/// The process slept while the backend reported the end. No event is lost.
+#[test]
+fn rt_04_17_an_end_that_waited_still_counts() {
+    for slept_us in [999 * MS, 1_000 * MS, 1_001 * MS, 60 * S] {
+        let (mut rig, _) = doubtful(LOST, |script| script.longest_operation = None);
+        rig.run(100 * MS);
+        rig.fault(Fault::OperationEnded {
+            command_sequence: 1,
+        }); // Nobody polls the actor before it wakes up.
+        rig.stall(slept_us);
+        rig.go_live();
+        rig.run(2 * S);
+        assert_eq!(ended(&rig), [Path::ReportedEnd], "{slept_us}");
+        look(&mut rig); // The picture and perhaps the connection are new.
+        works(&mut rig);
+        done(&rig);
+    }
+}
+
+/// The backend reports the end while `execute` still waits for the answer that is lost.
+#[test]
+fn rt_04_17_an_end_before_the_unknown_result_counts() {
+    for before_us in [1, MS, S] {
+        let mut rig = open(LOST, |script| script.longest_operation = None);
+        let id = rig.begin(None, key(true));
+        let start = rig.times(|method| matches!(method, Method::Execute(_)), Mark::Called)[0];
+        rig.run_until(start + TIMEOUT - before_us);
+        assert_eq!(in_doubt(&rig), None);
+        rig.fault(Fault::OperationEnded {
+            command_sequence: 1,
+        });
+        rig.run(S + 100 * MS);
+        assert_eq!(rig.delivery(id), Some(Delivery::Unknown), "it stays so");
+        assert_eq!(ended(&rig), [Path::ReportedEnd], "{before_us}");
+        works(&mut rig);
+        done(&rig);
+    }
+}
+
 // --- ADR-0013: the user ends the doubt ---------------------------------------------------
 
 /// The limit that the backend declared for this command, one microsecond before, at it and
-/// after. The mock says it when the command starts. Later changes do not count.
+/// after.
 #[test]
 fn uc_02_the_declared_limit_to_the_microsecond() {
     for limit in [1, PATH_A_US - 1, PATH_A_US, PATH_A_US + 1, 7 * S] {
@@ -728,6 +767,76 @@ fn uc_02_the_declared_limit_to_the_microsecond() {
         assert_eq!(rig.state().now_us(), at_us, "its own timer woke it");
         rig.confirm_recovery();
         rig.run(100 * MS);
+        works(&mut rig);
+        done(&rig);
+    }
+}
+
+/// The limit belongs to this command, and it is read when the command starts (ADR-0013). What the
+/// backend declares for another command, or later, does not count.
+#[test]
+fn uc_02_the_limit_of_this_command_at_its_dispatch() {
+    const LONG: Duration = Duration::from_secs(9);
+    let mut rig = open(LOST, |script| script.longest_operation = None);
+    rig.stage().limit_of = Some(|command| {
+        let is_key = matches!(command, ControlCommand::Key { .. });
+        Some(if is_key { LONG } else { Duration::ZERO })
+    });
+    let id = rig.begin(None, key(true));
+    rig.run(100 * MS);
+    for later in [
+        (|_| Some(Duration::ZERO)) as fn(&ControlCommand) -> Option<Duration>,
+        |_| None,
+    ] {
+        rig.stage().limit_of = Some(later);
+        rig.run(TIMEOUT / 3);
+    }
+    rig.run(TIMEOUT);
+    assert_eq!(rig.delivery(id), Some(Delivery::Unknown));
+    let doubt = *rig.state().doubt().expect("a doubt");
+    let at_us = doubt.since_us() + 9 * S;
+    assert_eq!(doubt.limit_us(), Some(at_us));
+    rig.run_until(at_us - 1);
+    assert_eq!(rig.question(), None);
+    rig.run(1);
+    assert!(rig.question().is_some());
+    done(&rig);
+}
+
+/// A part of a microsecond is a whole one, so nobody is asked too early.
+#[test]
+fn uc_03_a_limit_is_rounded_up() {
+    let limit = Duration::from_nanos(PATH_A_US * 1_000 + 1);
+    let (mut rig, since_us) = doubtful(LOST, |script| script.longest_operation = Some(limit));
+    rig.run_until(since_us + PATH_A_US);
+    assert_eq!(rig.question(), None);
+    rig.run(1);
+    assert!(rig.question().is_some());
+    done(&rig);
+}
+
+/// Two answers wait for one turn. The newest one counts, so the user can correct a mistake. If
+/// it is about an older question, nothing is confirmed, and the user is still asked.
+#[test]
+fn uc_16_the_newest_of_two_answers_counts() {
+    for is_old in [false, true] {
+        let (mut rig, since_us) = doubtful(LOST, |_| {});
+        rig.run_until(since_us + LIMIT);
+        let old = rig.question().expect("a question");
+        look(&mut rig);
+        let new = rig.question().expect("a new question");
+        assert_ne!(old, new);
+        let (first, second) = if is_old { (new, old) } else { (old, new) };
+        rig.answer_recovery(first, YES, NO);
+        rig.answer_recovery(second, YES, NO);
+        rig.run(100 * MS);
+        let expected = if is_old { vec![] } else { vec![Path::User] };
+        assert_eq!(ended(&rig), expected, "{is_old}");
+        if is_old {
+            assert_eq!(rig.question(), Some(new), "still open");
+            rig.confirm_recovery();
+            rig.run(100 * MS);
+        }
         works(&mut rig);
         done(&rig);
     }

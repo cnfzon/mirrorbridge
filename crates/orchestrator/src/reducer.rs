@@ -13,7 +13,7 @@ use mirrorbridge_control::{BackendPolicy, CommandValidator, EventSnapshot};
 use crate::admission::admit_to;
 use crate::admission::Refusal;
 use crate::cleanup::{Call, Cleanup, Returned};
-use crate::control::{Control, Link, RunningCommand, Validation};
+use crate::control::{Control, EndReport, Link, RunningCommand, Validation};
 use crate::effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 #[cfg(feature = "test-fixtures")]
 use crate::event::Subsystem;
@@ -1407,6 +1407,7 @@ impl Step<'_> {
                 limit_us,
                 grace_until_us: None,
                 is_dropped: false,
+                end: EndReport::None,
             });
         }
     }
@@ -1641,9 +1642,9 @@ impl Step<'_> {
     /// Everything that one read of the event channel newly shows, in the priority
     /// of ADR-0004, point 3.
     fn observe(&mut self, snapshot: &EventSnapshot) {
-        let doubt = self.core.doubt.map(|doubt| doubt.command());
+        let command = self.heard_command().map(|command| command.identity);
         let now_us = self.core.now_us;
-        let news = self.s.control.observe(snapshot, self.s.id, doubt, now_us);
+        let news = self.s.control.observe(snapshot, self.s.id, command, now_us);
         let counters = &mut *self.counters;
         counters.stale = counters.stale.saturating_add(news.stale);
         counters.lost = counters.lost.saturating_add(news.lost_events);
@@ -1657,9 +1658,7 @@ impl Step<'_> {
             self.s.control.lost_us = Some(now_us);
         }
 
-        if news.operation_ended {
-            self.operation_ended();
-        }
+        self.end_reported(news.end);
         // The channel keeps the order, so an unlock after a lock can have the same time.
         if let Some(at_us) = news.locked_us {
             self.locked_since(at_us);
@@ -2183,6 +2182,7 @@ impl Step<'_> {
             self.owe_release();
             self.begin_cleanup();
         }
+        self.end_was_known();
         if self.is_running() {
             self.advance_control(moment);
         }
@@ -2472,7 +2472,7 @@ impl Step<'_> {
         let control = &mut self.s.control;
         let may_hear = self.core.doubt.is_some_and(|doubt| {
             let is_own = doubt.command().control_epoch == control.epoch;
-            is_own && control.reports_events && !doubt.end_reported
+            is_own && control.reports_events && doubt.awaits_end()
         });
         if control.connected && control.needs_user() && !is_busy && !may_hear {
             control.end_connection();

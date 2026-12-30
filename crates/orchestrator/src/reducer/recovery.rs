@@ -8,7 +8,7 @@
 use mirrorbridge_contracts::{ControlState, RecoveryReason};
 
 use super::{Moment, Step};
-use crate::control::RunningCommand;
+use crate::control::{EndReport, RunningCommand};
 use crate::effect::{Effect, Report};
 use crate::recovery::{
     is_rebuilt, must_rebuild, wanted, Clearing, Obligation, Path, RecoveryConfirmation,
@@ -60,15 +60,43 @@ impl Step<'_> {
 
     // --- The evidence -------------------------------------------------------
 
-    /// Path A: the backend reported the end of the operation in doubt.
+    /// The command whose end can be reported: the one in doubt, or the one that runs. No command
+    /// runs while another one is in doubt.
+    pub(super) fn heard_command(&mut self) -> Option<&mut RunningCommand> {
+        let doubt = self.core.doubt.as_mut().map(|doubt| &mut doubt.command);
+        doubt.or(self.s.control.running.as_mut())
+    }
+
+    /// The backend said something about the end of that command. While the command runs, this
+    /// changes nothing, because its result is still to come.
+    pub(super) fn end_reported(&mut self, end: EndReport) {
+        if end == EndReport::None {
+            return;
+        }
+        if let Some(command) = self
+            .heard_command()
+            .filter(|command| command.end != EndReport::Valid)
+        {
+            command.end = end;
+        }
+        self.end_was_known();
+    }
+
+    /// Path A begins as soon as the end is reported and the result is unknown, whatever came
+    /// first.
     ///
     /// One operation ends once. A backend that says it again and again must not keep the release
     /// going for ever.
-    pub(super) fn operation_ended(&mut self) {
+    pub(super) fn end_was_known(&mut self) {
         let doubt = self.core.doubt.as_mut();
-        if doubt.is_none_or(|doubt| std::mem::replace(&mut doubt.end_reported, true)) {
-            return;
+        let doubt = doubt.filter(|doubt| doubt.command.end == EndReport::Valid);
+        if doubt.is_some_and(|doubt| !std::mem::replace(&mut doubt.end_reported, true)) {
+            self.operation_ended();
         }
+    }
+
+    /// Path A: the backend reported the end of the operation in doubt.
+    fn operation_ended(&mut self) {
         // Whatever the old operation pressed last came after the release that runs or has ended.
         // So another one follows (KI-38), also if only the user can go on after that. A link that
         // fails has only the release that runs.

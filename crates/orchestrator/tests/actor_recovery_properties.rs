@@ -26,12 +26,13 @@ use mirrorbridge_control::mock::{
     Answer, CommandScript, Fault, MockScript, Outcome, RemoteBehavior, TraceStep,
 };
 use mirrorbridge_orchestrator::{
-    CommandOutcome, Path, RecoveryQuestion, Subsystem, UserEvent, PATH_A_US,
+    ClosingCause, CommandOutcome, Path, RecoveryQuestion, Subsystem, UserEvent, PATH_A_US,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
-use rig::{Method, Note, Rig};
+use rig::past::Fact;
+use rig::{Mark, Method, Note, Rig};
 use runner::{check_in_parts, Counts};
 use support::{
     button, capabilities, key, other_target, second_target, target, MS, NO, SESSION, YES,
@@ -538,8 +539,7 @@ fn a2_the_times_of_the_evidence_decide_the_path() {
             }
             let called = |method| {
                 let calls = stage.calls.iter();
-                let own =
-                    calls.filter(|(_, own, mark)| (*own, *mark) == (method, rig::Mark::Called));
+                let own = calls.filter(|(_, own, mark)| (*own, *mark) == (method, Mark::Called));
                 own.map(|(at_us, ..)| *at_us).collect::<Vec<_>>()
             };
             let is_rebuilt = paths == [Path::Isolation];
@@ -591,6 +591,197 @@ fn a2_the_times_of_the_evidence_decide_the_path() {
             ("too close to foretell", 200),
             ("an end within 1 µs of a limit", 7_500),
             ("the end and an answer at the same time", 1_600),
+        ],
+    );
+}
+
+/// One report of the end, and a process that sleeps.
+#[derive(Debug, Clone)]
+struct Report {
+    is_isolated: bool,
+    /// When the backend says it, counted from the moment when it gives up on the answer. The
+    /// command has run long before.
+    at_us: i64,
+    is_among_losses: bool,
+    /// Nobody polls the actor from here on, for so long.
+    sleep: Option<(i64, u64)>,
+}
+
+fn report() -> impl Strategy<Value = Report> {
+    let edges = [0, PATH_A_US as i64];
+    let near = edges
+        .iter()
+        .flat_map(|at_us| (-2..=2).map(move |by| at_us + by));
+    let near: Vec<i64> = near.collect();
+    let at = move || {
+        prop_oneof![
+            2 => select(near.clone()),
+            2 => -1_400_i64 * MS as i64..4 * S as i64,
+        ]
+    };
+    let lasts = prop_oneof![select(vec![S - 1, S, S + 1, 10 * S]), 1..4 * S,];
+    let sleep = prop::option::weighted(0.6, (at(), lasts));
+    let is_among_losses = prop::bool::weighted(0.1);
+    (any::<bool>(), at(), is_among_losses, sleep).prop_map(
+        |(is_isolated, at_us, is_among_losses, sleep)| Report {
+            is_isolated,
+            at_us,
+            is_among_losses,
+            sleep,
+        },
+    )
+}
+
+/// The time goes on to this microsecond, whose turn has not begun yet. Nobody polls the actor
+/// while the process sleeps.
+fn sleep_until(rig: &mut Rig, at_us: u64, sleep: Option<(u64, u64)>) {
+    let arrive = |rig: &mut Rig| {
+        if at_us > rig.now() {
+            rig.run_until(at_us - 1);
+            rig.clock.advance_to(at_us);
+        }
+    };
+    let Some((from_us, until_us)) = sleep.filter(|(from_us, _)| at_us > *from_us) else {
+        return arrive(rig);
+    };
+    if rig.now() < from_us {
+        rig.run_until(from_us);
+    }
+    if at_us < until_us {
+        return rig.clock.advance_to(at_us);
+    }
+    if rig.now() < until_us {
+        rig.clock.advance_to(until_us);
+    }
+    arrive(rig);
+}
+
+#[test]
+fn a3_a_report_is_never_ignored() {
+    check_in_parts(
+        file!(),
+        "A3",
+        0,
+        report,
+        |report, counts| {
+            let case = Case {
+                fate: Fate::Lost,
+                is_isolated: report.is_isolated,
+                limit: None,
+                releases: Vec::new(),
+                holds: false,
+                deeds: Vec::new(),
+            };
+            let mut rig = open(&case);
+            let id = rig.begin(None, key(true));
+            let is_execute = |method| matches!(method, Method::Execute(_));
+            let gives_up_us = rig.times(is_execute, Mark::Called)[0] + TIMEOUT;
+            let at_us = gives_up_us
+                .saturating_add_signed(report.at_us)
+                .max(rig.now());
+            let sleep = report.sleep.map(|(from, lasts)| {
+                let from_us = gives_up_us.saturating_add_signed(from).max(rig.now());
+                (from_us, from_us + lasts)
+            });
+            // When the actor sees what happens at this time.
+            let seen = |at_us: u64| match sleep {
+                Some((from_us, until_us)) if from_us < at_us && at_us < until_us => until_us,
+                _ => at_us,
+            };
+            sleep_until(&mut rig, at_us, sleep);
+            if report.is_among_losses {
+                rig.fault(Fault::EventsLost(1));
+            }
+            rig.fault(Fault::OperationEnded {
+                command_sequence: 1,
+            });
+            let until_us = sleep.map_or(0, |(_, until_us)| until_us);
+            sleep_until(
+                &mut rig,
+                at_us.max(until_us).max(gives_up_us) + 5 * S,
+                sleep,
+            );
+            rig.settle();
+            // The stream had a rest too, and has perhaps begun again.
+            for _ in 0..4 {
+                if rig.has(ClosingCause::StreamStale) {
+                    rig.go_live();
+                    rig.run(S);
+                }
+            }
+            look(&mut rig);
+            rig.check();
+            prop_assert_eq!(rig.delivery(id), Some(Delivery::Unknown));
+
+            let stage = rig.stage();
+            let past = stage.judge_past().map_err(TestCaseError::fail)?;
+            prop_assert_eq!(past.doubts.len(), 1);
+            let path = past.doubts[0].until.map(|(_, path)| path);
+            // The actor can give up earlier, for example because the picture has stopped.
+            let unknown = stage
+                .past
+                .iter()
+                .find(|entry| entry.fact == Fact::Unknown(FIRST));
+            let since_us = unknown.expect("a doubt").at;
+            let rebuild_us = seen(since_us + PATH_A_US);
+            let expected = match (report.is_among_losses, report.is_isolated) {
+                (true, true) => Some(Path::Isolation),
+                (true, false) => None,
+                (false, true) if seen(at_us) > rebuild_us => Some(Path::Isolation),
+                (false, _) => Some(Path::ReportedEnd),
+            };
+            if path.is_none() {
+                let status = stage.state.recovery().expect("a doubt");
+                prop_assert!(!status.hears_end, "nothing else will come");
+            }
+            // A sleep in the middle of a step can use up the limit of its call. The connection
+            // is lost then, and nobody can foretell what is left. The judge has agreed.
+            let is_interrupted = sleep.is_some_and(|(from_us, _)| {
+                let steps = [since_us, at_us, seen(at_us), rebuild_us];
+                steps
+                    .iter()
+                    .any(|at_us| (*at_us..=at_us + 10 * MS).contains(&from_us))
+            });
+            counts.count("a sleep in the middle of a step", is_interrupted);
+            if is_interrupted {
+                return Ok(());
+            }
+            prop_assert_eq!(path, expected);
+            let connects = usize::from(path == Some(Path::Isolation));
+            let is_connect = |method| method == Method::Connect;
+            drop(stage);
+            prop_assert_eq!(rig.times(is_connect, Mark::Called).len(), connects);
+            let causes = rig.state().closing_causes();
+            prop_assert!(rig.is_open() == path.is_some(), "{causes:?}");
+            let waited_us = seen(at_us) - at_us;
+            for (what, met) in [
+                ("A", path == Some(Path::ReportedEnd)),
+                ("B", path == Some(Path::Isolation)),
+                ("reports before the result is unknown", at_us < since_us),
+                ("reports that nobody read for 1 s", waited_us >= S),
+                ("reports among losses", report.is_among_losses),
+                (
+                    "reports in the turn of the rebuild",
+                    seen(at_us) == rebuild_us,
+                ),
+                (
+                    "the process sleeps through the limit",
+                    rebuild_us > since_us + PATH_A_US,
+                ),
+            ] {
+                counts.count(what, met);
+            }
+            Ok(())
+        },
+        &[
+            ("A", 30_000),
+            ("B", 6_000),
+            ("a sleep in the middle of a step", 9_000),
+            ("reports before the result is unknown", 10_000),
+            ("reports that nobody read for 1 s", 3_300),
+            ("reports among losses", 4_000),
+            ("reports in the turn of the rebuild", 3_700),
+            ("the process sleeps through the limit", 6_000),
         ],
     );
 }

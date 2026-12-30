@@ -77,8 +77,11 @@ enum Turn {
     Lose(Option<u64>, bool),
     /// Somebody offers a command.
     Offer,
+    /// The same with the end of the command, which the backend reports before the result is
+    /// unknown.
+    LoseKnown(Option<u64>),
     /// The backend reports the end of the last lost command.
-    End,
+    End(Read),
     /// The user answers what is asked: about the operation, about the release.
     Answer(bool, bool),
     /// The user waits for the question and answers it.
@@ -104,6 +107,24 @@ enum Turn {
     /// Until this moment of the doubt, and a microsecond more or less.
     UntilRebuild(i64),
     UntilLimit(i64),
+}
+
+/// How the state gets to read a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// So many microseconds after it was sent.
+    After(u64),
+    /// Another event was lost.
+    AmongLosses,
+}
+
+fn read() -> impl Strategy<Value = Read> {
+    prop_oneof![
+                1 => Just(Read::After(S - 1)),
+        2 => Just(Read::After(S)),
+        1 => (S..60 * S).prop_map(Read::After),
+        1 => Just(Read::AmongLosses),
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,8 +172,9 @@ fn quiet_turn() -> impl Strategy<Value = Turn> {
     prop_oneof![
         3 => Just(Turn::Press),
         8 => (select(LIMITS.to_vec()), any::<bool>()).prop_map(|(limit, fails)| Turn::Lose(limit, fails)),
+                1 => select(LIMITS.to_vec()).prop_map(Turn::LoseKnown),
         3 => Just(Turn::Offer),
-        4 => Just(Turn::End),
+        4 => Just(Turn::End(Read::After(0))),
         3 => (any::<bool>(), any::<bool>()).prop_map(|(a, b)| Turn::Answer(a || !b, b)),
         4 => (any::<bool>(), any::<bool>()).prop_map(|(a, b)| Turn::Settle(a || !b, b)),
         3 => (0..3 * S).prop_map(Turn::Wait),
@@ -167,6 +189,7 @@ fn turn() -> impl Strategy<Value = Turn> {
         5 => wrong().prop_map(Turn::Wrong),
         5 => next().prop_map(Turn::Releases),
         5 => next().prop_map(Turn::Checks),
+                3 => read().prop_map(Turn::End),
         2 => Just(Turn::LoseLink),
         1 => Just(Turn::Retry),
         3 => (0..5_u8).prop_map(Turn::Switch),
@@ -230,6 +253,8 @@ struct World {
     read: usize,
     /// The last command whose result is unknown, when that began, and its limit.
     lost: Option<(CommandIdentity, u64, Option<u64>)>,
+    /// The end of this command was reported, and how.
+    reported: Option<(CommandIdentity, Read)>,
     ends: usize,
     losses: usize,
     questions: Vec<RecoveryQuestion>,
@@ -252,6 +277,7 @@ impl World {
             counts: Vec::new(),
             read: 0,
             lost: None,
+            reported: None,
             ends: 0,
             losses: 0,
             questions: Vec::new(),
@@ -336,17 +362,59 @@ impl World {
         self.pass(at_us.saturating_sub(self.sim.now));
     }
 
-    fn end(&mut self) {
+    /// The end of the last lost command.
+    fn end(&mut self, read: Read) {
         if let Some((command, ..)) = self.lost {
-            let snapshot =
-                self.sim
-                    .end_of(command.session_id, command.control_epoch, command.sequence);
-            self.sim.send(Event::Control {
-                session_id: command.session_id,
-                control_epoch: command.control_epoch,
-                event: ControlEvent::Observed(Box::new(snapshot)),
-            });
+            self.end_of(command, read);
         }
+    }
+
+    fn end_of(&mut self, command: CommandIdentity, read: Read) {
+        let (session_id, control_epoch) = (command.session_id, command.control_epoch);
+        let mut snapshot = self.sim.end_of(session_id, control_epoch, command.sequence);
+        match read {
+            Read::After(waited_us) => {
+                let sent_us = self.sim.now.saturating_sub(waited_us);
+                snapshot.operation.first_unread_us = Some(sent_us);
+            }
+            Read::AmongLosses => {
+                self.sim.ends_reported += 1;
+                snapshot.last_sequence += 1;
+                snapshot.lost_events = 1;
+            }
+        }
+        self.reported = Some((command, read));
+        self.sim.send(Event::Control {
+            session_id,
+            control_epoch,
+            event: ControlEvent::Observed(Box::new(snapshot)),
+        });
+    }
+
+    fn lose(&mut self, limit: Option<u64>, fails: bool, is_known: bool) {
+        self.sim.longest_us = limit;
+        self.sim.backend_us = None;
+        let id = self.submit(None, key(true));
+        if let Some(CommandOutcome::Dispatched(own)) = self.sim.outcome(id) {
+            let since_us = self.sim.now;
+            let release = self.sim.auto.release;
+            self.sim.auto.release &= !fails;
+            if is_known {
+                self.end_of(own, Read::After(0));
+            }
+            self.lost = Some((own, since_us, limit));
+            self.losses += 1;
+            self.sim.finish(own.sequence, Delivery::Unknown);
+            self.read();
+            if let Some((epoch, id, attempt)) = self.held.take_if(|_| fails) {
+                let error = Err(ErrorKind::Transient);
+                self.sim.finish_cleanup(epoch, id, attempt, error);
+                self.read();
+            }
+            self.sim.auto.release = release;
+        }
+        self.sim.answers_at = None;
+        self.sim.backend_us = Some(0);
     }
 
     fn act(&mut self, turn: Turn) {
@@ -360,28 +428,8 @@ impl World {
                 };
                 self.submit(Some(gesture), command);
             }
-            Turn::Lose(limit, fails) if self.sim.is_open() => {
-                self.sim.longest_us = limit;
-                self.sim.backend_us = None;
-                let id = self.submit(None, key(true));
-                if let Some(CommandOutcome::Dispatched(own)) = self.sim.outcome(id) {
-                    let since_us = self.sim.now;
-                    let release = self.sim.auto.release;
-                    self.sim.auto.release &= !fails;
-                    self.sim.finish(own.sequence, Delivery::Unknown);
-                    self.read();
-                    if let Some((epoch, id, attempt)) = self.held.take_if(|_| fails) {
-                        let error = Err(ErrorKind::Transient);
-                        self.sim.finish_cleanup(epoch, id, attempt, error);
-                        self.read();
-                    }
-                    self.sim.auto.release = release;
-                    self.lost = Some((own, since_us, limit));
-                    self.losses += 1;
-                }
-                self.sim.answers_at = None;
-                self.sim.backend_us = Some(0);
-            }
+            Turn::Lose(limit, fails) if self.sim.is_open() => self.lose(limit, fails, false),
+            Turn::LoseKnown(limit) if self.sim.is_open() => self.lose(limit, false, true),
             Turn::Offer => {
                 let was_open = self.sim.is_open();
                 let is_lost = self.is_lost();
@@ -395,7 +443,7 @@ impl World {
                 self.met("commands offered in doubt", is_lost);
                 self.met("commands sent after a doubt", is_sent && self.ends > 0);
             }
-            Turn::End => self.end(),
+            Turn::End(read) => self.end(read),
             Turn::Answer(operation, release) => {
                 if let Some(question) = self.sim.question() {
                     let say = |yes| if yes { YES } else { NO };
@@ -501,7 +549,7 @@ impl World {
                     self.until(at_us.saturating_add_signed(offset));
                 }
             }
-            Turn::Press | Turn::Lose(..) => {}
+            Turn::Press | Turn::Lose(..) | Turn::LoseKnown(_) => {}
         }
     }
 
@@ -894,6 +942,10 @@ fn r5_there_is_a_way_back_from_everywhere() {
                 let had_owner = world.sim.state.release_owner().is_some();
                 world.heal();
                 world.pass(S);
+                world.read();
+                // Whoever says that the end can still come must be right about it.
+                let status = world.sim.state.recovery();
+                let hears_end = world.is_lost() && status.is_some_and(|status| status.hears_end);
                 let mut rounds = 0;
                 // The budget can be used up, and then only the user can start a connection.
                 while !world.sim.is_open() && rounds < 4 {
@@ -902,7 +954,11 @@ fn r5_there_is_a_way_back_from_everywhere() {
                         world.sim.wait(5 * S);
                         world.sim.go_live();
                     }
-                    world.end();
+                    // One operation ends once.
+                    let command = world.lost.map(|(command, ..)| command);
+                    if world.reported.map(|(own, _)| own) != command {
+                        world.end(Read::After(0));
+                    }
                     if world
                         .sim
                         .state
@@ -921,6 +977,7 @@ fn r5_there_is_a_way_back_from_everywhere() {
                 }
                 world.read();
                 let is_possible = !world.is_lost() || limit.is_some();
+                prop_assert!(is_possible || !hears_end, "the end never came");
                 prop_assert!(
                     world.sim.is_open() == is_possible,
                     "{:?} {:?} {:?}",
@@ -933,6 +990,7 @@ fn r5_there_is_a_way_back_from_everywhere() {
                     let why = Way::Unavailable(Obstacle::LimitUnknown);
                     prop_assert_eq!(way, Some(why), "and the state says why");
                 }
+                world.met("ways out through the reported end", hears_end);
                 world.met("ways out of a doubt", was_lost && is_possible);
                 world.met("ways out of a pending release", had_owner && is_possible);
                 world.met("no way out, and a reason", !is_possible);
@@ -941,6 +999,7 @@ fn r5_there_is_a_way_back_from_everywhere() {
         },
         &[
             ("ways out of a doubt", 30_000),
+            ("ways out through the reported end", 4_000),
             ("ways out of a pending release", 5_000),
             ("no way out, and a reason", 1_000),
         ],

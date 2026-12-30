@@ -67,6 +67,10 @@ pub struct Ledger {
     choice: u64,
     target: Option<ControlTarget>,
     link: Option<Link>,
+    /// The connection from before this step.
+    old_link: Option<Link>,
+    /// The end of this command was reported before anybody asked.
+    early: Option<CommandIdentity>,
     /// The doubt, the connection it began on, and everything that could end it.
     doubt: Option<(CommandIdentity, Option<Link>)>,
     proofs: Vec<Evidence>,
@@ -117,6 +121,7 @@ impl Ledger {
         if self.is_lost && self.seen == (None, None) {
             self.is_lost = false;
         }
+        self.old_link = self.link;
         for event in events {
             self.hear(event, before, now);
         }
@@ -195,9 +200,16 @@ impl Ledger {
                 // Whether the state had sent it is checked by the invariants.
                 if self.doubt.is_none() && self.seen.0 == Some(command) {
                     self.doubt = Some((command, Some(link)));
+                    if self.early == Some(command) {
+                        self.proofs
+                            .push(Evidence::new(Path::ReportedEnd, link.epoch));
+                    }
                 }
             }
-            ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
+            // Among lost events, the report is no proof.
+            ControlEvent::Observed(snapshot)
+                if snapshot.operation.new_events > 0 && snapshot.lost_events == 0 =>
+            {
                 let kind = snapshot.operation.latest.map(|event| event.kind);
                 let Some(BackendEventKind::OperationEnded { command_sequence }) = kind else {
                     return;
@@ -207,6 +219,7 @@ impl Ledger {
                     control_epoch: link.epoch,
                     sequence: command_sequence,
                 };
+                self.early = Some(command);
                 let is_asked = self.seen.0 == Some(command) || self.is_about(command);
                 if is_asked {
                     self.proofs
@@ -354,17 +367,20 @@ impl Ledger {
         Ok(())
     }
 
+    fn link_of(&self, control_epoch: u64) -> Option<Link> {
+        let mut links = [self.old_link, self.link].into_iter().flatten();
+        links.find(|link| link.epoch == control_epoch)
+    }
+
     fn begins(&mut self, effects: &[Effect]) -> Result<(), String> {
         if let (Some(command), None) = (self.seen.0, self.doubt) {
             // The state gave up on it: the target changed, or the session ended.
-            self.doubt = Some((command, self.link));
+            self.doubt = Some((command, self.link_of(command.control_epoch)));
         }
         if let (Some(owner), None) = (self.seen.1, self.owed) {
-            let link = self.link.ok_or("nobody pressed anything")?;
-            rule!(
-                owner.control_epoch <= link.epoch,
-                "{owner:?} presses in the future"
-            );
+            // The same step can have begun the next connection already.
+            let link = self.link_of(owner.control_epoch);
+            let link = link.ok_or_else(|| format!("{owner:?} pressed nothing"))?;
             self.owed = Some((link.origin, owner.control_epoch));
             // An older release says nothing about what was pressed since then.
             let is_new = |own: &(u64, u64, u32)| {

@@ -313,6 +313,98 @@ fn rt_04_17_only_the_right_end_counts() {
     assert!(sim.is_open());
 }
 
+/// Nobody read the channel for a while. That is like a gap, so everything is read again, but the
+/// report is still the report of this command (ADR-0004, points 5 and 7).
+#[test]
+fn rt_04_17_an_end_that_waited_still_counts() {
+    for waited_us in [999_999, 1_000_000, 1_000_001, HOUR] {
+        let (mut sim, command, _) = doubtful(|sim| {
+            sim.now += HOUR;
+            sim.longest_us = None;
+        });
+        sim.clear();
+        let mut snapshot = sim.end_of(sim.session, command.control_epoch, command.sequence);
+        snapshot.operation.first_unread_us = Some(sim.now - waited_us);
+        sim.observe(snapshot);
+        assert_eq!(ended(&sim), [Path::ReportedEnd], "{waited_us}");
+        assert_eq!(sim.releases(), 1, "{waited_us}");
+        look(&mut sim); // After a gap, the picture has to be a new one.
+        assert!(sim.is_open(), "{waited_us}: {:?}", sim.causes());
+        assert_eq!(sim.state.counters().lost, 0);
+    }
+}
+
+/// Among lost events, the report is not used. The state says that no other one will come.
+#[test]
+fn rt_04_17_an_end_among_lost_events_is_not_used() {
+    let (mut sim, command, _) = doubtful(|sim| sim.longest_us = None);
+    let hears_end = |sim: &Sim| sim.state.recovery().expect("a doubt").hears_end;
+    assert!(hears_end(&sim));
+    let mut snapshot = sim.end_of(sim.session, command.control_epoch, command.sequence);
+    snapshot.lost_events = 1;
+    snapshot.last_sequence += 1;
+    sim.observe(snapshot);
+    sim.run(HOUR);
+    assert!(is_closed(&sim, command));
+    assert!(!hears_end(&sim), "one operation ends once");
+    // A backend that says it again without a gap is heard.
+    sim.report_end(command.control_epoch, command.sequence);
+    assert!(sim.state.doubt().is_none() || hears_end(&sim));
+}
+
+/// The backend knows the end before anybody gives up on the answer. Every release after the
+/// unknown result comes after that end.
+#[test]
+fn rt_04_17_an_end_before_the_unknown_result_counts() {
+    for before_us in [1, MS, 1_000 * MS] {
+        for wrong in [0, 1] {
+            let mut sim = ready(|sim| sim.longest_us = None);
+            let sequence = sim.dispatch(None, key(true));
+            let epoch = sim.control_epoch();
+            sim.clear();
+            sim.report_end(epoch, sequence + wrong);
+            sim.run(before_us);
+            assert!(sim.is_open(), "the command still runs");
+            assert_eq!(sim.releases(), 0);
+            sim.finish(sequence, Delivery::Unknown);
+            let context = format!("{before_us} {wrong}");
+            assert_eq!(sim.is_open(), wrong == 0, "{context}");
+            assert_eq!(ended(&sim).len(), usize::from(wrong == 0), "{context}");
+            let unknown = Effect::Report(Report::UnknownResult);
+            assert_eq!(
+                sim.count(|effect| *effect == unknown),
+                1,
+                "it stays unknown"
+            );
+            if wrong == 0 {
+                continue;
+            }
+            // The end of another command changes nothing for the right one.
+            assert!(sim.state.recovery().expect("a doubt").hears_end);
+            sim.report_end(epoch, sequence);
+            assert!(sim.is_open(), "{context}");
+        }
+    }
+}
+
+/// The report of a command that ends well says nothing about the next one.
+#[test]
+fn rt_04_17_an_end_belongs_to_one_command() {
+    let mut sim = ready(|sim| sim.longest_us = None);
+    let first = sim.dispatch(None, key(true));
+    sim.report_end(sim.control_epoch(), first);
+    sim.finish(first, Delivery::BackendAcknowledged);
+    let second = sim.dispatch(None, key(false));
+    sim.finish(second, Delivery::Unknown);
+    sim.run(HOUR);
+    let doubt = sim.state.doubt().expect("nobody reported its end");
+    assert_eq!(
+        (doubt.command().sequence, doubt.end_reported()),
+        (second, false)
+    );
+    assert!(sim.state.recovery().expect("a doubt").hears_end);
+}
+
 /// The end counts only on the connection on which the command ran, also for the same phone.
 #[test]
 fn rt_04_17_a_new_connection_cannot_report_the_old_end() {

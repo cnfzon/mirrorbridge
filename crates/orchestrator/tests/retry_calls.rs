@@ -10,7 +10,7 @@ mod plan;
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendEventKind, ControlState, CoordinateMode, ErrorKind, StreamState,
+    BackendEventKind, ControlState, CoordinateMode, ErrorKind, RecoveryReason, StreamState,
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
@@ -354,6 +354,27 @@ fn cr_52_a_release_says_nothing_after_the_end_of_its_link() {
         let unconfirmed = sim.reports(Report::ReleaseUnconfirmed);
         assert_eq!(unconfirmed, usize::from(is_late));
     }
+}
+
+/// Control waits for the phone to be unlocked, and the user stops. Nothing connects any more, so the
+/// window must not say so while the receiver still stops.
+#[test]
+fn cr_52_a_stop_during_a_lock_announces_no_reconnect() {
+    let mut sim = asked();
+    sim.auto.release = false;
+    sim.connected();
+    let (epoch, cleanup_id, attempt) = sim.release();
+    sim.finish_cleanup(epoch, cleanup_id, attempt, Err(LOCKED));
+    let waits = Some(RecoveryReason::WaitingForUnlock);
+    assert_eq!(sim.view().control.recovery, waits);
+    sim.auto = Auto::NONE;
+    sim.user(UserEvent::Stop);
+    assert_eq!(disconnects(&sim).len(), 1);
+    sim.control(ControlEvent::Disconnected);
+    assert!(is_running(&sim), "the receiver has not stopped");
+    assert_eq!(sim.view().control.recovery, waits);
+    sim.stream(StreamEvent::Stopped);
+    assert!(!is_running(&sim));
 }
 
 // --- When the backend was called ---------------------------------------------------------------

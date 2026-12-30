@@ -1501,8 +1501,10 @@ fn check_recovery(before: &State, after: &State, effects: &[Effect]) -> Result<(
         "a doubt ends once and with its report",
     )?;
     let control = |state: &State| state.snapshot().map(|view| view.control.state);
+    // After the last number, control fails for good in the same transition.
+    let is_exhausted = || format!("{after:?}").contains("exhausted: true");
     ensure(
-        !has_ended || control(after) == Some(ControlState::Ready),
+        !has_ended || control(after) == Some(ControlState::Ready) || is_exhausted(),
         "a doubt ends only with a proven connection",
     )?;
     let has_released = before.release_owner().is_some() && after.release_owner().is_none();

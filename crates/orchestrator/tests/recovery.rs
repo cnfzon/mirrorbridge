@@ -26,6 +26,7 @@ const HOUR: u64 = 3_600_000 * MS;
 /// What the backend of these tests declares for every command.
 const LIMIT: u64 = 5_000 * MS;
 const VERIFIED: OperationIsolation = OperationIsolation::Verified;
+const NOT_GUARANTEED: OperationIsolation = OperationIsolation::NotGuaranteed;
 
 /// Input is open, and the backend declares a limit.
 fn ready(change: impl FnOnce(&mut Sim)) -> Sim {
@@ -1657,6 +1658,113 @@ fn uc_01_the_last_number_is_a_question_and_then_nothing() {
     assert_eq!(ended(&sim), []);
     assert!(!sim.is_open());
     assert_eq!(sim.ways().0, Some(Way::Unavailable(Obstacle::NeedsUser)));
+}
+
+/// Every counter ends somewhere on every path, before the evidence or after it. Whatever that
+/// costs, input is closed as long as something is left.
+#[test]
+fn every_counter_can_end_on_every_path() {
+    let counters = [
+        TestCounter::StreamEpoch,
+        TestCounter::ControlEpoch,
+        TestCounter::GeometryEpoch,
+        TestCounter::CleanupId,
+        TestCounter::RequestId,
+        TestCounter::ProbeId,
+        TestCounter::Selection,
+        TestCounter::Revision,
+        TestCounter::Sequence,
+    ];
+    let (mut opened, mut closed) = (0, 0);
+    for path in [Path::ReportedEnd, Path::Isolation, Path::User] {
+        for counter in counters {
+            for (remaining, is_late) in (0..4).flat_map(|n| [(n, false), (n, true)]) {
+                let context = format!("{path:?} {counter:?} {remaining} {is_late}");
+                let (mut sim, command, _) = doubtful(|sim| {
+                    if path == Path::Isolation {
+                        sim.isolation = VERIFIED;
+                    }
+                });
+                let end = |sim: &mut Sim| {
+                    let state = std::mem::take(&mut sim.state);
+                    sim.state = state.with_remaining(counter, remaining);
+                };
+                if !is_late {
+                    end(&mut sim);
+                }
+                match path {
+                    Path::ReportedEnd => {
+                        sim.auto.read_state = false;
+                        sim.report_end(command.control_epoch, command.sequence);
+                    }
+                    Path::Isolation => {
+                        sim.auto.read_state = false;
+                        sim.run(PATH_A_US);
+                    }
+                    _ => {
+                        sim.run(LIMIT);
+                        sim.auto.read_state = false;
+                        if sim.question().is_some() {
+                            sim.confirm_recovery();
+                        }
+                    }
+                }
+                if is_late {
+                    end(&mut sim);
+                }
+                sim.auto.read_state = true;
+                sim.answer_state(Ok(()));
+                sim.run(3_000 * MS);
+                sim.user(UserEvent::RetryControl);
+                sim.run(10_000 * MS);
+                let is_left = sim.state.doubt().is_some() || sim.state.release_owner().is_some();
+                assert!(!(is_left && sim.is_open()), "{context}");
+                assert!(ended(&sim).len() <= 1, "{context}");
+                assert_eq!(is_left, ended(&sim).is_empty(), "{context}");
+                opened += u32::from(sim.is_open());
+                closed += u32::from(is_left);
+            }
+        }
+    }
+    assert!(opened >= 100 && closed >= 20, "{opened} {closed}");
+}
+
+/// The clock ends while a command is in doubt. Nothing overflows, and nobody is asked too early.
+#[test]
+fn the_clock_can_end_on_every_path() {
+    for isolation in [VERIFIED, NOT_GUARANTEED] {
+        for left in [
+            0,
+            1,
+            MS,
+            PATH_A_US - 1,
+            PATH_A_US,
+            LIMIT - 1,
+            LIMIT,
+            LIMIT + 1,
+        ] {
+            // What the way to the unknown result needs.
+            let way_us = ready(|_| {}).now - Sim::new(CoordinateMode::Relative).now;
+            let mut sim = ready(|sim| {
+                sim.now = u64::MAX - left - 1_500 * MS - way_us;
+                sim.isolation = isolation;
+            });
+            let sequence = sim.dispatch(None, key(true));
+            sim.run(u64::MAX - left - sim.now);
+            sim.finish(sequence, Delivery::Unknown);
+            let since_us = sim.state.doubt().expect("a doubt").since_us();
+            assert_eq!(since_us, u64::MAX - left);
+            // In the last microsecond itself, nothing is proven any more.
+            sim.run(left.saturating_sub(1));
+            let is_asked = isolation == NOT_GUARANTEED && left > LIMIT;
+            assert_eq!(sim.question().is_some(), is_asked, "{isolation:?} {left}");
+            let is_rebuilt = isolation == VERIFIED && left >= LIMIT - 1;
+            assert_eq!(sim.is_open(), is_rebuilt, "{isolation:?} {left}");
+            assert_eq!(!ended(&sim).is_empty(), is_rebuilt, "{isolation:?} {left}");
+            sim.run(u64::MAX - sim.now);
+            assert_eq!((sim.is_open(), sim.question()), (false, None));
+        }
+    }
 }
 
 // --- ADR-0028: no rebuild without isolation ----------------------------------------------

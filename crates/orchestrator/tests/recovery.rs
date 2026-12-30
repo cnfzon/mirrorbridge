@@ -1598,6 +1598,28 @@ fn uc_03_without_a_limit_nobody_is_asked() {
     }
 }
 
+/// The session ends before the backend has answered. So it never says how long the command can
+/// still act, and nobody may take zero or the limit of another command for it.
+#[test]
+fn uc_03_a_command_without_an_answer_has_no_limit() {
+    let mut sim = ready(|_| {});
+    sim.dispatch(None, key(true));
+    sim.user(UserEvent::Stop);
+    sim.run(3_000 * MS);
+    let command = sim.state.doubt().expect("no answer came").command();
+    sim.session += 1;
+    sim.start(Some(target()));
+    sim.go_live();
+    look(&mut sim);
+    assert_eq!(sim.view().control.state, ControlState::Recovering);
+    for _ in 0..10 {
+        let obstacle = Way::Unavailable(Obstacle::LimitUnknown);
+        assert_eq!(sim.ways().0, Some(obstacle));
+        assert!(sim.question().is_none() && is_closed(&sim, command));
+        sim.run(HOUR / 10);
+    }
+}
+
 /// Half an answer is none, and it does not use the question up.
 #[test]
 fn uc_04_both_statements_are_needed() {

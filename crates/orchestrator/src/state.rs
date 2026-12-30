@@ -22,7 +22,7 @@ use crate::liveness::{Liveness, PipelineFault, StreamAssessment, StreamCondition
 use crate::pace::dispatch_rate;
 use crate::queue::{CommandQueue, CommandResult, QueuedCommand};
 use crate::recovery::{
-    is_original, way_of_doubt, way_of_release, Obligation, Recovery, RecoveryStatus, ReleaseOwner,
+    hears_end, way_of_doubt, way_of_release, Obligation, Recovery, RecoveryStatus, ReleaseOwner,
     PATH_A_US,
 };
 use crate::retry::{Retry, RetryStatus};
@@ -55,8 +55,8 @@ pub struct Doubt {
     /// When the operation can no longer act, by what its backend declared when the command was
     /// handed over. `None` if it declared nothing, or if no clock can show that time.
     pub(crate) limit_us: Option<u64>,
-    /// Path A has begun. What the backend said is in `command`.
-    pub(crate) end_reported: bool,
+    /// The reported end led to all that it can. What the backend said is in `command`.
+    pub(crate) is_end_used: bool,
 }
 
 impl Doubt {
@@ -91,7 +91,7 @@ impl Doubt {
         self.limit_us
     }
 
-    /// The end can still be reported.
+    /// Nothing shows that the end was reported already.
     pub(crate) fn awaits_end(&self) -> bool {
         self.command.end == EndReport::None
     }
@@ -111,7 +111,7 @@ impl Doubt {
     /// This is the first part of path A and does **not** end the doubt.
     #[must_use]
     pub const fn end_reported(&self) -> bool {
-        self.end_reported
+        matches!(self.command.end, EndReport::Valid)
     }
 }
 
@@ -124,7 +124,7 @@ impl fmt::Debug for Doubt {
             .field("backend", &self.command.origin.backend)
             .field("since_us", &self.since_us)
             .field("limit_us", &self.limit_us)
-            .field("end_reported", &self.end_reported)
+            .field("end_reported", &self.end_reported())
             .finish_non_exhaustive()
     }
 }
@@ -583,18 +583,11 @@ impl State {
         if doubt.is_none() && release.is_none() {
             return None;
         }
-        let hears_end = session.is_some_and(|session| {
-            let is_awaited = core.doubt.is_some_and(|doubt| doubt.awaits_end());
-            is_awaited
-                && is_original(core, session)
-                && session.teardown.is_none()
-                && session.control.reports_events
-                && !session.control.is_dying
-        });
+
         Some(RecoveryStatus {
             doubt,
             release,
-            hears_end,
+            hears_end: session.is_some_and(|session| hears_end(core, session)),
             question: session.and_then(|session| session.recovery.question),
         })
     }

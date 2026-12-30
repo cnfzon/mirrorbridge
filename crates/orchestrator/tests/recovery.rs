@@ -405,6 +405,197 @@ fn rt_04_17_an_end_belongs_to_one_command() {
     assert!(sim.state.recovery().expect("a doubt").hears_end);
 }
 
+/// A release that begins after the report is the one that path A needs, so nobody asks for
+/// another one. Without a second request, no second failure can take the evidence away.
+#[test]
+fn rt_04_17_a_release_after_the_report_counts() {
+    // How input closed: by the result itself, or while the command still ran. The release waits
+    // for the backend then, so it also begins after the report.
+    for closed_before in [None, Some(false), Some(true)] {
+        let mut sim = ready(|sim| sim.longest_us = None);
+        sim.auto.release = false;
+        let sequence = sim.dispatch(None, key(true));
+        let epoch = sim.control_epoch();
+        sim.clear();
+        if closed_before == Some(true) {
+            sim.pipeline(PipelineHealth::Impaired);
+        }
+        sim.report_end(epoch, sequence);
+        if closed_before == Some(false) {
+            sim.pipeline(PipelineHealth::Impaired);
+        }
+        assert_eq!(sim.releases(), usize::from(closed_before.is_some()));
+        sim.wait(MS);
+        sim.finish(sequence, Delivery::Unknown);
+        assert_eq!(sim.releases(), 1, "{closed_before:?}");
+        sim.answer_release(Ok(()));
+        assert_eq!(sim.releases(), 1, "{closed_before:?}");
+        assert_eq!(sim.state.release_owner(), None);
+        sim.run(MS);
+        assert_eq!(ended(&sim), [Path::ReportedEnd], "{closed_before:?}");
+        sim.pipeline(PipelineHealth::Healthy);
+        sim.go_live();
+        look(&mut sim);
+        assert!(sim.is_open(), "{closed_before:?}: {:?}", sim.causes());
+    }
+}
+
+/// The same release fails. The evidence is used up with it, as on every other path.
+#[test]
+fn rt_04_17_the_release_after_the_report_fails() {
+    let mut sim = ready(|sim| sim.longest_us = None);
+    sim.auto.release = false;
+    let sequence = sim.dispatch(None, key(true));
+    sim.report_end(sim.control_epoch(), sequence);
+    sim.finish(sequence, Delivery::Unknown);
+    sim.answer_release(Err(ErrorKind::Transient));
+    sim.auto.release = true;
+    sim.run(HOUR);
+    assert_eq!(ended(&sim), []);
+    assert!(sim.state.release_owner().is_some());
+    assert!(!sim.state.recovery().expect("a doubt").hears_end);
+}
+
+/// A link that failed gets one last release. The report from before does not ask for another
+/// one, which would only hold back the reconnect.
+#[test]
+fn rt_04_17_an_early_end_on_a_dead_link() {
+    for is_reported in [false, true] {
+        let mut sim = ready(|sim| sim.longest_us = None);
+        let sequence = sim.dispatch(None, key(true));
+        if is_reported {
+            sim.report_end(sim.control_epoch(), sequence);
+        }
+        sim.auto.release = false;
+        sim.clear();
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::Unknown,
+            error: Some(ErrorKind::TransportLost.into()),
+            longest_us: None,
+        });
+        sim.wait(1_000 * MS);
+        sim.answer_release(Err(ErrorKind::Timeout));
+        assert_eq!((sim.releases(), disconnects(&sim)), (1, 1), "{is_reported}");
+        assert_eq!(ended(&sim), []);
+    }
+}
+
+/// `execute` never returned, the backend had reported the end, and the session is over. The next
+/// session has another connection, so the report does not count there.
+#[test]
+fn rt_04_17_an_early_end_stays_with_its_session() {
+    let mut sim = ready(|sim| sim.longest_us = None);
+    let sequence = sim.dispatch(None, key(true));
+    let epoch = sim.control_epoch();
+    sim.report_end(epoch, sequence);
+    sim.auto.release = false;
+    sim.user(UserEvent::Stop);
+    sim.wait(3_000 * MS);
+    let command = sim.state.doubt().expect("nobody knows").command();
+    sim.auto = Auto::ALL;
+    sim.session += 1;
+    sim.start(Some(target()));
+    sim.go_live();
+    look(&mut sim);
+    sim.run(60_000 * MS);
+    sim.report_end(sim.control_epoch(), sequence);
+    sim.report_end(epoch, sequence);
+    sim.run(60_000 * MS);
+    assert!(is_closed(&sim, command));
+    assert_eq!(ended(&sim), []);
+    assert!(!sim.state.recovery().expect("a doubt").hears_end);
+}
+
+/// The number of a command that has not been sent yet says nothing about it.
+#[test]
+fn rt_04_17_a_report_from_before_the_command() {
+    let mut sim = ready(|sim| sim.longest_us = None);
+    let first = sim.dispatch(None, key(true));
+    sim.finish(first, Delivery::BackendAcknowledged);
+    sim.report_end(sim.control_epoch(), first + 1);
+    sim.wait(MS);
+    let second = sim.dispatch(None, key(false));
+    assert_eq!(second, first + 1);
+    sim.finish(second, Delivery::Unknown);
+    sim.run(HOUR);
+    assert_eq!(ended(&sim), []);
+    assert!(sim.state.recovery().expect("a doubt").hears_end);
+}
+
+/// A good report stays good, whatever the backend says after it about this command or another
+/// one while the command still runs.
+#[test]
+fn rt_04_17_a_good_report_stays_good() {
+    for (wrong, lost_events) in [(0, 1), (1, 0), (1, 1)] {
+        let mut sim = ready(|sim| sim.longest_us = None);
+        let sequence = sim.dispatch(None, key(true));
+        let epoch = sim.control_epoch();
+        sim.report_end(epoch, sequence);
+        let mut snapshot = sim.end_of(sim.session, epoch, sequence + wrong);
+        snapshot.lost_events = lost_events;
+        snapshot.last_sequence += lost_events;
+        sim.observe(snapshot);
+        sim.finish(sequence, Delivery::Unknown);
+        sim.run(5_000 * MS);
+        assert_eq!(ended(&sim), [Path::ReportedEnd], "{wrong} {lost_events}");
+    }
+}
+
+/// The channel keeps the last report of an operation. What it replaced can have been the right
+/// one, and nobody guesses that. If the right one comes later, it counts.
+#[test]
+fn rt_04_17_a_report_that_another_one_replaced() {
+    let (mut sim, command, _) = doubtful(|sim| sim.longest_us = None);
+    let mut snapshot = sim.end_of(sim.session, command.control_epoch, command.sequence + 1);
+    snapshot.operation.new_events = 2;
+    snapshot.last_sequence += 1;
+    if let Some(event) = &mut snapshot.operation.latest {
+        event.sequence += 1;
+    }
+    sim.observe(snapshot);
+    sim.run(HOUR);
+    assert!(is_closed(&sim, command));
+    assert!(sim.state.recovery().expect("a doubt").hears_end);
+    sim.report_end(command.control_epoch, command.sequence);
+    assert_eq!(ended(&sim), [Path::ReportedEnd]);
+}
+
+/// Only the user can go on, and that needs another connection. So the reported end leads
+/// nowhere, and the state does not promise it. What it is still good for is one more release.
+#[test]
+fn rt_04_17_no_promise_when_only_the_user_can_go_on() {
+    type Change = fn(&mut Sim);
+    let changes: [Change; 2] = [
+        |sim| {
+            let event = news(sim, BackendEventKind::AuthorizationLost);
+            sim.send(event);
+            sim.answer_release(Ok(()));
+        },
+        |sim| {
+            sim.answer_release(Err(ErrorKind::PermissionDenied));
+        },
+    ];
+    for change in changes {
+        let mut sim = ready(|sim| sim.longest_us = None);
+        sim.auto.release = false;
+        let sequence = sim.lose_a_command();
+        let epoch = sim.control_epoch();
+        assert!(sim.state.recovery().expect("a doubt").hears_end);
+        change(&mut sim);
+        sim.auto.release = true;
+        let status = sim.state.recovery().expect("a doubt");
+        assert!(!status.hears_end, "{:?}", sim.view().control.state);
+        assert_eq!(disconnects(&sim), 0, "the link stays for the last release");
+        let before = sim.releases();
+        sim.report_end(epoch, sequence);
+        assert_eq!(sim.releases(), before + 1);
+        sim.run(60_000 * MS);
+        assert_eq!(disconnects(&sim), 1);
+        assert_eq!(ended(&sim), []);
+    }
+}
+
 /// The end counts only on the connection on which the command ran, also for the same phone.
 #[test]
 fn rt_04_17_a_new_connection_cannot_report_the_old_end() {
@@ -519,13 +710,13 @@ fn rt_04_17_the_end_can_come_in_the_same_turn_and_twice() {
         sim.send_batch(events);
         sim.run(10 * MS);
         assert_eq!(ended(&sim), [Path::ReportedEnd], "{order}");
-        // The first request is as old as the result, so another one follows.
-        assert_eq!(sim.releases(), 2, "{order}");
+        // The call begins after this turn, and so after the report.
+        assert_eq!(sim.releases(), 1, "{order}");
         // The backend repeats it for as long as it wants.
         for _ in 0..100 {
             sim.report_end(epoch, sequence);
         }
-        assert_eq!(sim.releases(), 2, "{order}");
+        assert_eq!(sim.releases(), 1, "{order}");
         assert!(sim.is_open());
     }
 }

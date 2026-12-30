@@ -749,6 +749,117 @@ fn rt_04_17_an_end_before_the_unknown_result_counts() {
     }
 }
 
+/// The first release begins after the report and works. So path A needs no second one, and it
+/// does not matter that the next one would fail or hang.
+#[test]
+fn rt_04_17_the_release_after_the_report_is_enough() {
+    for next in [Outcome::Fail(ErrorKind::Transient), Outcome::Hang] {
+        let mut rig = open(LOST, |script| {
+            script.longest_operation = None;
+            script.cleanups = [Outcome::Succeed, Outcome::Succeed, next].into();
+        });
+        rig.begin(None, key(true));
+        rig.run(100 * MS);
+        rig.fault(Fault::OperationEnded {
+            command_sequence: 1,
+        });
+        rig.run(TIMEOUT + S);
+        assert_eq!(rig.calls(Method::Release), 1, "{next:?}");
+        assert_eq!((owner(&rig), ended(&rig)), (None, vec![Path::ReportedEnd]));
+        done(&rig);
+    }
+}
+
+/// The user stops while the command runs, and the release takes 600 ms. It works, whether the
+/// backend had reported the end before or not.
+#[test]
+fn rt_04_17_a_stop_after_the_report_owes_nothing() {
+    for is_reported in [false, true] {
+        let mut rig = open(LOST, |script| {
+            let slow = Outcome::SucceedAfterUs(600 * MS);
+            script.cleanups = [Outcome::Succeed, slow, slow].into();
+        });
+        rig.begin(None, key(true));
+        rig.run(100 * MS);
+        if is_reported {
+            rig.fault(Fault::OperationEnded {
+                command_sequence: 1,
+            });
+        }
+        rig.run(100 * MS);
+        rig.user(UserEvent::Stop);
+        rig.run(3 * S);
+        assert_eq!(rig.calls(Method::Release), 1, "{is_reported}");
+        assert_eq!(rig.reports(Report::ReleaseUnconfirmed), 0, "{is_reported}");
+        assert_eq!(owner(&rig), None, "{is_reported}");
+        assert_eq!(in_doubt(&rig), Some(FIRST), "only a check can end it");
+        done(&rig);
+    }
+}
+
+/// The backend reports the end of this command before it has got it.
+#[test]
+fn rt_04_17_a_report_from_before_the_command() {
+    let mut rig = open(LOST, |script| script.longest_operation = None);
+    rig.fault(Fault::OperationEnded {
+        command_sequence: 1,
+    });
+    rig.run(50 * MS);
+    rig.begin(None, key(true));
+    rig.run(TIMEOUT + 10 * S);
+    assert!(is_closed(&rig));
+    assert!(rig.state().recovery().expect("a doubt").hears_end);
+    done(&rig);
+}
+
+/// Two reports wait for the same turn, and the channel keeps the last one (ADR-0004, point 7).
+#[test]
+fn rt_04_17_a_report_that_another_one_replaced() {
+    for is_right_last in [true, false] {
+        let (mut rig, _) = doubtful(LOST, |script| script.longest_operation = None);
+        let reports = if is_right_last { [7, 1] } else { [1, 7] };
+        for command_sequence in reports {
+            rig.fault(Fault::OperationEnded { command_sequence });
+        }
+        rig.run(60 * S);
+        assert_eq!(rig.state().counters().lost, 0);
+        if is_right_last {
+            assert_eq!(ended(&rig), [Path::ReportedEnd]);
+        } else {
+            // Nothing shows that the right one was there.
+            assert!(is_closed(&rig));
+            assert!(rig.state().recovery().expect("a doubt").hears_end);
+        }
+        done(&rig);
+    }
+}
+
+/// Without an authorization, only a new connection can go on. So the state does not promise that
+/// the end still helps.
+#[test]
+fn rt_04_17_no_promise_without_an_authorization() {
+    let (mut rig, _) = doubtful(LOST, |script| script.longest_operation = None);
+    assert!(rig.state().recovery().expect("a doubt").hears_end);
+    rig.fault(Fault::AuthenticationExpired);
+    rig.run(10 * S);
+    assert!(!rig.state().recovery().expect("a doubt").hears_end);
+    let before = (rig.calls(Method::Release), rig.calls(Method::Disconnect));
+    assert_eq!(before.1, 0, "the link stays for the last release");
+    rig.fault(Fault::OperationEnded {
+        command_sequence: 1,
+    });
+    rig.run(10 * S);
+    let after = (rig.calls(Method::Release), rig.calls(Method::Disconnect));
+    assert_eq!(after, (before.0 + 1, 1));
+    rig.fault(Fault::Reauthorized);
+    rig.user(UserEvent::Reauthorized);
+    rig.run(S);
+    look(&mut rig);
+    rig.run(60 * S);
+    assert!(is_closed(&rig));
+    done(&rig);
+}
+
 // --- ADR-0013: the user ends the doubt ---------------------------------------------------
 
 /// The limit that the backend declared for this command, one microsecond before, at it and

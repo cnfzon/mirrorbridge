@@ -280,8 +280,15 @@ impl Judge<'_> {
         let from = match path {
             Path::ReportedEnd => {
                 rule!(reconnect.is_none(), "A: not the original connection");
-                let mut entries = past.iter().filter(|entry| entry.turn <= end.turn);
-                let reported = entries.find(|entry| entry.fact == Fact::Reported(command));
+                let is_sent = |(_, note): &(u64, Note)| matches!(note, Note::Call(Method::Execute(own), Mark::Called) if *own == command);
+                let sent = self.stage.journal.iter().position(is_sent);
+                let sent = sent.ok_or_else(|| format!("A: nobody sent it: {command:?}"))?;
+                // What the backend said before it had the command is about another one.
+                let mut entries = past.iter();
+                let reported = entries.find(|entry| {
+                    let is_in_time = sent < entry.index && entry.turn <= end.turn;
+                    is_in_time && entry.fact == Fact::Reported(command)
+                });
                 let reported = reported.ok_or_else(|| format!("A: nobody said it: {command:?}"))?;
                 reported.index.max(began.index)
             }

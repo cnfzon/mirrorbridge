@@ -11,8 +11,8 @@ use super::{Moment, Step};
 use crate::control::{EndReport, RunningCommand};
 use crate::effect::{Effect, Report};
 use crate::recovery::{
-    is_rebuilt, must_rebuild, wanted, Clearing, Obligation, Path, RecoveryConfirmation,
-    RecoveryQuestion,
+    is_original, is_rebuilt, must_rebuild, wanted, Clearing, Obligation, Path,
+    RecoveryConfirmation, RecoveryQuestion,
 };
 use crate::state::Doubt;
 
@@ -26,7 +26,7 @@ impl Step<'_> {
             command,
             since_us,
             limit_us: longest_us.and_then(|longest_us| since_us.checked_add(longest_us)),
-            end_reported: false,
+            is_end_used: false,
         });
         self.report(Report::UnknownResult);
         if matches!(
@@ -79,32 +79,50 @@ impl Step<'_> {
         {
             command.end = end;
         }
-        self.end_was_known();
+        if self.takes_end() {
+            // Whatever the old operation pressed last came before the report, but perhaps after
+            // the release that runs or has ended. So another one follows (KI-38), also if only
+            // the user can go on after that. A call that this turn asks for has not begun.
+            let asks = |effect: &Effect| matches!(effect, Effect::Release { .. });
+            let is_later = self.s.cleanup.is_calling() && self.effects.iter().any(asks);
+            self.begin_path_a(is_later);
+        }
     }
 
-    /// Path A begins as soon as the end is reported and the result is unknown, whatever came
-    /// first.
+    /// The same, if the report was here before the unknown result. The backend makes one call at
+    /// a time, so a release that waits for its answer began after the command had ended, and
+    /// thus after the report.
+    pub(super) fn end_was_known(&mut self) {
+        if self.takes_end() {
+            self.begin_path_a(self.s.cleanup.is_calling());
+        }
+    }
+
+    /// The end is reported and the result is unknown, for the first time.
     ///
     /// One operation ends once. A backend that says it again and again must not keep the release
     /// going for ever.
-    pub(super) fn end_was_known(&mut self) {
+    fn takes_end(&mut self) -> bool {
         let doubt = self.core.doubt.as_mut();
-        let doubt = doubt.filter(|doubt| doubt.command.end == EndReport::Valid);
-        if doubt.is_some_and(|doubt| !std::mem::replace(&mut doubt.end_reported, true)) {
-            self.operation_ended();
-        }
+        let doubt = doubt.filter(|doubt| doubt.end_reported());
+        doubt.is_some_and(|doubt| !std::mem::replace(&mut doubt.is_end_used, true))
     }
 
-    /// Path A: the backend reported the end of the operation in doubt.
-    fn operation_ended(&mut self) {
-        // Whatever the old operation pressed last came after the release that runs or has ended.
-        // So another one follows (KI-38), also if only the user can go on after that. A link that
-        // fails has only the release that runs.
-        if !self.is_running() || self.s.control.is_dying || !self.s.control.connected {
-            return self.s.cleanup.repeat();
+    /// Path A needs a release that begins after the report, and then a check. `is_later` says
+    /// that the release that runs is such a one, so nobody asks for another.
+    fn begin_path_a(&mut self, is_later: bool) {
+        let is_original = is_original(self.core, &self.s);
+        if !self.is_running() || !is_original || self.s.control.is_dying {
+            // A link that fails or ends has only the release that runs.
+            if !is_later {
+                self.s.cleanup.repeat();
+            }
+            return;
         }
-        if let Some(call) = self.s.cleanup.again() {
-            self.release(call);
+        if !is_later {
+            if let Some(call) = self.s.cleanup.again() {
+                self.release(call);
+            }
         }
         let control = &mut self.s.control;
         if control.needs_user() || control.is_leaving() {

@@ -86,8 +86,8 @@ pub enum Obstacle {
     NoSession,
     /// The session only mirrors.
     NoControl,
-    /// The original connection can still report the end of the operation, and it has
-    /// [`PATH_A_US`] for that before anything else begins.
+    /// The first [`PATH_A_US`] belong to the original connection. Nothing else begins before,
+    /// also if nothing more can come from it, see [`RecoveryStatus::hears_end`].
     WaitsForEnd,
     /// The backend never declared how long the operation can act, so nobody can say that it is
     /// over. This does not change any more (ADR-0013, condition 4).
@@ -129,8 +129,11 @@ pub struct RecoveryStatus {
     /// `None` if no release is pending from before. The current connection can still have to
     /// clean up for itself.
     pub release: Option<Way>,
-    /// The end of the operation in doubt can still be reported, and only on this connection.
-    /// Whoever retries or chooses another target gives that up.
+    /// The end of the operation in doubt can still be reported and help, and only on this
+    /// connection. Whoever retries or chooses another target gives that up.
+    ///
+    /// It is a chance and no promise. The backend may never report it, or another report may
+    /// have taken its place before anybody read it (ADR-0004, point 7).
     pub hears_end: bool,
     /// What the user is asked now.
     pub question: Option<RecoveryQuestion>,
@@ -346,6 +349,16 @@ pub(crate) fn is_original(core: &Core, s: &Session) -> bool {
         s.control.connected
             && (command.session_id, command.control_epoch) == (s.id, s.control.epoch)
     })
+}
+
+/// Path A can still begin. It needs a report, and then a check of the same connection.
+pub(crate) fn hears_end(core: &Core, s: &Session) -> bool {
+    let control = &s.control;
+    core.doubt.is_some_and(|doubt| doubt.awaits_end())
+        && is_original(core, s)
+        && s.teardown.is_none()
+        && control.reports_events
+        && !(core.exhausted || control.is_dying || control.needs_user() || control.is_leaving())
 }
 
 /// The operation in doubt cannot reach a new connection to this target (path B). Both ends need

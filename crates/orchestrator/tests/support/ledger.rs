@@ -43,7 +43,8 @@ struct Evidence {
     /// The release that began after it.
     release: Option<(u64, u32)>,
     released_us: Option<u64>,
-    is_checked: bool,
+    /// The good checks that began after that release.
+    checks: u32,
 }
 
 impl Evidence {
@@ -53,14 +54,17 @@ impl Evidence {
             epoch,
             release: None,
             released_us: None,
-            is_checked: false,
+            checks: 0,
         }
     }
 
     const fn is_complete(&self) -> bool {
-        self.released_us.is_some() && self.is_checked
+        self.released_us.is_some() && self.checks > 0
     }
 }
+
+/// After so many good checks, a complete path must have ended the doubt.
+const MANY_CHECKS: u32 = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ledger {
@@ -69,8 +73,10 @@ pub struct Ledger {
     link: Option<Link>,
     /// The connection from before this step.
     old_link: Option<Link>,
-    /// The end of this command was reported before anybody asked.
-    early: Option<CommandIdentity>,
+    /// The command that was sent last, and whether its end was reported while it ran.
+    sent: Option<(CommandIdentity, bool)>,
+    /// The last release that was asked for and has not answered.
+    release: Option<(u64, u64, u32)>,
     /// The doubt, the connection it began on, and everything that could end it.
     doubt: Option<(CommandIdentity, Option<Link>)>,
     proofs: Vec<Evidence>,
@@ -94,6 +100,22 @@ type Seen = (Option<CommandIdentity>, Option<ReleaseOwner>);
 fn seen(state: &State) -> Seen {
     let doubt = state.doubt().map(|doubt| doubt.command());
     (doubt, state.release_owner())
+}
+
+/// A test can send a command without the queue.
+fn sent_by(event: &Event) -> Option<CommandIdentity> {
+    match event {
+        Event::Control {
+            session_id,
+            control_epoch,
+            event: ControlEvent::CommandDispatched(envelope),
+        } => Some(CommandIdentity {
+            session_id: *session_id,
+            control_epoch: *control_epoch,
+            sequence: envelope.sequence,
+        }),
+        _ => None,
+    }
 }
 
 macro_rules! rule {
@@ -122,7 +144,11 @@ impl Ledger {
             self.is_lost = false;
         }
         self.old_link = self.link;
+        let is_refused = effects.contains(&Effect::Report(Report::InternalDefect));
         for event in events {
+            if let (Some(command), false) = (sent_by(event), is_refused) {
+                self.sent = Some((command, false));
+            }
             self.hear(event, before, now);
         }
         for effect in effects {
@@ -200,9 +226,14 @@ impl Ledger {
                 // Whether the state had sent it is checked by the invariants.
                 if self.doubt.is_none() && self.seen.0 == Some(command) {
                     self.doubt = Some((command, Some(link)));
-                    if self.early == Some(command) {
-                        self.proofs
-                            .push(Evidence::new(Path::ReportedEnd, link.epoch));
+                    if self.sent == Some((command, true)) {
+                        // A release that was asked for in the meantime had to wait for the
+                        // command, so it begins now.
+                        let release = self.release.filter(|(epoch, ..)| *epoch == link.epoch);
+                        self.proofs.push(Evidence {
+                            release: release.map(|(_, id, attempt)| (id, attempt)),
+                            ..Evidence::new(Path::ReportedEnd, link.epoch)
+                        });
                     }
                 }
             }
@@ -219,7 +250,9 @@ impl Ledger {
                     control_epoch: link.epoch,
                     sequence: command_sequence,
                 };
-                self.early = Some(command);
+                if let Some((sent, is_over)) = &mut self.sent {
+                    *is_over |= *sent == command;
+                }
                 let is_asked = self.seen.0 == Some(command) || self.is_about(command);
                 if is_asked {
                     self.proofs
@@ -251,6 +284,7 @@ impl Ledger {
                 ..
             } => {
                 let own = (link.epoch, *cleanup_id, *attempt);
+                self.release.take_if(|release| *release == own);
                 let was_asked = self.asked.contains(&own);
                 if result.is_err() || !was_asked {
                     return;
@@ -264,7 +298,7 @@ impl Ledger {
                     if origin.is_same(&link.origin) {
                         self.words.push(Evidence {
                             released_us: Some(now),
-                            is_checked: true,
+                            checks: 1,
                             ..Evidence::new(Path::Release, link.epoch)
                         });
                     }
@@ -277,7 +311,7 @@ impl Ledger {
             } if reading.health.device_locked != Some(true) => {
                 for evidence in self.proofs.iter_mut().chain(&mut self.words) {
                     let is_later = evidence.released_us.is_some_and(|at| at <= *began_us);
-                    evidence.is_checked |= is_later && evidence.epoch == link.epoch;
+                    evidence.checks += u32::from(is_later && evidence.epoch == link.epoch);
                 }
             }
             _ => {}
@@ -290,6 +324,7 @@ impl Ledger {
 
     fn see(&mut self, effect: &Effect) {
         match *effect {
+            Effect::Dispatch(command) => self.sent = Some((command, false)),
             Effect::Connect {
                 session_id,
                 control_epoch,
@@ -314,6 +349,7 @@ impl Ledger {
                 attempt,
                 ..
             } => {
+                self.release = Some((control_epoch, cleanup_id, attempt));
                 self.asked.push((control_epoch, cleanup_id, attempt));
                 if self.asked.len() > 8 {
                     self.asked.remove(0);
@@ -348,6 +384,15 @@ impl Ledger {
             self.doubt = None;
             self.proofs.clear();
             self.ends[path as usize] += 1;
+        } else if let Some(command) = after.0 {
+            // Something new can make one check worthless, for example an unlock. What the user
+            // said is used up by the first one, whatever it says.
+            let mut proofs = self.proofs.iter().filter(|proof| proof.path != Path::User);
+            let unused = proofs.find(|proof| proof.checks >= MANY_CHECKS);
+            rule!(
+                unused.is_none(),
+                "{command:?} should have ended: {unused:?}"
+            );
         }
         if let Some(owner) = before.1.filter(|_| before.1 != after.1) {
             let is_users = effects.contains(&Effect::Report(Report::ReleaseConfirmed));

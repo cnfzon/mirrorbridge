@@ -91,6 +91,9 @@ struct Case {
     releases: Vec<Outcome>,
     /// The user holds a button instead, and the release after it is the first of these.
     holds: bool,
+    /// The times count from the call of the command and not from its unknown result, and they are
+    /// shorter.
+    is_early: bool,
     deeds: Vec<(u64, Deed)>,
 }
 
@@ -149,8 +152,14 @@ fn deed() -> impl Strategy<Value = Deed> {
 fn chaos() -> impl Strategy<Value = Case> {
     let deeds = vec((time(), deed()), 2..9);
     let releases = vec(release(), 0..4);
-    let first = (fate(), any::<bool>(), limit(), prop::bool::weighted(0.25));
-    (first, releases, deeds).prop_map(|((fate, is_isolated, limit, holds), releases, mut deeds)| {
+    let rarely = || prop::bool::weighted(0.25);
+    let first = (fate(), any::<bool>(), limit(), rarely(), rarely());
+    (first, releases, deeds).prop_map(|(first, releases, mut deeds)| {
+        let (fate, is_isolated, limit, holds, is_early) = first;
+        if is_early {
+            // Most of it happens while the command runs.
+            deeds.iter_mut().for_each(|(at_us, _)| *at_us /= 4);
+        }
         deeds.sort_by_key(|(at_us, _)| *at_us);
         Case {
             fate,
@@ -158,6 +167,7 @@ fn chaos() -> impl Strategy<Value = Case> {
             limit,
             releases,
             holds,
+            is_early,
             deeds,
         }
     })
@@ -336,7 +346,8 @@ fn a1_the_judge_agrees_whatever_happens() {
             let first = if case.holds { button(true) } else { key(true) };
             rig.begin(case.holds.then_some(1), first);
             let since_us = rig.now() + if case.holds { 10 * MS } else { TIMEOUT };
-            play(&mut rig, since_us, &case, counts);
+            let from_us = if case.is_early { rig.now() } else { since_us };
+            play(&mut rig, from_us, &case, counts);
             // The user goes on for a while, and most of it ends well.
             rig.run(3 * S);
             look(&mut rig);
@@ -362,6 +373,10 @@ fn a1_the_judge_agrees_whatever_happens() {
                 (0..past.count(path)).for_each(|_| counts.count(what, true));
             }
             counts.count("doubts that are left", past.doubt().is_some());
+            let of = |fact| stage.past.iter().position(|entry| entry.fact == fact);
+            let (reported, unknown) = (of(Fact::Reported(FIRST)), of(Fact::Unknown(FIRST)));
+            let is_known = reported.is_some_and(|at| unknown.is_none_or(|unknown| at < unknown));
+            counts.count("reports before the result is unknown", is_known);
             for owed in &past.owed {
                 let path = owed.until.map(|(_, path)| path);
                 counts.count("releases by their origin", path == Some(Path::Release));
@@ -387,11 +402,12 @@ fn a1_the_judge_agrees_whatever_happens() {
             ("answers", 3_000),
             ("wrong ends", 12_000),
             ("commands offered in doubt", 13_000),
-            ("commands sent after a doubt", 7_500),
+            ("commands sent after a doubt", 6_500),
             ("doubts that ended by themselves (A)", 8_500),
             ("doubts that ended with a new link (B)", 12_000),
             ("doubts that the user ended (C)", 9_500),
             ("doubts that are left", 7_000),
+            ("reports before the result is unknown", 750),
             ("releases by their origin", 50_000),
             ("releases that the user confirmed", 2_000),
             ("releases that are left", 900),
@@ -488,6 +504,7 @@ fn a2_the_times_of_the_evidence_decide_the_path() {
                 limit: race.limit,
                 releases: vec![race.release],
                 holds: false,
+                is_early: false,
                 deeds: Vec::new(),
             };
             let mut rig = open(&case);
@@ -603,6 +620,9 @@ struct Report {
     /// command has run long before.
     at_us: i64,
     is_among_losses: bool,
+    /// The first release after the result works. This says what the second one does, if there is
+    /// one.
+    second_fails: bool,
     /// Nobody polls the actor from here on, for so long.
     sleep: Option<(i64, u64)>,
 }
@@ -622,11 +642,13 @@ fn report() -> impl Strategy<Value = Report> {
     let lasts = prop_oneof![select(vec![S - 1, S, S + 1, 10 * S]), 1..4 * S,];
     let sleep = prop::option::weighted(0.6, (at(), lasts));
     let is_among_losses = prop::bool::weighted(0.1);
-    (any::<bool>(), at(), is_among_losses, sleep).prop_map(
-        |(is_isolated, at_us, is_among_losses, sleep)| Report {
+    let second_fails = prop::bool::weighted(0.3);
+    (any::<bool>(), at(), is_among_losses, second_fails, sleep).prop_map(
+        |(is_isolated, at_us, is_among_losses, second_fails, sleep)| Report {
             is_isolated,
             at_us,
             is_among_losses,
+            second_fails,
             sleep,
         },
     )
@@ -668,8 +690,13 @@ fn a3_a_report_is_never_ignored() {
                 fate: Fate::Lost,
                 is_isolated: report.is_isolated,
                 limit: None,
-                releases: Vec::new(),
+                releases: if report.second_fails {
+                    vec![Outcome::Succeed, Outcome::Fail(ErrorKind::Transient)]
+                } else {
+                    Vec::new()
+                },
                 holds: false,
+                is_early: false,
                 deeds: Vec::new(),
             };
             let mut rig = open(&case);
@@ -724,11 +751,15 @@ fn a3_a_report_is_never_ignored() {
                 .find(|entry| entry.fact == Fact::Unknown(FIRST));
             let since_us = unknown.expect("a doubt").at;
             let rebuild_us = seen(since_us + PATH_A_US);
-            let expected = match (report.is_among_losses, report.is_isolated) {
-                (true, true) => Some(Path::Isolation),
-                (true, false) => None,
-                (false, true) if seen(at_us) > rebuild_us => Some(Path::Isolation),
-                (false, _) => Some(Path::ReportedEnd),
+            let is_heard =
+                !report.is_among_losses && (!report.is_isolated || seen(at_us) <= rebuild_us);
+            // The first release begins after the result. If the report was there by then, path A
+            // needs no other one, and it does not matter that the second one would fail.
+            let is_early = seen(at_us) <= since_us;
+            let expected = if is_heard && (is_early || !report.second_fails) {
+                Some(Path::ReportedEnd)
+            } else {
+                report.is_isolated.then_some(Path::Isolation)
             };
             if path.is_none() {
                 let status = stage.state.recovery().expect("a doubt");
@@ -747,10 +778,20 @@ fn a3_a_report_is_never_ignored() {
                 return Ok(());
             }
             prop_assert_eq!(path, expected);
-            let connects = usize::from(path == Some(Path::Isolation));
+            // Without path A, the second release is the first one of the new connection.
+            let is_refused = report.second_fails && !is_heard;
+            let connects = if path == Some(Path::Isolation) {
+                1 + usize::from(is_refused)
+            } else {
+                0
+            };
             let is_connect = |method| method == Method::Connect;
             drop(stage);
-            prop_assert_eq!(rig.times(is_connect, Mark::Called).len(), connects);
+            // If one release was enough, the next one belongs to something else, such as a
+            // picture that had stopped, and then its failure costs a connection.
+            let is_kept = report.second_fails && is_early && is_heard;
+            let called = rig.times(is_connect, Mark::Called).len();
+            prop_assert!(is_kept || called == connects, "{called}, not {connects}");
             let causes = rig.state().closing_causes();
             prop_assert!(rig.is_open() == path.is_some(), "{causes:?}");
             let waited_us = seen(at_us) - at_us;
@@ -758,6 +799,11 @@ fn a3_a_report_is_never_ignored() {
                 ("A", path == Some(Path::ReportedEnd)),
                 ("B", path == Some(Path::Isolation)),
                 ("reports before the result is unknown", at_us < since_us),
+                ("one release is enough", is_kept),
+                (
+                    "the release after the report fails",
+                    is_heard && !is_early && report.second_fails,
+                ),
                 ("reports that nobody read for 1 s", waited_us >= S),
                 ("reports among losses", report.is_among_losses),
                 (
@@ -778,6 +824,8 @@ fn a3_a_report_is_never_ignored() {
             ("B", 6_000),
             ("a sleep in the middle of a step", 9_000),
             ("reports before the result is unknown", 10_000),
+            ("one release is enough", 3_600),
+            ("the release after the report fails", 6_000),
             ("reports that nobody read for 1 s", 3_300),
             ("reports among losses", 4_000),
             ("reports in the turn of the rebuild", 3_700),

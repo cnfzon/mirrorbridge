@@ -382,3 +382,39 @@ The polls contain the allocations of the test rig. The peak during a replay of t
 | Requests and attempts for each side | 1 | 1 |
 | Automatic starts in the window for each side | 5 entries in an array of fixed size | 5 |
 | Results of one transition | 65 | Not searched again. Step S5 adds none. |
+
+### After CR-52
+
+Measured again on 2026-12-30 on another CPU, an Intel Xeon at 2.10 GHz, for the correction under Master Task 007.5.1 ([record](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52)). "Before" is `7eb4061`, and "after" is `54fc537`, after the last change of the product code. Both ran alternately, five times each, and nothing else ran. Compare only the two columns with each other.
+
+| Bench | Rows | Median of the ratios after / before | Lowest and highest ratio |
+|---|---|---|---|
+| `retry` | 18 | 1.02 | 0.79 and 1.28 |
+| `reducer` | 51 | 1.01 | 0.79 and 1.27 |
+| `actor` | 28 | 1.00 | 0.82 and 1.12 |
+
+**No change can be shown.** The machine ran at two speeds, about 25 percent apart, and changed between them during the runs, also within one version: "the first start after the cooldown" has 608 to 860 ns before and 611 to 785 ns after. A cost below that would not be visible here.
+
+| Operation | Before, median ns | After, median ns | Before, P99 ns | After, P99 ns |
+|---|---|---|---|---|
+| Transition: time only | 500 | 512 | 695 | 725 |
+| A failure plans the next start | 416 | 517 | 545 | 757 |
+| An automatic start | 626 | 795 | 821 | 1,060 |
+| The old link closes | 539 | 448 | 612 | 635 |
+| A stop while the old link closes | 427 | 356 | 470 | 505 |
+| Replay of a day, for each transition | 579 | 658 | 652 | 723 |
+| Poll without any work | 362 | 359 | 514 | 482 |
+| Batch with one event | 1,269 | 1,272 | 1,726 | 1,690 |
+| Full inbox and full queue: one poll | 21,565 | 22,196 | 37,910 | 43,401 |
+
+| Item | Before | After |
+|---|---|---|
+| `State`, `Event`, `Effect` | 2,656, 144 and 112 bytes | The same |
+| Future of the actor with the ports of the bench | 7,200 bytes | The same |
+| Heap allocations of the transitions and polls in the table above | As there | The same, number and bytes |
+| Transitions, starts of control and of the stream in the replay of a day | 392,466, 266 and 267 | The same |
+| Events of one batch, limit 92 | 85 | 86, forced in a test |
+| Answers of the actor that wait for one turn | 2 | 3 |
+| Kinds of effects, candidates for the next deadline, counters, size of the inbox | As above | The same |
+
+The new flag of the schedule and the time of a call fit into bytes that were unused before.

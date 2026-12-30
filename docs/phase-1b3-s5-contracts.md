@@ -1,6 +1,6 @@
 # Phase 1B-3, step S5: its contracts
 
-Implemented under Master Task 007.5 on 2026-12-29. Part of the [design of S5](phase-1b3-s5-design.md). The ADRs define the contracts, and this page says which test shows what.
+Implemented under Master Task 007.5 on 2026-12-29, and corrected under Master Task 007.5.1 on 2026-12-30 (CR-52). Part of the [design of S5](phase-1b3-s5-design.md). The ADRs define the contracts, and this page says which test shows what.
 
 **Every `PASS` here comes from the reducer, the actor and a mock with virtual time.** None is evidence about a phone, a receiver or a real backend.
 
@@ -125,18 +125,21 @@ A failure every 100 ms for 10 minutes. **`PASS`.**
 
 | | |
 |---|---|
-| Tests | `rt_06_13_never_more_than_five_starts_in_60_s`, `rt_06_13_a_new_session_for_a_stream_that_gave_up`, `rt_06_13_a_start_that_is_60_s_old_does_not_count` |
-| Actor | `rt_06_13_no_window_of_60_s_has_a_sixth_start` |
+| Tests | `rt_06_13_never_more_than_five_starts_in_60_s`, `rt_06_13_a_new_session_for_a_stream_that_gave_up`, `rt_06_13_a_start_that_is_60_s_old_does_not_count`, and `cr_52_the_window_counts_from_the_reported_call` in `retry_calls.rs` |
+| Actor | `rt_06_13_no_window_of_60_s_has_a_sixth_start`. **From the calls that the backend recorded:** `cr_52a_six_calls_span_60_s_however_long_the_old_link_closes` and `cr_52_the_users_attempt_hangs` in `actor_starts.rs`, and both properties in `actor_start_properties.rs` |
+| What counts | For control, the call of `connect()`. For the stream, the call of the application that starts the receiver. If the thread slept before one of them, the actor says when it was. |
 | Initial state | Both sides healthy |
 | Sequence | Whatever connects fails 100 ms later: control alone, the stream alone, both together. Each with and without a user who retries whenever control has given up, or who starts a new session for the stream. |
 | Virtual time | 600 s. The test looks at every window of 60 s that ends with an automatic start. |
 | Effects and state | At most five automatic starts in each window. The side that does not fail keeps its state. |
 | Invariant | No storm of connections |
-| Boundary | A start that is 59,999.999 ms old counts, and one that is 60,000 ms old does not |
+| Boundary | A start that is 59,999.999 ms old counts, and one that is 60,000 ms old does not. A `disconnect()` that needs 1 ms, the first delay and 1 µs less or more, 750 ms, 800 ms and 1 µs less or more, an hour, or for ever. |
 | Negative | No sixth start in any window |
 | Properties | P3, P19 |
 | Mutants | L06, L07, L07b, L07c, L08 |
 | Hardware | None. The rule needs no device. |
+
+**This contract was `PASS` too early.** On `7eb4061` six calls of `connect()` were possible within 59.7655 s (CR-52A). The tests of that time always closed a link at once, and the random ones counted effects and not calls. It is `PASS` again since the tests from the calls pass, and since the control with a fast `disconnect()` still starts at exactly 60 s. [The whole story](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52)
 
 **What this contract does not promise.** ADR-0006 empties the window when the user retries. So 60 s that contain an action of the user can hold more than five starts. The bound is five for each action.
 
@@ -189,7 +192,7 @@ Cleanup failure, heartbeat loss and `Disconnected` together. **`PASS`, before S5
 |---|---|
 | Level 1, reducer | `p1b2_p08_02_every_order_leads_to_one_connection`, `p1b2_p08_02_a_signal_just_before_the_start` in `three_failures.rs` |
 | Level 2, actor | `p1b2_p08_02_the_heartbeat_and_then_the_release`, `p1b2_p08_02_every_order_of_an_actor` in `actor_three_failures.rs` |
-| Level 3, random | `p1b2_p08_02_random_stories_and_the_orders_that_occur` in the same file, 100,000 stories |
+| Level 3, random | `p1b2_p08_02_random_stories_and_the_orders_that_occur` in the same file, 100,000 stories, of which 23,474 have all three signals ([every order](phase-1b3-s5-design.md#7-three-failures-at-once)) |
 | Decisions | CR-50: [path A and path B](phase-1b3-s5-design.md#7-three-failures-at-once) |
 | Initial state | Input open, a button held, two checks have failed. In path B, a command from before has an unknown result. |
 | Sequence | Level 1: all six orders, in one batch or one by one, each signal once or twice. Levels 2 and 3: the orders that an actor can produce, from a real loss of the heartbeat. |

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Accepted: 2026-12-29, by the maintainer in Master Task 007.5, section B1, on the condition that the resets are spelled out first (CR-48). [The matrix](#what-ends-what) does that. It changes no rule of this record.
+- Clarified: 2026-12-30, by the maintainer in Master Task 007.5.1: a check that became void is no evidence of an unlock (last point of the rules for an unlock below)
 - Date: 2026-12-29
 - Amends: [ADR-0006](0006-session-derivation.md), "Counted attempt", "After the fifth failure" and "Reset" of control
 - Classification: Gap in an accepted record

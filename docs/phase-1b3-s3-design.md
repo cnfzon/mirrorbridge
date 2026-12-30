@@ -126,7 +126,7 @@ The events are sorted by their source, whatever the order in which the actor fou
 | 0 | `Start` | A session has to exist. If an old session still lives, everything of the old one comes before it. |
 | 1 | End of the running command | Its real result must be heard before a disconnect or the end of a stop |
 | 2 | `UserStop` | Highest priority of the causes |
-| 3 | `Connected`, or a connection that failed because the phone is locked | The events of the channel belong to the connection |
+| 3 | `Connected`, a connection that failed because the phone is locked, or the late start of a receiver (CR-52) | The events of the channel belong to the connection, and those of a stream to its receiver |
 | 4 | Snapshot of the backend | Disconnect, authorization, lock, capabilities, geometry |
 | 5 | A health check or a release that says "locked" | Before the choices of the user, so the lock is remembered for the next target. It counts also if the link has ended or nobody waits for the answer. |
 | 6 | Lost input | A place of its own, so the order of the effects does not depend on the order in which the actor found the events |
@@ -226,14 +226,14 @@ There is one place for each kind of call, and no queue. The table is also in `ex
 | Turn | Call | Owner and identity | Limit | Given up for | Reports |
 |---|---|---|---|---|---|
 | 1 | `release_all` | Session, control epoch, cleanup ID, attempt | 1,000 ms | A disconnect that waits, or a lost link | `CleanupFinished` |
-| 2 | `disconnect` | Session, control epoch | 800 ms | Nothing. After its limit, the backend itself is dropped, so that nothing of it can go on. | `Disconnected` |
-| 3 | `connect` | Session, control epoch, target | 5,000 ms | A disconnect, another connection, a stop | `Connected` or `ConnectFailed` |
+| 2 | `disconnect` | Session, control epoch | 800 ms | Nothing. After its limit, the backend itself is dropped, so that nothing of it can go on. | `Disconnected`, always |
+| 3 | `connect` | Session, control epoch, target | 5,000 ms | A disconnect, another connection, a stop | `Connected` or `ConnectFailed`, with the time of the call since CR-52 |
 | 4 | `execute` | Session, control epoch, sequence | Of the command | Only `DropCommand` | `CommandFinished` |
 | 5 | `ReadState`: `health_check`, then `device_metrics` | Session, control epoch, request ID | 1,500 ms for both together | Everything above | A reading or an error |
 | 6 | `ReadGeometry`: `device_metrics` | Session, control epoch, request ID | 1,500 ms of its own | Everything above | A reading or an error |
 
 - `release_all` and `execute` can never overlap, because only one call exists. A release waits until the command ended or was dropped.
-- A connection attempt that is given up may leave half a link. The actor then calls `disconnect` once by itself, also at a stop. Nobody hears of that call.
+- A connection attempt that is given up may leave half a link. Until step S5 the actor then called `disconnect` by itself, and nobody heard of that call. That broke two rules of S5 ([CR-52](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52)). Since then, only the state closes a link, also after a timeout, and it hears the end. If `connect` was never called for that link, the actor answers without a call.
 - A release or a read on a link that is gone is not called, and one that runs ends at once.
 
 **All effects:**
@@ -361,7 +361,7 @@ After 8 turns the actor wakes itself and returns. The state at that moment is co
 
 | What | Limit in the code | Derived bound | Highest seen | Where it comes from |
 |---|---|---|---|---|
-| Events in a batch | 92 (`MAX_BATCH_EVENTS`) | 85 | 85, forced in a test | 79 in the inbox, 1 command, 1 snapshot, 2 answers, 1 stop, 1 `Tick`. 7 are in reserve. Checked at compile time. |
+| Events in a batch | 92 (`MAX_BATCH_EVENTS`) | 86, and 85 before CR-52 | 86, forced in a test | 79 in the inbox, 1 command, 1 snapshot, 2 answers, the late start of a receiver, 1 stop, 1 `Tick`. 6 are in reserve. Checked at compile time. |
 | Effects | 96 (`MAX_BATCH_EFFECTS`) | 37 | 13 | Sum of the bounds of each kind (`bounds.rs`). An adversarial search over full batches found 13 at most. Older versions found 21, because every choice of a target in one batch connected. Now only the last one does. |
 | Effects for one event | 16 (`MAX_EFFECTS`) | — | 10 | Unchanged |
 | Results | 65 | 65 | 65 | The queue, and one new command |

@@ -267,7 +267,7 @@ One turn has at most one deadline more than in S3. It never repeats within a tra
 
 | Kind | S3 | S4 | Why |
 |---|---|---|---|
-| Events in one batch | 85 | 85 | The health part and the end of a check use the two places for answers that S3 counts |
+| Events in one batch | 85 | 85 | The health part and the end of a check use the two places for answers that S3 counts. Since [CR-52](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52) it is 86. |
 | Effects in one batch, by the rules | 37 | 37 | |
 | `ReadState` in one batch | 4 | 4, and the search finds 4 | One when it is due, one for each of the two answers, one for the snapshot of the channel |
 | Effects in one batch, found by the search | 13 | 10 to 13 | |

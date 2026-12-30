@@ -1,6 +1,6 @@
 # Phase 1B-3, step S5: retries and reconnects
 
-Implemented under Master Task 007.5 on 2026-12-29. This page describes the code as it is. It replaces the design of Master Task 007.4.2, which is in the history of this file. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`, and everything here was shown with a mock and a virtual clock, so nothing is evidence about a real phone.
+Implemented under Master Task 007.5 on 2026-12-29, and corrected under Master Task 007.5.1 on 2026-12-30 ([the call and not the decision](#the-call-and-not-the-decision-cr-52)). This page describes the code as it is. It replaces the design of Master Task 007.4.2, which is in the history of this file. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`, and everything here was shown with a mock and a virtual clock, so nothing is evidence about a real phone.
 
 Each of the nine contracts has its events, times and tests on a page of its own: [contracts of S5](phase-1b3-s5-contracts.md).
 
@@ -40,10 +40,10 @@ The budget is in `retry.rs`, a value without a clock. `reducer.rs` asks it and c
 | 6 | Automatic starts | The window gets its entry at the start. The charge follows with the first result: a failure, the first good check, for the stream the first valid frame. A refusal by the lock costs nothing. | ADR-0006, ADR-0024 |
 | 7 | Retry by the user, or a new authorization | Starts at once, with a fresh budget and an empty window. It is no automatic start. Refused while an attempt runs. | ADR-0006 |
 | 8 | Random delay | A pure function of seed, side and number of the start, see [the formula](#the-random-delay) | RT-06-15 |
-| 9 | Window | A start at `t` needs fewer than five starts in `(t - 60 s, t]`. An entry that is exactly 60 s old does not count. | RT-06-13 |
+| 9 | Window | A start at `t` needs fewer than five starts in `(t - 60 s, t]`. An entry that is exactly 60 s old does not count. **A start is the call of `connect()`, or of the application that starts the receiver,** and not the moment at which the state asked for it ([CR-52](#the-call-and-not-the-decision-cr-52)). | RT-06-13 |
 | 10 | Cooldown | Control only: 30 s after the end of attempt 5. Attempt 6 waits for the latest of cooldown, window and delay. | ADR-0006 |
 | 11 | Healthy for 30 s | A span between proofs, [section 5](#5-healthy-for-30-s) | ADR-0025 |
-| 12 | Locked phone | A pace of 30 s from start to start, not charged. After 5 minutes or 11 refusals, only the user goes on. | ADR-0024 |
+| 12 | Locked phone | A pace of 30 s from start to start, not charged. A start is the call here too. After 5 minutes or 11 refusals, only the user goes on. | ADR-0024 |
 | 13 | `retry_after_ms` | A lower limit up to 5 minutes, above it the user | ADR-0026 |
 | 14 | First picture | 5,000 ms after `SenderConnected`, or after an automatic start without a sender | ADR-0027 |
 | 15 | `TransportClosed` | Marks the request of the stream as reported. Attempt 1 then has no delay. | ADR-0014 |
@@ -108,7 +108,7 @@ Vectors, in microseconds, calculated by a separate program in another language:
 
 1. A side fails. If no request exists, the state notes the time of the failure, the time of the request, the delay and the hint.
 2. `earliest = max(request, failure + delay, hint, window, cooldown, pace of a lock)`. `next_deadline()` contains it.
-3. **At the end of the transition, after every event,** the attempt starts if `earliest <= now` and the side still needs it. For control, no command and no release may run, no other target may wait, and the old link must have closed. **The stream never waits for control:** its start may go out while a release hangs. The start writes `now` into the window and returns `Connect` or `StartReceiver`.
+3. **At the end of the transition, after every event,** the attempt starts if `earliest <= now` and the side still needs it. For control, no command and no release may run, no other target may wait, and the old link must have closed. **The stream never waits for control:** its start may go out while a release hangs. The start writes `now` into the window and returns `Connect` or `StartReceiver`. The answer of `connect()` brings the time of the call, and moves that entry and the beginning of the pace to it.
 4. The attempt ends once: it works, it fails, or the lock refused it. Then it is charged or not, and 1 follows if necessary.
 
 **The time of the failure** of control is the moment at which the link is given up. For a lost heartbeat that is the end of the last release and not the third failed check, so the first delay is not used up by the release.
@@ -136,7 +136,90 @@ Vectors, in microseconds, calculated by a separate program in another language:
 
 **Two links stay open:** one on which control waits for a reported unlock, and one that works and on which the end of an operation in doubt can still be reported, for a backend with events.
 
-**After a connect timeout,** the state has no link to close, but the backend may hold half of one. The actor calls `disconnect()` by itself, as since S3, for at most 800 ms. During that time the state already says that the link is closed ([KI-39](known-issues.md)). The calls never overlap, because the actor makes one at a time. But the state can record the next start up to 400 ms before the actor calls `connect()`.
+**After a connect timeout,** nobody knows what the backend holds, so the link stays `Open` for the state and closes like any other one that failed. The next automatic start waits for `Disconnected`, for at most 800 ms. The delay still counts from the timeout, so it is not added to the 800 ms.
+
+**A `Disconnect` for a connection that the backend was never called for** gets its answer from the actor at once, and the backend hears nothing. That happens if the user stops or selects again while the old link still closes. Otherwise the backend would get two calls in a row for one link.
+
+### The call and not the decision (CR-52)
+
+ADR-0006 limits how often MirrorBridge connects, and ADR-0024 how soon it asks a locked phone again. Both are about what the backend and the phone notice, which is the call of `connect()`. An external review of 2026-12-30 showed two runs of the actor that broke them, and both were reproduced on `7eb4061` before anything was changed:
+
+| | Rule | On `7eb4061` | Now |
+|---|---|---|---|
+| CR-52A | At most five automatic starts in any 60 s | Six calls, the first and the sixth 59.7655 s apart | 60 s |
+| CR-52B | 30 s between two starts while the phone is locked and nobody reports an unlock | Two calls 29.7655 s apart | 30 s |
+
+**The cause.** When `connect()` ran out of time, the actor told the state "it failed" at once, and closed what was left with a `disconnect()` of its own. The state did not know of that call. So it took the link for closed and started the next attempt after its delay of 400 to 600 ms. `Connect` then waited in the actor until `disconnect()` had returned, up to 800 ms after the timeout. The window and the pace began with the decision, up to 400 ms before the call.
+
+The run of the review, with the seed `0x4D420B35` and a `disconnect()` that needs 750 ms. Times in ms of the virtual clock. The attempt after the timeout is the first automatic one:
+
+| Moment | `7eb4061` | Now |
+|---|---|---|
+| `connect()` of the first connection | 1,001.000 | 1,001.000 |
+| Its limit of 5,000 ms. The failure from which the delay counts. | 6,001.000 | 6,001.000 |
+| `disconnect()` is called | 6,001.000, unknown to the state | 6,001.000, by the state |
+| The delay of 515.500 ms is over | 6,516.500 | 6,516.500 |
+| The state starts attempt 1 | **6,516.500** | 6,751.000 |
+| `disconnect()` returns | 6,751.000 | 6,751.000 |
+| `connect()` is called | **6,751.000** | 6,751.000 |
+| Entry in the window, beginning of the pace | **6,516.500** | 6,751.000 |
+| CR-52A: attempt 6 calls `connect()` | 66,516.500, after 59,765.500 | 66,751.000, after 60,000.000 |
+| CR-52B: the next call after a refusal by the lock | 36,516.500, after 29,765.500 | 36,751.000, after 30,000.000 |
+
+`actor_starts.rs` holds both runs with ten durations of `disconnect()` and three seeds, and `actor_start_properties.rs` calculates each call of random runs again, from the text of the records and from the calls alone.
+
+**The limit of the defect.** It needed a `disconnect()` that takes longer than the delay of the first attempt: 515.500 ms with this seed. With 515.501 ms the sixth call came 1 µs too early, and with a fast `disconnect()` never. Later attempts have a delay of 800 ms or more. The tests of `7eb4061` missed it for two reasons: the ones for RT-06-13 always closed a link at once, and the judge of the random sequences counted the effects of the reducer and not the calls of the backend.
+
+**What was compared.**
+
+| Way | What it repairs | What stays wrong |
+|---|---|---|
+| 1. The state sees that the link closes | Both runs above, a session that said `Stopped` too early, a second `disconnect()` for one link | The user starts at once: `Disconnect` and `Connect` go out together, so a refusal still began the 30 s with the click. The same for the first connection of a new session, and for a thread that sleeps between the decision and the call. |
+| 2. The actor reports when it called | All times, also with a click, a new session, a late thread, and for the receiver of the stream | The state still says "closed" while the link closes |
+| Not considered: another display, 800 ms added to every start, later retries, coarser tests, the time of the effect | — | They hide the defect or change accepted rules |
+
+**Both are built, because each covers what the other one leaves open.** Way 1 removes code: the actor has no `disconnect()` of its own any more. Way 2 is one number in the two answers that `connect()` has anyway. A receiver has no answer of its own, so its start needs one new event, `ReceiverStarted`, and only if time has passed since the decision.
+
+- **One owner.** Only the state decides that a link closes and when an attempt starts. The actor only says when it called.
+- **One answer for each attempt.** `Connected` and `ConnectFailed` carry `called_us`. They count only while the state connects, and only for this session and epoch. So a repeated, late or old answer changes nothing.
+- **One entry, one charge.** The time moves the entry that the attempt already has, and never adds one. A charge comes with the first result, as before.
+- **Never backwards, never from the future.** The state uses the latest of its own start and `called_us`, and at most the present.
+- **The clock is read after the first poll of `connect()`,** so the backend was called before that time. A gap that the state counts is never longer than the real one.
+- **An attempt of control that ends without an answer** does not matter: only a choice of the user or a stop ends it early. The first empties the window, and the second ends the session. After a lost authorization the attempt runs to its end, and nothing follows it.
+- **If there is no backend to call,** the attempt still counts, from the moment at which that was known. Otherwise a missing backend would allow more attempts than a failing one.
+- `next_deadline()` has no new candidate, no counter is new, and the inbox did not grow. The actor keeps at most three answers for its next turn, one more than before, so the largest batch has 86 events of 92.
+
+**The event `ReceiverStarted`.** The first correction left the stream out, because the actor starts a receiver in the same turn. A review showed that a thread can sleep there as well: with 300 ms before the first of six starts, the application was called six times within 59.7 s.
+
+| Question | Answer | Test |
+|---|---|---|
+| Identity | The session and the epoch of the stream. Each start has an epoch of its own. | `cr_52_the_window_of_the_stream_counts_from_the_reported_start` |
+| Stale, or too late | An older epoch or session changes nothing. After the end of the stream, during a stop and after the session, the report starts nothing. | `cr_52_only_the_first_report_of_the_newest_receiver_counts`, `cr_52_the_report_of_a_receiver_that_nobody_needs_any_more` |
+| Repeated | The first report moves the one entry of that start, and no later one does. An entry can only move forward. | The same |
+| From the future, or from before the decision | At most the present, and at least the decision | The same |
+| A start that was no automatic one | Has no entry, gets none, and does not move the entry of an earlier start | `cr_52_a_receiver_that_is_no_automatic_start_has_no_place_in_the_window`, `cr_52_a_receiver_that_begins_again_does_not_move_an_older_start` |
+| Lost | It is made and taken within the actor and passes no queue that can be full. Only the newest one waits. | `a_receiver_that_started_late_is_reported_once` in `src/actor.rs` |
+| From outside | The inbox refuses it, like the answers of the backend | `only_the_actor_creates_some_events` in `src/inbox.rs` |
+| A counter that runs out | It has none. The epoch and the number of starts are those that S5 had. | `retry_calls.rs`, `retry.rs` |
+
+**A stop** had the same kind of gap. While `disconnect()` ran for a session that stops, the backend could report on its channel that the link had closed. The state took that for the end and said `Stopped` before the call had returned. The next `connect()` still waited, so no limit broke. Now only the return of `disconnect()`, or its limit of 800 ms, ends the closing, whoever asked for it.
+
+What this means for the neighbours of the rule:
+
+| Question | Before | Result |
+|---|---|---|
+| Is an unlock newer than a refusal? | An unlock between the click and the call counted as newer than the refusal, although the phone had refused after it | **Confirmed, corrected.** It is compared with the time of the call. |
+| The pace after a click, or in the first connection of a session | Began with the click | **Confirmed, corrected** |
+| `Stopped` and a new session while the link closes | `Stopped` came up to 800 ms before the backend was free | **Confirmed, corrected.** The stop waits for `Disconnected`, within its 2,000 ms. |
+| Two calls of `disconnect()` for one link | After a stop during the closing, and after several changes of the target | **Confirmed, corrected** |
+| The end of a pause of 5 minutes | Could begin with a decision | **Not reproduced.** The 5 minutes count from the first refusal, which no attempt that hung can precede. |
+| The limit of `connect()` itself | 5,000 ms | **Not affected.** It counts from the look at the clock directly before the call. |
+| Times in the retry status | Up to 400 ms too early for this attempt | **Confirmed, corrected** |
+| The window of the stream | Began with the decision, also if the thread slept before it called the application | **Confirmed by the review of the first correction, corrected** |
+| `Stopped` after a report of the backend that the link is gone | Came before `disconnect()` had returned | **Confirmed by the same review, corrected** |
+| The limit of 5,000 ms for the first picture | Counts from the decision | **Stays, and the wording is for the maintainer.** ADR-0027 says "5,000 ms after `StartReceiver`", and that is the effect. Whether the call is meant decides no limit of automatic starts. After a sleep the receiver has less time for its first picture, never more. See [KI-40](known-issues.md). |
+| A `Timeout` that the backend itself returns | Closed nothing | It is closed now like one of the actor: the kind cannot say whose limit it was, and a second `disconnect()` of a closed link does nothing. It also ends an attempt that never reached the backend, and then the actor answers without a call. |
+| A thread that sleeps between the decision and the call | Nothing noticed it | The time counts from the call now. The call itself still happens after the sleep, once, even if a limit has passed in the meantime or a stop waits in the inbox. **This stays,** see [KI-40](known-issues.md). |
 
 ## 4. Errors on their way to the state
 
@@ -221,22 +304,46 @@ A test that asks for `Ready` in path B would ask for a defect, so both paths are
 
 1. **Reducer** (`three_failures.rs`): all six orders, in one batch and one by one, in three modes, both paths, and each signal just before and after the start. Injected. It shows that the rules hold, and nothing about the actor.
 2. **Actor and mock** (`actor_three_failures.rs`): one story for each order that an actor can produce, from the real loss of the heartbeat to the end of path A or B.
-3. **Random stories with the actor** (the same file): 100,000 runs write down which orders occurred.
+3. **Random stories with the actor** (the same file): 100,000 runs write down which orders occurred. Each of the three signals is present in a part of the stories only, so most stories have fewer than three.
 
-| Order. `=` means one turn. | Can an actor produce it? | Level 2 | Occurred in 100,000 random stories |
-|---|---|---|---|
-| Heartbeat, release | Yes | Yes | 15,218 |
-| Heartbeat, `Disconnected`, release | Yes | Yes | 11,402 |
-| Heartbeat, then `Disconnected` and release in one turn | Yes | Yes | 4 |
-| Heartbeat, release, `Disconnected` | Yes, the link is closing already | Yes | 1,481 |
-| `Disconnected`, heartbeat, release | Yes. The two answers are stale. | Level 3 only | 484 |
-| `Disconnected`, then heartbeat and release | Yes | Yes, without the release | 514, and 2,095 without the release |
-| Release, `Disconnected`, heartbeat | Only in doubt | Yes | 1,589, and 1,603 with the last two in one turn |
-| Release, heartbeat, `Disconnected` | Only in doubt | Yes | 6,397 |
-| Heartbeat and release in one turn | **No.** Two calls never run together. | — | Never |
-| `Disconnected`, release, heartbeat | **No.** No check begins on a link that is gone. | — | Never |
+**Everything that the 100,000 stories showed,** seed `0x4D420B35`, before and after the correction of CR-52 the same. `=` means one turn of the actor, "heartbeat" the third failed check, "release" a release that failed, and "gone" the event `Disconnected`.
 
-"Never" is reported as not produced and not as passed. Level 1 has these orders.
+| Signals | Order | Stories | Level 2 | Note |
+|---|---|---|---|---|
+| Three | Heartbeat, gone, release | 11,402 | Yes | The answer of the release is stale |
+| | Release, heartbeat, gone | 6,397 | Yes | Only in doubt: only that keeps the link after a failed release |
+| | Release, then gone and heartbeat in one turn | 1,603 | Yes | Only in doubt |
+| | Release, gone, heartbeat | 1,589 | Yes | Only in doubt |
+| | Heartbeat, release, gone | 1,481 | Yes | The link is closing already |
+| | Gone and heartbeat in one turn, then release | 514 | Level 3 only | Level 2 has the first two |
+| | Gone, heartbeat, release | 484 | Level 3 only | Both answers are stale |
+| | Heartbeat, then gone and release in one turn | 4 | Yes | One instant |
+| | **Sum** | **23,474** | | |
+| Two | Heartbeat, release | 15,218 | Yes | |
+| | Release, heartbeat | 14,703 | Yes | Only in doubt |
+| | Release, gone | 11,188 | Yes | |
+| | Gone, heartbeat | 2,181 | Yes | |
+| | Gone, release | 2,166 | Yes | |
+| | Gone and heartbeat in one turn | 2,095 | Yes | |
+| | Heartbeat, gone | 1,015 | Level 3 only | |
+| | Gone and release in one turn | 45 | Yes | |
+| | **Sum** | **48,611** | | |
+| One | Gone | 17,149 | — | Other tests: `actor_retry.rs` |
+| | Release | 4,581 | — | `rt_03_09_…` |
+| | Heartbeat | 4,240 | — | `actor_heartbeat.rs` |
+| | **Sum** | **25,970** | | |
+| None | The connection stays | 1,945 | — | Nothing may start, and the test checks that |
+
+**What an earlier table left out.** Until 2026-12-30 this place listed eight orders with 37,089 stories, and named two more in the text. One of the eight, "heartbeat, release" with 15,218, has only two signals. The other 62,911 stories were not reported, although the test had printed them. They are all in the table above. No story failed, and the rules of this section were checked in every one, whatever its order.
+
+**So the scope of P1B2-P08-02 is this:** 23,474 of the 100,000 stories had all three signals. Six orders of three signals exist without counting ties. The actor produced five of them, and the ties "gone = heartbeat" and "gone = release" with the third signal.
+
+| Never produced by an actor | Why | Where it is tested |
+|---|---|---|
+| Heartbeat and release in one turn | Two calls never run together | Level 1 |
+| Gone, release, heartbeat | No check begins on a link that is gone | Level 1 |
+
+"Never" is reported as not produced and not as passed. The test fails if one of the two ever occurs, because then this table would be wrong.
 
 ## 8. Bounds
 
@@ -263,16 +370,17 @@ Sizes and times are in the [performance baseline](performance-baseline.md#step-s
 | `ki_36.rs` | The defect KI-36, before and after |
 | `three_failures.rs`, `actor_three_failures.rs` | [Section 7](#7-three-failures-at-once) |
 | `actor_retry.rs` | The contracts with the actor, the executor and the mock; CR-44; KI-34 |
+| `actor_starts.rs`, `retry_calls.rs`, `actor_start_properties.rs` | CR-52: every limit from the calls that the backend and the application saw |
 | `retry_properties.rs` | Properties P1 to P20 with 100,000 cases each, two independent judges, and long replays |
 | `simultaneous.rs`, `bounds.rs` | Batches and bounds |
 
-**The judge** (`support/judge.rs`) knows only the inputs and the effects. It calculates the time of every start again in every transition, by the text of the records and not by the code.
+**The judge** of `retry_properties.rs` (`support/judge.rs`) knows only the inputs and the effects. Effects are not calls, which is how CR-52 stayed hidden, so `actor_start_properties.rs` has judges of its own that read the calls. The first one calculates the time of every start again in every transition, by the text of the records and not by the code.
 
 ## 10. What was checked
 
 | Claim | How | Kind of evidence |
 |---|---|---|
-| The rules hold | Tests above, mutation tests, three rounds of review by independent AI reviewers | Simulated |
+| The rules hold | Tests above, mutation tests, three rounds of review by independent AI reviewers, an external review, and three more AI reviewers of its correction | Simulated |
 | The times of the starts | The judge, a model in Python and a model of a reviewer from the ADRs alone | Simulated |
 | Any behavior of a real backend, receiver or phone | — | `UNVERIFIED` |
 
@@ -330,11 +438,25 @@ Three rounds with 14 independent AI contexts, each with a scope of its own and w
 | A3 | 1 | P2 | ADR-0027 and ADR-0002 disagreed about a picture that stays broken before the limit | ADR-0027, point 6, says it now |
 | L-1 | 2 | P2 | An actor that nobody polls for 2,000 ms ends a healthy stream. The rule is from S1. | [KI-37](known-issues.md), for the maintainer |
 | K2 | 2 | P2 | After the reported end of an operation, no second release goes out. Older than S5. | [KI-38](known-issues.md), S6 |
-| D-3 | 1 | P3 | After a connect timeout, the state says "closed" up to 800 ms too early | [KI-39](known-issues.md) |
+| D-3 | 1 | P3, **wrongly**. The external review showed that it broke two contracts, so it was P1. | After a connect timeout, the state says "closed" up to 800 ms too early | Accepted then as KI-39. Fixed with [CR-52](#the-call-and-not-the-decision-cr-52). |
 | B-2, G3 | 1 | P3 | After the tenth charge control still waited for an unlock. Without a request number, the stream stayed `Recovering`. | Fixed |
 | J-4 | 2 | P3 | One attempt more after `UnsupportedOperation` of a proof | Stays, [section 4](#4-errors-on-their-way-to-the-state) |
 | K4 | 2 | P3 | At the end of the 64-bit counter, `Disconnect` comes one event late | Stays |
 | A6, A8, N-1, N-2, O-4 | 1, 3 | P3 | Wording of ADR-0014, ADR-0024 and ADR-0027 | Corrected |
 | H1 to H5, L-2, L-3, M-1 to M-4, O-1 to O-3, O-5 | 1 to 3 | P2, P3 | Gaps and errors in the tests: rules that no test held, cases that the generators did not reach, a judge that asked the product, five expectations that S5 made wrong | Closed with 45 test functions, a judge that hears batches and late wakeups, and minimum counts |
 
-The third round looked at the corrections of the second one and found no defect in the product.
+The third round looked at the corrections of the second one and found no defect in the product. **All three rounds missed CR-52.** They saw its cause (D-3) and did not follow it to the calls of the backend.
+
+### After the external review
+
+The maintainer had the pull request reviewed outside this project. That review found CR-52A and CR-52B with tests of its own. Three more independent AI contexts then read the correction, one after the other. **They are no human review either.** The first one read the correction, and each of the others the fix of what the one before had found. The third one found no defect in the code, and three sentences on this page that were not exact. All three P2 have a test that fails without the fix.
+
+| # | Severity | Found | Result |
+|---|---|---|---|
+| P2-1 | P2 | The window of the stream counted from the decision. With a thread that slept, six receivers could start within 59.7 s. Older than the correction. | Fixed with `ReceiverStarted` |
+| P2-2 | P2 | A report of the backend that the link is gone ended a stop before `disconnect()` had returned. Older than the correction. | Fixed |
+| P3-1 | P3 | A `Timeout` from the backend itself is closed too, and no text said so | Stays, and is written in [the table](#the-call-and-not-the-decision-cr-52) |
+| P3-2 | P3 | A comment in `actor.rs` named only one of two reasons for a `Disconnect` without a call | Corrected |
+| P2-3 | P2, new with the fix of P2-1 | A receiver that waits for the user again is no automatic start, but the report about it moved the entry of an earlier one that had not been late. The sixth start came too late, never too early. | Fixed |
+
+The second reviewer wrote a random test with the real actor and a judge that reads the record of the calls. It finds P2-1 and P2-2 on the version before their fix. With the fix of P2-3 it found nothing in 80,000 cases. It is not in the repository, because `actor_start_properties.rs` holds the same rules.

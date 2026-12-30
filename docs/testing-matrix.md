@@ -174,7 +174,7 @@ File names are in `crates/orchestrator/tests/`. The [page of these contracts](ph
 | RT-06-03 | PASS | `retry.rs`: `rt_06_03_…` (2), `a27_…` (7) | The limit wakes the actor in `rt_02_02_…` |
 | RT-06-06 | PASS | `retry.rs`: `rt_06_06_…` (3) | `rt_06_06_…` |
 | RT-06-07 | PASS | `retry.rs`: `rt_06_07_…` (2) | `rt_06_07_…` |
-| RT-06-13 | PASS | `retry.rs`: `rt_06_13_…` (3) | `rt_06_13_…` |
+| RT-06-13 | PASS | `retry.rs`: `rt_06_13_…` (3); `retry_calls.rs`: `cr_52_the_window_…` | `rt_06_13_…`. From the calls of the backend: `actor_starts.rs`: `cr_52a_…`, `cr_52_…`, and `actor_start_properties.rs` (2). It was `PASS` too early before [CR-52](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52). |
 | RT-06-14 | PASS | `retry.rs`: `rt_06_14_…` (2), `a14_02_rt_06_14_…`, `a25_…` (6) | `rt_06_14_…` |
 | RT-06-15 | PASS | `retry.rs`: `rt_06_15_…`; vectors in `src/retry.rs` | `rt_06_15_…` |
 

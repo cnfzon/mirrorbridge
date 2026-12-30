@@ -13,7 +13,7 @@ fn next_deadline(state: &State) -> Option<u64>;
 fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), Refusal>;
 ```
 
-`reduce` performs no I/O, reads no clock and creates no random value. The caller performs the effects in their order and reports each result as an event. It sends `Event::Tick` at `next_deadline()`. After every transition it reads `State::results()`, where each result names its command by session and `input_id`, and with `Effect::Dispatch` the command in `State::outgoing()`.
+`reduce` performs no I/O, reads no clock and creates no random value. The caller performs the effects in their order and reports each result as an event. It sends `Event::Tick` at `next_deadline()`, and `Event::ReceiverStarted` if a receiver started later than its effect. After every transition it reads `State::results()`, where each result names its command by session and `input_id`, and with `Effect::Dispatch` the command in `State::outgoing()`.
 
 | Module | Responsibility |
 |---|---|
@@ -146,10 +146,10 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 |---|---|
 | Delays | 500, 1,000, 2,000, 4,000 and 8,000 ms, times 0.8 to 1.2. The factor follows from the seed in `Event::Start`, the side and the number of the start. After a reported close, the first reconnect of the stream has no delay. |
 | Attempts | Five for the stream. Two cycles of five for control, with 30 s between them. Then only the user goes on. |
-| Window | At most five automatic starts in any 60 s for each side |
+| Window | At most five automatic starts in any 60 s for each side. The call of `connect` or the start of the receiver counts, and not the moment at which the state asked for it. If it was later, the actor reports the time. |
 | Charge | Once for each attempt, with its first result |
 | Full again | After 30 s between two proofs of health, never by time alone |
-| Locked phone | A refusal costs no attempt. The next start is 30 s after the last one. After 5 minutes or 11 refusals, only the user goes on. |
+| Locked phone | A refusal costs no attempt. The next call is 30 s after the last one. After 5 minutes or 11 refusals, only the user goes on. |
 | Hint of the backend | No start before `retry_after_ms`. Above 5 minutes, only the user goes on. |
 | First picture | 5,000 ms. Then the stream waits in `Discovering` for the iPhone. |
 | The user | `RetryControl` starts at once with a full budget, unless an attempt still runs |
@@ -167,7 +167,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Batch | Everything that is ready goes into one `reduce_batch()`. The end of the running command comes first, then everything that closes input, then what can open it. At most one command is sent, after all of it. |
 | Inbox | A fixed number of places for each kind of event, 79 in all, and 64 commands with 64 KiB of contents. It has one mutex, so it is not lock-free. |
 | Lost events | An event that is replaced never hides a change that closes input. A refused end of a press becomes `InputLost`, which closes input and releases everything. A refused command has its result at once. |
-| Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. |
+| Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. After a connect timeout, the state closes what may be left of the link. |
 | Cancellation | Dropping a call ends only the waiting. `NotSent` needs a proof: `execute` was never called, or the backend says so. Everything else is `Unknown`, and is never sent again. |
 | Cleanup | One request for each obligation. It waits until the command ended or was dropped. |
 | Grace time | 0 for a stop, a lost link, a lost authorization, a lock, and everything that can hide something worse. At most 500 ms for a change of the abilities, of the geometry or of the stream, and for lost input while nothing can be pressed. A later cause can only shorten it. |
@@ -249,6 +249,8 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/actor_retry.rs` | The same with the actor and the mock |
 | `tests/three_failures.rs`, `tests/actor_three_failures.rs` | P1B2-P08-02: a lost heartbeat, a failed release and a disconnect at once |
 | `tests/retry_review.rs`, `tests/retry_second_review.rs`, `tests/ki_36.rs` | What the reviews of S5 found, and KI-36 |
+| `tests/actor_starts.rs`, `tests/retry_calls.rs` | The limits of the reconnects, from the calls that the backend saw (CR-52) |
+| `tests/actor_start_properties.rs` | The same with random runs of the actor, and two judges that read only the calls |
 | `tests/retry_properties.rs` | P1 to P20 and long replays. The judge is `support/judge.rs`, the random world `support/line.rs`. |
 | `benches/reducer.rs`, `benches/actor.rs`, `benches/retry.rs` | CPU time |
 

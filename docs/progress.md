@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 | Phase | Status | Notes |
 |---|---|---|
@@ -174,7 +174,7 @@ Merged with [pull request 12](https://github.com/cnfzon/mirrorbridge/pull/12) on
 
 ### Step S5
 
-In review on the branch `feat/retry-reconnect`. Authorized by Master Task 007.5. All results come from virtual time, the mock and random sequences.
+In review on the branch `feat/retry-reconnect`, [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). Authorized by Master Task 007.5, and corrected under Master Task 007.5.1. All results come from virtual time, the mock and random sequences.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -189,7 +189,12 @@ In review on the branch `feat/retry-reconnect`. Authorized by Master Task 007.5.
 | Properties P1 to P20 with 100,000 cases and three seeds, long replays, hostile sequences | PASS | [Tests](testing.md#tests-of-p1b-3-step-s5) |
 | CPU time and memory against `main` | Measured on a cloud VM | [Baseline](performance-baseline.md#step-s5-retries-and-reconnects). No result for Windows or an iPhone. |
 | Mutation tests: 410 mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-step-s5) |
-| Review by independent AI contexts, three rounds | Done | It is no human review. The last round found no P0 and no P1. Every finding is corrected or [recorded](known-issues.md): KI-37, KI-38, KI-39. |
+| Review by independent AI contexts, three rounds | Done | It is no human review. The last round found no P0 and no P1. Every finding is corrected or [recorded](known-issues.md): KI-37, KI-38, KI-39. **The rounds took KI-39 for harmless, and that was wrong.** |
+| External review, Master Task 007.5.1: CR-52 | Fixed | A slow `disconnect()` after a connect timeout made six automatic calls of `connect()` possible within 59.7655 s, and two calls to a locked phone 29.7655 s apart. Reproduced first. The limits count from the call now, and the state closes that link itself. [Record](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52), [tests](testing.md#from-the-calls-and-not-from-the-effects-cr-52) |
+| Tests of CR-52: 18 with the actor, 25 with the reducer, 3 properties with up to 100,000 cases and six seeds | PASS | [Tests](testing.md#from-the-calls-and-not-from-the-effects-cr-52) |
+| Mutation tests of CR-52: 70 new and 93 older mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-the-correction-cr-52). Eight gaps in the tests, none in the product. |
+| CPU time and memory after CR-52 | Measured on a cloud VM | [No change](performance-baseline.md#after-cr-52) that this machine can show |
+| Review of CR-52 by independent AI contexts, three rounds | Done | It is no human review. No P0 and no P1. Three P2, each fixed after a failing test: two starts of a receiver that counted wrongly, and a `Stopped` before the backend was free. What remains is KI-40. |
 | Any behavior with a real receiver, backend or iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B |
 
 **S6 is not authorized and nothing of it exists:** every way out of `Unknown`, ADR-0012 and ADR-0013.

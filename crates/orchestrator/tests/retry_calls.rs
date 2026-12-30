@@ -14,8 +14,8 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, Report, RetryStatus, StreamEvent, Subsystem,
-    TestCounter, UserEvent, RELEASE_LIMIT_US,
+    reduce_batch, ClosingCause, ControlEvent, Effect, Event, Report, RetryStatus, StreamEvent,
+    Subsystem, TestCounter, UserEvent, RELEASE_LIMIT_US,
 };
 use plan::{control_delay, LOCKED, LOST, S};
 use support::{connect_failed, other_target, target, Auto, Sim, MS};
@@ -684,6 +684,44 @@ fn cr_52_the_report_comes_with_the_events_of_the_receiver() {
         let status = sim.state.retry_status(Subsystem::Stream);
         let next = status.and_then(|status| status.next_start_us);
         assert_eq!(next, Some(called + 60 * S), "{is_last}");
+    }
+}
+
+/// Beside anything else in a batch, the report changes only the schedule. The user sees the same
+/// snapshot with the same revision, and nobody is asked for anything more, wherever the actor put
+/// it. For this it is read before the events that can be the last ones of an attempt or a session.
+#[test]
+fn cr_52_the_report_beside_other_events_shows_nothing() {
+    let mut sim = first_receiver();
+    sim.wait(400 * MS);
+    let (session_id, stream_epoch) = (sim.session, sim.stream_epoch());
+    let of_stream = |event| Event::Stream {
+        session_id,
+        stream_epoch,
+        event,
+    };
+    let stop = Event::User {
+        session_id,
+        event: UserEvent::Stop,
+    };
+    let frame = of_stream(StreamEvent::FramePresented(sim.next_frame()));
+    let batches = [
+        vec![frame.clone()],
+        vec![frame, of_stream(StreamEvent::TransportClosed)],
+        vec![of_stream(StreamEvent::TransportClosed)],
+        vec![stop.clone()],
+        vec![stop, of_stream(StreamEvent::Stopped)],
+    ];
+    for batch in batches {
+        let alone = reduce_batch(&sim.state, batch.clone(), sim.now);
+        for place in 0..=batch.len() {
+            let mut beside = batch.clone();
+            beside.insert(place, started(&sim, stream_epoch, sim.now));
+            let beside = reduce_batch(&sim.state, beside, sim.now);
+            assert_eq!(beside.effects, alone.effects, "{batch:?}");
+            assert_eq!(beside.next.snapshot(), alone.next.snapshot(), "{batch:?}");
+            assert_eq!(beside.next.counters(), alone.next.counters(), "{batch:?}");
+        }
     }
 }
 

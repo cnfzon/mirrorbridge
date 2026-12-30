@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::time::Duration;
 
 use mirrorbridge_contracts::{
     BackendEvent, Capabilities, CommandIdentity, CoordinateMode, DeviceMetrics, ErrorKind,
@@ -26,6 +27,10 @@ pub struct MockScript {
     pub metrics: Option<DeviceMetrics>,
     /// What the backend declares, and how the simulated phone behaves.
     pub isolation: OperationIsolation,
+    /// What the backend declares for every command as the longest time that it can still act
+    /// after its result became unknown. The simulated phone does not look at it, so a script
+    /// can also break the promise.
+    pub longest_operation: Option<Duration>,
     /// Whether the backend provides an event receiver.
     pub reports_events: bool,
     /// Whether the user turned on experimental abilities.
@@ -66,6 +71,7 @@ impl Default for MockScript {
                 rotation: Rotation::R0,
             }),
             isolation: OperationIsolation::NotGuaranteed,
+            longest_operation: None,
             reports_events: true,
             allow_experimental: false,
             clipboard: String::new(),

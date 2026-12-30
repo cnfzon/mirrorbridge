@@ -3,6 +3,7 @@ use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mirrorbridge_contracts::{
@@ -32,6 +33,7 @@ pub struct MockBackend {
     phone: SharedPhone,
     policy: BackendPolicy,
     isolation: OperationIsolation,
+    longest_operation: Option<Duration>,
     validator: CommandValidator,
     receiver: Option<BackendEventReceiver>,
     last_attempt: Option<(u128, u64)>,
@@ -86,6 +88,7 @@ impl MockBackend {
             allow_experimental: script.allow_experimental,
         };
         let isolation = script.isolation;
+        let longest_operation = script.longest_operation;
         let phone = SharedPhone::new(script);
         for scheduled in faults {
             let phone = phone.clone();
@@ -102,6 +105,7 @@ impl MockBackend {
             phone,
             policy,
             isolation,
+            longest_operation,
             validator: CommandValidator::new(policy),
             receiver: None,
             last_attempt: None,
@@ -531,6 +535,10 @@ impl ControlBackend for MockBackend {
 
     fn operation_isolation(&self) -> OperationIsolation {
         self.isolation
+    }
+
+    fn longest_operation(&self, _command: &ControlCommand) -> Option<Duration> {
+        self.longest_operation
     }
 }
 

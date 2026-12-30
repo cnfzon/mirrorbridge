@@ -201,7 +201,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-22 | — | `actor_gestures.rs`, S3 | Done with S4 | PASS, simulated |
 | AM-23 | — | `actor_deadline.rs`, S2 | Done with S4 | PASS, simulated |
 | AM-24 | IT-10 | A14-01 to A14-09 of ADR-0014, RT-06-06: `retry.rs`, `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated |
-| AM-25 | IT-10 | A24-01 to A24-26 of ADR-0024, CR-48: `retry_locks.rs`, `actor_retry.rs`. The 30 s from call to call, CR-52: `retry_calls.rs`, `actor_starts.rs` | Done in P1B-3 S5 | PASS, simulated. The times are UNVERIFIED. |
+| AM-25 | IT-10 | A24-01 to A24-27 of ADR-0024, CR-48: `retry_locks.rs`, `actor_retry.rs`. The 30 s from call to call, CR-52, and A24-27, the end of the 5 minutes at the call, CR-54: `retry_calls.rs`, `actor_starts.rs`, `actor_start_properties.rs` | Done in P1B-3 S5 | PASS, simulated. The times are UNVERIFIED. |
 | AM-26 | — | RT-06-14 and the table of ADR-0025, CR-51: `retry.rs`, `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated |
 | AM-27 | — | `retry_locks.rs`, CR-44 in `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated. No real backend gives a hint yet. |
 | AM-28 | IT-10 | RT-06-03 and CR-49: `retry.rs` | Done in P1B-3 S5 | PASS, simulated |

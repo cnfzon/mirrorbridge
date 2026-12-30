@@ -124,7 +124,7 @@ The events are sorted by their source, whatever the order in which the actor fou
 | Order | Event | Why here |
 |---|---|---|
 | 0 | `Start` | A session has to exist. If an old session still lives, everything of the old one comes before it. |
-| 1 | End of the running command | Its real result must be heard before a disconnect or the end of a stop |
+| 1 | End of the running command, or a connection that was not made (CR-54) | The real result must be heard before a disconnect or the end of a stop. Without a call, a stop has nothing to close. |
 | 2 | `UserStop` | Highest priority of the causes |
 | 3 | `Connected`, a connection that failed because the phone is locked, or the late start of a receiver (CR-52) | The events of the channel belong to the connection, and those of a stream to its receiver |
 | 4 | Snapshot of the backend | Disconnect, authorization, lock, capabilities, geometry |
@@ -227,7 +227,7 @@ There is one place for each kind of call, and no queue. The table is also in `ex
 |---|---|---|---|---|---|
 | 1 | `release_all` | Session, control epoch, cleanup ID, attempt | 1,000 ms | A disconnect that waits, or a lost link | `CleanupFinished` |
 | 2 | `disconnect` | Session, control epoch | 800 ms | Nothing. After its limit, the backend itself is dropped, so that nothing of it can go on. | `Disconnected`, always |
-| 3 | `connect` | Session, control epoch, target | 5,000 ms | A disconnect, another connection, a stop | `Connected` or `ConnectFailed`, with the time of the call since CR-52 |
+| 3 | `connect` | Session, control epoch, target | 5,000 ms | A disconnect, another connection, a stop | `Connected` or `ConnectFailed`, with the time of the call since CR-52. `ConnectWithheld` if an automatic start came too late for its call ([CR-54](phase-1b3-s5-design.md#the-last-look-before-the-call-cr-54)). |
 | 4 | `execute` | Session, control epoch, sequence | Of the command | Only `DropCommand` | `CommandFinished` |
 | 5 | `ReadState`: `health_check`, then `device_metrics` | Session, control epoch, request ID | 1,500 ms for both together | Everything above | A reading or an error |
 | 6 | `ReadGeometry`: `device_metrics` | Session, control epoch, request ID | 1,500 ms of its own | Everything above | A reading or an error |

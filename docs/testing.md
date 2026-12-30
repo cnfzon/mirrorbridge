@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,267 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 83 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its correction), 100,000 cases each, only [one of the last three](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,286 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 84 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54)), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -424,6 +424,51 @@ What must occur at least, and what the seed of CI showed:
 | The seed of CI, after the generator had changed | P4 counted the cooldown after a refused release from the unlock. ADR-0024 counts from the failure. | `p4_the_cooldown_counts_from_the_refused_release` |
 | `hardening_properties.rs` | The rig wanted the exact time of a call although the thread had slept during the first look at it. Now it accepts the later time only in that case. | The case is in the file of the regressions |
 
+### The end of the five minutes (CR-54)
+
+Added on 2026-12-30 under Master Task 007.5.2, after an external review had found two runs in which an automatic `connect()` began 5 minutes after the first refusal or later, against ADR-0024, rule 5 ([cause and correction](phase-1b3-s5-design.md#the-last-look-before-the-call-cr-54)). The two tests of that review ran first, unchanged, on `e4c729b`. All ten rows had the numbers of the review, and both tests failed.
+
+| Test | Shows |
+|---|---|
+| `actor_starts.rs`: `cr_54_no_call_begins_at_the_end_of_the_five_minutes` | The 11th start, the one after a hint of 299,999 ms, and one after a failure of the transport, three seeds, three places where the thread sleeps, seven durations from 0 to a day. The number of calls and the time of each one come from the record of the mock. |
+| `cr_54_no_look_at_the_clock_comes_between_the_last_one_and_the_call` | If the time passes before the first look at the clock, there is no call. Before the second or third look, the call has begun already. |
+| `cr_54_the_last_look_cannot_see_what_comes_after_it` | The gap that stays. The late call happens, once, and nothing follows. |
+| `cr_54_a_call_that_began_in_time_may_end` | A call that begins in the last microsecond may work, fail, be refused or run out of time after the end |
+| `cr_54_the_user_is_never_too_late` | The first connection, `RetryControl` and another target are called however long the thread sleeps |
+| `cr_54_the_user_acts_while_the_thread_sleeps` | A stop, a retry, another target and an unlock in the turn of the missing call |
+| `cr_54_a_start_that_is_not_made_settles_no_obligation` | `Unknown` and `ReleasePending` stay, no command is sent, and the stream stays live |
+| `ki_40_a_stop_in_the_batch_of_the_decision`, `ki_40_a_stop_after_the_decision`, `ki_40_a_lost_authorization_after_the_decision` | The three cases of [KI-40](known-issues.md). At most one call, no input, and the end of the session after the clean-up. |
+| `ki_40_the_five_minutes_begin_when_the_refusal_is_heard` | The other end of the 5 minutes: a thread that sleeps before it hears the first refusal |
+| `retry_calls.rs`: `cr_54_…` (4) | The same with the reducer: what is taken back, old, repeated and foreign events, the order in a batch, a missing call before the end |
+| `src/retry.rs`: 3 unit tests | The limit to the microsecond, the window and the number of starts |
+| `actor_start_properties.rs`: `no_call_begins_at_the_end_or_later` | 100,000 random cases, each played twice. The first run finds the calls and the end of the 5 minutes. In the second one the thread sleeps before one call and wakes up from 2 µs before the end to 2 µs after it, or up to an hour later. |
+
+With the seed of CI:
+
+| Situation | At least | Seen |
+|---|---|---|
+| A call in the last microsecond, which has to happen | 1,000 | 7,068 |
+| No call exactly at the end | 1,000 | 7,163 |
+| No call after the end | 1,000 | 32,055 |
+| The call that was not made was the 11th one | 1,000 | 2,600 |
+| The thread slept after the last look, so the call happened | 1,000 | 19,715 |
+| `every_call_comes_when_the_text_says`: a start came too late, and nobody called | 25 | 58 |
+| The same, and nobody could see it | 25 | 61 |
+| `the_limits_hold_whatever_happens`: a call in the second half of the 5 minutes | 1,000 | 8,434 |
+
+**Seeds:** the new property, the three of CR-52, P1 to P20 and the three failures at once passed with `0x4D420B35`, 20261229, 1592590965, 1, `0xDEADBEEF` and `0x20261230`, each with all its cases.
+
+**Expectations of older tests that changed.** No limit became wider, and no recorded hash changed.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `actor_start_properties.rs`: `every_call_comes_when_the_text_says` | A start whose thread sleeps past the 5 minutes still calls | It must not call, if the sleep comes before the last look | The rule of CR-54. The old expectation had the defect in it. |
+| The same | A call belongs to the start with the next time | With the next place in the record | Two calls can have the same time |
+| The same | A call that is given up counts as one that hangs only if it would have failed | For every outcome | After a long sleep, the limit of 5,000 ms can be over when the call begins |
+| `the_limits_hold_whatever_happens` | Did not look at the 5 minutes | No automatic call at their end or later, except for a sleep after the last look | Stricter |
+| `retry_properties.rs`: P2, P3, P7 | Each decision is a start | A start without a call takes no place in the window, and its number is given back | ADR-0024 counts calls |
+| `retry_properties.rs`: P14 | — | After a start without a call, control waits for the user, and nothing is charged | Stricter |
+
 ### Older tests that changed in step S5
 
 Until S5, nothing connected again by itself. A test that waited for a request now waits for the start, and checks its time. The 1,031 tests of `main` are all still there.
@@ -703,6 +748,27 @@ Run on 2026-12-30 in copies outside the repository, with the stages of step S5: 
 - **Of the older ones,** one survived at first: a `Disconnect` that no backend can take stays in its place. The correction had changed its unit test, `a_call_without_a_backend_ends`, and the new form no longer noticed a second answer. It does now. The three equivalent ones are in the table of step S5: `cancel` keeps the span, and `begin` keeps the pace, or the cooldown.
 - **Equivalent among the new ones:** the actor asks for the `Disconnect` after a timeout as well, as it did before. The state asks for the same one in the same turn, and the actor has one place for it. So one call goes out.
 - One more was equivalent in the first version: an attempt that is not automatic enters the window. The line that made it so is gone, and the mutant is killed now.
+
+### Mutation tests of the end of the five minutes (CR-54)
+
+Run on 2026-12-30 in copies outside the repository, with the stages of the correction before. The copy without a mutation passed with the same settings. After the last mutants, only a unit test of the inbox was added.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| Named by Master Task 007.5.2: `>=` becomes `>` (everywhere, or only at the call), no look before the call, the time of the decision instead of the one of the call, a start without a call still counts | 5 | 5 | 0 | 0 |
+| Where the look is, and what it asks | 8 | 8 | 0 | 0 |
+| What the actor does with a call that is not made | 6 | 4 | 1 | 1 |
+| What the state takes back | 9 | 9 | 0 | 0 |
+| What follows, and who may report it | 9 | 8 | 1 | 0 |
+| **New** | **37** | **34** | **2** | **1** |
+| Of the correction of CR-52, all of them again | 74 | 73 | 0 | 1 |
+| Of step S5 and before, if they touch a function or a rule that this correction changed | 25 | 25 | 0 | 0 |
+
+- **Two survived at first,** and showed gaps in the tests and no defect in the code. The actor reports the missing call twice: the state ignores the second report, so only a counter shows it, and `cr_54_no_call_begins_at_the_end_of_the_five_minutes` compares the counters now. The inbox takes the report from anybody: `only_the_actor_creates_some_events` had never tried an answer of the backend, and does now.
+- **One was killed only by a recorded trace:** the actor reads the clock again to begin the call. A second look that finds the end would then not prevent the call. `cr_54_no_look_at_the_clock_comes_between_the_last_one_and_the_call` kills it directly.
+- **Equivalent among the new ones:** after a call that was not made, the actor believes that a link may be open. That matters only for a later `Disconnect`. Until the next `connect()` the state asks for none, and that call sets the same flag. A copy that kept both values and compared them at each `Disconnect` found no difference in the tests with the actor and in the random runs.
+- **Equivalent among the older ones:** the one of the section before.
+- Two mutants did not compile at first. They were corrected and then killed.
 
 ## Structure of CI
 

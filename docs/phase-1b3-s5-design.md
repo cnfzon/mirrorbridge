@@ -1,6 +1,6 @@
 # Phase 1B-3, step S5: retries and reconnects
 
-Implemented under Master Task 007.5 on 2026-12-29, and corrected under Master Task 007.5.1 on 2026-12-30 ([the call and not the decision](#the-call-and-not-the-decision-cr-52)). This page describes the code as it is. It replaces the design of Master Task 007.4.2, which is in the history of this file. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`, and everything here was shown with a mock and a virtual clock, so nothing is evidence about a real phone.
+Implemented under Master Task 007.5 on 2026-12-29, and corrected on 2026-12-30 under Master Task 007.5.1 ([the call and not the decision](#the-call-and-not-the-decision-cr-52)) and Master Task 007.5.2 ([the last look before the call](#the-last-look-before-the-call-cr-54)). This page describes the code as it is. It replaces the design of Master Task 007.4.2, which is in the history of this file. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`, and everything here was shown with a mock and a virtual clock, so nothing is evidence about a real phone.
 
 Each of the nine contracts has its events, times and tests on a page of its own: [contracts of S5](phase-1b3-s5-contracts.md).
 
@@ -43,7 +43,7 @@ The budget is in `retry.rs`, a value without a clock. `reducer.rs` asks it and c
 | 9 | Window | A start at `t` needs fewer than five starts in `(t - 60 s, t]`. An entry that is exactly 60 s old does not count. **A start is the call of `connect()`, or of the application that starts the receiver,** and not the moment at which the state asked for it ([CR-52](#the-call-and-not-the-decision-cr-52)). | RT-06-13 |
 | 10 | Cooldown | Control only: 30 s after the end of attempt 5. Attempt 6 waits for the latest of cooldown, window and delay. | ADR-0006 |
 | 11 | Healthy for 30 s | A span between proofs, [section 5](#5-healthy-for-30-s) | ADR-0025 |
-| 12 | Locked phone | A pace of 30 s from start to start, not charged. A start is the call here too. After 5 minutes or 11 refusals, only the user goes on. | ADR-0024 |
+| 12 | Locked phone | A pace of 30 s from start to start, not charged. A start is the call here too. After 5 minutes or 11 refusals, only the user goes on. The 5 minutes also end a start whose call has not begun ([CR-54](#the-last-look-before-the-call-cr-54)). | ADR-0024 |
 | 13 | `retry_after_ms` | A lower limit up to 5 minutes, above it the user | ADR-0026 |
 | 14 | First picture | 5,000 ms after `SenderConnected`, or after an automatic start without a sender | ADR-0027 |
 | 15 | `TransportClosed` | Marks the request of the stream as reported. Attempt 1 then has no delay. | ADR-0014 |
@@ -217,9 +217,74 @@ What this means for the neighbours of the rule:
 | Times in the retry status | Up to 400 ms too early for this attempt | **Confirmed, corrected** |
 | The window of the stream | Began with the decision, also if the thread slept before it called the application | **Confirmed by the review of the first correction, corrected** |
 | `Stopped` after a report of the backend that the link is gone | Came before `disconnect()` had returned | **Confirmed by the same review, corrected** |
-| The limit of 5,000 ms for the first picture | Counts from the decision | **Stays, and the wording is for the maintainer.** ADR-0027 says "5,000 ms after `StartReceiver`", and that is the effect. Whether the call is meant decides no limit of automatic starts. After a sleep the receiver has less time for its first picture, never more. See [KI-40](known-issues.md). |
+| The limit of 5,000 ms for the first picture | Counts from the decision | **Stays.** The maintainer decided on 2026-12-30 that it counts from the decision in step S5 ([ADR-0027](adr/0027-stream-attempt-without-a-picture.md#from-when-the-5000-ms-count)). After a sleep the receiver has less time for its first sender, never more. See [KI-40](known-issues.md). |
 | A `Timeout` that the backend itself returns | Closed nothing | It is closed now like one of the actor: the kind cannot say whose limit it was, and a second `disconnect()` of a closed link does nothing. It also ends an attempt that never reached the backend, and then the actor answers without a call. |
-| A thread that sleeps between the decision and the call | Nothing noticed it | The time counts from the call now. The call itself still happens after the sleep, once, even if a limit has passed in the meantime or a stop waits in the inbox. **This stays,** see [KI-40](known-issues.md). |
+| A thread that sleeps between the decision and the call | Nothing noticed it | The time counts from the call now. The first version of this table accepted that the call itself still happens, also if the 5 minutes of a locked phone have passed. **That was wrong:** see the next part. A stop that waits in the inbox still does not prevent the call, see [KI-40](known-issues.md). |
+
+### The last look before the call (CR-54)
+
+ADR-0024, rule 5: 5 minutes after the first refusal by a locked phone, nothing starts by itself any more. The state checked that when it decided a start. Until the call of `connect()`, the thread of the actor could sleep, and nobody checked it again. KI-40 named this case and took it for harmless. An external review of 2026-12-30 showed that it breaks the rule, and its two tests failed on `e4c729b` before anything was changed.
+
+The runs of the review: the seed `0x4D420B35`, a first connection that hangs, and then a phone that refuses each call after 1 ms. The last start is due 1 ms before the end. Then the thread sleeps before the call. Times are after the first refusal.
+
+| | Start | The thread sleeps for | Calls on `e4c729b`, the last one at | Calls now, the last one at |
+|---|---|---|---|---|
+| CR-54A | The 11th at the pace of 30 s | 0 µs | 11, 299.999000 s | 11, 299.999000 s |
+| | | 999 µs | 11, 299.999999 s | 11, 299.999999 s |
+| | | 1,000 µs | **11, 300.000000 s** | 10, 269.999000 s |
+| | | 1,001 µs | **11, 300.000001 s** | 10, 269.999000 s |
+| | | 100,000 µs | **11, 300.099000 s** | 10, 269.999000 s |
+| CR-54B | The 2nd, with `retry_after_ms = 299999` | 0 µs | 2, 299.999000 s | 2, 299.999000 s |
+| | | 999 µs | 2, 299.999999 s | 2, 299.999999 s |
+| | | 1,000 µs | **2, 300.000000 s** | 1, −0.001000 s |
+| | | 1,001 µs | **2, 300.000001 s** | 1, −0.001000 s |
+| | | 100,000 µs | **2, 300.099000 s** | 1, −0.001000 s |
+
+**From the decision to the backend.** Everything after step 1 happens in one turn of the actor, in this order:
+
+| # | Step | Can the start still be cancelled? | What is recorded by then |
+|---|---|---|---|
+| 1 | The state decides at the time of its batch and creates `Effect::Connect` | Yes. It checks the 5 minutes, the 11 refusals, the window, the pace, the cooldown and the hint, and a stop of the same batch goes first. | The entry in the window and the number of the start, both with the time of the decision. The attempt runs, the epoch is new, control is `Recovering`. |
+| 2 | The actor puts the call in its place and may give up its turn for a moment | Yes | The same |
+| 3 | `Ports::backend`, if there is none, and `Ports::device_ref`. Code of the application, so it can take any time. | Yes | The same |
+| 4 | **The last look.** One reading of the clock. The actor asks the state whether the call may begin at this time. | **Here, since CR-54** | The same. The limit of 5,000 ms for the call counts from this reading, as before. |
+| 5 | The call is created and polled for the first time. The backend runs its first instruction. | No. No reading of the clock lies between 4 and 5, and a test holds that. | The same |
+| 6 | The actor reads the clock after the first poll | No, the call has begun and may end | `called_us`, for the window and the pace (CR-52). The state hears it with the answer. |
+
+**What the look does.** `State::may_connect` asks `Retry::may_call`, which uses the same function `is_over` as the decision. So there is one rule and one place for it, and the actor knows no limit. If the answer is no, the actor frees the place of the call and reports `ConnectWithheld`. The state then takes the start back, says that no link exists, and lets its schedule decide again. That finds the end of the 5 minutes and leaves everything to the user.
+
+| Question | Answer |
+|---|---|
+| The window | The entry goes. The older entries stay. The one that had to leave for it was 60 s old at the decision. |
+| The number of automatic starts | One less, so the random delays go on as if the start had never been |
+| Attempts, cycle, refusals | Unchanged: no call, no failure |
+| The link | None, so nobody calls `disconnect()` |
+| A stop, another target or `RetryControl` in the same batch | The missing call goes first. The stop then finds nothing to close and ends the session at once. The new target starts at once. The retry is refused, because the window still showed an attempt that ran (as in S5), and the next click works. |
+| `Unknown` and `ReleasePending` | Stay. No command is sent. |
+| The stream | Hears nothing of it |
+| The answer is lost, or comes twice | It is made and taken within the actor, like those of CR-52. It counts once, for the newest epoch, while the state connects. The inbox refuses it from outside. |
+| A loop | None. The state plans nothing more, so there is no time to wait for. |
+
+**What was compared.**
+
+| Way | Why not |
+|---|---|
+| The actor calculates the 5 minutes itself | A second copy of the rule |
+| The state decides 1 ms or more earlier | Ends starts that are allowed, and any number is a guess |
+| The actor gives the batch of events another turn before each call | Changes the order of the actor for every call, and the sleep can come after that too |
+| Report it as `ConnectFailed` | No backend was called: it would cost an attempt, a refusal or a place in the window |
+
+**What stays.** Between step 4 and the first instruction of the backend, the operating system can stop the thread. `cr_54_the_last_look_cannot_see_what_comes_after_it` shows it: the call begins late, once, and its answer ends the row. A look after that would have the same gap behind it. This is no promise of hard real time, and nobody has measured the gap on Windows. The beginning of the 5 minutes has a gap of the same kind: they count from the moment at which the state hears of the first refusal, because no earlier time is known (`ki_40_the_five_minutes_begin_when_the_refusal_is_heard`). See [KI-40](known-issues.md).
+
+**A stop after the decision** has three cases, and the tests `ki_40_…` show each of them with every place from step 1 to step 5:
+
+| The stop | Call | Then |
+|---|---|---|
+| Is in the batch of the decision | None | The session ends at once |
+| Is in the inbox at the last look. The actor could see it, and does not look. | One | The next turn hears it, gives the call up, closes the link and ends the session. No input. |
+| Comes after that look | One | The same. Nobody could see it. |
+
+The second case is accepted in step S5 (KI-40).
 
 ## 4. Errors on their way to the state
 
@@ -370,7 +435,7 @@ Sizes and times are in the [performance baseline](performance-baseline.md#step-s
 | `ki_36.rs` | The defect KI-36, before and after |
 | `three_failures.rs`, `actor_three_failures.rs` | [Section 7](#7-three-failures-at-once) |
 | `actor_retry.rs` | The contracts with the actor, the executor and the mock; CR-44; KI-34 |
-| `actor_starts.rs`, `retry_calls.rs`, `actor_start_properties.rs` | CR-52: every limit from the calls that the backend and the application saw |
+| `actor_starts.rs`, `retry_calls.rs`, `actor_start_properties.rs` | CR-52 and CR-54: every limit from the calls that the backend and the application saw |
 | `retry_properties.rs` | Properties P1 to P20 with 100,000 cases each, two independent judges, and long replays |
 | `simultaneous.rs`, `bounds.rs` | Batches and bounds |
 
@@ -380,7 +445,7 @@ Sizes and times are in the [performance baseline](performance-baseline.md#step-s
 
 | Claim | How | Kind of evidence |
 |---|---|---|
-| The rules hold | Tests above, mutation tests, three rounds of review by independent AI reviewers, an external review, and three more AI reviewers of its correction | Simulated |
+| The rules hold | Tests above, mutation tests, three rounds of review by independent AI reviewers, an external review, three more AI reviewers of its correction, and a second external review | Simulated |
 | The times of the starts | The judge, a model in Python and a model of a reviewer from the ADRs alone | Simulated |
 | Any behavior of a real backend, receiver or phone | — | `UNVERIFIED` |
 
@@ -460,3 +525,13 @@ The maintainer had the pull request reviewed outside this project. That review f
 | P2-3 | P2, new with the fix of P2-1 | A receiver that waits for the user again is no automatic start, but the report about it moved the entry of an earlier one that had not been late. The sixth start came too late, never too early. | Fixed |
 
 The second reviewer wrote a random test with the real actor and a judge that reads the record of the calls. It finds P2-1 and P2-2 on the version before their fix. With the fix of P2-3 it found nothing in 80,000 cases. It is not in the repository, because `actor_start_properties.rs` holds the same rules.
+
+### After the second external review
+
+The maintainer had the corrected pull request reviewed outside this project once more. That review confirmed the correction of CR-52 and found one more defect.
+
+| # | Severity | Found | Result |
+|---|---|---|---|
+| CR-54A, CR-54B | P1 | An automatic `connect()` could begin at the end of the 5 minutes of a locked phone or later. **KI-40 described exactly that and called it harmless.** | Fixed, [the last look](#the-last-look-before-the-call-cr-54) |
+
+No independent AI context has read this last correction. Its author checked it with the tests of the review, new tests, random runs and [mutants](testing.md#mutation-tests-of-the-end-of-the-five-minutes-cr-54).

@@ -174,7 +174,7 @@ Merged with [pull request 12](https://github.com/cnfzon/mirrorbridge/pull/12) on
 
 ### Step S5
 
-In review on the branch `feat/retry-reconnect`, [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). Authorized by Master Task 007.5, and corrected under Master Task 007.5.1. All results come from virtual time, the mock and random sequences.
+In review on the branch `feat/retry-reconnect`, [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). Authorized by Master Task 007.5, and corrected under Master Tasks 007.5.1 and 007.5.2. All results come from virtual time, the mock and random sequences.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -194,7 +194,12 @@ In review on the branch `feat/retry-reconnect`, [pull request 13](https://github
 | Tests of CR-52: 18 with the actor, 25 with the reducer, 3 properties with up to 100,000 cases and six seeds | PASS | [Tests](testing.md#from-the-calls-and-not-from-the-effects-cr-52) |
 | Mutation tests of CR-52: 70 new and 93 older mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-the-correction-cr-52). Eight gaps in the tests, none in the product. |
 | CPU time and memory after CR-52 | Measured on a cloud VM | [No change](performance-baseline.md#after-cr-52) that this machine can show |
-| Review of CR-52 by independent AI contexts, three rounds | Done | It is no human review. No P0 and no P1. Three P2, each fixed after a failing test: two starts of a receiver that counted wrongly, and a `Stopped` before the backend was free. What remains is KI-40. |
+| Review of CR-52 by independent AI contexts, three rounds | Done | It is no human review. No P0 and no P1. Three P2, each fixed after a failing test: two starts of a receiver that counted wrongly, and a `Stopped` before the backend was free. What remained was KI-40. |
+| Second external review, Master Task 007.5.2: CR-54 | Fixed | An automatic `connect()` could begin 5 minutes after the first refusal by a locked phone, or later, against ADR-0024, rule 5. **KI-40 had described that and called it harmless.** Reproduced first. The actor looks at the clock right before the call now. [Record](phase-1b3-s5-design.md#the-last-look-before-the-call-cr-54) |
+| Tests of CR-54 and KI-40: 11 with the actor, 4 with the reducer, 3 unit tests, 1 property with 100,000 cases and six seeds | PASS | [Tests](testing.md#the-end-of-the-five-minutes-cr-54) |
+| Mutation tests of CR-54: 37 new and 99 older mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-the-end-of-the-five-minutes-cr-54). Two gaps in the tests, none in the product. |
+| Review of CR-54 | By its author only | No independent AI context and no human has read this correction yet. |
+| What is left of KI-40 | Open, accepted for the mock phase | A thread that the operating system stops right before the backend, a stop that arrives after the decision, and the 5,000 ms of ADR-0027. [KI-40](known-issues.md) |
 | Any behavior with a real receiver, backend or iPhone | UNVERIFIED | Needs P2, E1, P4A or P4B |
 
 **S6 is not authorized and nothing of it exists:** every way out of `Unknown`, ADR-0012 and ADR-0013.

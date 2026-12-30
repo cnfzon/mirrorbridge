@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Accepted: 2026-12-29, by the maintainer in Master Task 007.5, section B4
+- Clarified: 2026-12-30, by the maintainer in Master Task 007.5.2: from when the 5,000 ms of point 2 count ([below](#from-when-the-5000-ms-count))
 - Date: 2026-12-29
 - Amends: [ADR-0006](0006-session-derivation.md), point 3 of the derivation and the rows "Counted attempt" and "Not counted"
 - Classification: Conflict within an accepted record, and a gap (CR-49, question 5 of the [S5 design](../phase-1b3-s5-design.md#11-decided-and-open))
@@ -33,6 +34,16 @@ Both rules speak about an automatic start whose sender shows nothing. If the tim
 | Not automatic | Waits without a limit | `Discovering`, no charge, new epoch | Reconnect with the next number | `Failed` |
 | Automatic, 1 to 4 | `Discovering`, one charge, same epoch | `Discovering`, one charge, new epoch | One charge, reconnect with the next number | `Failed` |
 | Automatic, 5 | `Failed`, one charge | `Failed`, one charge | `Failed`, one charge | `Failed` |
+
+### From when the 5,000 ms count
+
+The maintainer keeps this for step S5:
+
+- **Without a sender,** from the moment at which the reducer decides `StartReceiver`, and not from the call of the application.
+- **With a sender,** from `SenderConnected`.
+- A failure that comes before the limit keeps its priority (point 6).
+
+If the thread sleeps between the decision and the call, the receiver has less time for its first sender, never more. The rolling window still counts from the call (CR-52), and this does not change that. P5 measures how long that gap really is, together with [KI-37](../known-issues.md). `[VERIFY_ON_DEVICE]`
 
 ### When the limit and an event meet
 

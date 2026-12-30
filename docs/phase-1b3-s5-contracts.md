@@ -1,6 +1,6 @@
 # Phase 1B-3, step S5: its contracts
 
-Implemented under Master Task 007.5 on 2026-12-29, and corrected under Master Task 007.5.1 on 2026-12-30 (CR-52). Part of the [design of S5](phase-1b3-s5-design.md). The ADRs define the contracts, and this page says which test shows what.
+Implemented under Master Task 007.5 on 2026-12-29, and corrected on 2026-12-30 under Master Task 007.5.1 (CR-52) and Master Task 007.5.2 (CR-54, which belongs to ADR-0024 and to none of the nine contracts). Part of the [design of S5](phase-1b3-s5-design.md). The ADRs define the contracts, and this page says which test shows what.
 
 **Every `PASS` here comes from the reducer, the actor and a mock with virtual time.** None is evidence about a phone, a receiver or a real backend.
 

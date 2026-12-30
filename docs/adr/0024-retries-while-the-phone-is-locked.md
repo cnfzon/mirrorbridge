@@ -3,6 +3,7 @@
 - Status: Accepted
 - Accepted: 2026-12-29, by the maintainer in Master Task 007.5, section B1, on the condition that the resets are spelled out first (CR-48). [The matrix](#what-ends-what) does that. It changes no rule of this record.
 - Clarified: 2026-12-30, by the maintainer in Master Task 007.5.1: a check that became void is no evidence of an unlock (last point of the rules for an unlock below)
+- Clarified: 2026-12-30, by the maintainer in Master Task 007.5.2: rule 5 also ends a start that was decided in time and has not reached the backend ([the last look](#the-last-look-before-the-call) below, CR-54)
 - Date: 2026-12-29
 - Amends: [ADR-0006](0006-session-derivation.md), "Counted attempt", "After the fifth failure" and "Reset" of control
 - Classification: Gap in an accepted record
@@ -74,6 +75,17 @@ While control waits for a reported unlock on an open connection (rule 1), no att
 
 **How the application learns of an unlock without a connection.** It does not. Neither the picture nor time proves it. Only an attempt finds out, so an unlock can stay unnoticed for up to 30 s, or until the user retries after the pause.
 
+### The last look before the call
+
+Rule 5 is about the call of `connect()`, like the 30 s of rule 3. Between the decision and the call, time can pass. So the actor looks at the clock once more, right before the call:
+
+- If the 5 minutes are over at that look, nobody makes the call, and control waits for the user. **Exactly at the end is over.** 1 µs earlier is not.
+- A start without a call was none. It gives its place in the window and its number back. It costs no attempt, it is no refusal and no failure of the backend, and nothing has to be closed.
+- The look decides nothing else. It ends no start before the 5 minutes are over, and adds no wait.
+- A call that has begun may end, also after the 5 minutes, as in rule 5.
+- A start that the user asked for is never too late: `RetryControl`, a new authorization, another target, and the first connection of a session.
+- **What stays:** the operating system can stop the thread between this look and the first instruction of the backend. Then the call begins late, once, and no check of this process can prevent or see that. So this is no promise of hard real time ([KI-40](../known-issues.md)).
+
 ### No endless retries
 
 Between two resets of the budget, a start is either charged or refused by the lock. At most 10 are charged, and nothing starts after the tenth. Only a charged start can end a row of refusals, and after the eleventh refusal in a row nothing starts. So each charged start has at most 10 refusals before it: at most 10 × 11 = **110 starts**, never more than 5 in 60 s, and then the user has to act. The same number holds if the last row ends with an eleventh refusal instead.
@@ -94,6 +106,7 @@ The number was reached with the reducer (`cr_48_the_bound_of_110_starts_is_reach
 | `Recovering`, attempt runs | Connected, the check says "locked" | Connected and locked, heartbeats go on | Start stays | Yes | None |
 | `Recovering`, attempt runs | Error of the transport | Backoff | Start stays | Yes | ADR-0006 |
 | `Recovering`, attempt runs | 5 minutes passed | The attempt goes on. If it fails: pause. | — | At its end | None |
+| `Recovering`, the backend was not called yet | 5 minutes passed at the last look before the call | Pause: `Failed` | Start taken back | No | None |
 | Backoff or cooldown | 5 minutes passed since a refusal | Pause: `Failed` | — | — | None |
 | Locked wait | 30 s passed, window has room | `Recovering`, attempt runs | One more | — | — |
 | Locked wait | 5 minutes passed | Pause: `Failed` | — | — | None |
@@ -176,4 +189,5 @@ Written with S5: `retry_locks.rs`, `retry.rs` and `actor_retry.rs`. They are cou
 | A24-24 | Refused with a hint of 60 s, unlock after 1 s; refused with a hint of exactly 300 s | Start at 60 s; pause, because the 5 minutes are over |
 | A24-25 | Connected in doubt, also with a refused first release; without metrics in the mode `Absolute`; the check ends with the error `DeviceLocked` | Charged at the first check that answers. `RetryControl` is not refused because of the attempt. |
 | A24-26 | Start at 299 s, refused with events at 304 s; the eleventh refusal with events, then an unlock, lost events or `Disconnected` | Pause, no start |
+| A24-27 | Start due at 299.999 s. The thread sleeps for 0, 999, 1,000, 1,001 and 100,000 µs before the last look. The same for a hint of 299,999 ms. | One call at 299.999 and 299.999999 s. No call for the other three: pause, and the user can go on. |
 | Property | Random locks, failures, unlocks and user actions, 100,000 cases | A judge of its own counts starts, charges and windows. At most one attempt at a time. |

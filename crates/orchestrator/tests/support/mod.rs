@@ -9,13 +9,13 @@ pub mod ledger;
 use std::collections::VecDeque;
 
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, CommandEnvelope, Contact, ControlCommand, ControlState,
-    CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint,
-    OperationIsolation, Orientation, PointerButton, RelativeMotion, Reliability, Rotation,
-    SessionLifecycle, SessionSnapshot, SessionState, StreamEligibility, StreamState,
+    BackendEventKind, BackendKind, Capabilities, CommandEnvelope, Contact, ControlCommand,
+    ControlState, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate,
+    NormalizedPoint, OperationIsolation, Orientation, PointerButton, RelativeMotion, Reliability,
+    Rotation, SessionLifecycle, SessionSnapshot, SessionState, StreamEligibility, StreamState,
 };
 use mirrorbridge_control::mock::MockScript;
-use mirrorbridge_control::{EventSnapshot, SlotReading};
+use mirrorbridge_control::{backend_events, EventSnapshot, SlotReading};
 use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, reduce_batch, ClosingCause, ClosingCauses, CommandOutcome,
@@ -396,6 +396,8 @@ pub struct Sim {
     pub tape: Option<Vec<Moment>>,
     /// The independent books about whatever is left of the past.
     pub ledger: Ledger,
+    /// How many ends of operations the channel has shown.
+    pub ends_reported: u64,
 }
 
 /// `connect` failed. The backend was called as soon as the state asked for it.
@@ -445,12 +447,19 @@ impl Sim {
             answers_at: None,
             tape: None,
             ledger: Ledger::default(),
+            ends_reported: 0,
         }
     }
 
     /// A session in which everything works and input is open.
     pub fn active(mode: CoordinateMode) -> Self {
+        Self::active_with(mode, |_| {})
+    }
+
+    /// The same with another phone or backend.
+    pub fn active_with(mode: CoordinateMode, change: impl FnOnce(&mut Self)) -> Self {
         let mut sim = Self::new(mode);
+        change(&mut sim);
         sim.verify(ALL_VERIFIED);
         sim.start(Some(target()));
         sim.go_live();
@@ -939,6 +948,53 @@ impl Sim {
             refusal: None,
             is_late: false,
         }
+    }
+
+    /// The backend says that an operation is over, on the connection of this epoch.
+    pub fn report_end(&mut self, epoch: u64, sequence: u64) -> Vec<Effect> {
+        let snapshot = self.end_of(self.session, epoch, sequence);
+        self.send(Event::Control {
+            session_id: self.session,
+            control_epoch: epoch,
+            event: ControlEvent::Observed(Box::new(snapshot)),
+        })
+    }
+
+    /// What a channel shows that has just heard of this end, and before that only of others.
+    pub fn end_of(&mut self, session_id: u128, epoch: u64, command_sequence: u64) -> EventSnapshot {
+        let (sender, mut receiver) = backend_events(session_id, epoch);
+        sender.send(
+            BackendEventKind::OperationEnded { command_sequence },
+            self.now,
+        );
+        let mut snapshot = receiver.read();
+        self.ends_reported += 1;
+        snapshot.operation.counter = self.ends_reported;
+        snapshot.last_sequence = self.ends_reported;
+        snapshot
+    }
+
+    /// Answers the last request for a release.
+    pub fn answer_release(&mut self, result: Result<(), ErrorKind>) {
+        let (epoch, id, attempt) = self.release();
+        self.finish_cleanup(epoch, id, attempt, result);
+    }
+
+    /// Answers the last request for the state.
+    pub fn answer_state(&mut self, result: Result<(), ErrorKind>) {
+        let (began_us, request_id) = self.last_state_request();
+        let reading = result.map(|()| Box::new(self.state_reading()));
+        self.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result: reading.map_err(Into::into),
+        });
+    }
+
+    /// The way out of the doubt and of the pending release.
+    pub fn ways(&self) -> (Option<Way>, Option<Way>) {
+        let status = self.state.recovery();
+        status.map_or((None, None), |status| (status.doubt, status.release))
     }
 
     /// Delivers one read of the event channel.

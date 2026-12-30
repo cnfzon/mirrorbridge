@@ -139,6 +139,16 @@ fn over_us(phones: &[MockHandle], command: CommandIdentity) -> Option<Option<u64
         let is_full = trace.len() >= RECORD_CAPACITY;
         return match end {
             None if is_full => None,
+            // The phone dropped it together with the connection. The mock only notices when the
+            // operation would have gone on.
+            Some(entry) if entry.step == TraceStep::RemoteAborted => {
+                let connection = (command.session_id, command.control_epoch);
+                let mut ends = trace.iter().filter(|entry| {
+                    let own = (entry.session_id, entry.control_epoch) == connection;
+                    own && entry.step == TraceStep::Disconnected
+                });
+                Some(Some(ends.next().map_or(0, |entry| entry.at_us)))
+            }
             end => Some(end.map(|entry| entry.at_us)),
         };
     }

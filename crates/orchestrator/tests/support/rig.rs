@@ -291,6 +291,9 @@ pub struct Stage {
     pub metrics_fail: Option<Result<(), ErrorKind>>,
     /// The metrics that every read finds instead of those of the mock, without any event.
     pub metrics_are: Option<DeviceMetrics>,
+    /// What the backend declares from now on instead of the word of its script. One object can
+    /// serve several connections.
+    pub isolation_is: Option<OperationIsolation>,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -575,7 +578,7 @@ impl ControlBackend for Watched {
             self.inner.connect(context)
         );
         if result.is_ok() {
-            let isolation = self.inner.operation_isolation();
+            let isolation = self.operation_isolation();
             let now = self.clock.now_us();
             enter(&self.shared).fact(now, Fact::Connected(isolation));
         }
@@ -666,7 +669,8 @@ impl ControlBackend for Watched {
     }
 
     fn operation_isolation(&self) -> OperationIsolation {
-        self.inner.operation_isolation()
+        let other = enter(&self.shared).isolation_is;
+        other.unwrap_or_else(|| self.inner.operation_isolation())
     }
 
     fn longest_operation(&self, command: &ControlCommand) -> Option<Duration> {

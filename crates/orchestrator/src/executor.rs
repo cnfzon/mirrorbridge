@@ -9,7 +9,7 @@
 //! | Call | Its place is cleared by | It is given up when | The state hears |
 //! |---|---|---|---|
 //! | Release | A newer release | 1,000 ms passed, its link has to close or is gone | `CleanupFinished` |
-//! | Disconnect | A newer disconnect | 800 ms passed | `Disconnected`, unless it only clears up |
+//! | Disconnect | A newer disconnect | 800 ms passed | `Disconnected`, at once if nobody called `connect` since the last one |
 //! | Connect | A newer connect, a disconnect, a stop | 5,000 ms passed, or one of these | `Connected`; `ConnectFailed` if it failed by itself or in time |
 //! | Execute | `DropCommand`, closed input, news before the start | `DropCommand` | `CommandFinished`, always |
 //! | Reads | A newer read, a new link, a stop | 1,500 ms passed, any other call waits, or its link is gone | The reading or an error; nothing if it begins again or its link is gone |
@@ -52,9 +52,6 @@ pub(crate) enum Purpose {
     },
     Disconnect {
         link: Link,
-        /// The state asked for it. Otherwise it only clears up after a connection
-        /// attempt that was given up.
-        reported: bool,
     },
     Connect {
         link: Link,
@@ -124,7 +121,7 @@ impl Places {
     /// The newer request replaces the older one.
     pub fn put(&mut self, purpose: Purpose) {
         match purpose {
-            Purpose::Disconnect { link, .. } => {
+            Purpose::Disconnect { link } => {
                 // The release of the link goes first. Nothing else makes sense on it.
                 self.forget(|other| match other {
                     Purpose::Connect { link: other, .. } => other.1 <= link.1,
@@ -135,16 +132,6 @@ impl Places {
             _ => {}
         }
         self.waiting[purpose.rank()] = Some(purpose);
-    }
-
-    /// A connection attempt was given up, so its link is closed before anything else
-    /// happens. The state already knows that it failed.
-    pub fn clear_up(&mut self, link: Link) {
-        let purpose = Purpose::Disconnect {
-            link,
-            reported: false,
-        };
-        self.waiting[purpose.rank()].get_or_insert(purpose);
     }
 
     /// Puts a read back that had to make room, or its second part. A newer one is already in
@@ -331,7 +318,6 @@ mod tests {
     fn disconnect(epoch: u64) -> Purpose {
         Purpose::Disconnect {
             link: (LINK.0, epoch),
-            reported: true,
         }
     }
 

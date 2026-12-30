@@ -18,7 +18,7 @@ use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, reduce_batch, ClosingCause, ClosingCauses, CommandOutcome,
     CommandResult, ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport,
-    Frame, GeometryReading, InputIdentity, OrientationReading, OrientationRecords,
+    Failure, Frame, GeometryReading, InputIdentity, OrientationReading, OrientationRecords,
     OrientationSource, PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof,
     SenderAppearance, State, StateReading, StreamEvent, Subsystem, TargetConfirmation,
     TransformValidity, Transition, UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED,
@@ -378,6 +378,14 @@ pub struct Sim {
     pub answers_at: Option<(u64, u64, u64)>,
     /// Every transition, if somebody takes them.
     pub tape: Option<Vec<Moment>>,
+}
+
+/// `connect` failed. The backend was called as soon as the state asked for it.
+pub fn connect_failed(failure: impl Into<Failure>) -> ControlEvent {
+    ControlEvent::ConnectFailed {
+        called_us: 0,
+        failure: failure.into(),
+    }
 }
 
 impl Sim {
@@ -818,6 +826,7 @@ impl Sim {
         self.control(ControlEvent::Connected {
             capabilities,
             reports_events,
+            called_us: 0,
         });
     }
 

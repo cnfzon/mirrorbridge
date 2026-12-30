@@ -13,7 +13,7 @@ use mirrorbridge_orchestrator::{
     Event, PipelineHealth, Report, SameDeviceProof, SenderAppearance, State, StreamEvent,
     Subsystem, UiEvent, UserEvent, STOP_LIMIT_US,
 };
-use support::{dpi, key, other_target, target, Auto, Sim, MS, SESSION};
+use support::{connect_failed, dpi, key, other_target, target, Auto, Sim, MS, SESSION};
 
 const PROOF: Option<SameDeviceProof> = Some(SameDeviceProof::for_test());
 
@@ -150,7 +150,7 @@ fn rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt() {
             lose_control(sim);
             sim.auto.connect = false;
             sim.attempt(Subsystem::Control);
-            sim.control(ControlEvent::ConnectFailed(ErrorKind::AuthExpired.into()));
+            sim.control(connect_failed(ErrorKind::AuthExpired));
         },
     ];
     for way in ways {

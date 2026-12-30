@@ -151,7 +151,7 @@ fn has(step: &Step, what: fn(&ControlEvent) -> bool) -> bool {
 
 fn failed(step: &Step) -> bool {
     has(step, |event| {
-        matches!(event, ControlEvent::ConnectFailed(_))
+        matches!(event, ControlEvent::ConnectFailed { .. })
     })
 }
 

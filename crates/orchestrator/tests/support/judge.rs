@@ -365,6 +365,21 @@ impl ControlJudge {
         self.unlocked = self.unlocked.max(Some(began));
     }
 
+    /// The backend was called later than the state asked for it. Every limit counts from the call
+    /// (CR-52).
+    pub fn was_called(&mut self, at: u64) {
+        let Some(attempt) = &mut self.attempt else {
+            return;
+        };
+        attempt.began = at;
+        if attempt.is_automatic {
+            for starts in [&mut self.starts, &mut self.all_starts] {
+                starts.pop();
+                starts.push(at);
+            }
+        }
+    }
+
     pub fn hear(&mut self, now: u64, fact: Option<Fact>, is_locked: bool, in_doubt: bool) {
         // Evidence that the phone is not locked ends the row of refusals.
         if self.is_locked && !is_locked {
@@ -373,7 +388,12 @@ impl ControlJudge {
         }
         self.is_locked = is_locked;
         self.in_doubt = in_doubt;
-        if matches!(fact, Some(Fact::Gone | Fact::ConnectFailed(..))) {
+        // Nobody knows what a call left behind that ran out of time, so its link has to close.
+        let has_no_link = match fact {
+            Some(Fact::ConnectFailed(kind, _)) => kind != ErrorKind::Timeout,
+            fact => fact == Some(Fact::Gone),
+        };
+        if has_no_link {
             self.link = None;
         }
         let Some(fact) = fact else { return };

@@ -11,9 +11,9 @@ use proptest::prelude::*;
 use proptest::sample::select;
 
 use crate::support::{
-    acknowledgement, area, button, capabilities, dpi, key, landscape, motion, other_target,
-    portrait, scroll, tap, target, Auto, Sim, ALL_VERIFIED, CENTER, LANDSCAPE_FRAME, MS,
-    PORTRAIT_FRAME, VERSIONS,
+    acknowledgement, area, button, capabilities, connect_failed, dpi, key, landscape, motion,
+    other_target, portrait, scroll, tap, target, Auto, Sim, ALL_VERIFIED, CENTER, LANDSCAPE_FRAME,
+    MS, PORTRAIT_FRAME, VERSIONS,
 };
 
 /// Events that a replay can choose from.
@@ -424,7 +424,7 @@ impl World {
             }
             Step::Connected => self.sim.connected(),
             Step::ConnectFailed(kind) => {
-                self.sim.control(ControlEvent::ConnectFailed(kind.into()));
+                self.sim.control(connect_failed(kind));
             }
             Step::Report(kind) => {
                 let event = self.read(|sender, now| {

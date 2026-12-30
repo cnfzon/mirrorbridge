@@ -20,8 +20,8 @@ use mirrorbridge_orchestrator::{
 };
 use plan::*;
 use support::{
-    dpi, key, other_target, portrait, second_target, target, Auto, Sim, ALL_VERIFIED, ERROR_KINDS,
-    LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME,
+    connect_failed, dpi, key, other_target, portrait, second_target, target, Auto, Sim,
+    ALL_VERIFIED, ERROR_KINDS, LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME,
 };
 
 fn status(sim: &Sim) -> RetryStatus {
@@ -437,8 +437,8 @@ fn a_refusal_after_the_five_minutes_is_the_pause_and_no_wait() {
         report(&mut sim, Some(BackendEventKind::Disconnected));
         sim.run(S);
         let first_us = sim.now;
-        let refused = hinted(LOCKED, start_s * 1_000).into();
-        sim.control(ControlEvent::ConnectFailed(refused));
+        let refused = hinted(LOCKED, start_s * 1_000);
+        sim.control(connect_failed(refused));
         sim.wait(start_s * S);
         assert_eq!(sim.count(|e| matches!(e, Effect::Connect { .. })), 3);
         sim.wait(4 * S);

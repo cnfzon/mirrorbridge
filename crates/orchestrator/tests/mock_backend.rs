@@ -20,8 +20,8 @@ use mirrorbridge_orchestrator::{
     TransportEvidence, UiEvent, UserEvent,
 };
 use support::{
-    button, capabilities, dpi, key, motion, scroll, tap, target, Auto, Sim, ALL_VERIFIED, CENTER,
-    MS,
+    button, capabilities, connect_failed, dpi, key, motion, scroll, tap, target, Auto, Sim,
+    ALL_VERIFIED, CENTER, MS,
 };
 
 struct Rig {
@@ -126,8 +126,9 @@ impl Rig {
                     Ok(capabilities) => ControlEvent::Connected {
                         capabilities: Box::new(capabilities),
                         reports_events: self.events.is_some(),
+                        called_us: 0,
                     },
-                    Err(error) => ControlEvent::ConnectFailed((&error).into()),
+                    Err(error) => connect_failed(&error),
                 };
                 self.sim.send_control(control_epoch, event);
             }

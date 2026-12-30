@@ -205,10 +205,14 @@ impl Event {
             Self::Control {
                 event:
                     ControlEvent::Connected { .. }
-                    | ControlEvent::ConnectFailed(Failure {
-                        kind: ErrorKind::DeviceLocked,
+                    | ControlEvent::ConnectFailed {
+                        failure:
+                            Failure {
+                                kind: ErrorKind::DeviceLocked,
+                                ..
+                            },
                         ..
-                    }),
+                    },
                 ..
             } => 3,
             Self::Control {
@@ -432,9 +436,18 @@ pub enum ControlEvent {
         capabilities: Box<Capabilities>,
         /// The backend handed over an event receiver.
         reports_events: bool,
+        /// When the backend was called, at the latest. That can be long after the state asked
+        /// for it, and the limits of the reconnects count from here (CR-52).
+        called_us: u64,
     },
-    /// `connect` failed.
-    ConnectFailed(Failure),
+    /// `connect` failed, or its time limit passed.
+    ConnectFailed {
+        /// As for [`Connected`](Self::Connected). Without a backend, when there was none.
+        called_us: u64,
+        /// Why. After a [`Timeout`](ErrorKind::Timeout), the backend may hold half a link, so
+        /// the state closes it like any other (KI-39).
+        failure: Failure,
+    },
     /// One read of the backend's event receiver.
     Observed(Box<EventSnapshot>),
     /// The first part of the answer to [`Effect::ReadState`](crate::Effect::ReadState): the
@@ -525,7 +538,7 @@ impl ControlEvent {
     /// The error in the answer to a call, if it is about more than a value that is missing.
     pub(crate) const fn failure(&self) -> Option<Failure> {
         match self {
-            Self::ConnectFailed(failure)
+            Self::ConnectFailed { failure, .. }
             | Self::StateRead {
                 result: Err(failure),
                 ..

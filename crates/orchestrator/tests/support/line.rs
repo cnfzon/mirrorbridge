@@ -226,7 +226,11 @@ fn place(event: &Event, fact: Option<Fact>) -> u8 {
         Event::Control { event, .. } => match event {
             ControlEvent::CommandFinished { .. } => 0,
             ControlEvent::Connected { .. } => 2,
-            ControlEvent::ConnectFailed(failure) if failure.kind == ErrorKind::DeviceLocked => 2,
+            ControlEvent::ConnectFailed { failure, .. }
+                if failure.kind == ErrorKind::DeviceLocked =>
+            {
+                2
+            }
             ControlEvent::Observed(_) => 3,
             _ => match fact {
                 // What the backend says about the lock or the end of the link closes input.
@@ -254,6 +258,19 @@ fn checks(effects: &[Effect]) -> Vec<u64> {
         _ => None,
     });
     ids.collect()
+}
+
+/// When the backend was called, if this is the answer of `connect`.
+const fn was_called(event: &Event) -> Option<u64> {
+    match event {
+        Event::Control {
+            event:
+                ControlEvent::Connected { called_us, .. }
+                | ControlEvent::ConnectFailed { called_us, .. },
+            ..
+        } => Some(*called_us),
+        _ => None,
+    }
 }
 
 /// When a check began that found the phone not locked.
@@ -329,6 +346,8 @@ pub struct Moment {
     pub fact: Option<Fact>,
     pub stream_fact: Option<StreamFact>,
     pub connects: Option<u64>,
+    /// When the backend was called for this connection.
+    pub called_us: Option<u64>,
     pub connect_count: usize,
     pub receives: Option<u64>,
     pub receive_count: usize,
@@ -356,6 +375,8 @@ pub struct Line {
     pub tried: usize,
     pub looked: usize,
     pub reports_events: bool,
+    /// The thread is late between the decision and the call of `connect`, by at most this.
+    pub call_us: u64,
     /// How long `disconnect` takes.
     pub disconnect_us: u64,
     /// How long `release_all` takes.
@@ -391,8 +412,9 @@ pub struct Line {
     channel: Option<(BackendEventSender, BackendEventReceiver)>,
     delivery: Delivery,
     is_stopped: bool,
-    /// `connect` runs until then.
+    /// `connect` runs until then, and nobody has heard its answer yet.
     busy_until_us: u64,
+    is_connecting: bool,
     /// A check runs, and the epoch and the number of the one that waits. Like the actor, the
     /// world makes one after the other, and a newer one takes the place of one that waits.
     is_reading: bool,
@@ -423,6 +445,7 @@ impl Line {
             tried: 0,
             looked: 0,
             reports_events: true,
+            call_us: 0,
             disconnect_us: 20 * MS,
             release_us: CALL_US,
             later: Vec::new(),
@@ -448,6 +471,7 @@ impl Line {
             delivery: Delivery::BackendAcknowledged,
             is_stopped: false,
             busy_until_us: 0,
+            is_connecting: false,
             is_reading: false,
             next_read: None,
             brings_doubt: false,
@@ -483,6 +507,7 @@ impl Line {
         (self.link, self.channel, self.closing) = (None, None, None);
         self.clicks = false;
         (self.is_reading, self.next_read) = (false, None);
+        self.is_connecting = false;
         self.newest_frame = (0, 0);
         self.control = ControlJudge::new(self.control.seed());
         self.stream = StreamJudge::new(self.control.seed());
@@ -758,6 +783,9 @@ impl Line {
         }
         let in_doubt = after.doubt().is_some();
         for (event, fact, _) in &news {
+            if let Some(called_us) = was_called(event).filter(|_| fact.is_some()) {
+                self.control.was_called(called_us);
+            }
             self.control.hear(self.now, *fact, is_locked, in_doubt);
             if let (Some(Fact::Checked(Ok(_))), Some(began_us)) = (fact, saw_no_lock(event)) {
                 self.control.phone_was_unlocked(began_us);
@@ -807,6 +835,7 @@ impl Line {
             fact,
             stream_fact,
             connects: None,
+            called_us: None,
             connect_count: 0,
             receives: None,
             receive_count: 0,
@@ -859,8 +888,11 @@ impl Line {
             return None;
         }
         match event {
-            ControlEvent::Connected { .. } => Some(Fact::Connected),
-            ControlEvent::ConnectFailed(failure) => {
+            ControlEvent::Connected { .. } => {
+                self.is_connecting = false;
+                Some(Fact::Connected)
+            }
+            ControlEvent::ConnectFailed { failure, .. } => {
                 Some(Fact::ConnectFailed(failure.kind, failure.retry_after_ms))
             }
             ControlEvent::CleanupFinished { result, .. } => Some(Fact::Released(
@@ -918,6 +950,7 @@ impl Line {
     fn is_busy(&self) -> bool {
         let held = self.held.iter().flatten();
         self.is_reading
+            || self.is_connecting
             || self.next_read.is_some()
             || self.now <= self.busy_until_us
             || held.clone().any(|(event, ..)| is_answer(event))
@@ -1062,10 +1095,26 @@ impl Line {
     fn connect(&mut self, epoch: u64) {
         let next = self.tries.get(self.tried).copied().unwrap_or(Try::GOOD);
         self.tried += 1;
-        self.link = None;
+        // Nobody hears of a connection that never came, not even while it closes.
+        (self.link, self.channel) = (None, None);
+        self.is_connecting = false;
+        let number = self.tried as u64;
+        let dice = super::judge::factor(self.control.seed(), b"THE_CALL", number) - 800;
+        let late_us = self.call_us * dice / 400;
+        let called_us = self.now + late_us;
+        if let Some(moment) = self.moments.as_mut().and_then(|all| all.last_mut()) {
+            moment.called_us = Some(called_us);
+        }
         match next {
             Try::Fails { error, after_us } => {
-                self.plan_control(after_us, epoch, ControlEvent::ConnectFailed(error.into()));
+                self.plan_control(
+                    late_us + after_us,
+                    epoch,
+                    ControlEvent::ConnectFailed {
+                        called_us,
+                        failure: error.into(),
+                    },
+                );
             }
             Try::Works {
                 release,
@@ -1076,10 +1125,12 @@ impl Line {
                 let event = ControlEvent::Connected {
                     capabilities: Box::new(self.sim.capabilities.clone()),
                     reports_events: self.reports_events,
+                    called_us,
                 };
-                self.plan_control(CALL_US, epoch, event);
-                self.busy_until_us = self.now + CALL_US;
-                let ends_us = self.now + 2 * CALL_US + lasts_us;
+                self.plan_control(late_us + CALL_US, epoch, event);
+                self.busy_until_us = called_us + CALL_US;
+                self.is_connecting = true;
+                let ends_us = called_us + 2 * CALL_US + lasts_us;
                 self.channel = Some(backend_events(self.sim.session, epoch));
                 self.link = Some(Link {
                     epoch,

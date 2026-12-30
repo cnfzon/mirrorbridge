@@ -14,9 +14,6 @@ mod line;
 mod runner;
 mod support;
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-
 use judge::{factor, Fact, StreamFact};
 use line::{Act, Close, End, Error, Line, Look, Moment, Seen, Try};
 use mirrorbridge_contracts::{Delivery, ErrorKind};
@@ -25,38 +22,16 @@ use mirrorbridge_orchestrator::{
 };
 use proptest::prelude::*;
 use proptest::sample::select;
-use support::MS;
+use runner::Counts;
+use support::{connect_failed, MS};
 
 const S: u64 = 1_000 * MS;
-const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B35;
-/// The cases of one test are split between this many threads, each with its own seed.
-const PARTS: u32 = 4;
-
-fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
-    let value = std::env::var(name).ok();
-    value.map_or(default, |text| {
-        let number = text.parse();
-        number.unwrap_or_else(|_| panic!("{name} is a number"))
-    })
-}
-
-/// How often the cases met what a property is about.
-#[derive(Debug, Default)]
-struct Counts(RefCell<BTreeMap<&'static str, u64>>);
-
-impl Counts {
-    fn count(&self, what: &'static str, met: bool) {
-        *self.0.borrow_mut().entry(what).or_default() += u64::from(met);
-    }
-}
 
 /// A quarter of the cases has a late actor, and not every property looks at them. With so many
 /// percent more cases, each property still has all of its own.
 const LATE: u32 = 40;
 
-/// Runs the cases, and `extra` percent more, in four threads. Every condition has to be met
-/// often enough, or the property would prove nothing.
 fn check<T: std::fmt::Debug, S: Strategy<Value = T>>(
     name: &'static str,
     extra: u32,
@@ -64,43 +39,7 @@ fn check<T: std::fmt::Debug, S: Strategy<Value = T>>(
     test: impl Fn(T, &Counts) -> Result<(), TestCaseError> + Sync,
     least: &[(&'static str, u64)],
 ) {
-    let cases = setting("RETRY_CASES", CASES);
-    let runs = cases + cases / 100 * extra;
-    let seed = setting("RETRY_SEED", SEED);
-    let mut sum = BTreeMap::new();
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = (0..PARTS)
-            .map(|part| {
-                let (strategy, test) = (&strategy, &test);
-                scope.spawn(move || {
-                    let counts = Counts::default();
-                    runner::check(
-                        file!(),
-                        seed + (u64::from(part) << 32),
-                        &format!("{name}, part {part}"),
-                        runs.div_ceil(PARTS),
-                        strategy(),
-                        |case| test(case, &counts),
-                    );
-                    counts.0.into_inner()
-                })
-            })
-            .collect();
-        for part in parts {
-            for (what, count) in part.join().expect("no panic") {
-                *sum.entry(what).or_insert(0) += count;
-            }
-        }
-    });
-    for (what, count) in &sum {
-        println!("  {what}: {count} times");
-    }
-    for (what, least) in least {
-        let least = least * u64::from(cases) / u64::from(CASES);
-        let least = if cases < CASES { least / 2 } else { least };
-        let count = sum.get(what).copied().unwrap_or(0);
-        assert!(count >= least, "{name}: {what} is too rare: {count}");
-    }
+    runner::check_in_parts(file!(), name, extra, strategy, test, least);
 }
 
 /// Everything that a case decides.
@@ -111,6 +50,8 @@ struct Case {
     looks: Vec<Look>,
     acts: Vec<(u64, Act)>,
     reports_events: bool,
+    /// The thread is late between the decision and the call of `connect`, by at most this.
+    call_us: u64,
     disconnect_us: u64,
     /// The later releases of each connection, and what comes while one of them fails.
     release_us: u64,
@@ -395,16 +336,21 @@ fn lateness() -> impl Strategy<Value = u64> {
     prop_oneof![3 => Just(0), 1 => select(vec![3 * MS, 200 * MS, 2 * S])]
 }
 
+fn late_call() -> impl Strategy<Value = u64> {
+    prop_oneof![3 => Just(0), 1 => select(vec![4, 800 * MS, 6 * S])]
+}
+
 fn with_crossings(cases: impl Strategy<Value = Case>) -> impl Strategy<Value = Case> {
-    (cases, refusals(), lateness()).prop_map(|(case, (release_us, later, crossing), late_us)| {
-        Case {
+    (cases, refusals(), lateness(), late_call()).prop_map(
+        |(case, (release_us, later, crossing), late_us, call_us)| Case {
             release_us,
             later,
             crossing,
             late_us,
+            call_us,
             ..case
-        }
-    })
+        },
+    )
 }
 
 fn case(parts: Parts) -> Case {
@@ -415,6 +361,7 @@ fn case(parts: Parts) -> Case {
         looks,
         acts,
         reports_events,
+        call_us: 0,
         disconnect_us,
         release_us: MS,
         later: Vec::new(),
@@ -430,6 +377,7 @@ fn line(case: &Case, records: bool) -> Line {
     if !case.reports_events {
         line.control.without_events();
     }
+    line.call_us = case.call_us;
     line.disconnect_us = case.disconnect_us;
     line.release_us = case.release_us;
     line.later.clone_from(&case.later);
@@ -582,17 +530,21 @@ fn p2_budget_of_control(moments: &[Moment], counts: &Counts) -> Verdict {
 }
 
 /// P3. No 60 s hold more than five automatic starts of one side. A start that is exactly 60 s
-/// old does not count.
+/// old does not count. Control starts when the backend is called (CR-52).
 fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
     let mut asked = Asked::new();
     let (mut control, mut stream) = (Vec::new(), Vec::new());
+    let mut is_late = Vec::new();
     let mut is_running = false;
     for moment in moments {
         if moment.fact.is_some_and(|fact| fact.is_of_user()) {
             control.clear();
+            is_late.clear();
         }
         if asked.is_automatic(moment) {
-            control.push(moment.at_us);
+            let called_us = moment.called_us.unwrap_or(moment.at_us);
+            is_late.push(called_us > moment.at_us);
+            control.push(called_us);
         }
         if moment.receives.is_some() {
             if is_running && moment.stream.is_some_and(|status| status.is_trying) {
@@ -605,6 +557,9 @@ fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
             rule!(recent.count() <= 5, "P3: a sixth start at {}", moment.at_us);
         }
     }
+    let mut six = control.windows(6).zip(&is_late);
+    let decided = six.any(|(six, is_late)| *is_late && six[5] < six[0] + 61 * S);
+    counts.count("P3: the window counted from a late call", decided);
     for starts in [control, stream] {
         let full = starts.windows(6).any(|six| six[5] < six[0] + 61 * S);
         counts.count("P3: the window held a start back", full);
@@ -822,7 +777,7 @@ fn p13_only_proofs_fill_the_budget(moments: &[Moment], counts: &Counts) -> Verdi
 fn p14_refusals(moments: &[Moment], counts: &Counts) -> Verdict {
     let mut asked = Asked::new();
     let (mut began_us, mut refusals, mut first_us) = (None, 0, None);
-    let (mut paced, mut unlocked_us) = (None, None);
+    let (mut paced, mut unlocked_us, mut was_late) = (None, None, false);
     for pair in moments.windows(2) {
         let (before, after) = (&pair[0], &pair[1]);
         if after.fact.is_some_and(|fact| fact.is_of_user()) {
@@ -873,7 +828,13 @@ fn p14_refusals(moments: &[Moment], counts: &Counts) -> Verdict {
             (refusals, first_us, paced) = (0, None, None);
         }
         if after.connects.is_some() {
-            began_us = Some(after.at_us);
+            // The state cannot know better before it hears of the call.
+            began_us = after.called_us.or(Some(after.at_us));
+            counts.count(
+                "P14: the pace counted from a late call",
+                paced == Some(after.at_us) && was_late,
+            );
+            was_late = began_us > Some(after.at_us);
         }
     }
     Ok(())
@@ -985,6 +946,7 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
     let least = [
         ("P2: the tenth attempt", 1_000),
         ("P3: the window held a start back", 5_000),
+        ("P3: the window counted from a late call", 700),
         ("P4: a cooldown ended with a start", 10_000),
         ("P7: an event met a plan and left it", 500_000),
         ("P8: a planned start came", 200_000),
@@ -996,6 +958,7 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
         ("P13: a locked phone did not", 50_000),
         ("P14: a refusal was free", 10_000),
         ("P14: the eleventh refusal", 1_000),
+        ("P14: the pace counted from a late call", 8_000),
         ("P15: a command and a reconnect", 10_000),
         ("P16: a reconnect in doubt", 5_000),
         ("P17: a reconnect after a release", 50_000),
@@ -1155,7 +1118,7 @@ fn nothing_old_counts(state: &State, now_us: u64, counts: &Counts) -> Verdict {
     };
     let mut old = Vec::new();
     if let Some(before) = control_epoch.and_then(|epoch| epoch.checked_sub(1)) {
-        old.push(control(before, ControlEvent::ConnectFailed(loud.into())));
+        old.push(control(before, connect_failed(loud)));
         old.push(control(before, ControlEvent::Disconnected));
     }
     if let Some(epoch) = control_epoch {
@@ -1206,6 +1169,20 @@ fn nothing_old_counts(state: &State, now_us: u64, counts: &Counts) -> Verdict {
             subsystem,
             attempt_id: 1,
         });
+    }
+    let is_trying = |state: &State| {
+        let status = state.retry_status(Subsystem::Control);
+        status.is_some_and(|status| status.is_trying)
+    };
+    if let Some(epoch) = control_epoch.filter(|_| !is_trying(state)) {
+        // It answered already, and says something else about the time of the call.
+        old.push(control(
+            epoch,
+            ControlEvent::ConnectFailed {
+                called_us: now_us,
+                failure: loud.into(),
+            },
+        ));
     }
     let plans = |state: &State| {
         [Subsystem::Stream, Subsystem::Control].map(|side| state.retry_status(side))
@@ -1357,7 +1334,7 @@ fn an_hour_of_mixed_faults() {
     let report = long("an hour of faults", line, HOUR);
     assert!(report.connections > 200 && report.receivers > 5);
     // The same on Linux and Windows. A change of the rules may change it on purpose.
-    assert_eq!(report.trace, 0x24B4_68DF_FB74_4061, "{:#x}", report.trace);
+    assert_eq!(report.trace, 0xA740_1139_946A_C739, "{:#x}", report.trace);
 }
 
 /// The phone locks and refuses for hours. Without the user, control ends after 11 refusals.
@@ -1480,6 +1457,7 @@ fn sixteen_hostile_sequences() {
             line.control.without_events();
         }
         line.disconnect_us = [0, 20 * MS, 799 * MS][usize::try_from(number % 3).expect("small")];
+        line.call_us = [0, 0, 800 * MS, 6 * S, 4][usize::try_from(number % 5).expect("small")];
         line.moments = Some(Vec::new());
         if number >= 8 {
             let result = prop_oneof![1 => Just(Ok(())), 1 => error(60).prop_map(Err)];

@@ -18,7 +18,7 @@ use mirrorbridge_orchestrator::{
     reduce_batch, ClosingCause, ControlEvent, Event, Subsystem, UserEvent,
 };
 use plan::*;
-use support::{Auto, Sim, MS};
+use support::{connect_failed, Auto, Sim, MS};
 
 const FAST: Try = Try::Fails {
     error: Error {
@@ -179,8 +179,8 @@ fn a24_10_a_second_answer_of_an_attempt_costs_nothing() {
         run(&mut line, 2 * MS);
         let status = control(&line);
         assert_eq!(status.used_attempts, used);
-        let again = || of_control(&line, ControlEvent::ConnectFailed(LOCKED.into()));
-        let other = || of_control(&line, ControlEvent::ConnectFailed(LOST.into()));
+        let again = || of_control(&line, connect_failed(LOCKED));
+        let other = || of_control(&line, connect_failed(LOST));
         for events in [vec![again()], vec![other()], vec![again(), other()]] {
             let (next, effects) = batch(&line, events, line.now);
             assert_eq!(starts(&effects), 0);
@@ -879,7 +879,7 @@ fn a26_a_clock_near_its_end() {
             let failed = Event::Control {
                 session_id: line.sim.session,
                 control_epoch: next.control_epoch().expect("a session"),
-                event: ControlEvent::ConnectFailed(hinted(LOST, hint).into()),
+                event: connect_failed(hinted(LOST, hint)),
             };
             let next = reduce_batch(&next, vec![failed], now);
             assert!(starts(&next.effects) <= 1);

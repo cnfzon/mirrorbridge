@@ -32,7 +32,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use random::{mode, step, Step, World};
 use runner::Met;
-use support::{acknowledgement, dpi, key, other_target, Sim, MS};
+use support::{acknowledgement, connect_failed, dpi, key, other_target, Sim, MS};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B02;
@@ -199,7 +199,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         }
     }
     let foreign = [
-        ControlEvent::ConnectFailed(ErrorKind::AuthExpired.into()),
+        connect_failed(ErrorKind::AuthExpired),
         ControlEvent::Disconnected,
         ControlEvent::CommandDispatched(Box::new(sim.envelope(None, key(true)))),
     ];
@@ -576,7 +576,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
             session_id,
             event: UiEvent::DpiChanged(dpi(240)),
         },
-        control(ControlEvent::ConnectFailed(ErrorKind::Timeout.into())),
+        control(connect_failed(ErrorKind::Timeout)),
         control(ControlEvent::Disconnected),
         control(ControlEvent::CommandDispatched(Box::new(
             sim.envelope(None, key(true)),

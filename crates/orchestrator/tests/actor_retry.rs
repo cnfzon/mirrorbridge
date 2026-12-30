@@ -90,7 +90,7 @@ fn heard_failure(rig: &Rig, kind: ErrorKind) -> Vec<(u64, Option<u64>)> {
             return None;
         };
         match event {
-            ControlEvent::ConnectFailed(failure) => Some(*failure),
+            ControlEvent::ConnectFailed { failure, .. } => Some(*failure),
             ControlEvent::StateRead { result, .. } => result.as_ref().err().copied(),
             ControlEvent::CleanupFinished { result, .. } => result.err(),
             ControlEvent::CommandFinished { error, .. } => *error,
@@ -317,7 +317,7 @@ fn rt_06_07_control_tries_two_cycles_and_the_stream_stays() {
             assert_eq!(stream(&rig), StreamState::Live);
             // A call that hangs is given up after 5,000 ms.
             let answer = |event: &Event| {
-                let is_own = |e: &ControlEvent| matches!(e, ControlEvent::ConnectFailed(_));
+                let is_own = |e: &ControlEvent| matches!(e, ControlEvent::ConnectFailed { .. });
                 matches!(event, Event::Control { event, .. } if is_own(event))
             };
             while heard(&rig, answer).len() < number {

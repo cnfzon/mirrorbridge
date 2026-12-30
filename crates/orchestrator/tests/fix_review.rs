@@ -19,7 +19,8 @@ use mirrorbridge_orchestrator::{
 };
 use rig::{finish, Mark, Method, Point, Rig, Shared};
 use support::{
-    button, dpi, key, landscape, motion, other_target, tap, target, Auto, Sim, CENTER, MS, SESSION,
+    button, connect_failed, dpi, key, landscape, motion, other_target, tap, target, Auto, Sim,
+    CENTER, MS, SESSION,
 };
 
 fn ready(change: impl FnOnce(&mut MockScript)) -> Rig {
@@ -779,7 +780,7 @@ fn a_failed_call_can_show_a_lock_too() {
         sim.auto = Auto::NONE;
         sim.auto.release = true;
         sim.user(UserEvent::SelectControl(other_target()));
-        ControlEvent::ConnectFailed(kind.into())
+        connect_failed(kind)
     };
     type Fail<'a> = &'a dyn Fn(&mut Sim, ErrorKind) -> ControlEvent;
     let calls: [(&str, Fail); 2] = [("release", &release), ("connect", &connect)];
@@ -982,7 +983,7 @@ fn a_locked_connection_counts_before_the_end_of_its_channel() {
     sim.user(UserEvent::SelectControl(other_target()));
     let now = sim.now;
     let ended = Channel::of(&sim).read(&sim, &[(BackendEventKind::Disconnected, now)]);
-    let failed = ControlEvent::ConnectFailed(ErrorKind::DeviceLocked.into());
+    let failed = connect_failed(ErrorKind::DeviceLocked);
     let failed = control_event(&sim, failed);
     sim.send_batch(vec![ended, failed]);
     assert!(sim.has(ClosingCause::DeviceLocked));

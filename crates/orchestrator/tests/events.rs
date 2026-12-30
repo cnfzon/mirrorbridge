@@ -13,7 +13,7 @@ use mirrorbridge_orchestrator::{
     reduce_batch, ClosingCause, ControlEvent, Effect, Event, GeometryReading, PipelineHealth,
     StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
 };
-use support::{empty_snapshot, key, other_target, target, Sim, MS, SESSION};
+use support::{connect_failed, empty_snapshot, key, other_target, target, Sim, MS, SESSION};
 
 fn channel(sim: &Sim) -> (BackendEventSender, BackendEventReceiver) {
     backend_events(sim.session, sim.control_epoch())
@@ -247,8 +247,9 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
         ControlEvent::Connected {
             capabilities: Box::new(sim.capabilities.clone()),
             reports_events: true,
+            called_us: 0,
         },
-        ControlEvent::ConnectFailed(ErrorKind::Timeout.into()),
+        connect_failed(ErrorKind::Timeout),
         ControlEvent::StateRead {
             request_id: 1,
             began_us: sim.now,
@@ -493,6 +494,7 @@ fn rt_06_12_a_second_ready_in_one_epoch_has_no_effect() {
     let connected = ControlEvent::Connected {
         capabilities: Box::new(sim.capabilities.clone()),
         reports_events: true,
+        called_us: 0,
     };
     assert!(sim.control(connected).is_empty());
     assert!(sim.state.same_core(&before));

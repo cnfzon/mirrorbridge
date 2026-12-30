@@ -227,6 +227,8 @@ pub struct Stage {
     /// When the last health check and the last release began: not before the last turn, and not
     /// after the mock was called. The test may move the clock in between.
     began_us: [(u64, u64); 2],
+    /// When `connect` was called for the last time.
+    connected_us: u64,
 
     /// The input of every transition.
     pub batches: Vec<(u64, Vec<Event>)>,
@@ -293,9 +295,11 @@ pub struct Stage {
     pub is_light: bool,
     /// The next acknowledgement names another command.
     pub wrong_ack: bool,
-    /// The next calls of these methods end like this after 1 ms, whatever the mock would say.
-    /// `Ok` lets the mock answer. Each method has a row of its own.
+    /// The next calls of these methods end like this after `planned_us`, whatever the mock would
+    /// say. `Ok` lets the mock answer. Each method has a row of its own.
     pub planned: Vec<(Method, Result<(), ControlError>)>,
+    /// 1 ms if nobody changes it.
+    pub planned_us: u64,
     /// The next commands fail with these errors. If one says `NotSent`, the phone never
     /// hears of its command.
     pub errors: VecDeque<ControlError>,
@@ -314,6 +318,8 @@ pub type Change = fn(u64, &mut HealthReport);
 /// A place in the code of the actor at which something else can happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Point {
+    /// The actor has looked at the clock and is about to call `connect`.
+    Calling,
     /// A call of the backend is about to begin.
     Called(Method),
     /// The future of a command was polled and is still pending. No waker of the inbox or the
@@ -431,6 +437,7 @@ impl Visit {
             match method {
                 Method::Health => stage.began_us[0] = began_us,
                 Method::Release => stage.began_us[1] = began_us,
+                Method::Connect => stage.connected_us = now,
                 _ => {}
             }
         }
@@ -516,7 +523,8 @@ macro_rules! visit {
                 std::future::pending::<()>().await;
             }
             if let Err(error) = $self.planned($method) {
-                $self.clock.sleep(MS).await;
+                let planned_us = enter(&$self.shared).planned_us;
+                $self.clock.sleep(planned_us).await;
                 return visit.end(Err(error));
             }
             let result = $call.await;
@@ -537,6 +545,7 @@ impl ControlBackend for Watched {
     }
 
     async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {
+        reach(&self.shared, Point::Calling);
         visit!(
             self,
             Method::Connect,
@@ -940,6 +949,15 @@ impl Ports for Desk {
                     let is_right = first <= began_us && began_us <= last;
                     assert!(is_right, "{event:?} began in {first}..={last}");
                 }
+                if let Some(called_us) = answers_connect(event) {
+                    // Never before the call, or a limit could be too short (CR-52). It is later
+                    // only if something moved the clock during the first poll.
+                    let called = stage.connected_us;
+                    let is_exact = stage.hook.is_none() && stage.no_backend.is_none();
+                    let is_right = called <= called_us && called_us <= now_us;
+                    assert!(is_right, "{event:?} was called at {called}");
+                    assert!(!is_exact || called == called_us, "{event:?}, not {called}");
+                }
                 if let Some(failure) = failure(&stage, events.len(), event, now_us) {
                     stage.failures.push(failure);
                 }
@@ -1150,6 +1168,19 @@ fn answers_a_call(event: &Event) -> Option<(usize, u64)> {
     }
 }
 
+/// When the backend was called, as the answer of `connect` says.
+const fn answers_connect(event: &Event) -> Option<u64> {
+    match event {
+        Event::Control {
+            event:
+                ControlEvent::Connected { called_us, .. }
+                | ControlEvent::ConnectFailed { called_us, .. },
+            ..
+        } => Some(*called_us),
+        _ => None,
+    }
+}
+
 impl Rig {
     pub fn new(mode: CoordinateMode, change: impl FnOnce(&mut MockScript)) -> Self {
         Self::resume(State::new(), 1_000_000, mode, change)
@@ -1174,6 +1205,7 @@ impl Rig {
             receiver_stops: true,
             shows_geometry: true,
             keeps_batches: true,
+            planned_us: MS,
             probe_latency: Some(20 * MS),
             orientation: Some(Orientation::Portrait),
             scripts: VecDeque::from([script]),

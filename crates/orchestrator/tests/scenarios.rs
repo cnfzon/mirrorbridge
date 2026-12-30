@@ -15,8 +15,8 @@ use mirrorbridge_orchestrator::{
     Subsystem, TestCounter, UiEvent, UserEvent, STOP_LIMIT_US,
 };
 use support::{
-    acknowledgement, area, button, dpi, key, landscape, motion, target, Auto, Sim, LANDSCAPE_FRAME,
-    MS,
+    acknowledgement, area, button, connect_failed, dpi, key, landscape, motion, target, Auto, Sim,
+    LANDSCAPE_FRAME, MS,
 };
 
 const PROOF: Option<SameDeviceProof> = Some(SameDeviceProof::for_test());
@@ -153,7 +153,7 @@ fn authorization_loss_during_a_reconnect() {
     report(&mut sim, BackendEventKind::Disconnected);
     sim.auto.connect = false;
     sim.attempt(Subsystem::Control);
-    sim.control(ControlEvent::ConnectFailed(ErrorKind::AuthExpired.into()));
+    sim.control(connect_failed(ErrorKind::AuthExpired));
     assert_eq!(sim.view().control.state, ControlState::Unauthorized);
     assert_eq!(sim.view().state, SessionState::Reconnecting);
     sim.reconnect_stream(PROOF);
@@ -231,7 +231,7 @@ fn old_callbacks_after_a_new_session() {
         let lost = snapshot(&sim, &[BackendEventKind::AuthorizationLost]);
         for event in [
             ControlEvent::Observed(Box::new(lost)),
-            ControlEvent::ConnectFailed(ErrorKind::AuthExpired.into()),
+            connect_failed(ErrorKind::AuthExpired),
             ControlEvent::Disconnected,
         ] {
             sim.send(Event::Control {

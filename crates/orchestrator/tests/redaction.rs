@@ -14,7 +14,7 @@ use mirrorbridge_orchestrator::{
     reduce, ControlEvent, ControlTarget, DeviceHandle, Event, QueuedCommand, SenderAppearance,
     StreamEvent, UserEvent,
 };
-use support::{target, Sim, ALL_VERIFIED};
+use support::{connect_failed, target, Sim, ALL_VERIFIED};
 
 const TEXT: &str = "canary-typed-text";
 const CLIPBOARD: &str = "canary-clipboard-contents";
@@ -158,7 +158,7 @@ fn rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator() {
                 delivery: Delivery::Unknown,
                 error: None,
             },
-            ControlEvent::ConnectFailed(ErrorKind::Transient.into()),
+            connect_failed(ErrorKind::Transient),
         ] {
             let event = Event::Control {
                 session_id: sim.session,

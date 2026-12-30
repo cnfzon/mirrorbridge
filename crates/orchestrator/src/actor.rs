@@ -176,6 +176,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 current: None,
                 check: None,
                 link: None,
+                may_hold_link: false,
                 answers: Vec::new(),
                 batch: Vec::new(),
                 turns: 0,
@@ -210,7 +211,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                         Ok(new) => backend = Some((target, new)),
                         Err(kind) => {
                             core.places.remove(purpose);
-                            core.connect_failed(purpose, kind.into());
+                            core.connect_failed(purpose, core.clock.now_us(), kind.into());
                             continue;
                         }
                     }
@@ -249,7 +250,8 @@ struct Current {
     purpose: Purpose,
     /// The backend was called, or can have been.
     is_started: bool,
-    /// When it began and when it has to end. Neither is known of a command.
+    /// When it began and when it has to end. Neither is known of a command. A connection began
+    /// at this time at the latest, and every other call at the earliest.
     began_us: u64,
     until_us: u64,
     /// The state gave up on the command.
@@ -282,6 +284,8 @@ struct Core<C, T, P> {
     check: Option<Check>,
     /// The connection that is open.
     link: Option<Link>,
+    /// The backend was called to connect, and nobody has closed that since.
+    may_hold_link: bool,
 
     /// Results of calls that the state does not know yet. They come before anything new
     /// starts.
@@ -350,8 +354,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let (Some(call), Some(current)) = (call, &mut self.current) else {
             return false;
         };
-        current.is_started = true;
-        let Poll::Ready(answer) = call.as_mut().poll(cx) else {
+        let is_first = !std::mem::replace(&mut current.is_started, true);
+        let answer = call.as_mut().poll(cx);
+        if is_first && matches!(current.purpose, Purpose::Connect { .. }) {
+            // The state counts 30 s and 60 s from here. The backend was called before this look
+            // at the clock, so neither is ever too short.
+            current.began_us = self.clock.now_us();
+        }
+        let Poll::Ready(answer) = answer else {
             return false;
         };
         let current = *current;
@@ -506,7 +516,6 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 control_epoch,
             } => self.places.put(Purpose::Disconnect {
                 link: (session_id, control_epoch),
-                reported: true,
             }),
             Effect::Connect {
                 session_id,
@@ -620,6 +629,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.read_failed(purpose, ErrorKind::TransportLost);
                 None
             }
+            // The user gave the connection up before the backend was called for it.
+            Purpose::Disconnect { .. } if !self.may_hold_link => {
+                self.places.remove(purpose);
+                self.disconnected(purpose);
+                None
+            }
             Purpose::Execute(identity) => self.may_start(identity).then_some(purpose),
             _ => Some(purpose),
         }
@@ -675,7 +690,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             self.places.restart_check();
         }
         match purpose {
-            Purpose::Connect { .. } => self.events = None, // ADR-0004, point 6.
+            Purpose::Connect { .. } => {
+                self.events = None; // ADR-0004, point 6.
+                self.may_hold_link = true;
+            }
             Purpose::Disconnect { .. } => self.link = None,
             _ => {}
         }
@@ -749,11 +767,11 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     current.is_broken = true;
                 }
             }
-            Purpose::Connect { link, .. } => {
-                // The backend may hold half a link, also if nobody connects again.
-                self.places.clear_up(link);
+            // The backend may hold half a link. The state closes it after a timeout, and whatever
+            // else ends the attempt comes with a disconnect.
+            Purpose::Connect { .. } => {
                 if is_over {
-                    self.connect_failed(purpose, ErrorKind::Timeout.into());
+                    self.connect_failed(purpose, current.began_us, ErrorKind::Timeout.into());
                 }
             }
             // The health check was in time. Only the metrics are missing (ADR-0017).
@@ -799,11 +817,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     ControlEvent::Connected {
                         capabilities,
                         reports_events,
+                        called_us: began_us,
                     },
                 ));
             }
             (Purpose::Connect { .. }, Answer::Connected(Err(failure))) => {
-                self.connect_failed(purpose, failure);
+                self.connect_failed(purpose, began_us, failure);
             }
             (Purpose::Execute(identity), Answer::Executed(result)) => {
                 self.executed(identity, result);
@@ -905,7 +924,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             Purpose::Connect { .. } => {
                 self.places.remove(purpose);
-                self.connect_failed(purpose, ErrorKind::Internal.into());
+                self.connect_failed(purpose, self.clock.now_us(), ErrorKind::Internal.into());
             }
             Purpose::Execute(identity) => {
                 self.places.take_command(identity);
@@ -966,20 +985,17 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     fn disconnected(&mut self, purpose: Purpose) {
         self.link = None;
+        self.may_hold_link = false;
         self.events = None;
-        if let Purpose::Disconnect {
-            link,
-            reported: true,
-        } = purpose
-        {
+        if let Purpose::Disconnect { link } = purpose {
             self.answers.push(control(link, ControlEvent::Disconnected));
         }
     }
 
-    fn connect_failed(&mut self, purpose: Purpose, failure: Failure) {
+    fn connect_failed(&mut self, purpose: Purpose, called_us: u64, failure: Failure) {
         if let Purpose::Connect { link, .. } = purpose {
-            self.answers
-                .push(control(link, ControlEvent::ConnectFailed(failure)));
+            let event = ControlEvent::ConnectFailed { called_us, failure };
+            self.answers.push(control(link, event));
         }
     }
 
@@ -1165,11 +1181,23 @@ mod tests {
     #[test]
     fn a_call_without_a_backend_ends() {
         let (_sender, mut core) = core();
-        core.places.clear_up((7, 3));
+        core.may_hold_link = true;
+        core.places.put(Purpose::Disconnect { link: (7, 3) });
         let purpose = core.next_call().expect("the disconnect");
         core.answer_without_backend(purpose);
+        assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
+        core.answers.clear();
         assert!(core.next_call().is_none());
-        assert!(core.answers.is_empty(), "nobody hears of it");
+    }
+
+    /// The state hears of the end, and the backend hears nothing.
+    #[test]
+    fn a_link_that_never_was_is_not_closed() {
+        let (_sender, mut core) = core();
+        core.places.put(Purpose::Disconnect { link: (7, 3) });
+        assert!(core.next_call().is_none());
+        assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
+        assert!(core.places.is_empty());
     }
 
     /// Whatever the old connection still reports is of no use (ADR-0004, point 6).

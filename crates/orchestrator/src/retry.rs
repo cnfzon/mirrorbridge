@@ -390,6 +390,22 @@ impl Retry {
         });
     }
 
+    /// The backend was called at this time. That can be after [`start`](Self::start): the actor
+    /// may have to close a link first, and it may not be polled at once. The window and the pace
+    /// of a lock are about the calls, so both count from here (CR-52).
+    ///
+    /// It belongs to the attempt that runs, and moves its one entry in the window. Without such an
+    /// attempt it changes nothing.
+    pub fn called(&mut self, at_us: u64) {
+        let Some(trial) = &mut self.trial else {
+            return;
+        };
+        trial.began_us = trial.began_us.max(at_us);
+        if trial.is_automatic {
+            self.window[WINDOW_STARTS - 1] = Some(trial.began_us);
+        }
+    }
+
     /// When the attempt that runs has started.
     pub fn trial_began_us(&self) -> Option<u64> {
         self.trial.map(|trial| trial.began_us)

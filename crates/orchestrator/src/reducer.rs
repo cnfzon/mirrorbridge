@@ -577,7 +577,7 @@ fn only_brings_a_hint(session: &Session, event: &ControlEvent) -> bool {
 fn fit_answer(session: &Session, event: &ControlEvent) -> Fit {
     let control = &session.control;
     match event {
-        ControlEvent::Connected { .. } | ControlEvent::ConnectFailed(_) => Fit::when(
+        ControlEvent::Connected { .. } | ControlEvent::ConnectFailed { .. } => Fit::when(
             control.connecting && session.teardown.is_none(),
             Fit::Ignored,
         ),
@@ -1076,8 +1076,10 @@ impl Step<'_> {
             ControlEvent::Connected {
                 capabilities,
                 reports_events,
+                called_us,
             } => {
                 let (id, control) = (self.s.id, &mut self.s.control);
+                control.retry.called(called_us.min(self.core.now_us));
                 let mut validator = CommandValidator::new(BackendPolicy {
                     reports_events,
                     allow_experimental: control.target.is_some_and(|t| t.allow_experimental),
@@ -1097,8 +1099,14 @@ impl Step<'_> {
                 self.begin_cleanup();
                 self.restart_geometry();
             }
-            ControlEvent::ConnectFailed(failure) => {
-                self.s.control.link = Link::Closed;
+            ControlEvent::ConnectFailed { called_us, failure } => {
+                let control = &mut self.s.control;
+                control.retry.called(called_us.min(self.core.now_us));
+                // After a timeout nobody knows what the backend holds. So the link closes like any
+                // other one that failed, and the next start waits for that (KI-39).
+                if failure.kind != ErrorKind::Timeout {
+                    control.link = Link::Closed;
+                }
                 let is_locked = failure.kind == ErrorKind::DeviceLocked;
                 let refusal = is_locked.then(|| {
                     self.device_locked();

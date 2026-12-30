@@ -696,7 +696,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::liveness::{EvidenceSupport, PipelineReport};
-    use crate::{ControlTarget, Crop, SenderAppearance, TargetConfirmation, Versions};
+    use crate::{
+        ControlEvent, ControlTarget, Crop, SenderAppearance, TargetConfirmation, Versions,
+    };
 
     const SESSION: u128 = 7;
     const EPOCH: u64 = 3;
@@ -1032,6 +1034,21 @@ pub(crate) mod tests {
             called_us: 1,
         };
         assert_eq!(sender.send(started), refused);
+        for event in [
+            ControlEvent::ConnectFailed {
+                called_us: 1,
+                failure: ErrorKind::DeviceLocked.into(),
+            },
+            ControlEvent::ConnectWithheld,
+            ControlEvent::Disconnected,
+        ] {
+            let answer = Event::Control {
+                session_id: SESSION,
+                control_epoch: EPOCH,
+                event,
+            };
+            assert_eq!(sender.send(answer), refused);
+        }
         let other = StreamEvent::Other(crate::OtherTraffic::Audio);
         sender.send(stream(other)).expect("ignored");
         assert_eq!(take(&inbox), []);

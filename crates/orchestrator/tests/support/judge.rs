@@ -411,7 +411,8 @@ impl ControlJudge {
                 });
             }
             Fact::ConnectFailed(kind, hint) => match kind {
-                _ if is_final(kind) => self.give_up(),
+                // After a choice of the user it is about a target that no longer matters.
+                _ if is_final(kind) && !self.by_user => self.give_up(),
                 ErrorKind::DeviceLocked => self.refuse(now, hint, false),
                 _ => {
                     self.charge(now);
@@ -794,6 +795,8 @@ pub struct StreamJudge {
     pub stalls: u32,
     /// A new receiver that is no automatic start.
     begins_again: bool,
+    /// The last receiver is an automatic start.
+    is_automatic: bool,
     is_waiting: bool,
 }
 
@@ -816,6 +819,7 @@ impl StreamJudge {
             resets: 0,
             stalls: 0,
             begins_again: false,
+            is_automatic: false,
             is_waiting: false,
         }
     }
@@ -857,6 +861,15 @@ impl StreamJudge {
             not_before: now.max(failed + if is_free { 0 } else { delay }),
             pace: None,
         });
+    }
+
+    /// The application was told to start the receiver later than the state asked for it. The
+    /// window counts from there. The wait for a picture does not (KI-40).
+    pub fn was_called(&mut self, at: u64) {
+        if self.is_automatic {
+            self.starts.pop();
+            self.starts.push(at);
+        }
     }
 
     /// The deadlines that have passed come before the event.
@@ -951,8 +964,13 @@ impl StreamJudge {
         let is_first = !std::mem::replace(&mut self.is_running, true) && count == 1;
         let again = std::mem::take(&mut self.begins_again);
         match (count, is_first || again, is_due) {
-            (0, false, false) | (1, true, false) => Ok(()),
+            (0, false, false) => Ok(()),
+            (1, true, false) => {
+                self.is_automatic = false;
+                Ok(())
+            }
             (1, false, true) => {
+                self.is_automatic = true;
                 self.rest = None;
                 self.is_trying = true;
                 self.show_until = Some(now + 5 * S);

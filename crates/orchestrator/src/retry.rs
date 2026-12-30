@@ -113,6 +113,8 @@ pub(crate) struct Retry {
     cooldown_until_us: Option<u64>,
     /// The last automatic starts, the oldest one first.
     window: [Option<u64>; WINDOW_STARTS],
+    /// Nobody has said yet when the call of the last one began.
+    awaits_call: bool,
     trial: Option<Trial>,
     request: Option<Request>,
     span: Option<Span>,
@@ -175,6 +177,7 @@ impl Retry {
             cycle: 0,
             cooldown_until_us: None,
             window: [None; WINDOW_STARTS],
+            awaits_call: false,
             trial: None,
             request: None,
             span: None,
@@ -370,6 +373,7 @@ impl Retry {
         }
         self.window.rotate_left(1);
         self.window[WINDOW_STARTS - 1] = Some(now_us);
+        self.awaits_call = true;
         self.starts.advance().is_some()
     }
 
@@ -390,19 +394,20 @@ impl Retry {
         });
     }
 
-    /// The backend was called at this time. That can be after [`start`](Self::start): the actor
-    /// may have to close a link first, and it may not be polled at once. The window and the pace
-    /// of a lock are about the calls, so both count from here (CR-52).
+    /// The last start was performed at this time: the backend or the application was called. That
+    /// can be after [`start`](Self::start): the actor may have to close a link first, and it may
+    /// not be polled at once. The window and the pace of a lock are about the calls, so both count
+    /// from here (CR-52).
     ///
-    /// It belongs to the attempt that runs, and moves its one entry in the window. Without such an
-    /// attempt it changes nothing.
+    /// It moves the one entry of an automatic start, once, whatever has become of the attempt
+    /// since. No other entry ever moves.
     pub fn called(&mut self, at_us: u64) {
-        let Some(trial) = &mut self.trial else {
-            return;
-        };
-        trial.began_us = trial.began_us.max(at_us);
-        if trial.is_automatic {
-            self.window[WINDOW_STARTS - 1] = Some(trial.began_us);
+        if let Some(trial) = &mut self.trial {
+            trial.began_us = trial.began_us.max(at_us);
+        }
+        if std::mem::take(&mut self.awaits_call) {
+            let last = &mut self.window[WINDOW_STARTS - 1];
+            *last = (*last).max(Some(at_us));
         }
     }
 

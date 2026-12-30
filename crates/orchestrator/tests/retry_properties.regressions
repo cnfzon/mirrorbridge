@@ -7,3 +7,4 @@
 cc 79190343743aabc04bd32a0d6f073425a4e9bb62ebe21a71d38abdfbd97ff442 # shrinks to Case { seed: 0, tries: [Fails { error: Error { kind: TransportLost, hint_ms: None }, after_us: 1000 }], looks: [Shows { after_us: 1000, lasts_us: 1000, close: Fatal }], acts: [(104359720, AuthorizationLost), (104759221, AuthorizationLost)], reports_events: true, disconnect_us: 799000, release_us: 1000, later: [Ok(())], crossing: [Select(1)], late_us: 0, lasts_us: 150000000 }
 cc 694dc9b3d528e6e1ee38e9c4fc822026e37b5c795b186150a37d04c500e57618 # Seed 1592590965: six clicks while the actor is 2 s late
 cc 3506c1ec104d9d4147b074c931d81e2780610c812f9a72994fa966fdc9047282 # Seed 20261229: a heartbeat is due in the batch that brings a loss
+cc 46131659c38d97339d80f82f73a48ee34beacee2b44aa12cd099e249620b7b13 # The cooldown after a refused release counted from the unlock in P4

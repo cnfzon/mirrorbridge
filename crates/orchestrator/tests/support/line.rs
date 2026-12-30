@@ -350,6 +350,8 @@ pub struct Moment {
     pub called_us: Option<u64>,
     pub connect_count: usize,
     pub receives: Option<u64>,
+    /// When the application was told to start this receiver.
+    pub received_us: Option<u64>,
     pub receive_count: usize,
     pub disconnects: Option<u64>,
     /// When the user made the command that goes out. No two are made at one time.
@@ -375,8 +377,11 @@ pub struct Line {
     pub tried: usize,
     pub looked: usize,
     pub reports_events: bool,
-    /// The thread is late between the decision and the call of `connect`, by at most this.
+    /// The thread is late between the decision and the call of `connect`, or the start of a
+    /// receiver, by at most this.
     pub call_us: u64,
+    /// The last receiver started then.
+    receiver_us: u64,
     /// How long `disconnect` takes.
     pub disconnect_us: u64,
     /// How long `release_all` takes.
@@ -446,6 +451,7 @@ impl Line {
             looked: 0,
             reports_events: true,
             call_us: 0,
+            receiver_us: 0,
             disconnect_us: 20 * MS,
             release_us: CALL_US,
             later: Vec::new(),
@@ -782,6 +788,11 @@ impl Line {
             println!("{} {facts:?} -> {names:?}", self.now);
         }
         let in_doubt = after.doubt().is_some();
+        for (event, ..) in &news {
+            if let Event::ReceiverStarted { called_us, .. } = event {
+                self.stream.was_called(*called_us);
+            }
+        }
         for (event, fact, _) in &news {
             if let Some(called_us) = was_called(event).filter(|_| fact.is_some()) {
                 self.control.was_called(called_us);
@@ -794,9 +805,21 @@ impl Line {
         self.control.look(self.now, &effects)?;
         self.control
             .compare(self.now, after.retry_status(Subsystem::Control), after)?;
-        let is_live = after.snapshot().map(|view| view.presentation.stream);
-        // The judge decides by itself whether a fact still counts.
-        for (_, _, fact) in &news {
+        let shown = |state: &State| state.snapshot().map(|view| view.presentation.stream);
+        let is_live = shown(after);
+        // The judge decides by itself whether a fact still counts. A close takes back no proof
+        // that came before it in the same batch.
+        let last = news.iter().rposition(|(.., fact)| fact.is_some());
+        let has_closed = last.is_some_and(|at| news[at].2 == Some(StreamFact::Closed));
+        for (index, (_, _, fact)) in news.iter().enumerate() {
+            let is_early = fact.is_some() && Some(index) != last;
+            let events = || news[..=index].iter().map(|(event, ..)| event.clone());
+            let then = is_early.then(|| reduce_batch(&before, events(), self.now).next);
+            if is_early && *fact == Some(StreamFact::Evidence) && has_closed {
+                self.met
+                    .insert("a batch: a proof of the stream and its close");
+            }
+            let is_live = then.as_ref().map_or(is_live, shown);
             self.stream.hear(self.now, *fact, is_live);
         }
         // What the user does ends whatever the others of the batch began.
@@ -838,6 +861,7 @@ impl Line {
             called_us: None,
             connect_count: 0,
             receives: None,
+            received_us: None,
             receive_count: 0,
             disconnects: None,
             dispatches: None,
@@ -1063,7 +1087,21 @@ impl Line {
                 self.seen.push((self.now, Seen::Receiver));
                 let look = self.looks.get(self.looked).copied().unwrap_or(Look::GOOD);
                 self.looked += 1;
-                self.show(stream_epoch, look, CALL_US);
+                let late_us = self.lateness(b"RECEIVER", self.looked as u64);
+                let called_us = self.now + late_us;
+                self.receiver_us = called_us;
+                if late_us > 0 {
+                    let event = Event::ReceiverStarted {
+                        session_id: self.sim.session,
+                        stream_epoch,
+                        called_us,
+                    };
+                    self.plan(called_us, Next::Event(Box::new(event)));
+                }
+                if let Some(moment) = self.moments.as_mut().and_then(|all| all.last_mut()) {
+                    moment.received_us = Some(called_us);
+                }
+                self.show(stream_epoch, look, late_us + CALL_US);
             }
             Effect::StopReceiver { stream_epoch, .. } => {
                 self.is_stopped = true;
@@ -1092,15 +1130,19 @@ impl Line {
         }
     }
 
+    /// How late the thread is with the call of this number.
+    fn lateness(&self, side: &[u8; 8], number: u64) -> u64 {
+        let dice = super::judge::factor(self.control.seed(), side, number) - 800;
+        self.call_us * dice / 400
+    }
+
     fn connect(&mut self, epoch: u64) {
         let next = self.tries.get(self.tried).copied().unwrap_or(Try::GOOD);
         self.tried += 1;
         // Nobody hears of a connection that never came, not even while it closes.
         (self.link, self.channel) = (None, None);
         self.is_connecting = false;
-        let number = self.tried as u64;
-        let dice = super::judge::factor(self.control.seed(), b"THE_CALL", number) - 800;
-        let late_us = self.call_us * dice / 400;
+        let late_us = self.lateness(b"THE_CALL", self.tried as u64);
         let called_us = self.now + late_us;
         if let Some(moment) = self.moments.as_mut().and_then(|all| all.last_mut()) {
             moment.called_us = Some(called_us);
@@ -1339,8 +1381,10 @@ impl Line {
             }
             Act::AuthorizationLost => self.report(Some(BackendEventKind::AuthorizationLost)),
             Act::LoseEvents => self.report(None),
+            // Nobody can call a receiver that has not started.
             Act::Call => {
-                if let Some(epoch) = self.sim.state.stream_epoch() {
+                let is_there = self.receiver_us <= self.now;
+                if let Some(epoch) = self.sim.state.stream_epoch().filter(|_| is_there) {
                     let look = self.looks.get(self.looked).copied().unwrap_or(Look::GOOD);
                     self.looked += 1;
                     self.show(epoch, look, 0);

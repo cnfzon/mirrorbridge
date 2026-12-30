@@ -444,6 +444,58 @@ fn cr_52_the_thread_sleeps_before_the_call() {
     }
 }
 
+/// The same for the stream: its window is about the receivers that the application was told to
+/// start. The thread sleeps between the decision and that, once or before every start, or within
+/// the call of the application.
+#[test]
+fn cr_52_the_thread_sleeps_before_a_receiver_starts() {
+    for (is_always, sleep, place) in [
+        (false, 1, Point::Transitioned),
+        (false, 300 * MS, Point::Transitioned),
+        (true, 300 * MS, Point::Transitioned),
+        (true, 300 * MS, Point::Performing),
+        // Longer than the wait for the first picture.
+        (false, 6 * S, Point::Transitioned),
+    ] {
+        let mut rig = Rig::active(CoordinateMode::Relative, |_| {});
+        rig.is_strict = false;
+        let clock = rig.clock.clone();
+        let mut seen = 0;
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            if point != place {
+                return;
+            }
+            let state = shared.lock().expect("no panic").state.clone();
+            let status = state.retry_status(Subsystem::Stream);
+            let starts = status.map_or(0, |status| status.automatic_starts);
+            if starts > seen {
+                if is_always || seen == 0 {
+                    clock.advance_by(sleep);
+                }
+                seen = starts;
+            }
+        }));
+        rig.clear();
+        for number in 1..=5 {
+            rig.stream(StreamEvent::TransportClosed);
+            rig.settle();
+            while receivers(&rig).len() < number {
+                rig.run(MS);
+            }
+            rig.go_live();
+        }
+        rig.run(32 * S); // Healthy for 30 s, so only the window holds the next one back.
+        rig.stream(StreamEvent::TransportClosed);
+        rig.run(40 * S);
+        let starts = receivers(&rig);
+        let last = if is_always { sleep } else { 0 };
+        let story = format!("{is_always} {sleep} {place:?}");
+        assert_eq!(starts[5], starts[0] + 60 * S + last, "{story}");
+        assert_eq!(starts.len(), 6);
+        finish(&rig);
+    }
+}
+
 /// Nobody polls the actor for a while, during and after the end of the old link. One start follows
 /// when it wakes, and its time counts. The stream has its own one.
 #[test]
@@ -654,5 +706,57 @@ fn cr_52_a_timeout_settles_no_obligation() {
     assert_eq!(rig.state().doubt(), Some(&doubt), "S6");
     assert!(!rig.is_open());
     assert_eq!(rig.executions(), 0, "nothing is sent again");
+    finish(&rig);
+}
+
+// --- The end of a session ----------------------------------------------------------------------
+
+/// `disconnect()` first closes the event channel and then takes its time. The session has not
+/// ended before the backend is free, or before the limit of the call.
+#[test]
+fn cr_52_a_stop_waits_for_the_backend_and_not_for_its_report() {
+    for closing in [
+        Closing::Takes(1),
+        Closing::Takes(400 * MS),
+        Closing::Takes(750 * MS),
+        Closing::Never,
+    ] {
+        for after in [0, 1, 200 * MS] {
+            let mut rig = Rig::active(CoordinateMode::Relative, |_| {});
+            closing.apply(&rig);
+            rig.clear();
+            rig.user(UserEvent::Stop);
+            while disconnects(&rig).is_empty() {
+                rig.run(1);
+            }
+            rig.run(after);
+            rig.fault(Fault::SilentDisconnect);
+            rig.run(2 * S);
+            let called = disconnects(&rig)[0];
+            let returned = rig.times(|m| m == Method::Disconnect, Mark::Returned);
+            let free = returned.first().map_or(called + DISCONNECT, |at| *at);
+            assert!(free >= called + closing.lasts());
+            let ends: Vec<u64> = rig.stage().ends.iter().map(|end| end.0).collect();
+            assert_eq!(ends, [free], "{closing:?} {after}");
+            assert_eq!(disconnects(&rig).len(), 1);
+            finish(&rig);
+        }
+    }
+}
+
+/// The phone ends the link before anybody asks for that. Then nobody has to wait.
+#[test]
+fn cr_52_a_stop_does_not_wait_for_a_link_that_is_gone() {
+    let mut rig = Rig::active(CoordinateMode::Relative, |_| {});
+    Closing::Never.apply(&rig);
+    rig.clear();
+    rig.fault(Fault::Disconnect);
+    rig.settle();
+    let now = rig.now();
+    rig.user(UserEvent::Stop);
+    rig.run(2 * S);
+    let ends: Vec<u64> = rig.stage().ends.iter().map(|end| end.0).collect();
+    assert_eq!(ends, [now]);
+    assert!(disconnects(&rig).is_empty());
     finish(&rig);
 }

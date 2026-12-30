@@ -227,8 +227,9 @@ pub struct Stage {
     /// When the last health check and the last release began: not before the last turn, and not
     /// after the mock was called. The test may move the clock in between.
     began_us: [(u64, u64); 2],
-    /// When `connect` was called for the last time.
-    connected_us: u64,
+    /// When `connect` was called for the last time, and whether nothing could move the clock
+    /// before the actor looked at it.
+    connected_us: (u64, bool),
 
     /// The input of every transition.
     pub batches: Vec<(u64, Vec<Event>)>,
@@ -437,7 +438,7 @@ impl Visit {
             match method {
                 Method::Health => stage.began_us[0] = began_us,
                 Method::Release => stage.began_us[1] = began_us,
-                Method::Connect => stage.connected_us = now,
+                Method::Connect => stage.connected_us = (now, stage.hook.is_none()),
                 _ => {}
             }
         }
@@ -952,11 +953,20 @@ impl Ports for Desk {
                 if let Some(called_us) = answers_connect(event) {
                     // Never before the call, or a limit could be too short (CR-52). It is later
                     // only if something moved the clock during the first poll.
-                    let called = stage.connected_us;
-                    let is_exact = stage.hook.is_none() && stage.no_backend.is_none();
+                    let (called, is_alone) = stage.connected_us;
+                    let is_exact = is_alone && stage.no_backend.is_none();
                     let is_right = called <= called_us && called_us <= now_us;
                     assert!(is_right, "{event:?} was called at {called}");
                     assert!(!is_exact || called == called_us, "{event:?}, not {called}");
+                }
+                if let Event::ReceiverStarted { called_us, .. } = event {
+                    // Only if the state does not know it, and never before the call.
+                    let is_start =
+                        |(_, e): &&(u64, Effect)| matches!(e, Effect::StartReceiver { .. });
+                    let last = stage.performed.iter().rev().find(is_start);
+                    let (called, _) = last.expect("a receiver");
+                    let is_right = called <= called_us && *called_us <= now_us;
+                    assert!(is_right, "{event:?} was called at {called}");
                 }
                 if let Some(failure) = failure(&stage, events.len(), event, now_us) {
                     stage.failures.push(failure);

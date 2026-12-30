@@ -30,11 +30,11 @@ const SEED: u64 = 0x4D42_0B35;
 
 /// A quarter of the cases has a late actor, and not every property looks at them. With so many
 /// percent more cases, each property still has all of its own.
-const LATE: u32 = 40;
+const LATE: i32 = 40;
 
 fn check<T: std::fmt::Debug, S: Strategy<Value = T>>(
     name: &'static str,
-    extra: u32,
+    extra: i32,
     strategy: impl Fn() -> S + Sync,
     test: impl Fn(T, &Counts) -> Result<(), TestCaseError> + Sync,
     least: &[(&'static str, u64)],
@@ -283,7 +283,11 @@ fn window_case() -> impl Strategy<Value = Case> {
 
 fn any_stream_case() -> impl Strategy<Value = Case> {
     let cases = prop_oneof![9 => stream_case(), 1 => window_case()];
-    (cases, lateness()).prop_map(|(case, late_us)| Case { late_us, ..case })
+    (cases, lateness(), late_call()).prop_map(|(case, late_us, call_us)| Case {
+        late_us,
+        call_us,
+        ..case
+    })
 }
 
 /// The picture can stand still, and the phone can be silent for a moment.
@@ -530,11 +534,12 @@ fn p2_budget_of_control(moments: &[Moment], counts: &Counts) -> Verdict {
 }
 
 /// P3. No 60 s hold more than five automatic starts of one side. A start that is exactly 60 s
-/// old does not count. Control starts when the backend is called (CR-52).
+/// old does not count. Each start counts from the call of the backend or of the application
+/// (CR-52).
 fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
     let mut asked = Asked::new();
     let (mut control, mut stream) = (Vec::new(), Vec::new());
-    let mut is_late = Vec::new();
+    let (mut is_late, mut is_late_stream) = (Vec::new(), Vec::new());
     let mut is_running = false;
     for moment in moments {
         if moment.fact.is_some_and(|fact| fact.is_of_user()) {
@@ -548,7 +553,9 @@ fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
         }
         if moment.receives.is_some() {
             if is_running && moment.stream.is_some_and(|status| status.is_trying) {
-                stream.push(moment.at_us);
+                let called_us = moment.received_us.unwrap_or(moment.at_us);
+                is_late_stream.push(called_us > moment.at_us);
+                stream.push(called_us);
             }
             is_running = true;
         }
@@ -557,9 +564,22 @@ fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
             rule!(recent.count() <= 5, "P3: a sixth start at {}", moment.at_us);
         }
     }
-    let mut six = control.windows(6).zip(&is_late);
-    let decided = six.any(|(six, is_late)| *is_late && six[5] < six[0] + 61 * S);
-    counts.count("P3: the window counted from a late call", decided);
+    for (what, starts, is_late) in [
+        (
+            "P3: the window counted from a late call",
+            &control,
+            &is_late,
+        ),
+        (
+            "P3: the window counted from a late receiver",
+            &stream,
+            &is_late_stream,
+        ),
+    ] {
+        let mut six = starts.windows(6).zip(is_late);
+        let decided = six.any(|(six, is_late)| *is_late && six[5] < six[0] + 61 * S);
+        counts.count(what, decided);
+    }
     for starts in [control, stream] {
         let full = starts.windows(6).any(|six| six[5] < six[0] + 61 * S);
         counts.count("P3: the window held a start back", full);
@@ -567,9 +587,12 @@ fn p3_window(moments: &[Moment], counts: &Counts) -> Verdict {
     Ok(())
 }
 
-/// P4. After the fifth failure of the first cycle, nothing starts for 30 s.
+/// P4. After the fifth failure of the first cycle, nothing starts for 30 s. If that failure is a
+/// refused release and control waits for a reported unlock, the cycle ends only with that wait. The
+/// failure is still the refusal.
 fn p4_cooldown(moments: &[Moment], counts: &Counts) -> Verdict {
     let (mut asked, mut rests_from, mut cycle) = (Asked::new(), None, 1);
+    let mut refused_at = None;
     for moment in moments {
         let is_automatic = asked.is_automatic(moment);
         if let Some(from) = rests_from.filter(|_| moment.connects.is_some()) {
@@ -581,9 +604,18 @@ fn p4_cooldown(moments: &[Moment], counts: &Counts) -> Verdict {
             counts.count("P4: a cooldown ended with a start", is_automatic);
             rests_from = None;
         }
+        match moment.fact {
+            Some(Fact::Released(Err((ErrorKind::DeviceLocked, _)))) => {
+                refused_at = Some(moment.at_us);
+            }
+            _ if moment.connects.is_some() => refused_at = None,
+            _ => {}
+        }
         let now = moment.control.map_or(1, |status| status.cycle);
         if now > cycle {
-            rests_from = Some(moment.at_us);
+            rests_from = refused_at.or(Some(moment.at_us));
+            let waited = refused_at.is_some_and(|at_us| at_us < moment.at_us);
+            counts.count("P4: the cooldown counted from a refusal", waited);
         }
         cycle = now;
     }
@@ -985,6 +1017,7 @@ fn p1_p3_p7_p8_p10_p13_p18_the_stream_keeps_its_budget() {
         ("P1: a stream worked for 30 s", 25_000),
         ("P1: the fifth attempt", 1_000),
         ("P3: the window held a start back", 1_000),
+        ("P3: the window counted from a late receiver", 1_000),
         ("P7: an event met a plan and left it", 100_000),
         ("P8: a planned start came", 50_000),
         ("P13: a picture filled the budget", 20_000),
@@ -1540,4 +1573,111 @@ fn p18_a_late_actor_finds_many_clicks() {
     assert_eq!(line.crowd, 6);
     let verdict = p18_time_goes_on(moments(&line), line.crowd, &Counts::default());
     assert!(verdict.is_ok(), "{verdict:?}");
+}
+
+/// The stream was healthy for 30 s with the message that comes in one batch with its close. Without
+/// the judge: `a_proof_and_a_close_in_one_batch_count_in_their_order`. Another seed found it.
+#[test]
+fn p13_a_late_actor_finds_the_last_proof_and_the_close() {
+    let silent = |closes_us| Look::NoPicture { closes_us };
+    let shows = |after_us, lasts_us, close| Look::Shows {
+        after_us,
+        lasts_us,
+        close,
+    };
+    let looks = vec![
+        silent(Some(0)),
+        silent(None),
+        shows(5 * S - 1, 0, Close::Reported),
+        silent(None),
+        shows(5 * S + 1, 0, Close::Never),
+        shows(S, 30 * S - MS, Close::Reported),
+    ];
+    let acts = vec![(4_592_056, Act::Call), (24_954_254, Act::Call)];
+    let seed = 12_736_002_385_303_561_737;
+    let case = case((seed, Vec::new(), looks, acts, true, 0, 60 * S));
+    let line = play(&Case {
+        late_us: 200 * MS,
+        ..case
+    });
+    let line = line.expect("the judges agree");
+    assert!(line
+        .met
+        .contains("a batch: a proof of the stream and its close"));
+    assert_eq!(line.stream.resets, 1);
+}
+
+/// The fifth failure is a release that the locked phone refused, and control waits for the unlock.
+/// The cooldown counts from the refusal and not from the unlock 17.5 s later (ADR-0024), so the
+/// window decides here. The property had counted from the unlock.
+#[test]
+fn p4_the_cooldown_counts_from_the_refused_release() {
+    let mut tries = vec![Try::fails(ErrorKind::TransportLost); 5];
+    tries.push(Try::GOOD);
+    let acts = vec![(16_043_001, Act::Release), (33_518_804, Act::Unlock)];
+    let line = play(&Case {
+        later: vec![Err(ErrorKind::DeviceLocked.into())],
+        ..case((0, tries, vec![Look::GOOD], acts, true, 0, 100 * S))
+    });
+    let line = line.expect("the judges agree");
+    let at = |what: fn(Fact) -> bool| {
+        let moment = moments(&line).iter().find(|m| m.fact.is_some_and(what));
+        moment.expect("it happened").at_us
+    };
+    let refused = at(|fact| matches!(fact, Fact::Released(Err((ErrorKind::DeviceLocked, _)))));
+    let unlocked = at(|fact| matches!(fact, Fact::Unlocked(_)));
+    let starts = line.times(Seen::Connect);
+    assert_eq!(starts.len(), 7);
+    assert_eq!(starts[6], starts[1] + 60 * S);
+    assert!((refused + 30 * S..unlocked + 30 * S).contains(&starts[6]));
+    let verdict = p4_cooldown(moments(&line), &Counts::default());
+    assert!(verdict.is_ok(), "{verdict:?}");
+}
+
+/// The user chooses another target in the batch with the final error of the old one. Another seed
+/// found it. Without the judge:
+/// `the_choice_of_the_user_survives_the_final_error_of_the_old_target`.
+#[test]
+fn p10_the_choice_stands_against_the_final_error_of_the_old_target() {
+    let hinted = Try::Fails {
+        error: Error {
+            kind: ErrorKind::Transient,
+            hint_ms: Some(25_947),
+        },
+        after_us: MS,
+    };
+    let lasts = |lasts_us| Try::Works {
+        release: Ok(()),
+        is_locked: false,
+        lasts_us,
+        end: End::Reported,
+    };
+    let tries = vec![
+        Try::fails(ErrorKind::TransportLost),
+        lasts(0),
+        hinted,
+        Try::fails(ErrorKind::DeviceLocked),
+        lasts(206),
+        Try::fails(ErrorKind::DeviceLocked),
+        Try::fails(ErrorKind::TransportLost),
+        Try::fails(ErrorKind::AuthExpired),
+    ];
+    let look = Look::Shows {
+        after_us: MS,
+        lasts_us: MS,
+        close: Close::Fatal,
+    };
+    let acts = vec![(61_949_206, Act::Lock), (98_345_460, Act::Select(1))];
+    let seed = 12_311_797_637_849_584_861;
+    let line = play(&Case {
+        later: vec![Ok(())],
+        crossing: vec![Act::Unlock],
+        late_us: 200 * MS,
+        ..case((seed, tries, vec![look], acts, true, 0, 150 * S))
+    });
+    let line = line.expect("the judges agree");
+    let chosen = moments(&line)
+        .iter()
+        .find(|m| m.fact == Some(Fact::Selected));
+    assert!(chosen.is_some_and(|moment| moment.connects.is_some()));
 }

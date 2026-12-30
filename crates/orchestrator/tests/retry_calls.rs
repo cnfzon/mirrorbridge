@@ -1,6 +1,6 @@
-//! CR-52 at the level of the reducer: what the answer of `connect()` says about the time of the
-//! call, and who closes a connection that ran out of time. The events are injected, so this also
-//! holds what an actor never does.
+//! CR-52 at the level of the reducer: what the answer of `connect()` and the start of a receiver
+//! say about the time of the call, and who closes a connection that ran out of time. The events are
+//! injected, so this also holds what an actor never does.
 #[path = "support/judge.rs"]
 mod judge;
 #[path = "support/line.rs"]
@@ -9,10 +9,13 @@ mod line;
 mod plan;
 mod support;
 
-use mirrorbridge_contracts::{BackendEventKind, ControlState, CoordinateMode, ErrorKind};
+use mirrorbridge_contracts::{
+    BackendEventKind, ControlState, CoordinateMode, ErrorKind, StreamState,
+};
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, RetryStatus, Subsystem, TestCounter, UserEvent,
+    ClosingCause, ControlEvent, Effect, Event, RetryStatus, StreamEvent, Subsystem, TestCounter,
+    UserEvent,
 };
 use plan::{control_delay, LOCKED, LOST, S};
 use support::{connect_failed, other_target, target, Auto, Sim, MS};
@@ -62,6 +65,11 @@ fn disconnects(sim: &Sim) -> Vec<(u64, u64)> {
         _ => None,
     };
     sim.log.iter().filter_map(of).collect()
+}
+
+/// The session exists, also while it ends.
+fn is_running(sim: &Sim) -> bool {
+    sim.state.stream_epoch().is_some()
 }
 
 /// The state asks for the next connection. Returns when.
@@ -225,6 +233,102 @@ fn ki_39_a_used_up_counter_leaves_no_link_open() {
     assert_eq!(sim.view().control.state, ControlState::Failed);
 }
 
+/// The user stops the session while the old link closes. Nobody asks for that twice, and the
+/// session ends with the answer that was still to come.
+#[test]
+fn ki_39_a_stop_waits_for_the_link_that_closes_already() {
+    let mut sim = asked();
+    let failed = sim.now;
+    sim.control(connect_failed(HUNG));
+    sim.wait(100 * MS);
+    sim.user(UserEvent::Stop);
+    sim.wait(600 * MS);
+    assert_eq!(disconnects(&sim), [(failed, 1)]);
+    assert!(is_running(&sim), "it still closes");
+    sim.control(ControlEvent::Disconnected);
+    assert!(!is_running(&sim));
+    assert_eq!(disconnects(&sim).len(), 1);
+}
+
+/// `connect()` answers after the stop, in time or not. The link closes already, so nothing of the
+/// answer counts, and nobody releases, reads or closes anything more.
+#[test]
+fn ki_39_an_answer_after_the_stop_changes_nothing() {
+    for answer in [
+        None,
+        Some(HUNG),
+        Some(LOST),
+        Some(LOCKED),
+        Some(ErrorKind::AuthExpired),
+    ] {
+        let mut sim = asked();
+        sim.user(UserEvent::Stop);
+        assert_eq!(disconnects(&sim).len(), 1);
+        let before = sim.state.counters().ignored;
+        sim.clear();
+        sim.wait(MS);
+        match answer {
+            None => sim.connected(),
+            Some(kind) => {
+                sim.control(connect_failed(kind));
+            }
+        }
+        assert_eq!(sim.state.counters().ignored, before + 1, "{answer:?}");
+        assert_eq!(sim.effects(), [], "{answer:?}");
+        assert!(is_running(&sim), "{answer:?}");
+        sim.control(ControlEvent::Disconnected);
+        assert!(!is_running(&sim), "{answer:?}");
+    }
+}
+
+/// Nobody asked for the end of this link, so an answer that says so is not of this world.
+#[test]
+fn ki_39_an_end_that_nobody_asked_for_changes_nothing() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    let before = sim.state.counters().ignored;
+    sim.clear();
+    sim.control(ControlEvent::Disconnected);
+    assert_eq!(sim.state.counters().ignored, before + 1);
+    assert!(sim.is_open());
+    sim.run(5 * S);
+    assert_eq!(sim.connects(), 0);
+    let mut sim = asked();
+    sim.control(ControlEvent::Disconnected);
+    sim.connected();
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+    assert_eq!(sim.connects(), 1);
+}
+
+/// After the stop only the answer of `disconnect()` counts, and not what the channel says while it
+/// runs. If the channel was first, there is nothing to ask for.
+#[test]
+fn cr_52_the_report_of_a_link_that_closes_does_not_end_the_session() {
+    for is_first in [false, true] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto.disconnect = false;
+        sim.clear();
+        let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
+        sender.send(BackendEventKind::Disconnected, sim.now);
+        let gone = ControlEvent::Observed(Box::new(receiver.read()));
+        if is_first {
+            sim.auto.connect = false;
+            sim.control(gone);
+            sim.user(UserEvent::Stop);
+            assert!(!is_running(&sim));
+            assert_eq!(disconnects(&sim), []);
+            continue;
+        }
+        sim.user(UserEvent::Stop);
+        assert_eq!(disconnects(&sim).len(), 1);
+        sim.control(gone);
+        sim.wait(700 * MS);
+        assert!(is_running(&sim), "it still closes");
+        sim.control(ControlEvent::Disconnected);
+        assert!(!is_running(&sim));
+        assert_eq!(disconnects(&sim).len(), 1);
+    }
+}
+
 // --- When the backend was called ---------------------------------------------------------------
 
 /// Six starts. The first one reaches the backend late, and the sixth waits for that call.
@@ -279,6 +383,36 @@ fn cr_52_the_pace_of_a_refused_release_counts_from_the_reported_call() {
     sim.wait(100 * MS);
     sim.finish_cleanup(epoch, id, attempt, Err(LOCKED));
     assert_eq!(status(&sim).next_start_us, Some(called + 30 * S));
+}
+
+/// The same for a connection that works and then ends.
+#[test]
+fn cr_52_an_impossible_time_of_a_connection_that_works() {
+    let next = |reported: fn(u64, u64) -> u64| {
+        let mut sim = first_start();
+        let started = sim.now;
+        sim.wait(100 * MS);
+        sim.auto.release = false;
+        let called_us = reported(started, sim.now);
+        sim.control(ControlEvent::Connected {
+            capabilities: Box::new(sim.capabilities.clone()),
+            reports_events: false,
+            called_us,
+        });
+        let (epoch, id, attempt) = sim.release();
+        sim.finish_cleanup(epoch, id, attempt, Err(LOST));
+        sim.control(ControlEvent::Disconnected);
+        for _ in 0..4 {
+            until_connect(&mut sim);
+            sim.control(connect_failed(LOST));
+        }
+        status(&sim).next_start_us.expect("a plan") - started
+    };
+    assert_eq!(next(|_, _| 0), 60 * S);
+    assert_eq!(next(|started, _| started - 1), 60 * S);
+    assert_eq!(next(|started, _| started), 60 * S);
+    assert_eq!(next(|_, now| now), 60 * S + 100 * MS);
+    assert_eq!(next(|_, _| u64::MAX), 60 * S + 100 * MS);
 }
 
 /// Times that no actor reports: from before the start, and from the future.
@@ -365,4 +499,202 @@ fn cr_52_an_unlock_is_compared_with_the_reported_call() {
         assert_eq!(next, Some(called + 30 * S), "{before_us}");
         assert!(sim.has(ClosingCause::DeviceLocked));
     }
+}
+
+// --- When a receiver started -------------------------------------------------------------------
+
+/// The stream was lost, and its first automatic start is asked for now.
+fn first_receiver() -> Sim {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.start(None);
+    sim.go_live();
+    sim.stream(StreamEvent::TransportClosed);
+    assert_eq!(sim.receiver_starts(), [sim.now], "at once");
+    sim
+}
+
+/// The application was told to start this receiver at that time.
+fn started(sim: &Sim, stream_epoch: u64, called_us: u64) -> Event {
+    Event::ReceiverStarted {
+        session_id: sim.session,
+        stream_epoch,
+        called_us,
+    }
+}
+
+/// Four more starts fail. Then the stream works for more than 30 s, so only the window holds the
+/// sixth one back. Returns when that comes.
+fn sixth_receiver(sim: &mut Sim) -> u64 {
+    for count in 2..=5 {
+        sim.go_live();
+        sim.stream(StreamEvent::TransportClosed);
+        while sim.receiver_starts().len() < count {
+            sim.wait(MS);
+        }
+    }
+    sim.go_live();
+    sim.run(31 * S);
+    sim.stream(StreamEvent::TransportClosed);
+    let status = sim.state.retry_status(Subsystem::Stream);
+    let status = status.expect("a session");
+    assert_eq!(status.automatic_starts, 5, "one entry for each");
+    status.next_start_us.expect("a plan")
+}
+
+/// The window counts from the time at which the application was called. That can be after the wait
+/// for the first picture, when the attempt is charged already.
+#[test]
+fn cr_52_the_window_of_the_stream_counts_from_the_reported_start() {
+    for late_us in [0, 1, 400 * MS, 5 * S, 6 * S] {
+        let mut sim = first_receiver();
+        let called = sim.now + late_us;
+        sim.wait(late_us);
+        let event = started(&sim, sim.stream_epoch(), called);
+        assert_eq!(sim.send(event), [], "it starts nothing");
+        assert_eq!(sixth_receiver(&mut sim), called + 60 * S, "{late_us}");
+    }
+}
+
+/// Another session, another epoch, a second report, and times that no actor reports.
+#[test]
+fn cr_52_only_the_first_report_of_the_newest_receiver_counts() {
+    let mut sim = first_receiver();
+    let (decided, epoch) = (sim.now, sim.stream_epoch());
+    sim.wait(100 * MS);
+    let before = sim.state.clone();
+    for old in [0, epoch - 1, epoch + 1, u64::MAX] {
+        sim.send(started(&sim, old, sim.now));
+    }
+    sim.send(Event::ReceiverStarted {
+        session_id: sim.session + 1,
+        stream_epoch: epoch,
+        called_us: sim.now,
+    });
+    assert_eq!(sim.state.counters().stale - before.counters().stale, 5);
+    let expected = sim.now + 60 * S;
+    sim.send(started(&sim, epoch, sim.now));
+    assert!(sim.now > decided);
+    sim.wait(100 * MS);
+    sim.send(started(&sim, epoch, sim.now));
+    let mut again = sim.state.counters();
+    assert_eq!(sixth_receiver(&mut sim), expected);
+
+    for (reported, late_us) in [(0, 0), (decided - 1, 0), (u64::MAX, 100 * MS)] {
+        let mut sim = first_receiver();
+        assert_eq!(sim.now, decided, "the same story");
+        sim.wait(100 * MS);
+        sim.send(started(&sim, epoch, reported));
+        assert_eq!(sixth_receiver(&mut sim), decided + late_us + 60 * S);
+        again = sim.state.counters();
+    }
+    assert_eq!(again.ignored, 0);
+}
+
+/// The report comes in one batch with everything that the new receiver has to say, up to its end.
+/// The order in which the actor collected them does not matter.
+#[test]
+fn cr_52_the_report_comes_with_the_events_of_the_receiver() {
+    for is_last in [false, true] {
+        let mut sim = first_receiver();
+        let epoch = sim.stream_epoch();
+        sim.wait(400 * MS);
+        let called = sim.now;
+        let mut frame = sim.next_frame();
+        frame.received_us = called;
+        let of_stream = |event| Event::Stream {
+            session_id: sim.session,
+            stream_epoch: epoch,
+            event,
+        };
+        let mut batch = vec![
+            of_stream(StreamEvent::SenderConnected {
+                support: sim.support,
+                same_device: None,
+                appearance: mirrorbridge_orchestrator::SenderAppearance::default(),
+            }),
+            of_stream(StreamEvent::FramePresented(frame)),
+            of_stream(StreamEvent::TransportClosed),
+        ];
+        let place = if is_last { batch.len() } else { 0 };
+        batch.insert(place, started(&sim, epoch, called));
+        sim.send_batch(batch);
+        let failed = sim.state.retry_status(Subsystem::Stream);
+        assert_eq!(failed.map(|status| status.used_attempts), Some(1));
+        while sim.receiver_starts().len() < 2 {
+            sim.wait(MS);
+        }
+        for count in 3..=5 {
+            sim.go_live();
+            sim.stream(StreamEvent::TransportClosed);
+            while sim.receiver_starts().len() < count {
+                sim.wait(MS);
+            }
+        }
+        sim.go_live();
+        sim.run(31 * S);
+        sim.stream(StreamEvent::TransportClosed);
+        let status = sim.state.retry_status(Subsystem::Stream);
+        let next = status.and_then(|status| status.next_start_us);
+        assert_eq!(next, Some(called + 60 * S), "{is_last}");
+    }
+}
+
+/// The first receiver of a session and one that waits for the user again are no automatic starts.
+#[test]
+fn cr_52_a_receiver_that_is_no_automatic_start_has_no_place_in_the_window() {
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.start(None);
+    sim.wait(300 * MS);
+    sim.send(started(&sim, 1, sim.now));
+    // A sender without a picture. After 5 s the receiver begins again, and nothing is charged.
+    sim.connect_sender(None);
+    while sim.stream_epoch() == 1 {
+        sim.wait(100 * MS);
+        sim.prove(1);
+    }
+    assert_eq!(sim.view().presentation.stream, StreamState::Discovering);
+    sim.wait(300 * MS);
+    sim.send(started(&sim, 2, sim.now));
+    sim.go_live();
+    sim.stream(StreamEvent::TransportClosed);
+    let first = sim.now;
+    sim.log.retain(|(at_us, _)| *at_us >= first);
+    assert_eq!(sim.receiver_starts(), [first]);
+    assert_eq!(sixth_receiver(&mut sim), first + 60 * S);
+}
+
+/// After the end of the stream, during the stop and after the session, the report does nothing. The
+/// same after the last epoch, when no receiver could be started.
+#[test]
+fn cr_52_the_report_of_a_receiver_that_nobody_needs_any_more() {
+    let nothing_happens = |sim: &mut Sim, epoch: u64| {
+        let event = started(sim, epoch, sim.now);
+        let starts = sim.receiver_starts().len();
+        assert_eq!(sim.send(event), []);
+        sim.wait(100 * S);
+        assert_eq!(sim.receiver_starts().len(), starts);
+    };
+    let mut sim = first_receiver();
+    let epoch = sim.stream_epoch();
+    sim.stream(StreamEvent::Fatal);
+    nothing_happens(&mut sim, epoch);
+    assert_eq!(sim.view().presentation.stream, StreamState::Failed);
+
+    let mut sim = first_receiver();
+    sim.auto.stop_receiver = false;
+    sim.user(UserEvent::Stop);
+    assert!(is_running(&sim));
+    nothing_happens(&mut sim, epoch);
+    assert!(!is_running(&sim));
+    let stale = sim.state.counters().stale;
+    nothing_happens(&mut sim, epoch);
+    assert_eq!(sim.state.counters().stale, stale + 1);
+
+    let mut sim = Sim::new(CoordinateMode::Relative);
+    sim.start(None);
+    sim.go_live();
+    sim.state = sim.state.with_remaining(TestCounter::StreamEpoch, 0);
+    sim.stream(StreamEvent::TransportClosed);
+    assert_eq!(sim.view().presentation.stream, StreamState::Failed);
+    nothing_happens(&mut sim, 1);
 }

@@ -139,6 +139,17 @@ pub enum Event {
         /// What happened.
         event: StreamEvent,
     },
+    /// From the actor: the application was told to start the receiver of this epoch, at
+    /// `called_us`. That can be after the decision, because nobody knows when a thread goes on.
+    /// The limit of automatic starts counts from here. It says nothing about the receiver.
+    ReceiverStarted {
+        /// The session.
+        session_id: u128,
+        /// The epoch that the receiver was started for.
+        stream_epoch: u64,
+        /// When [`Ports::perform`](crate::Ports::perform) had returned.
+        called_us: u64,
+    },
     /// From the actor that owns the control backend.
     Control {
         /// The session.
@@ -166,7 +177,7 @@ pub enum Event {
 }
 
 /// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch). The actor
-/// can collect 85 at most, so 7 are a reserve.
+/// can collect 86 at most, so 6 are a reserve.
 pub const MAX_BATCH_EVENTS: usize = 92;
 
 impl Event {
@@ -177,6 +188,7 @@ impl Event {
             | Self::User { session_id, .. }
             | Self::Ui { session_id, .. }
             | Self::Stream { session_id, .. }
+            | Self::ReceiverStarted { session_id, .. }
             | Self::InputLost { session_id }
             | Self::Control { session_id, .. } => Some(*session_id),
             #[cfg(feature = "test-fixtures")]
@@ -214,7 +226,9 @@ impl Event {
                         ..
                     },
                 ..
-            } => 3,
+            }
+            // Before anything that this receiver says.
+            | Self::ReceiverStarted { .. } => 3,
             Self::Control {
                 event: ControlEvent::Observed(_),
                 ..

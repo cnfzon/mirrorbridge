@@ -141,7 +141,7 @@ impl InboxSender {
     /// - [`ErrorKind::StaleSession`] for a command of a session that does not run. This is
     ///   its only result too.
     /// - [`ErrorKind::UnsupportedOperation`] for an event that only the actor may create:
-    ///   [`Event::Control`] and [`Event::Tick`].
+    ///   [`Event::Control`], [`Event::ReceiverStarted`] and [`Event::Tick`].
     /// - [`ErrorKind::TransportLost`] if the actor is gone.
     ///
     /// An accepted command has its result later. The only exception: if its session and the
@@ -158,7 +158,7 @@ impl InboxSender {
                 input_id,
                 envelope,
             }),
-            Event::Control { .. } | Event::Tick => {
+            Event::Control { .. } | Event::ReceiverStarted { .. } | Event::Tick => {
                 return Err(Refusal::Rejected(ErrorKind::UnsupportedOperation))
             }
             event => self.send_event(event),
@@ -464,7 +464,10 @@ impl Kind {
                 // Says nothing, in any state (ADR-0002, point 2).
                 StreamEvent::Other(_) => return None,
             },
-            Event::Command { .. } | Event::Control { .. } | Event::Tick => return None,
+            Event::Command { .. }
+            | Event::Control { .. }
+            | Event::ReceiverStarted { .. }
+            | Event::Tick => return None,
         })
     }
 
@@ -1023,6 +1026,12 @@ pub(crate) mod tests {
         let (sender, inbox) = live();
         let refused = Err(Refusal::Rejected(ErrorKind::UnsupportedOperation));
         assert_eq!(sender.send(Event::Tick), refused);
+        let started = Event::ReceiverStarted {
+            session_id: SESSION,
+            stream_epoch: EPOCH,
+            called_us: 1,
+        };
+        assert_eq!(sender.send(started), refused);
         let other = StreamEvent::Other(crate::OtherTraffic::Audio);
         sender.send(stream(other)).expect("ignored");
         assert_eq!(take(&inbox), []);

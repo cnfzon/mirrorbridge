@@ -621,6 +621,114 @@ fn every_call_comes_when_the_text_says() {
     runner::check_in_parts(file!(), "on time", 0, quiet_case, test, &least);
 }
 
+// --- The receivers of the stream ---------------------------------------------------------------
+
+/// What the phone does with one receiver, and how late the thread starts it.
+#[derive(Debug, Clone, Copy)]
+struct Receiver {
+    /// The thread sleeps between the decision and the call of the application.
+    late_us: u64,
+    /// So long after the first picture, the phone ends the stream.
+    lasts_us: u64,
+}
+
+fn receiver_case() -> impl Strategy<Value = (u64, Vec<Receiver>)> {
+    let late = prop_oneof![
+        2 => Just(0),
+        3 => 1..900 * MS,
+        1 => 900 * MS..4 * S,
+        1 => 5 * S + 1..7 * S, // The wait for the first picture has ended before.
+    ];
+    let lasts = prop_oneof![5 => 0..2 * S, 2 => 31 * S..33 * S];
+    let one = (late, lasts).prop_map(|(late_us, lasts_us)| Receiver { late_us, lasts_us });
+    (any::<u64>(), prop::collection::vec(one, 6..14))
+}
+
+/// Every receiver starts when the text wants it, later only by the sleep of the thread, and the
+/// window counts from the call of the application.
+fn every_receiver_is_on_time(seed: u64, plan: &[Receiver], counts: &Counts) -> Verdict {
+    let mut rig = new_rig(true);
+    let clock = rig.clock.clone();
+    let sleeps: Vec<u64> = plan.iter().map(|one| one.late_us).collect();
+    let mut seen = 0;
+    rig.stage().hook = Some(Box::new(move |point, shared| {
+        if point != Point::Transitioned {
+            return;
+        }
+        let state = shared.lock().expect("no panic").state.clone();
+        let status = state.retry_status(Subsystem::Stream);
+        let starts = status.map_or(0, |status| status.automatic_starts);
+        if starts > seen {
+            seen = starts;
+            let index = usize::try_from(starts - 1).expect("few");
+            clock.advance_by(sleeps.get(index).copied().unwrap_or(0));
+        }
+    }));
+    begin_session(&mut rig, seed, false);
+    let (mut failed, mut charged) = (rig.now(), 0);
+    let mut starts: Vec<u64> = Vec::new();
+    let mut last_late = Vec::new();
+    for one in plan {
+        let number = starts.len() as u64 + 1;
+        // The phone reports every end, so the first start of a budget comes at once (ADR-0014).
+        let delay = match charged {
+            0 => 0,
+            charged => BASES[charged] * factor(seed, b"STREAM_1", number),
+        };
+        let fifth = starts.len().checked_sub(5);
+        let window = fifth.map_or(0, |index| starts[index] + WINDOW);
+        let due = window.max(failed + delay);
+        rig.run_until(due + one.late_us);
+        rig.settle();
+        starts.push(due + one.late_us);
+        last_late.push(one.late_us);
+        let found = receivers(&rig);
+        rule!(found[1..] == starts, "{found:?}, expected {starts:?}");
+        let decided = fifth.is_some_and(|index| last_late[index] > 0 && window == due);
+        counts.count("the window counted from a late receiver", decided);
+        charged += 1;
+        if charged == 5 && one.late_us > 5 * S {
+            break; // The last attempt was over before its receiver came.
+        }
+        rig.go_live();
+        rig.run(one.lasts_us);
+        failed = rig.now();
+        rig.stream(StreamEvent::TransportClosed);
+        rig.settle();
+        if one.lasts_us > 30 * S {
+            counts.count("a healthy stream", charged > 1);
+            charged = 0;
+        }
+        if charged == 5 {
+            break;
+        }
+    }
+    if charged == 5 {
+        rig.run(100 * S);
+        rule!(receivers(&rig)[1..] == starts, "one after the last");
+        counts.count("the stream gave up", true);
+    }
+    for six in starts.windows(6) {
+        rule!(six[5] - six[0] >= WINDOW, "six receivers in 60 s: {six:?}");
+    }
+    rig.check();
+    Ok(())
+}
+
+/// CR-52 for the stream. Its evidence costs time, so there are 25,000 cases.
+#[test]
+fn every_receiver_comes_when_the_text_says() {
+    let test = |(seed, plan): (u64, Vec<Receiver>), counts: &Counts| {
+        every_receiver_is_on_time(seed, &plan, counts)
+    };
+    let least = [
+        ("the window counted from a late receiver", 10_000),
+        ("a healthy stream", 25_000),
+        ("the stream gave up", 8_000),
+    ];
+    runner::check_in_parts(file!(), "receivers", -75, receiver_case, test, &least);
+}
+
 // --- Whatever comes between --------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,31 +1008,9 @@ fn closes_once(
     Ok(())
 }
 
-/// The phone says that the link is gone while the backend still closes it. Then the state has
-/// nothing to wait for.
-fn is_gone_already(case: &Loud, close: &Seen, calls: &[Seen], done: &[Done]) -> bool {
-    let ends = close.end.map_or(usize::MAX, |(index, ..)| index);
-    let is_broken = done
-        .iter()
-        .any(|(index, _, act)| *act == Act::Break && (close.index..=ends).contains(index));
-    let of_script = calls.iter().filter(|c| c.method == Method::Connect);
-    let mut of_script = of_script.zip(&case.calls);
-    is_broken
-        || of_script.any(|(connect, call)| match call.outcome {
-            Outcome::Works { lasts_us } => {
-                (close.called..=close.ended()).contains(&(connect.called + lasts_us))
-            }
-            _ => false,
-        })
-}
-
-/// After a stop nothing begins, and the session ends when the backend has nothing to do.
-fn a_stop_is_the_end(
-    case: &Loud,
-    journal: &[(u64, Note)],
-    done: &[Done],
-    counts: &Counts,
-) -> Verdict {
+/// After a stop nothing begins, and the session ends when the backend has nothing to do, whatever
+/// the phone or the backend said about the link before.
+fn a_stop_is_the_end(journal: &[(u64, Note)], done: &[Done], counts: &Counts) -> Verdict {
     let calls = seen(journal);
     let stops = done.iter().filter(|(.., act)| matches!(act, Act::Stop(_)));
     for (stopped, at, _) in stops {
@@ -939,7 +1025,7 @@ fn a_stop_is_the_end(
             let ends = call.end.map_or(usize::MAX, |(index, ..)| index);
             let is_free = call.index > ended || ends < ended;
             rule!(
-                is_free || is_gone_already(case, call, &calls, done),
+                is_free,
                 "the session ended while the backend was busy: {call:?}"
             );
             let is_between = *stopped <= call.index && call.index < ended;
@@ -953,6 +1039,12 @@ fn a_stop_is_the_end(
         let is_during =
             closes.any(|c| c.index < *stopped && c.end.is_some_and(|e| e.0 >= *stopped));
         counts.count("a stop during a clean-up", is_during);
+        let mut closes = calls.iter().filter(closing);
+        let has_news = closes.any(|close| {
+            let is_after = close.index >= *stopped && close.index < ended;
+            is_after && close.was_dropped()
+        });
+        counts.count("a stop, and a clean-up out of time", has_news);
     }
     for (what, own) in [
         ("another target during a clean-up", Act::Select),
@@ -974,7 +1066,7 @@ fn the_limits_hold_whatever_happens() {
         let (rig, done) = play_loud(&case)?;
         let stage = rig.stage();
         the_backend_is_left_in_peace(&case, &stage.journal, &done, counts)?;
-        a_stop_is_the_end(&case, &stage.journal, &done, counts)
+        a_stop_is_the_end(&stage.journal, &done, counts)
     };
     let least = [
         ("a fast clean-up", 45_000),

@@ -65,11 +65,11 @@ use crate::state::State;
 const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
-/// Results that can wait for one turn. After a turn, a command in its place can go back
-/// without a start, and the running call can be given up. Nothing new begins before the next
-/// turn has taken both. Otherwise there is only one: a call that ended, or one that nobody
-/// can make any more.
-const MAX_ANSWERS: usize = 2;
+/// Results that can wait for one turn. After a turn, a receiver was started late, a command in
+/// its place can go back without a start, and the running call can be given up. Nothing new
+/// begins before the next turn has taken all three. Otherwise there is only one: a call that
+/// ended, or one that nobody can make any more.
+const MAX_ANSWERS: usize = 3;
 /// The most that one turn can collect: the inbox, one command, one read of the channel, the
 /// results, the stop that follows the last sender, and the time. The rest up to the limit
 /// of a batch is a reserve.
@@ -567,6 +567,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 // Before the receiver exists, or its first event would be refused.
                 self.inbox.expect_stream(session_id, stream_epoch);
                 self.ports.perform(effect);
+                self.receiver_started(session_id, stream_epoch);
             }
             Effect::RebuildDecoder { .. }
             | Effect::RebuildRenderer { .. }
@@ -574,6 +575,23 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             | Effect::PresentGeometry(_)
             | Effect::Report(_) => self.ports.perform(effect),
         }
+    }
+
+    /// The thread may have slept since the state decided, and the limit of automatic starts is
+    /// about this moment (CR-52). If no time has passed, the state knows it already.
+    fn receiver_started(&mut self, session_id: u128, stream_epoch: u64) {
+        let called_us = self.clock.now_us();
+        if called_us <= self.state.now_us() {
+            return;
+        }
+        // Only the newest receiver exists.
+        let is_other = |event: &Event| !matches!(event, Event::ReceiverStarted { .. });
+        self.answers.retain(is_other);
+        self.answers.push(Event::ReceiverStarted {
+            session_id,
+            stream_epoch,
+            called_us,
+        });
     }
 
     fn drop_command(&mut self, identity: CommandIdentity) {
@@ -629,7 +647,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.read_failed(purpose, ErrorKind::TransportLost);
                 None
             }
-            // The user gave the connection up before the backend was called for it.
+            // The backend was never called for this link: the user gave the connection up first,
+            // or `Ports::backend` said that it ran out of time.
             Purpose::Disconnect { .. } if !self.may_hold_link => {
                 self.places.remove(purpose);
                 self.disconnected(purpose);
@@ -1103,6 +1122,9 @@ fn observed(link: Link, snapshot: EventSnapshot) -> Event {
 /// What the reducer never does, so that only a defect could lead there.
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use mirrorbridge_contracts::{BackendKind, ControlCommand};
 
     use super::*;
@@ -1115,6 +1137,16 @@ mod tests {
     impl Clock for Still {
         fn now_us(&self) -> u64 {
             1_000_000
+        }
+    }
+
+    /// A clock that the test moves.
+    #[derive(Clone, Default)]
+    struct Moved(Rc<Cell<u64>>);
+
+    impl Clock for Moved {
+        fn now_us(&self) -> u64 {
+            self.0.get()
         }
     }
 
@@ -1247,6 +1279,34 @@ mod tests {
         assert_eq!(sender.counters().stale, 0);
     }
 
+    fn receiver_started(called_us: u64) -> Event {
+        Event::ReceiverStarted {
+            session_id: 7,
+            stream_epoch: 2,
+            called_us,
+        }
+    }
+
+    /// The state hears of the time only if it does not know it, and only of the newest receiver.
+    #[test]
+    fn a_receiver_that_started_late_is_reported_once() {
+        let (_sender, inbox) = inbox();
+        let clock = Moved::default();
+        let ports = Heard::default();
+        let mut core = Actor::new(State::new(), inbox, clock.clone(), Still, ports).core;
+        let start = |stream_epoch| Effect::StartReceiver {
+            session_id: 7,
+            stream_epoch,
+        };
+        core.perform(start(2), &mut None);
+        assert_eq!(core.answers, [], "no time has passed");
+        for epoch in [1, 2] {
+            clock.0.set(clock.0.get() + 1);
+            core.perform(start(epoch), &mut None);
+        }
+        assert_eq!(core.answers, [receiver_started(2)]);
+    }
+
     fn attempt() -> Effect {
         Effect::Connect {
             session_id: 7,
@@ -1334,7 +1394,7 @@ mod tests {
     }
 
     /// The largest batch, built and not only calculated: the full inbox, one command, one read
-    /// of the channel, two results, the stop after the last sender, and a deadline that passed.
+    /// of the channel, three results, the stop after the last sender, and a deadline that passed.
     #[test]
     fn the_largest_batch_is_smaller_than_the_limit() {
         let (sender, inbox) = crate::inbox::tests::crowded();
@@ -1369,13 +1429,14 @@ mod tests {
         let (events, receiver) = mirrorbridge_control::backend_events(1, 1);
         events.report_lost(1);
         core.events = Some(((1, 1), receiver));
-        core.answers.extend([not_sent(1), not_sent(2)]);
+        core.answers
+            .extend([receiver_started(1), not_sent(1), not_sent(2)]);
         drop(sender);
         assert!(core.is_ready(&mut Context::from_waker(Waker::noop())));
         let batch = core.collect();
         core.turn(batch);
         assert_eq!(core.ports.1, [MOST_EVENTS]);
-        assert_eq!(MOST_EVENTS, 85);
+        assert_eq!(MOST_EVENTS, 86);
         assert!(core.state.live_session().is_some(), "the new one waits");
     }
 

@@ -107,18 +107,23 @@ impl Counts {
     }
 }
 
-/// Runs the cases, and `extra` percent more, in four threads. Every condition has to be met
-/// often enough, or the property would prove nothing.
+/// Runs the cases, and `extra` percent more or less, in four threads. Every condition has to be
+/// met often enough, or the property would prove nothing.
 pub fn check_in_parts<T: std::fmt::Debug, S: Strategy<Value = T>>(
     source: &'static str,
     name: &str,
-    extra: u32,
+    extra: i32,
     strategy: impl Fn() -> S + Sync,
     test: impl Fn(T, &Counts) -> Result<(), TestCaseError> + Sync,
     least: &[(&'static str, u64)],
 ) {
     let cases = setting("RETRY_CASES", CASES);
-    let runs = cases + cases / 100 * extra;
+    let part = cases / 100 * extra.unsigned_abs();
+    let runs = if extra < 0 {
+        cases - part
+    } else {
+        cases + part
+    };
     let seed = setting("RETRY_SEED", SEED);
     let mut sum = BTreeMap::new();
     std::thread::scope(|scope| {

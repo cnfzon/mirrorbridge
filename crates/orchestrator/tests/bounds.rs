@@ -399,7 +399,7 @@ fn checks(world: &Sim) -> Vec<Event> {
 }
 
 /// How many choices with this number one batch can have. See `PER_SESSION` in `inbox.rs` and
-/// `MAX_ANSWERS` in `actor.rs`.
+/// `MAX_ANSWERS` in `actor.rs`. The third answer, a receiver that started late, has no effects.
 fn room(place: u8) -> usize {
     match place {
         0 => usize::MAX,

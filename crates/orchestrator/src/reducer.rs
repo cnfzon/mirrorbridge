@@ -346,6 +346,7 @@ fn fit(state: &State, event: &Event) -> Fit {
         Event::User { session_id, .. }
         | Event::Ui { session_id, .. }
         | Event::Stream { session_id, .. }
+        | Event::ReceiverStarted { session_id, .. }
         | Event::Control { session_id, .. }
         | Event::InputLost { session_id } => *session_id,
         #[cfg(feature = "test-fixtures")]
@@ -368,6 +369,9 @@ fn fit(state: &State, event: &Event) -> Fit {
                 return Fit::Stale;
             }
             Fit::when(stream_accepts(session, event), Fit::Ignored)
+        }
+        Event::ReceiverStarted { stream_epoch, .. } => {
+            Fit::when(*stream_epoch == session.stream.epoch, Fit::Stale)
         }
         Event::Control {
             control_epoch,
@@ -801,6 +805,10 @@ impl Step<'_> {
                 envelope,
             } => self.submit(input_id, stream_epoch, *envelope),
             Event::Stream { event, .. } => self.apply_stream(event),
+            Event::ReceiverStarted { called_us, .. } => {
+                let called_us = called_us.min(self.core.now_us);
+                self.s.stream.retry.called(called_us);
+            }
             Event::Control { event, .. } => self.apply_control(event),
             #[cfg(feature = "test-fixtures")]
             Event::AttemptDue { subsystem, .. } => match subsystem {
@@ -1248,7 +1256,10 @@ impl Step<'_> {
                     }
                 }
             }
-            ControlEvent::Disconnected if self.s.control.link == Link::Closing => {
+            // Whatever used the link has ended before, unless the session was stopped.
+            ControlEvent::Disconnected
+                if !self.s.control.connected && !self.s.control.connecting =>
+            {
                 self.s.control.link = Link::Closed;
                 if let Some(teardown) = &mut self.s.teardown {
                     teardown.disconnected = true;
@@ -2575,10 +2586,15 @@ impl Step<'_> {
         if !teardown.disconnect_requested && !(may_wait && self.s.cleanup.is_calling()) {
             teardown.disconnect_requested = true;
             match self.s.control.link {
-                Link::Open => self.effects.push(Effect::Disconnect {
-                    session_id: self.s.id,
-                    control_epoch: self.s.control.epoch,
-                }),
+                Link::Open => {
+                    // Only the end of the call counts from now on, and not what the backend says
+                    // about the link while it closes it.
+                    self.s.control.link = Link::Closing;
+                    self.effects.push(Effect::Disconnect {
+                        session_id: self.s.id,
+                        control_epoch: self.s.control.epoch,
+                    });
+                }
                 // The answer to the request that was made before ends this one too.
                 Link::Closing => {}
                 Link::Closed => teardown.disconnected = true,

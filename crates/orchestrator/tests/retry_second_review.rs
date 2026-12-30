@@ -21,7 +21,7 @@ use mirrorbridge_orchestrator::{
 use plan::*;
 use support::{
     connect_failed, dpi, key, other_target, portrait, second_target, target, Auto, Sim,
-    ALL_VERIFIED, ERROR_KINDS, LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME,
+    ALL_VERIFIED, E2, ERROR_KINDS, LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME,
 };
 
 fn status(sim: &Sim) -> RetryStatus {
@@ -778,6 +778,56 @@ fn a_planned_reconnect_breaks_the_span_of_the_stream() {
     assert_eq!(stream(&sim).used_attempts, 0);
 }
 
+/// The message that completes the 30 s and the close come in one batch. If the message was first,
+/// the budget is new and the next attempt has no delay. If the close was first, nothing is left to
+/// prove. The judge had overlooked the first case, and another seed found it.
+#[test]
+fn a_proof_and_a_close_in_one_batch_count_in_their_order() {
+    for (is_proof_first, starts_us) in [(true, 0), (false, 800 * MS)] {
+        let mut sim = Sim::new(CoordinateMode::Relative);
+        sim.support = E2;
+        sim.verify(ALL_VERIFIED);
+        sim.start(None);
+        sim.go_live();
+        sim.stream(StreamEvent::TransportClosed);
+        assert!(sim.reconnects(Subsystem::Stream), "at once");
+        sim.connect_sender(None);
+        sim.pipeline(PipelineHealth::Healthy);
+        sim.frame();
+        sim.prove(1);
+        assert_eq!(sim.view().presentation.stream, StreamState::Live);
+        let live = sim.now;
+        while sim.now + 200 * MS < live + 30 * S {
+            sim.run(100 * MS);
+        }
+        sim.now = live + 30 * S;
+        let event = |event| Event::Stream {
+            session_id: sim.session,
+            stream_epoch: sim.stream_epoch(),
+            event,
+        };
+        let mut news = vec![
+            event(StreamEvent::PeriodicMessage {
+                received_us: sim.now,
+            }),
+            event(StreamEvent::TransportClosed),
+        ];
+        if !is_proof_first {
+            news.reverse();
+        }
+        let lost = sim.now;
+        sim.send_batch(news);
+        let status = sim.state.retry_status(Subsystem::Stream);
+        let next = status.and_then(|status| status.next_start_us);
+        if starts_us == 0 {
+            assert!(sim.reconnects(Subsystem::Stream), "at once");
+            assert_eq!(next, None);
+        } else {
+            assert!(next >= Some(lost + starts_us), "{next:?} after {lost}");
+        }
+    }
+}
+
 /// Every error of a proof breaks the span, except that the phone is locked.
 #[test]
 fn a_proof_that_ends_with_new_abilities_breaks_the_span() {
@@ -967,6 +1017,45 @@ fn the_end_of_the_old_link_does_not_hide_the_choice() {
     sim.finish(sequence, Delivery::NotSent);
     assert_eq!(sim.connects(), 1);
     assert_eq!(sim.view().control.state, ControlState::Pairing);
+}
+
+/// The user chooses another target in the turn in which the old one refuses the connection for good.
+/// The error is about the old target, so the choice stands. The judge had overlooked that, and
+/// another seed found it.
+#[test]
+fn the_choice_of_the_user_survives_the_final_error_of_the_old_target() {
+    for kind in [
+        ErrorKind::AuthExpired,
+        ErrorKind::PermissionDenied,
+        ErrorKind::HardwareUnsupported,
+    ] {
+        for comes_first in [false, true] {
+            let mut sim = Sim::new(CoordinateMode::Relative);
+            sim.auto.connect = false;
+            sim.start(Some(target()));
+            sim.go_live();
+            let mut batch = vec![
+                Event::Control {
+                    session_id: sim.session,
+                    control_epoch: 1,
+                    event: connect_failed(kind),
+                },
+                Event::User {
+                    session_id: sim.session,
+                    event: UserEvent::SelectControl(second_target()),
+                },
+            ];
+            if comes_first {
+                batch.reverse();
+            }
+            sim.auto = Auto::ALL;
+            sim.clear();
+            sim.send_batch(batch);
+            assert_eq!(sim.connects(), 1, "{kind:?}");
+            sim.run(S);
+            assert_eq!(sim.view().control.state, ControlState::Ready, "{kind:?}");
+        }
+    }
 }
 
 /// The session stops, so the final error of a release that was lost before is not news any more.

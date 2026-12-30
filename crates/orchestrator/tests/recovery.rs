@@ -581,6 +581,34 @@ fn rt_04_17_the_release_after_the_report_fails() {
     assert!(!sim.state.recovery().expect("a doubt").hears_end);
 }
 
+/// A link that failed, or a session that stops, has no path A. The release that runs began before
+/// the report, so it ends nothing there either (KI-38).
+#[test]
+fn rt_04_17_a_dying_link_and_a_stop_need_a_later_release() {
+    for is_stop in [false, true] {
+        let mut sim = ready(|sim| sim.longest_us = None);
+        sim.auto.release = false;
+        sim.auto.disconnect = false;
+        let sequence = sim.dispatch(None, key(true));
+        sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::Unknown,
+            error: (!is_stop).then(|| ErrorKind::TransportLost.into()),
+            longest_us: None,
+        });
+        if is_stop {
+            sim.user(UserEvent::Stop);
+        }
+        sim.wait(100 * MS);
+        sim.report_end(sim.control_epoch(), sequence);
+        sim.answer_release(Ok(()));
+        assert!(sim.state.release_owner().is_some(), "stop: {is_stop}");
+        sim.answer_release(Ok(()));
+        assert_eq!(sim.state.release_owner(), None, "stop: {is_stop}");
+        assert_eq!(ended(&sim), []);
+    }
+}
+
 /// A link that failed gets one last release. The report from before does not ask for another
 /// one, which would only hold back the reconnect.
 #[test]

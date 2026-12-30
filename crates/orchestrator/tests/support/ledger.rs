@@ -5,7 +5,8 @@
 //! the state claims: a doubt, a pending release, and the open question.
 
 use mirrorbridge_contracts::{
-    BackendEventKind, CommandIdentity, Delivery, ErrorKind, OperationIsolation,
+    BackendEvent, BackendEventKind, CommandIdentity, Delivery, DeviceMetrics, ErrorKind,
+    OperationIsolation,
 };
 use mirrorbridge_orchestrator::{
     ControlEvent, ControlTarget, Effect, Event, Path, ReleaseOwner, Report, State, StateReading,
@@ -63,6 +64,10 @@ impl Evidence {
         }
     }
 
+    fn is_end_on(&self, epoch: u64) -> bool {
+        self.path == Path::ReportedEnd && self.epoch == epoch
+    }
+
     const fn is_complete(&self) -> bool {
         self.released_us.is_some() && self.checks > 0
     }
@@ -116,7 +121,8 @@ fn seen(state: &State) -> Seen {
 /// Absolute positions need the metrics, so a check without them is not complete.
 fn has_metrics(reading: &StateReading) -> bool {
     let needs_them = reading.capabilities.coordinate_mode.accepts_absolute();
-    !needs_them || (reading.metrics.is_some() && !reading.are_metrics_late)
+    let are_good = |metrics: DeviceMetrics| metrics.validate().is_ok();
+    !needs_them || (reading.metrics.is_some_and(are_good) && !reading.are_metrics_late)
 }
 
 /// A test can send a command without the queue.
@@ -244,8 +250,15 @@ impl Ledger {
                 result: Err(failure),
                 ..
             }
-            | ControlEvent::ConnectFailed { failure, .. } => {
-                failure.kind == ErrorKind::DeviceLocked
+            | ControlEvent::ConnectFailed { failure, .. }
+            | ControlEvent::CommandFinished {
+                error: Some(failure),
+                ..
+            } => failure.kind == ErrorKind::DeviceLocked,
+            ControlEvent::HealthChecked { health, .. } => health.device_locked == Some(true),
+            ControlEvent::GeometryRead { reading, .. } => {
+                let refusal = reading.refusal.as_ref();
+                refusal.is_some_and(|refusal| refusal.failure.kind == ErrorKind::DeviceLocked)
             }
             _ => false,
         };
@@ -279,11 +292,16 @@ impl Ledger {
                     }
                 }
             }
-            // Among lost events, the report is no proof.
+            // Among lost events, the report is no proof. The same if the link is gone.
             ControlEvent::Observed(snapshot)
                 if snapshot.operation.new_events > 0 && snapshot.lost_events == 0 =>
             {
-                let kind = snapshot.operation.latest.map(|event| event.kind);
+                let is_own = |event: &BackendEvent| event.belongs_to(link.session, link.epoch);
+                if snapshot.closed || snapshot.connection.latest.as_ref().is_some_and(is_own) {
+                    return;
+                }
+                let latest = snapshot.operation.latest.filter(is_own);
+                let kind = latest.map(|event| event.kind);
                 let Some(BackendEventKind::OperationEnded { command_sequence }) = kind else {
                     return;
                 };
@@ -338,7 +356,15 @@ impl Ledger {
                         evidence.released_us = Some(now);
                     }
                 }
-                if let Some((origin, _)) = self.owed {
+                // What pressed last came before the reported end, but perhaps after a release that
+                // began before it (KI-38).
+                let ends = self
+                    .proofs
+                    .iter()
+                    .filter(|proof| proof.is_end_on(link.epoch));
+                let is_early =
+                    ends.clone().count() > 0 && ends.clone().all(|end| end.released_us.is_none());
+                if let Some((origin, _)) = self.owed.filter(|_| !is_early) {
                     if origin.is_same(&link.origin) {
                         self.words.push(Evidence {
                             released_us: Some(now),

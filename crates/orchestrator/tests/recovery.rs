@@ -18,8 +18,8 @@ use mirrorbridge_orchestrator::{
     Subsystem, TargetConfirmation, TestCounter, UiEvent, UserEvent, Way, PATH_A_US,
 };
 use support::{
-    button, empty_snapshot, key, motion, other_target, scroll, second_target, tap, target, Auto,
-    Sim, MS, NO, SESSION, YES,
+    button, connect_failed, empty_snapshot, key, motion, other_target, scroll, second_target, tap,
+    target, Auto, Sim, MS, NO, SESSION, YES,
 };
 
 const HOUR: u64 = 3_600_000 * MS;
@@ -1981,6 +1981,31 @@ fn uc_11_every_other_cause_still_counts() {
     // missing authorization and another phone (UC-01, UC-07). A pending release is RO-07.
 }
 
+/// The backend proves that the operation is over, and another phone may be in view by now. The end
+/// of the doubt does not confirm it.
+#[test]
+fn uc_11_the_end_of_a_doubt_confirms_no_phone() {
+    for path in [Path::ReportedEnd, Path::Isolation] {
+        let (mut sim, command, _) = doubtful(|sim| {
+            if path == Path::Isolation {
+                sim.isolation = VERIFIED;
+            }
+        });
+                sim.stream(StreamEvent::TransportClosed);
+        sim.reconnect_stream(None);
+        assert!(sim.has(ClosingCause::TargetUnconfirmed));
+        if path == Path::ReportedEnd {
+            sim.report_end(command.control_epoch, command.sequence);
+        }
+        sim.run(PATH_A_US + 1_000 * MS);
+        assert_eq!(ended(&sim), [path]);
+        let unconfirmed = [ClosingCause::TargetUnconfirmed].into_iter().collect();
+        assert_eq!(sim.causes(), unconfirmed, "{path:?}");
+        look(&mut sim);
+        assert!(sim.is_open(), "{path:?}: {:?}", sim.causes());
+    }
+}
+
 /// The result of the old command stays what it was, and it is never sent again.
 #[test]
 fn uc_14_the_result_stays_unknown() {
@@ -2321,6 +2346,43 @@ fn a28_03_one_rebuild_with_isolation() {
     // It is over. No second one follows.
     sim.run(60_000 * MS);
     assert_eq!((disconnects(&sim), sim.connects()), (1, 1));
+}
+
+/// The last automatic attempt has brought this connection. Isolation ends no doubt then, because
+/// nothing would connect again. So the connection stays, and it can still report the end.
+#[test]
+fn a28_03_no_rebuild_without_an_attempt_that_is_left() {
+    let mut sim = ready(|sim| sim.isolation = VERIFIED);
+    sim.auto.connect = false;
+    lose_the_link(&mut sim);
+    let used = |sim: &Sim| {
+        let status = sim.state.retry_status(Subsystem::Control).expect("control");
+        (status.cycle, status.used_attempts)
+    };
+    while used(&sim) != (2, 4) {
+        let connects = sim.connects();
+        while sim.connects() == connects {
+            sim.run(MS);
+        }
+        sim.control(connect_failed(ErrorKind::Transient));
+    }
+    sim.auto.connect = true;
+    let connects = sim.connects();
+    while sim.connects() == connects || !sim.is_open() {
+        sim.run(MS);
+    }
+    assert_eq!(used(&sim), (2, 5), "the last one");
+    let sequence = sim.lose_a_command();
+    let epoch = sim.control_epoch();
+    sim.clear();
+    sim.run(PATH_A_US + 1_000 * MS);
+    assert_eq!((disconnects(&sim), sim.connects()), (0, 0));
+    let needs_user = Some(Way::Unavailable(Obstacle::NeedsUser));
+    assert_eq!(sim.ways().0, needs_user);
+    assert!(sim.state.recovery().expect("a doubt").hears_end);
+    sim.report_end(epoch, sequence);
+    assert_eq!(ended(&sim), [Path::ReportedEnd]);
+    assert!(sim.is_open());
 }
 
 /// An end that is known at the limit is better than a rebuild.

@@ -1631,6 +1631,9 @@ fn uc_05_an_answer_counts_once() {
     sim.send_batch(vec![confirmation(question), confirmation(question)]);
     assert_eq!(sim.state.counters().stale, stale + 1);
     assert_eq!((sim.releases(), ended(&sim).len()), (1, 1));
+    // The window has closed it already.
+    let withdrawn = |effect: &Effect| matches!(effect, Effect::WithdrawRecovery { .. });
+    assert_eq!(sim.count(withdrawn), 0);
     // And later, when input is open.
     assert!(sim.is_open());
     sim.send(confirmation(question));

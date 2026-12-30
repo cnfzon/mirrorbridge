@@ -1535,4 +1535,17 @@ mod tests {
         assert_eq!(core.ports.0, [DEFECT]);
         assert!(core.answers.is_empty());
     }
+
+    /// UC-03: a limit that the state could not hold is none, and not the largest number.
+    #[test]
+    fn a_limit_is_rounded_up_and_never_cut() {
+        let largest = Duration::from_micros(u64::MAX);
+        let nanosecond = Duration::from_nanos(1);
+        assert_eq!(in_microseconds(Duration::ZERO), Some(0));
+        assert_eq!(in_microseconds(nanosecond), Some(1));
+        assert_eq!(in_microseconds(Duration::from_micros(7)), Some(7));
+        assert_eq!(in_microseconds(largest), Some(u64::MAX));
+        assert_eq!(in_microseconds(largest + nanosecond), None);
+        assert_eq!(in_microseconds(Duration::MAX), None);
+    }
 }

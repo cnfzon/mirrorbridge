@@ -2,6 +2,8 @@
 //! works as `Box<dyn ControlBackend>` outside this crate, and that the defaults
 //! promise nothing.
 
+mod support;
+
 use async_trait::async_trait;
 use mirrorbridge_contracts::{
     BackendKind, Capabilities, CommandAck, CommandEnvelope, ConnectContext, ControlError,
@@ -56,6 +58,16 @@ fn the_defaults_report_no_events_and_no_isolation() {
         backend.operation_isolation(),
         OperationIsolation::NotGuaranteed
     );
+}
+
+/// UC-03: a backend that says nothing about the end of an operation has no limit. So nobody can
+/// confirm that it has stopped (ADR-0013).
+#[test]
+fn a_backend_that_declares_no_limit_has_none() {
+    let backend: Box<dyn ControlBackend> = Box::new(Minimal);
+    for (_, command) in support::every_command() {
+        assert_eq!(backend.longest_operation(&command), None);
+    }
 }
 
 /// An actor can move the backend, its futures and its receiver between threads.

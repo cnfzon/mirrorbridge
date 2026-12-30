@@ -7,6 +7,9 @@
 //!
 //! `RETRY_CASES` and `RETRY_SEED` change the number of cases and the seed.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 #[path = "support/judge.rs"]
 mod judge;
 #[path = "support/rig.rs"]
@@ -628,6 +631,9 @@ fn every_call_comes_when_the_text_says() {
 struct Receiver {
     /// The thread sleeps between the decision and the call of the application.
     late_us: u64,
+    /// A sender connects first that shows nothing. After 5 s the receiver begins again, which is no
+    /// automatic start, and the thread is so late for that one.
+    begins_again: Option<u64>,
     /// So long after the first picture, the phone ends the stream.
     lasts_us: u64,
 }
@@ -640,7 +646,13 @@ fn receiver_case() -> impl Strategy<Value = (u64, Vec<Receiver>)> {
         1 => 5 * S + 1..7 * S, // The wait for the first picture has ended before.
     ];
     let lasts = prop_oneof![5 => 0..2 * S, 2 => 31 * S..33 * S];
-    let one = (late, lasts).prop_map(|(late_us, lasts_us)| Receiver { late_us, lasts_us });
+    let again = prop_oneof![1 => Just(0), 2 => 1..4 * S];
+    let again = prop::option::weighted(0.1, again);
+    let one = (late, again, lasts).prop_map(|(late_us, begins_again, lasts_us)| Receiver {
+        late_us,
+        begins_again,
+        lasts_us,
+    });
     (any::<u64>(), prop::collection::vec(one, 6..14))
 }
 
@@ -649,26 +661,28 @@ fn receiver_case() -> impl Strategy<Value = (u64, Vec<Receiver>)> {
 fn every_receiver_is_on_time(seed: u64, plan: &[Receiver], counts: &Counts) -> Verdict {
     let mut rig = new_rig(true);
     let clock = rig.clock.clone();
-    let sleeps: Vec<u64> = plan.iter().map(|one| one.late_us).collect();
-    let mut seen = 0;
+    let next_sleep = Arc::new(AtomicU64::new(plan[0].late_us));
+    let (sleep, mut epoch) = (Arc::clone(&next_sleep), None);
     rig.stage().hook = Some(Box::new(move |point, shared| {
         if point != Point::Transitioned {
             return;
         }
-        let state = shared.lock().expect("no panic").state.clone();
-        let status = state.retry_status(Subsystem::Stream);
-        let starts = status.map_or(0, |status| status.automatic_starts);
-        if starts > seen {
-            seen = starts;
-            let index = usize::try_from(starts - 1).expect("few");
-            clock.advance_by(sleeps.get(index).copied().unwrap_or(0));
+        let now = shared.lock().expect("no panic").state.stream_epoch();
+        // Not for the first receiver of the session.
+        if epoch
+            .replace(now)
+            .is_some_and(|was| was > Some(0) && was != now)
+        {
+            clock.advance_by(sleep.swap(0, Ordering::Relaxed));
         }
     }));
     begin_session(&mut rig, seed, false);
     let (mut failed, mut charged) = (rig.now(), 0);
     let mut starts: Vec<u64> = Vec::new();
+    // With those that are no automatic starts.
+    let mut all = receivers(&rig);
     let mut last_late = Vec::new();
-    for one in plan {
+    for (index, one) in plan.iter().enumerate() {
         let number = starts.len() as u64 + 1;
         // The phone reports every end, so the first start of a budget comes at once (ADR-0014).
         let delay = match charged {
@@ -681,18 +695,41 @@ fn every_receiver_is_on_time(seed: u64, plan: &[Receiver], counts: &Counts) -> V
         rig.run_until(due + one.late_us);
         rig.settle();
         starts.push(due + one.late_us);
+        all.push(due + one.late_us);
         last_late.push(one.late_us);
         let found = receivers(&rig);
-        rule!(found[1..] == starts, "{found:?}, expected {starts:?}");
+        rule!(found == all, "{found:?}, expected {all:?}");
         let decided = fifth.is_some_and(|index| last_late[index] > 0 && window == due);
         counts.count("the window counted from a late receiver", decided);
         charged += 1;
         if charged == 5 && one.late_us > 5 * S {
             break; // The last attempt was over before its receiver came.
         }
+        if let Some(late_us) = one.begins_again {
+            rig.stream(StreamEvent::SenderConnected {
+                support: rig.support,
+                same_device: None,
+                appearance: SenderAppearance::default(),
+            });
+            rig.settle();
+            next_sleep.store(late_us, Ordering::Relaxed);
+            let begins = rig.now() + 5 * S + late_us;
+            rig.run_until(begins);
+            rig.settle();
+            if charged == 5 {
+                break; // Without a picture, the last attempt has failed too.
+            }
+            all.push(begins);
+            let found = receivers(&rig);
+            rule!(found == all, "again: {found:?}, expected {all:?}");
+            let is_only_late = late_us > 0 && one.late_us == 0;
+            counts.count("only the receiver that began again was late", is_only_late);
+        }
         rig.go_live();
         rig.run(one.lasts_us);
         failed = rig.now();
+        let next = plan.get(index + 1).map_or(0, |next| next.late_us);
+        next_sleep.store(next, Ordering::Relaxed);
         rig.stream(StreamEvent::TransportClosed);
         rig.settle();
         if one.lasts_us > 30 * S {
@@ -705,7 +742,7 @@ fn every_receiver_is_on_time(seed: u64, plan: &[Receiver], counts: &Counts) -> V
     }
     if charged == 5 {
         rig.run(100 * S);
-        rule!(receivers(&rig)[1..] == starts, "one after the last");
+        rule!(receivers(&rig) == all, "one after the last");
         counts.count("the stream gave up", true);
     }
     for six in starts.windows(6) {
@@ -723,6 +760,7 @@ fn every_receiver_comes_when_the_text_says() {
     };
     let least = [
         ("the window counted from a late receiver", 10_000),
+        ("only the receiver that began again was late", 2_000),
         ("a healthy stream", 25_000),
         ("the stream gave up", 8_000),
     ];

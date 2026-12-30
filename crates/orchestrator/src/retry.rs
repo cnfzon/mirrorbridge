@@ -113,7 +113,7 @@ pub(crate) struct Retry {
     cooldown_until_us: Option<u64>,
     /// The last automatic starts, the oldest one first.
     window: [Option<u64>; WINDOW_STARTS],
-    /// Nobody has said yet when the call of the last one began.
+    /// The newest start is an automatic one, and nobody has said yet when its call began.
     awaits_call: bool,
     trial: Option<Trial>,
     request: Option<Request>,
@@ -373,7 +373,6 @@ impl Retry {
         }
         self.window.rotate_left(1);
         self.window[WINDOW_STARTS - 1] = Some(now_us);
-        self.awaits_call = true;
         self.starts.advance().is_some()
     }
 
@@ -388,6 +387,7 @@ impl Retry {
         self.pace = None;
         self.hint_until_us = None;
         self.span = None;
+        self.awaits_call = is_automatic;
         self.trial = Some(Trial {
             began_us: now_us,
             is_automatic,
@@ -409,6 +409,12 @@ impl Retry {
             let last = &mut self.window[WINDOW_STARTS - 1];
             *last = (*last).max(Some(at_us));
         }
+    }
+
+    /// Something else starts that is no automatic attempt. What [`called`](Self::called) reports
+    /// from now on is about that.
+    pub fn starts_other(&mut self) {
+        self.awaits_call = false;
     }
 
     /// When the attempt that runs has started.

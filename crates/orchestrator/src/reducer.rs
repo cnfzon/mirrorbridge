@@ -2219,6 +2219,7 @@ impl Step<'_> {
         if self.s.stream.retry.is_due(self.core.now_us) {
             self.restart_stream();
         } else if std::mem::take(&mut self.s.stream.begins_again) {
+            self.s.stream.retry.starts_other();
             self.start_receiver();
         }
     }

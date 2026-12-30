@@ -663,6 +663,28 @@ fn cr_52_a_receiver_that_is_no_automatic_start_has_no_place_in_the_window() {
     assert_eq!(sixth_receiver(&mut sim), first + 60 * S);
 }
 
+/// The same after an automatic start whose receiver was not late, so that nobody reported it. Its
+/// entry stays where it is, however late the receiver is that waits for the user.
+#[test]
+fn cr_52_a_receiver_that_begins_again_does_not_move_an_older_start() {
+    for late_us in [1, 300 * MS, 3 * S] {
+        let mut sim = first_receiver();
+        let first = sim.now;
+        let epoch = sim.stream_epoch();
+        sim.connect_sender(None);
+        while sim.stream_epoch() == epoch {
+            sim.wait(100 * MS);
+            sim.prove(1);
+        }
+        assert_eq!(sim.view().presentation.stream, StreamState::Discovering);
+        sim.wait(late_us);
+        sim.send(started(&sim, epoch + 1, sim.now));
+        assert_eq!(sim.receiver_starts().len(), 2, "one of them automatic");
+        sim.log.retain(|(at_us, _)| *at_us <= first);
+        assert_eq!(sixth_receiver(&mut sim), first + 60 * S, "{late_us}");
+    }
+}
+
 /// After the end of the stream, during the stop and after the session, the report does nothing. The
 /// same after the last epoch, when no receiver could be started.
 #[test]

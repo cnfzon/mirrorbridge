@@ -413,7 +413,9 @@ forbid question_default E0277 both "let value: $o::RecoveryQuestion = Default::d
 forbid answer_literal E0451 both \
   "let a: $o::RecoveryConfirmation = todo!(); $o::RecoveryConfirmation { question: todo!(), ..a };"
 forbid answer_default E0277 both "let value: $o::RecoveryConfirmation = Default::default();"
-forbid doubt_literal E0451 both "let d: $o::Doubt = todo!(); $o::Doubt { end_reported: true, ..d };"
+# The report of the end is a part of the command.
+forbid doubt_command E0451 both "let d: $o::Doubt = todo!(); $o::Doubt { command: todo!(), ..d };"
+forbid doubt_limit E0451 both "let d: $o::Doubt = todo!(); $o::Doubt { limit_us: Some(0), ..d };"
 forbid obligation E0603 both "use $o::recovery::Obligation;"
 forbid proof_of_recovery E0603 both "use $o::recovery::Clearing;"
 forbid retry_budget E0603 both "use $o::retry::Retry;"

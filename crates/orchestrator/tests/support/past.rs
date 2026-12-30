@@ -222,11 +222,30 @@ impl Judge<'_> {
             return None;
         };
         let id = question.request_id();
+        // The inbox keeps only the newest answer.
+        let is_newest = |entry: usize| {
+            let turn = past[entry].turn;
+            let mut later = past[entry + 1..].iter().take_while(|e| e.turn == turn);
+            !later.any(|e| matches!(e.fact, Fact::Answered { .. }))
+        };
+        if !is_newest(entry) {
+            return None;
+        }
         let before = &past[..entry];
         let was_shown = before.iter().any(|e| e.fact == Fact::Asked(question));
-        let is_gone = before.iter().any(|e| match e.fact {
+        let is_gone = before.iter().enumerate().any(|(entry, e)| match e.fact {
             Fact::Withdrawn(own) => own == id,
-            Fact::Answered { question, .. } => question.request_id() == id,
+            // An answer that confirms nothing leaves the question open.
+            Fact::Answered {
+                question,
+                operation,
+                release,
+            } => {
+                let is_about_operation = operation && question.operation().is_some();
+                let is_about_release = release && question.release().is_some();
+                let is_used = is_newest(entry) && (is_about_operation || is_about_release);
+                question.request_id() == id && is_used
+            }
             _ => false,
         });
         let counts = was_shown && !is_gone && is_about(&question, operation, release);

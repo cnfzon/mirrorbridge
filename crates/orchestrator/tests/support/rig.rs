@@ -1588,6 +1588,15 @@ impl Rig {
         )));
     }
 
+    /// The user confirms the target, if there is something to look at.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn confirm_if_connected(&self) {
+        let state = self.state();
+        if state.stream_epoch().is_some() && state.control_epoch().is_some() {
+            self.confirm();
+        }
+    }
+
     /// What the user is asked now.
     pub fn question(&self) -> Option<RecoveryQuestion> {
         self.state().recovery()?.question

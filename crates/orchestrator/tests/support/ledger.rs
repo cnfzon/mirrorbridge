@@ -139,7 +139,7 @@ impl Ledger {
             Event::User {
                 event: UserEvent::SelectControl(target),
                 ..
-            } => {
+            } if self.target != Some(*target) => {
                 self.choice += 1;
                 self.target = Some(*target);
             }

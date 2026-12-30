@@ -227,6 +227,9 @@ pub struct Stage {
     /// When the last health check and the last release began: not before the last turn, and not
     /// after the mock was called. The test may move the clock in between.
     began_us: [(u64, u64); 2],
+    /// When `connect` was called for the last time, and whether nothing could move the clock
+    /// before the actor looked at it.
+    connected_us: (u64, bool),
 
     /// The input of every transition.
     pub batches: Vec<(u64, Vec<Event>)>,
@@ -293,6 +296,11 @@ pub struct Stage {
     pub is_light: bool,
     /// The next acknowledgement names another command.
     pub wrong_ack: bool,
+    /// The next calls of these methods end like this after `planned_us`, whatever the mock would
+    /// say. `Ok` lets the mock answer. Each method has a row of its own.
+    pub planned: Vec<(Method, Result<(), ControlError>)>,
+    /// 1 ms if nobody changes it.
+    pub planned_us: u64,
     /// The next commands fail with these errors. If one says `NotSent`, the phone never
     /// hears of its command.
     pub errors: VecDeque<ControlError>,
@@ -311,6 +319,10 @@ pub type Change = fn(u64, &mut HealthReport);
 /// A place in the code of the actor at which something else can happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Point {
+    /// The application prepares the call of `connect`. The last look at the clock follows.
+    Preparing,
+    /// The actor has looked at the clock and is about to call `connect`.
+    Calling,
     /// A call of the backend is about to begin.
     Called(Method),
     /// The future of a command was polled and is still pending. No waker of the inbox or the
@@ -428,6 +440,7 @@ impl Visit {
             match method {
                 Method::Health => stage.began_us[0] = began_us,
                 Method::Release => stage.began_us[1] = began_us,
+                Method::Connect => stage.connected_us = (now, stage.hook.is_none()),
                 _ => {}
             }
         }
@@ -481,6 +494,12 @@ impl Watched {
         }
     }
 
+    fn planned(&self, method: Method) -> Result<(), ControlError> {
+        let mut stage = enter(&self.shared);
+        let found = stage.planned.iter().position(|(own, _)| *own == method);
+        found.map_or(Ok(()), |index| stage.planned.remove(index).1)
+    }
+
     fn note(&self, note: Note) {
         let now = self.clock.now_us();
         enter(&self.shared).journal.push((now, note));
@@ -506,6 +525,11 @@ macro_rules! visit {
             if is_stuck {
                 std::future::pending::<()>().await;
             }
+            if let Err(error) = $self.planned($method) {
+                let planned_us = enter(&$self.shared).planned_us;
+                $self.clock.sleep(planned_us).await;
+                return visit.end(Err(error));
+            }
             let result = $call.await;
             visit.end(result)
         })
@@ -524,6 +548,7 @@ impl ControlBackend for Watched {
     }
 
     async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {
+        reach(&self.shared, Point::Calling);
         visit!(
             self,
             Method::Connect,
@@ -840,6 +865,7 @@ impl Ports for Desk {
     }
 
     fn device_ref(&mut self, _: &ControlTarget) -> String {
+        reach(&self.shared, Point::Preparing);
         "synthetic-device".into()
     }
 
@@ -926,6 +952,24 @@ impl Ports for Desk {
                     let (first, last) = stage.began_us[call];
                     let is_right = first <= began_us && began_us <= last;
                     assert!(is_right, "{event:?} began in {first}..={last}");
+                }
+                if let Some(called_us) = answers_connect(event) {
+                    // Never before the call, or a limit could be too short (CR-52). It is later
+                    // only if something moved the clock during the first poll.
+                    let (called, is_alone) = stage.connected_us;
+                    let is_exact = is_alone && stage.no_backend.is_none();
+                    let is_right = called <= called_us && called_us <= now_us;
+                    assert!(is_right, "{event:?} was called at {called}");
+                    assert!(!is_exact || called == called_us, "{event:?}, not {called}");
+                }
+                if let Event::ReceiverStarted { called_us, .. } = event {
+                    // Only if the state does not know it, and never before the call.
+                    let is_start =
+                        |(_, e): &&(u64, Effect)| matches!(e, Effect::StartReceiver { .. });
+                    let last = stage.performed.iter().rev().find(is_start);
+                    let (called, _) = last.expect("a receiver");
+                    let is_right = called <= called_us && *called_us <= now_us;
+                    assert!(is_right, "{event:?} was called at {called}");
                 }
                 if let Some(failure) = failure(&stage, events.len(), event, now_us) {
                     stage.failures.push(failure);
@@ -1020,7 +1064,11 @@ fn heard(event: &Event) -> Option<Note> {
                 control_epoch: *control_epoch,
                 sequence: *sequence,
             };
-            Some(Note::Heard(identity, *delivery, *error))
+            Some(Note::Heard(
+                identity,
+                *delivery,
+                error.map(|error| error.kind),
+            ))
         }
         ControlEvent::Observed(snapshot) if snapshot.operation.new_events > 0 => {
             Some(Note::OperationEnded)
@@ -1059,7 +1107,7 @@ fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failu
             sequence: *sequence,
         },
         delivery: *delivery,
-        kind: (*error)?,
+        kind: (*error)?.kind,
     })
 }
 
@@ -1110,15 +1158,38 @@ fn answers_a_call(event: &Event) -> Option<(usize, u64)> {
     match event {
         ControlEvent::StateRead {
             began_us,
-            result: Ok(_) | Err(ErrorKind::DeviceLocked),
+            result:
+                Ok(_)
+                | Err(mirrorbridge_orchestrator::Failure {
+                    kind: ErrorKind::DeviceLocked,
+                    ..
+                }),
             ..
         }
         | ControlEvent::HealthChecked { began_us, .. } => Some((0, *began_us)),
         ControlEvent::CleanupFinished {
             began_us,
-            result: Ok(()) | Err(ErrorKind::DeviceLocked),
+            result:
+                Ok(())
+                | Err(mirrorbridge_orchestrator::Failure {
+                    kind: ErrorKind::DeviceLocked,
+                    ..
+                }),
             ..
         } => Some((1, *began_us)),
+        _ => None,
+    }
+}
+
+/// When the backend was called, as the answer of `connect` says.
+const fn answers_connect(event: &Event) -> Option<u64> {
+    match event {
+        Event::Control {
+            event:
+                ControlEvent::Connected { called_us, .. }
+                | ControlEvent::ConnectFailed { called_us, .. },
+            ..
+        } => Some(*called_us),
         _ => None,
     }
 }
@@ -1147,6 +1218,7 @@ impl Rig {
             receiver_stops: true,
             shows_geometry: true,
             keeps_batches: true,
+            planned_us: MS,
             probe_latency: Some(20 * MS),
             orientation: Some(Orientation::Portrait),
             scripts: VecDeque::from([script]),
@@ -1234,6 +1306,7 @@ impl Rig {
         self.send(Event::Start {
             session_id,
             control: Some(target()),
+            retry_seed: 0x4D42_0B35,
         });
         self.ui(UiEvent::AreaChanged(Some(area(800.0, 1200.0))));
         self.ui(UiEvent::DpiChanged(dpi(96)));
@@ -1355,6 +1428,25 @@ impl Rig {
 
     pub fn send(&self, event: Event) {
         self.outbox.send(event).expect("the inbox takes it");
+    }
+
+    /// Makes sure that the reconnect has started, whatever its schedule says.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn attempt(&mut self, subsystem: Subsystem) {
+        self.settle();
+        let state = self.state();
+        if let Some(attempt_id) = state.needed_attempt(subsystem) {
+            self.send(Event::AttemptDue {
+                session_id: SESSION,
+                subsystem,
+                attempt_id,
+            });
+        } else {
+            assert!(
+                super::support::reconnects(&state, subsystem),
+                "a reconnect is needed"
+            );
+        }
     }
 
     pub fn user(&self, event: UserEvent) {

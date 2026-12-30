@@ -19,7 +19,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, ControlEvent, GeometryReading, ReadRefusal, Report, Subsystem, UiEvent, UserEvent,
 };
 use rig::{finish, Mark, Method, Rig};
-use support::{button, dpi, motion, other_target, tap, Sim, MS};
+use support::{button, dpi, motion, other_target, reconnects, tap, Sim, MS};
 
 const S: u64 = 1_000 * MS;
 const MODES: [CoordinateMode; 2] = [CoordinateMode::Absolute, CoordinateMode::Both];
@@ -156,7 +156,7 @@ fn state(rig: &Rig) -> ControlState {
 }
 
 fn attempt(rig: &Rig) -> bool {
-    rig.state().needed_attempt(Subsystem::Control).is_some()
+    reconnects(&rig.state(), Subsystem::Control)
 }
 
 /// Situations 1 to 8 and 10: every kind, every mode with positions, every source, with and
@@ -183,7 +183,9 @@ fn every_error_of_the_metrics_has_one_meaning_whoever_asks() {
                         rig.stage().metrics_fail = None;
                     }
                     rig.clear();
-                    live(&mut rig, 3_300 * MS);
+                    // No reconnect has started before that.
+                    let is_lost = meaning(kind) == Meaning::Lost;
+                    live(&mut rig, if is_lost { 390 * MS } else { 3_300 * MS });
                     let calls = rig.calls(Method::Health)
                         + rig.calls(Method::Metrics)
                         + rig.calls(Method::Connect);
@@ -286,7 +288,7 @@ fn an_error_from_an_old_connection_does_not_close_the_new_one() {
             for request_id in [1, sim.geometry_request(), sim.state_request()] {
                 let reading = GeometryReading {
                     refusal: Some(ReadRefusal {
-                        kind,
+                        failure: kind.into(),
                         began_us: sim.now,
                     }),
                     ..GeometryReading::default()
@@ -299,7 +301,7 @@ fn an_error_from_an_old_connection_does_not_close_the_new_one() {
                 let check = ControlEvent::StateRead {
                     request_id,
                     began_us: sim.now,
-                    result: Err(kind),
+                    result: Err(kind.into()),
                 };
                 sim.send_control(old, check);
             }
@@ -500,9 +502,12 @@ fn a_health_check_that_never_finishes_ends_the_connection() {
     rig.fault(Fault::EventsLost(1));
     live(&mut rig, 500 * MS);
     assert!(!rig.is_open() && !attempt(&rig));
-    live(&mut rig, 3 * S);
-    assert!(attempt(&rig) && !rig.is_open());
-    assert!(rig.calls(Method::Health) <= 3);
+    while !attempt(&rig) {
+        assert!(rig.calls(Method::Health) <= 3 && !rig.is_open());
+        live(&mut rig, 10 * MS);
+    }
+    assert_eq!(rig.calls(Method::Health), 3);
+    assert_eq!(rig.calls(Method::Connect), 0);
     rig.check();
     rig.check_replay();
 }
@@ -613,8 +618,11 @@ fn a_waiting_read_is_not_made_after_a_fatal_error() {
         assert_eq!(Meaning::User(state(&rig)), meaning(kind));
         live(&mut rig, 3 * S);
         let failed = rig.times(|m| m == Method::Metrics, Mark::Returned)[0];
-        let later = rig.times(|m| m != Method::Release, Mark::Called);
+        let is_question = |m| !matches!(m, Method::Release | Method::Disconnect);
+        let later = rig.times(is_question, Mark::Called);
         assert!(later.iter().all(|at| *at < failed), "{kind:?}: {later:?}");
+        // Only the user can go on, and that needs another link (KI-34).
+        assert_eq!(rig.calls(Method::Disconnect), 1, "{kind:?}");
         rig.check();
         rig.check_replay();
     }

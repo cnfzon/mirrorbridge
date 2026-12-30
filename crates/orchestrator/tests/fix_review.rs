@@ -19,7 +19,8 @@ use mirrorbridge_orchestrator::{
 };
 use rig::{finish, Mark, Method, Point, Rig, Shared};
 use support::{
-    button, dpi, key, landscape, motion, other_target, tap, target, Auto, Sim, CENTER, MS, SESSION,
+    button, connect_failed, dpi, key, landscape, motion, other_target, tap, target, Auto, Sim,
+    CENTER, MS, SESSION,
 };
 
 fn ready(change: impl FnOnce(&mut MockScript)) -> Rig {
@@ -120,7 +121,8 @@ fn a_command_that_never_started_leaves_no_doubt() {
             vec![user(UserEvent::SelectControl(other_target()))],
             1,
         ),
-        ("retry", vec![user(UserEvent::RetryControl)], 0),
+        // The schedule makes this one, after its delay.
+        ("retry", vec![user(UserEvent::RetryControl)], 1),
         ("stop", vec![user(UserEvent::Stop), stopped], 0),
     ] {
         let mut rig = ready(|_| {});
@@ -145,6 +147,8 @@ fn a_command_that_never_started_leaves_no_doubt() {
         rig.run(3_000 * MS);
         assert_eq!(rig.executions(), 0, "{name}");
         assert_eq!(rig.calls(Method::Connect), connects, "{name}");
+        let starts = rig.state().automatic_starts(Subsystem::Control);
+        assert_eq!(starts, u64::from(name == "retry"), "{name}");
         assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{name}");
         assert!(rig.state().doubt().is_none(), "{name}: nothing was called");
         assert_eq!(rig.reports(Report::UnknownResult), 0, "{name}");
@@ -386,7 +390,7 @@ fn answer(sim: &Sim, says: Result<Option<bool>, ErrorKind>) -> Event {
         ControlEvent::StateRead {
             request_id,
             began_us,
-            result,
+            result: result.map_err(Into::into),
         },
     )
 }
@@ -463,7 +467,7 @@ fn an_unlock_that_is_older_than_the_lock_proves_nothing() {
             sim.control(ControlEvent::CommandFinished {
                 sequence,
                 delivery: Delivery::BackendAcknowledged,
-                error: (!is_event).then_some(ErrorKind::DeviceLocked),
+                error: (!is_event).then(|| ErrorKind::DeviceLocked.into()),
             });
             sim.locked = None;
             sim.run(10 * MS);
@@ -551,7 +555,7 @@ fn a_time_from_the_future_opens_nothing() {
                         sim.control(ControlEvent::CommandFinished {
                             sequence,
                             delivery: Delivery::NotSent,
-                            error: Some(ErrorKind::DeviceLocked),
+                            error: Some(ErrorKind::DeviceLocked.into()),
                         });
                     } else {
                         channel.report(&mut sim, &[(LOCKED, locked_us + AHEAD_US)]);
@@ -732,7 +736,7 @@ fn a_locked_release_counts_before_the_user_authorizes_again() {
             cleanup_id,
             attempt,
             began_us,
-            result,
+            result: result.map_err(Into::into),
         };
         let release = control_event(&sim, release);
         let authorized = Event::User {
@@ -760,7 +764,7 @@ fn a_locked_release_counts_before_the_user_authorizes_again() {
 /// the choice of the user are found in the same turn.
 #[test]
 fn a_failed_call_can_show_a_lock_too() {
-    let release = |sim: &mut Sim, kind| {
+    let release = |sim: &mut Sim, kind: ErrorKind| {
         let mut channel = Channel::of(sim);
         sim.auto = Auto::NONE;
         check_again(sim, &mut channel);
@@ -769,14 +773,14 @@ fn a_failed_call_can_show_a_lock_too() {
             cleanup_id,
             attempt,
             began_us: sim.now,
-            result: Err(kind),
+            result: Err(kind.into()),
         }
     };
-    let connect = |sim: &mut Sim, kind| {
+    let connect = |sim: &mut Sim, kind: ErrorKind| {
         sim.auto = Auto::NONE;
         sim.auto.release = true;
         sim.user(UserEvent::SelectControl(other_target()));
-        ControlEvent::ConnectFailed(kind)
+        connect_failed(kind)
     };
     type Fail<'a> = &'a dyn Fn(&mut Sim, ErrorKind) -> ControlEvent;
     let calls: [(&str, Fail); 2] = [("release", &release), ("connect", &connect)];
@@ -804,6 +808,8 @@ fn a_failed_call_can_show_a_lock_too() {
                 arrive(&mut sim, true, events);
                 sim.locked = None;
                 sim.auto = Auto::ALL;
+                // Nobody answered while it was off. The actor always does.
+                sim.control(ControlEvent::Disconnected);
                 sim.user(UserEvent::SelectControl(second_backend()));
                 wait_and_confirm(&mut sim);
                 let is_locked = kind == ErrorKind::DeviceLocked;
@@ -830,7 +836,7 @@ fn the_end_of_the_link_does_not_hide_a_locked_release() {
                 cleanup_id,
                 attempt,
                 began_us: sim.now,
-                result: Err(kind),
+                result: Err(kind.into()),
             };
             let failed = control_event(&sim, failed);
             let now = sim.now;
@@ -901,7 +907,7 @@ fn an_unlock_during_a_locked_release_is_not_waited_for() {
                     cleanup_id,
                     attempt,
                     began_us,
-                    result: Err(ErrorKind::DeviceLocked),
+                    result: Err(ErrorKind::DeviceLocked.into()),
                 };
                 let failed = control_event(&sim, failed);
                 let unlocked_us = began_us.saturating_add_signed(offset_us);
@@ -977,7 +983,7 @@ fn a_locked_connection_counts_before_the_end_of_its_channel() {
     sim.user(UserEvent::SelectControl(other_target()));
     let now = sim.now;
     let ended = Channel::of(&sim).read(&sim, &[(BackendEventKind::Disconnected, now)]);
-    let failed = ControlEvent::ConnectFailed(ErrorKind::DeviceLocked);
+    let failed = connect_failed(ErrorKind::DeviceLocked);
     let failed = control_event(&sim, failed);
     sim.send_batch(vec![ended, failed]);
     assert!(sim.has(ClosingCause::DeviceLocked));
@@ -999,7 +1005,7 @@ fn a_locked_release_and_a_lost_input_have_one_order() {
             cleanup_id,
             attempt,
             began_us: sim.now,
-            result: Err(ErrorKind::DeviceLocked),
+            result: Err(ErrorKind::DeviceLocked.into()),
         };
         let failed = control_event(&sim, failed);
         let session_id = sim.session;
@@ -1304,7 +1310,7 @@ fn a_backend_with_a_wrong_clock_is_asked_again() {
                 cleanup_id,
                 attempt,
                 began_us,
-                result: Err(ErrorKind::DeviceLocked),
+                result: Err(ErrorKind::DeviceLocked.into()),
             });
             let attempt = sim.state.needed_attempt(Subsystem::Control);
             assert!(attempt.is_some(), "{ahead_us} {tells:?}");
@@ -1351,7 +1357,7 @@ fn an_unlock_from_the_future_does_not_repeat_connections() {
             cleanup_id,
             attempt,
             began_us,
-            result: Err(ErrorKind::DeviceLocked),
+            result: Err(ErrorKind::DeviceLocked.into()),
         });
         assert_eq!(sim.state.needed_attempt(Subsystem::Control), None);
     }
@@ -1460,7 +1466,7 @@ fn a_locked_release_does_not_hide_the_last_news() {
                     cleanup_id,
                     attempt,
                     began_us: sim.now,
-                    result,
+                    result: result.map_err(Into::into),
                 },
             )
         };
@@ -1606,22 +1612,27 @@ fn a_lost_connection_still_tries_to_release() {
                 assert!(!rig.is_open(), "{context}");
                 let control = rig.state().snapshot().expect("a session").control;
                 assert_eq!(control.state, ControlState::Recovering, "{context}");
-                rig.run(1_100 * MS);
+                let until = rig.now() + 5_000 * MS;
+                while rig.calls(Method::Connect) == 0 && rig.now() < until {
+                    rig.run(MS);
+                }
                 // The channel of a dead link says so in the same moment.
                 let expected = (link != "is dead").then_some(start);
-                let releases = rig.times(|m| m == Method::Release, Mark::Called);
+                let connects = rig.times(|m| m == Method::Connect, Mark::Called);
+                // The delay counts from the end of the link, so the release that hangs is
+                // given up first.
+                assert_eq!(connects.len(), 1, "{context}");
+                let mut releases = rig.times(|m| m == Method::Release, Mark::Called);
+                releases.retain(|at| *at < connects[0]);
                 assert_eq!(releases, Vec::from_iter(expected), "{context}");
                 if link == "works" {
                     assert_eq!(rig.phone().pressed(), 0, "{context}");
                 }
-                // The connection is rebuilt in any case, and S5 decides when.
-                let attempt = rig.state().needed_attempt(Subsystem::Control);
-                assert!(attempt.is_some(), "{context}");
+                // The connection is rebuilt in any case, after its delay.
+                assert!(connects[0] >= start + 400 * MS, "{context}");
                 assert_eq!(rig.calls(Method::Health), 0, "{context}");
-                assert_eq!(rig.calls(Method::Connect), 0, "{context}");
                 assert!(!rig.is_open(), "{context}");
                 rig.stage().stuck.release = false;
-                rig.user(UserEvent::RetryControl);
                 confirm_and_wait(&mut rig);
                 assert_eq!(rig.calls(Method::Connect), 1, "{context}");
                 assert_eq!(rig.is_open(), delivery != Delivery::Unknown, "{context}");
@@ -1930,7 +1941,7 @@ fn stale_geometry_counts_without_a_connection() {
         sim.control(ControlEvent::CommandFinished {
             sequence,
             delivery: Delivery::BackendAcknowledged,
-            error: Some(ErrorKind::StaleGeometry),
+            error: Some(ErrorKind::StaleGeometry.into()),
         });
         if !is_ended_first {
             sim.observe(receiver.read());
@@ -1997,7 +2008,7 @@ fn a_lost_link_does_not_hide_a_lost_authorization() {
         sim.control(ControlEvent::CommandFinished {
             sequence,
             delivery: Delivery::BackendAcknowledged,
-            error: Some(kind),
+            error: Some(kind.into()),
         });
         sim.run(100 * MS);
         assert!(sim.has(ClosingCause::AuthorizationRequired), "{kind:?}");
@@ -2021,11 +2032,14 @@ fn try_again_does_not_answer_a_failure_that_nobody_saw() {
         rig.stage().is_manual = false;
         rig.fault(Fault::Disconnect);
         rig.user(UserEvent::RetryControl);
-        rig.run(1_000 * MS);
+        rig.run(390 * MS);
         assert_eq!(rig.calls(Method::Connect), 0, "{kind:?}");
         rig.user(UserEvent::RetryControl);
+        rig.settle();
+        assert_eq!(rig.calls(Method::Connect), 1, "{kind:?}");
         rig.run(1_000 * MS);
         assert_eq!(rig.calls(Method::Connect), 1, "{kind:?}");
+        assert_eq!(rig.state().automatic_starts(Subsystem::Control), 0);
         rig.check();
         rig.check_replay();
     }

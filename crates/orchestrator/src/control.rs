@@ -2,7 +2,7 @@
 
 use mirrorbridge_contracts::{
     BackendEventKind, BackendKind, Capabilities, CommandIdentity, ControlState, CoordinateMode,
-    Counter, RecoveryReason,
+    RecoveryReason,
 };
 use mirrorbridge_control::{CommandValidator, EventSnapshot, SlotReading};
 
@@ -10,6 +10,7 @@ use crate::event::{ControlTarget, DeviceHandle};
 use crate::heartbeat::Heartbeat;
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
+use crate::retry::Retry;
 
 /// An event that nobody read for so long counts as lost (ADR-0004, point 7).
 /// `[ASSUMPTION]`
@@ -74,6 +75,18 @@ impl RunningCommand {
     }
 }
 
+/// What the backend holds, whether it can still be used or not (KI-34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// Nothing.
+    Closed,
+    /// Perhaps a link, so `disconnect` is needed.
+    Open,
+    /// `disconnect` was requested, and its end is still to come. There is only one for each
+    /// connection, and nothing new begins before.
+    Closing,
+}
+
 /// How much of the event channel was already processed. The counters of one
 /// connection never go back, so a repeated or older snapshot contains no news.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,8 +135,7 @@ pub(crate) struct Control {
 
     /// 0 before the first attempt.
     pub epoch: u64,
-    /// The backend may still hold a link, so `disconnect` is needed.
-    pub open: bool,
+    pub link: Link,
     pub connecting: bool,
     /// The connection can be used.
     pub connected: bool,
@@ -168,13 +180,18 @@ pub(crate) struct Control {
     pub last_sequence: u64,
     pub running: Option<RunningCommand>,
 
-    /// The reconnect that the state asks for.
-    pub attempt: Option<u64>,
-    pub automatic_starts: Counter,
+    /// A release of this connection succeeded, and none failed since.
+    pub has_released: bool,
+    /// When the locked phone refused, while control waits for a reported unlock.
+    pub refused_us: u64,
+    /// When the state last heard that events are missing.
+    pub lost_us: Option<u64>,
+    /// When it tries again.
+    pub retry: Retry,
 }
 
 impl Control {
-    pub const fn new(target: Option<ControlTarget>) -> Self {
+    pub const fn new(target: Option<ControlTarget>, retry_seed: u64) -> Self {
         Self {
             target,
             replacement: None,
@@ -185,7 +202,7 @@ impl Control {
             recovery: None,
             was_ready: false,
             epoch: 0,
-            open: false,
+            link: Link::Closed,
             connecting: false,
             connected: false,
             is_dying: false,
@@ -218,8 +235,10 @@ impl Control {
             target_confirmed: false,
             last_sequence: 0,
             running: None,
-            attempt: None,
-            automatic_starts: Counter::new(),
+            has_released: false,
+            refused_us: 0,
+            lost_us: None,
+            retry: Retry::of_control(retry_seed),
         }
     }
 
@@ -367,13 +386,12 @@ impl Control {
     pub fn begin_connection(&mut self, epoch: u64) {
         self.end_connection();
         self.epoch = epoch;
-        self.attempt = None;
         self.min_revision = 0;
         self.seen = Seen::default();
         self.last_sequence = 0;
         self.pace = Pace::new();
         self.connecting = true;
-        self.open = true;
+        self.link = Link::Open;
     }
 
     /// The connection cannot be used any more.
@@ -387,6 +405,8 @@ impl Control {
         self.validation = Validation::NotNeeded;
         self.owes_proof = false;
         self.heartbeat = Heartbeat::NONE;
+        self.has_released = false;
+        self.retry.end_span();
     }
 
     /// The mode of a connection that can be used.
@@ -396,6 +416,12 @@ impl Control {
 
     pub fn is_ready(&self) -> bool {
         self.state == ControlState::Ready
+    }
+
+    /// Another connection follows anyway, because the user wants it. So nothing that the old one
+    /// still says can change the plan. What it says about the phone counts.
+    pub fn is_leaving(&self) -> bool {
+        self.replacement.is_some() || self.retry.is_users()
     }
 
     /// Only the user can leave these states.

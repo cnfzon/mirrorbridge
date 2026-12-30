@@ -10,3 +10,4 @@ cc 0fdf8ee27a193be04938ddb52194cee32b15efdcd500636d31614ed5b9c10343 # shrinks to
 cc 3bd2300b8d36394e65c53df0c44c65c4ec1900408e1371708ab14b8e0bd45dd2 # shrinks to [Sleep(9, 249000, Tap), World(Command(Tap)), World(Command(Tap))]
 cc da49c805e88fdc40f401f10fe93d20bf2990f329f184de34f396e5ac48a5ba10 # shrinks to [World(Command(Tap)), Sleep(12, 249000, Tap), World(Command(Tap))]
 cc 7377a3818fda64c8b1e308a86247a0cacef2f233080e246ff61938ebeaf30fa0 # shrinks to [Noise(18446744073709551615, Tap), Sleep(4, 249000, Tap), World(Command(Tap))]
+cc 8622835f238170ec55e408ccbb774f4d98f29aa889c96169e5e448a36fd83392 # The thread slept between the call of connect and the look at the clock

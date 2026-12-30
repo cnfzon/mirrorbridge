@@ -17,7 +17,7 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::{backend_events, mock::Fault};
 use mirrorbridge_orchestrator::{ClosingCause, ControlEvent, GeometryReading, Subsystem, UiEvent};
 use rig::{Mark, Method, Rig};
-use support::{dpi, motion, tap, Sim, MS};
+use support::{dpi, motion, reconnects, tap, Sim, MS};
 
 const S: u64 = 1_000 * MS;
 const LIMIT: u64 = 1_500 * MS;
@@ -41,7 +41,7 @@ fn failures(rig: &Rig) -> Option<u8> {
 }
 
 fn is_lost(rig: &Rig) -> bool {
-    rig.state().needed_attempt(Subsystem::Control).is_some()
+    reconnects(&rig.state(), Subsystem::Control)
 }
 
 /// So many checks have failed, and the next one runs since the returned time.
@@ -170,18 +170,22 @@ fn a_late_report_never_opens_input() {
             oversleep(&mut rig, began + LIMIT + late, heard);
             rig.stage().stuck.health = false;
             rig.stage().health_us = 0;
-            for _ in 0..160 {
-                rig.frame();
-                rig.run(10 * MS);
-            }
             let is_good = late == 0;
+            for _ in 0..160 {
+                if rig.calls(Method::Connect) == 0 || is_good {
+                    rig.frame();
+                    rig.run(10 * MS);
+                    assert!(is_good || !rig.is_open(), "{mode:?}, {late} us late");
+                }
+            }
             let causes = rig.state().closing_causes();
             assert_eq!(
                 rig.is_open(),
                 is_good,
                 "{mode:?}, {late} us late: {causes:?}"
             );
-            assert_eq!(is_lost(&rig), !is_good, "{mode:?}, {late} us late");
+            let connects = rig.calls(Method::Connect);
+            assert_eq!(connects, usize::from(!is_good), "{mode:?}, {late} us late");
             let id = rig.give(None, motion());
             rig.run(60 * MS);
             assert_eq!(

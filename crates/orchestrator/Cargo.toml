@@ -38,5 +38,9 @@ harness = false
 name = "actor"
 harness = false
 
+[[bench]]
+name = "retry"
+harness = false
+
 [lints]
 workspace = true

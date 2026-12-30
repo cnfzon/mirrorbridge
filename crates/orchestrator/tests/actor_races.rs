@@ -212,7 +212,19 @@ fn check_one(rig: &Rig, ids: [u64; 2], log: &Log, at: usize, news: News) {
         .filter(|id| rig.delivery(**id) == Some(Delivery::Unknown));
     assert_eq!(unknown.count(), dropped.len(), "{context}");
     if news.loses_the_link() {
-        assert!(!rig.is_open(), "{context}");
+        // It may open again on the next connection.
+        let gates = rig.stage().gates.clone();
+        assert!(
+            gates.iter().any(|(at, opens)| !opens && *at >= now),
+            "{context}"
+        );
+        // One reconnect after at most 600 ms, if the run is long enough to see it.
+        let has_time = now + 700 * MS < rig.now();
+        let connects = usize::from(news == News::Disconnect && has_time);
+        assert!(
+            rig.calls(Method::Connect) == connects || !has_time,
+            "{context}"
+        );
     }
     if news == News::Stop {
         let (end, _) = rig.stage().ends[0];

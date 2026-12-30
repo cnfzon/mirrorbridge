@@ -31,7 +31,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rig::{Mark, Method, Rig};
-use support::{button, dpi, motion, scroll, tap, Sim, CENTER, MS};
+use support::{button, dpi, motion, reconnects, scroll, tap, Sim, CENTER, MS};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0741;
@@ -102,7 +102,7 @@ fn state(rig: &Rig) -> ControlState {
 }
 
 fn is_lost(rig: &Rig) -> bool {
-    rig.state().needed_attempt(Subsystem::Control).is_some()
+    reconnects(&rig.state(), Subsystem::Control)
 }
 
 // --- S1 -------------------------------------------------------------------------------
@@ -156,6 +156,7 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
     let fatal = Met::new("the connection is over");
     let harmless = Met::new("only the metrics are missing");
     let went_on = Met::new("a relative command went on without metrics");
+    let went_on_later = Met::new("a new connection followed after its delay");
     let doubts = Met::new("a doubt stayed");
     let together = Met::new("the connection ended at the same time");
     let replaced = Met::new("a newer barrier did not need the answer");
@@ -267,14 +268,37 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
                     .any(|(_, note)| matches!(note, rig::Note::Call(m, Mark::Called) if method(*m)))
             };
             let executes = after(|m| matches!(m, Method::Execute(_)));
-            let connects = after(|m| m == Method::Connect);
+            // What the dead connection still got, and when the next one began.
+            let (ended, next_at) = {
+                let stage = rig.stage();
+                let calls = stage.journal[failed..].iter();
+                let mut calls = calls.filter_map(|(at, note)| match note {
+                    rig::Note::Call(method, Mark::Called) => Some((*at, *method)),
+                    _ => None,
+                });
+                let mut ended = Vec::new();
+                let next = calls.find(|(_, method)| {
+                    if *method != Method::Connect {
+                        ended.push(*method);
+                    }
+                    *method == Method::Connect
+                });
+                (ended, next.map(|(at, _)| at))
+            };
             prop_assert_eq!(rig.state().doubt().is_some(), had_doubt);
             doubts.count(had_doubt);
             if ends_link(kind) || disconnects {
                 fatal.count(true);
-                prop_assert!(!executes, "a command after {:?}", kind);
-                let asks = after(|m| matches!(m, Method::Health | Method::Metrics));
-                prop_assert!(!asks && !connects, "a call after {:?}", kind);
+                let is_quiet = |m: &Method| matches!(m, Method::Release | Method::Disconnect);
+                prop_assert!(ended.iter().all(is_quiet), "a call after {:?}", kind);
+                if let Some(at) = next_at {
+                    prop_assert!(!needs_user(kind), "a reconnect after {:?}", kind);
+                    prop_assert!(at >= failed_at + 400 * MS, "a reconnect at {}", at);
+                    went_on_later.count(true);
+                    rig.check();
+                    rig.check_replay();
+                    return Ok(());
+                }
                 prop_assert!(!rig.is_open());
                 prop_assert_eq!(needs_user(kind), !is_lost(&rig), "{:?}", state(&rig));
                 prop_assert_ne!(state(&rig), ControlState::Ready);
@@ -295,6 +319,7 @@ fn s1_a_fatal_error_of_the_metrics_stops_input_whoever_asked() {
     fatal.at_least(30_000);
     harmless.at_least(50_000);
     went_on.at_least(5_000);
+    went_on_later.at_least(5_000);
     doubts.at_least(10_000);
     replaced.at_least(10_000);
     together.at_least(5_000);
@@ -363,7 +388,7 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
                 sim.control(ControlEvent::StateRead {
                     request_id: sim.state_request(),
                     began_us: sim.state_request_us(),
-                    result: Err(ErrorKind::Transient),
+                    result: Err(ErrorKind::Transient.into()),
                 });
                 sim.wait(S);
             }
@@ -417,13 +442,13 @@ fn s2_only_a_report_in_time_speaks_for_the_connection() {
             let event = ControlEvent::StateRead {
                 request_id,
                 began_us,
-                result: error.map_or_else(|| Ok(Box::new(reading)), Err),
+                result: error.map_or_else(|| Ok(Box::new(reading)), |kind| Err(kind.into())),
             };
             sim.control(event);
             let is_in_time = (began_us..=began_us + LIMIT).contains(&made_us);
             let now_open = sim.is_open();
             let count = sim.state.failed_checks();
-            let is_over = sim.state.needed_attempt(Subsystem::Control).is_some();
+            let is_over = sim.reconnects(Subsystem::Control);
             let is_answer = matches!(says, Says::Good | Says::Locked | Says::Unclear);
             if is_answer && !is_in_time {
                 late_good.count(says == Says::Good);
@@ -826,7 +851,7 @@ fn s4_only_a_new_check_opens_input_after_a_lock() {
                 {
                     continue;
                 }
-                if sim.state.needed_attempt(Subsystem::Control).is_some() {
+                if sim.reconnects(Subsystem::Control) {
                     sim.attempt(Subsystem::Control);
                     (is_checked, before) = (false, 0);
                 }
@@ -887,7 +912,7 @@ fn s4_only_a_new_check_opens_input_after_a_lock() {
                         sim.control(ControlEvent::StateRead {
                             request_id: asked,
                             began_us: sim.state_request_us(),
-                            result: Err(kind),
+                            result: Err(kind.into()),
                         });
                     }
                     Turn::OldAnswer => {
@@ -904,7 +929,7 @@ fn s4_only_a_new_check_opens_input_after_a_lock() {
                         let result = if is_good {
                             read(&sim, Some(false), false)
                         } else {
-                            Err(ErrorKind::HardwareUnsupported)
+                            Err(ErrorKind::HardwareUnsupported.into())
                         };
                         let view = (sim.view(), sim.causes(), sim.state.failed_checks());
                         sim.send_control(

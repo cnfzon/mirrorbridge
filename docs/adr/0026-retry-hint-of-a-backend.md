@@ -1,11 +1,12 @@
 # ADR-0026: How long a backend may ask to wait
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-29, option D, by the maintainer in Master Task 007.5, section B3
 - Date: 2026-12-29
-- Would amend: [ADR-0006](0006-session-derivation.md), retry rules
+- Amends: [ADR-0006](0006-session-derivation.md), retry rules
 - Classification: Gap in the specification (CR-46)
 
-The maintainer rejected a cut at 60 s and prefers option D. Nothing here is implemented. The limit of 5 minutes is `[ASSUMPTION]`.
+The maintainer rejected a cut at 60 s and chose option D. Step S5 implements it. The limit of 5 minutes is `[ASSUMPTION]`.
 
 ## Original requirement
 
@@ -13,7 +14,7 @@ Specification, section 2.5: `ControlError` has `retry_after_ms: Option<u64>`. No
 
 ## Evidence of the conflict
 
-The value is lost before the reducer sees it (CR-44, [error matrix](../phase-1b3-s5-design.md#4-errors-on-their-way-to-the-state)). The first design of S5 cut it at 60 s. Then the application would ask again at a time at which the backend has said that it is useless, and each such attempt would use the budget.
+Before S5, the value was lost before the reducer saw it (CR-44, [error matrix](../phase-1b3-s5-design.md#4-errors-on-their-way-to-the-state)). The first design of S5 cut it at 60 s. Then the application would ask again at a time at which the backend has said that it is useless, and each such attempt would use the budget.
 
 ## Proposed change
 
@@ -44,6 +45,8 @@ The value is lost before the reducer sees it (CR-44, [error matrix](../phase-1b3
 | 59,999; 60,000; 60,001 | The same value | None |
 | 300,000 | 300,000 | None |
 | 300,001; `u64::MAX` | None, the user | None |
+
+**If the wait of a backend ever has to be kept,** and not only makes sense, that needs a contract of its own. Today every hint is advice, and only therefore may the user drop it.
 
 With a refusal by a locked phone, the 5 minutes of [ADR-0024](0024-retries-while-the-phone-is-locked.md) win: a hint of 300,000 ms then ends in the pause. The window, the cooldown and the wait of a lock can only move these times later. The stream has no hint, because the receiver reports no `ControlError`.
 

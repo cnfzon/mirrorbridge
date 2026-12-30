@@ -314,7 +314,7 @@ fn forge(sim: &Sim, owner: Owner, forged: Forged, answered: Option<u64>) -> Opti
         _ => ControlEvent::StateRead {
             request_id,
             began_us,
-            result: error.map_or_else(|| Ok(Box::new(reading)), Err),
+            result: error.map_or_else(|| Ok(Box::new(reading)), |kind| Err(kind.into())),
         },
     };
     Some(Event::Control {
@@ -358,7 +358,7 @@ fn p16_only_the_check_that_was_asked_for_can_answer() {
                                     sim.control(ControlEvent::StateRead {
                                         request_id,
                                         began_us,
-                                        result: Err(ErrorKind::Transient),
+                                        result: Err(ErrorKind::Transient.into()),
                                     });
                                     answered = Some(request_id);
                                     answers.set(answers.get() + 1);

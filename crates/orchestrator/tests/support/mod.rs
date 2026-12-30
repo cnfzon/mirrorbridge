@@ -18,7 +18,7 @@ use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, reduce_batch, ClosingCause, ClosingCauses, CommandOutcome,
     CommandResult, ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport,
-    Frame, GeometryReading, InputIdentity, OrientationReading, OrientationRecords,
+    Failure, Frame, GeometryReading, InputIdentity, OrientationReading, OrientationRecords,
     OrientationSource, PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof,
     SenderAppearance, State, StateReading, StreamEvent, Subsystem, TargetConfirmation,
     TransformValidity, Transition, UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED,
@@ -109,6 +109,15 @@ pub fn other_target() -> ControlTarget {
     }
 }
 
+/// The other backend of the same phone.
+#[allow(dead_code)] // Not every test binary uses it.
+pub fn second_target() -> ControlTarget {
+    ControlTarget {
+        backend: BackendKind::Wda,
+        ..target()
+    }
+}
+
 pub fn capabilities(mode: CoordinateMode) -> Capabilities {
     Capabilities {
         coordinate_mode: mode,
@@ -138,6 +147,15 @@ pub fn size(width_px: u32, height_px: u32) -> PixelSize {
         width_px,
         height_px,
     }
+}
+
+/// An automatic reconnect waits, or it has started and has no result yet.
+#[allow(dead_code)] // Not every test binary uses it.
+pub fn reconnects(state: &State, subsystem: Subsystem) -> bool {
+    state.retry_status(subsystem).is_some_and(|status| {
+        let is_running = status.is_trying && status.automatic_starts > 0;
+        is_running || status.next_start_us.is_some()
+    })
 }
 
 /// CR-14. A request to the receiver is of use if its report would count in the next
@@ -319,6 +337,7 @@ pub struct Sim {
     pub state: State,
     pub now: u64,
     pub session: u128,
+    pub retry_seed: u64,
     pub auto: Auto,
     /// Every effect and its time.
     pub log: Vec<(u64, Effect)>,
@@ -361,12 +380,21 @@ pub struct Sim {
     pub tape: Option<Vec<Moment>>,
 }
 
+/// `connect` failed. The backend was called as soon as the state asked for it.
+pub fn connect_failed(failure: impl Into<Failure>) -> ControlEvent {
+    ControlEvent::ConnectFailed {
+        called_us: 0,
+        failure: failure.into(),
+    }
+}
+
 impl Sim {
     pub fn new(mode: CoordinateMode) -> Self {
         Self {
             state: State::new(),
             now: 1_000_000,
             session: SESSION,
+            retry_seed: 0x4D42_0B35,
             auto: Auto::ALL,
             log: Vec::new(),
             history: VecDeque::new(),
@@ -423,6 +451,7 @@ impl Sim {
         self.send(Event::Start {
             session_id: self.session,
             control,
+            retry_seed: self.retry_seed,
         });
         self.ui(UiEvent::AreaChanged(Some(area(800.0, 1200.0))));
         self.ui(UiEvent::DpiChanged(dpi(96)));
@@ -596,11 +625,29 @@ impl Sim {
         })
     }
 
+    /// A reconnect waits, or it has started and has no result yet.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn reconnects(&self, subsystem: Subsystem) -> bool {
+        reconnects(&self.state, subsystem)
+    }
+
+    /// When a receiver was started, except by a new session.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn receiver_starts(&self) -> Vec<u64> {
+        let starts = self
+            .log
+            .iter()
+            .filter(|(_, effect)| matches!(effect, Effect::StartReceiver { stream_epoch, .. } if *stream_epoch > 1));
+        starts.map(|(at_us, _)| *at_us).collect()
+    }
+
+    /// Makes sure that the reconnect has started, whatever its schedule says.
     pub fn attempt(&mut self, subsystem: Subsystem) -> Vec<Effect> {
-        let attempt_id = self
-            .state
-            .needed_attempt(subsystem)
-            .expect("a reconnect is needed");
+        let Some(attempt_id) = self.state.needed_attempt(subsystem) else {
+            // Its time had come already.
+            assert!(self.reconnects(subsystem), "a reconnect is needed");
+            return Vec::new();
+        };
         self.send(Event::AttemptDue {
             session_id: self.session,
             subsystem,
@@ -608,7 +655,7 @@ impl Sim {
         })
     }
 
-    /// Reconnects the stream after it was lost, as the scheduler of P1B-3 will.
+    /// Reconnects the stream after it was lost, without a wait.
     pub fn reconnect_stream(&mut self, same_device: Option<SameDeviceProof>) {
         self.attempt(Subsystem::Stream);
         self.connect_sender(same_device);
@@ -779,6 +826,7 @@ impl Sim {
         self.control(ControlEvent::Connected {
             capabilities,
             reports_events,
+            called_us: 0,
         });
     }
 
@@ -795,7 +843,7 @@ impl Sim {
                 cleanup_id,
                 attempt,
                 began_us: self.now,
-                result,
+                result: result.map_err(Into::into),
             },
         );
     }
@@ -1263,6 +1311,13 @@ pub fn check_invariants(state: &State) -> Result<(), &'static str> {
         state.doubt().is_none() || inputs.control != ControlState::Ready,
         "a doubt excludes Ready",
     )?;
+    let is_trying = state
+        .retry_status(Subsystem::Control)
+        .is_some_and(|status| status.is_trying);
+    ensure(
+        inputs.control != ControlState::Ready || !is_trying,
+        "Ready needs a connection that has answered a check",
+    )?;
     if inputs.control == ControlState::Disabled {
         ensure(
             [
@@ -1371,6 +1426,12 @@ pub fn check_transition(
     if old.session_id != new.session_id {
         return Ok(());
     }
+    ensure(
+        new.control.state != ControlState::Ready
+            || count(|e| matches!(e, Effect::Connect { .. } | Effect::Disconnect { .. })) == 0
+            || new.lifecycle != SessionLifecycle::Running,
+        "Ready needs a connection",
+    )?;
     // P1B2-P13-02. Several visible changes can happen in one catch-up.
     let same = SessionSnapshot {
         revision: old.revision,

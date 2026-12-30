@@ -15,8 +15,8 @@ use mirrorbridge_orchestrator::{
     Subsystem, TestCounter, UiEvent, UserEvent, STOP_LIMIT_US,
 };
 use support::{
-    acknowledgement, area, button, dpi, key, landscape, motion, target, Auto, Sim, LANDSCAPE_FRAME,
-    MS,
+    acknowledgement, area, button, connect_failed, dpi, key, landscape, motion, target, Auto, Sim,
+    LANDSCAPE_FRAME, MS,
 };
 
 const PROOF: Option<SameDeviceProof> = Some(SameDeviceProof::for_test());
@@ -39,17 +39,17 @@ fn stream_live_and_control_disconnected() {
     let mut sim = Sim::active(CoordinateMode::Relative);
     let stream_epoch = sim.stream_epoch();
     sim.clear();
+    sim.auto.connect = false;
     report(&mut sim, BackendEventKind::Disconnected);
     sim.run(5_000 * MS);
     let view = sim.view();
     assert_eq!(view.presentation.stream, StreamState::Live);
     assert_eq!(view.state, SessionState::Degraded);
     assert_eq!(sim.stream_epoch(), stream_epoch);
-    assert!(
-        sim.log.is_empty(),
-        "the stream is not touched: {:?}",
-        sim.log
-    );
+    let touches_control =
+        |e: &Effect| matches!(e, Effect::Disconnect { .. } | Effect::Connect { .. });
+    assert_eq!(sim.log.len(), 1, "the stream is not touched: {:?}", sim.log);
+    assert_eq!(sim.count(touches_control), 1);
 }
 
 #[test]
@@ -139,9 +139,9 @@ fn lock_during_a_gesture() {
             BackendEventKind::DeviceUnlocked,
         ],
     );
-    sim.observe(both);
     sim.auto.release = true;
-    sim.attempt(Subsystem::Control);
+    sim.observe(both);
+    assert_eq!(sim.state.automatic_starts(Subsystem::Control), 1);
     sim.run(300 * MS);
     assert!(sim.is_open(), "{:?}", sim.causes());
 }
@@ -153,7 +153,7 @@ fn authorization_loss_during_a_reconnect() {
     report(&mut sim, BackendEventKind::Disconnected);
     sim.auto.connect = false;
     sim.attempt(Subsystem::Control);
-    sim.control(ControlEvent::ConnectFailed(ErrorKind::AuthExpired));
+    sim.control(connect_failed(ErrorKind::AuthExpired));
     assert_eq!(sim.view().control.state, ControlState::Unauthorized);
     assert_eq!(sim.view().state, SessionState::Reconnecting);
     sim.reconnect_stream(PROOF);
@@ -231,7 +231,7 @@ fn old_callbacks_after_a_new_session() {
         let lost = snapshot(&sim, &[BackendEventKind::AuthorizationLost]);
         for event in [
             ControlEvent::Observed(Box::new(lost)),
-            ControlEvent::ConnectFailed(ErrorKind::AuthExpired),
+            connect_failed(ErrorKind::AuthExpired),
             ControlEvent::Disconnected,
         ] {
             sim.send(Event::Control {
@@ -320,12 +320,12 @@ fn a_counter_ends() {
             // Uses every counter again and again. `Sim` checks that none goes back.
             for round in 0..4 {
                 sim.stream(StreamEvent::TransportClosed);
-                if sim.state.needed_attempt(Subsystem::Stream).is_some() {
+                if sim.reconnects(Subsystem::Stream) {
                     sim.reconnect_stream(PROOF);
                 }
                 sim.ui(UiEvent::DpiChanged(dpi(100 + round)));
                 report(&mut sim, BackendEventKind::Disconnected);
-                if sim.state.needed_attempt(Subsystem::Control).is_some() {
+                if sim.reconnects(Subsystem::Control) {
                     sim.attempt(Subsystem::Control);
                 }
                 sim.run(300 * MS);
@@ -433,7 +433,7 @@ fn a_recorded_trace_is_the_same_on_every_platform() {
     });
     assert_eq!(
         hash,
-        0x711F_ACC9_E7EC_2281,
+        0x6502_E052_EC71_C882,
         "{hash:#x}, {} effects",
         sim.log.len()
     );

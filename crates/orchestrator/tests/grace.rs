@@ -247,6 +247,7 @@ fn a_start_in_the_batch_that_ends_the_old_session_counts() {
     let start = Event::Start {
         session_id: sim.session + 1,
         control: None,
+        retry_seed: 0x4D42_0B35,
     };
     let next = Some(sim.session + 1);
     for batch in [

@@ -44,6 +44,14 @@
 //! short to wait. Three failures in a row end the connection. What a check finds out for
 //! certain, such as a locked phone, counts at once (ADR-0016).
 //!
+//! # Retries
+//!
+//! The stream and control each have a budget and a schedule in the state. An automatic
+//! start is decided at the end of a transition, after everything that arrived with it. It
+//! sends no command again and ends no doubt, no owed release and no lock.
+//! [`State::retry_status`] shows a copy of the schedule (ADR-0006, ADR-0014, ADR-0024 to
+//! ADR-0027).
+//!
 //! # Limits
 //!
 //! - Epochs, cleanup IDs, probe IDs and request IDs belong to the process. They are never
@@ -58,9 +66,8 @@
 //!
 //! # Not implemented yet
 //!
-//! Delays between reconnects and every way out of a [`Doubt`] belong to later steps of
-//! P1B-3. Until then, the state only says which reconnect is needed, and a doubt keeps input
-//! closed.
+//! Every way out of a [`Doubt`] belongs to the next step of P1B-3. Until then, a doubt keeps
+//! input closed until the process ends, also after a reconnect.
 
 mod actor;
 mod admission;
@@ -79,6 +86,7 @@ mod liveness;
 mod pace;
 mod queue;
 mod reducer;
+mod retry;
 mod session;
 mod state;
 
@@ -88,8 +96,8 @@ pub use cleanup::ReleaseOwner;
 pub use coalesce::merge_relative;
 pub use effect::{Effect, PresentationRequest, Report, MAX_BATCH_EFFECTS, MAX_EFFECTS};
 pub use event::{
-    ControlEvent, ControlTarget, DeviceHandle, Event, OtherTraffic, SenderAppearance, StateReading,
-    StreamEvent, Subsystem, UiEvent, UserEvent, MAX_BATCH_EVENTS,
+    ControlEvent, ControlTarget, DeviceHandle, Event, Failure, OtherTraffic, SenderAppearance,
+    StateReading, StreamEvent, Subsystem, UiEvent, UserEvent, MAX_BATCH_EVENTS,
 };
 pub use evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 pub use gate::{ClosingCause, ClosingCauses};
@@ -114,6 +122,7 @@ pub use queue::{
 pub use reducer::{
     next_deadline, reduce, reduce_batch, Transition, GRACE_US, RELEASE_LIMIT_US, STOP_LIMIT_US,
 };
+pub use retry::RetryStatus;
 pub use session::SessionInputs;
 #[cfg(feature = "test-fixtures")]
 pub use state::TestCounter;

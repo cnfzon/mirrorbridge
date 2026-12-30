@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,031 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 74 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening), 100,000 cases each. One fixed grid of 163,216 cases, and three groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,286 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 84 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54)), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -48,17 +48,17 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
-| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 10 | 10 | 10 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 23 | 23 | 23 | 0 |
+| RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 11 | 11 | 11 | 0 |
 | RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 21 (4 partly) | 21 | 21 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 24 | 24 | 24 | 0 |
-| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 9 | 9 | 9 | 0 |
+| RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 15 | 15 | 15 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **86** (5 partly) | **86** | **86** | **0** |
+| **Total** | | | | **122** | **94** (4 partly) | **94** | **94** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
-The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. Of the 38 that belong to P1B-2, 37 pass and one is partly implemented. D3-13 of P1B-3 passes since step S2.
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. The 38 that belong to P1B-2 pass, P08-02 since step S5 of P1B-3. Of the four of P1B-3, D3-13 passes since step S2 and P08-03 since step S5.
 
 ## Tests of P1B-3, step S1
 
@@ -244,9 +244,9 @@ The invariants of the [crate](../crates/orchestrator/README.md#invariants) are c
 | P7, P11, geometry and late evidence | P9 with old layouts, answers and pictures | — |
 | P8, doubts | P3 | The end of a doubt, S6 |
 | P9, order of closing causes | `actor_together.rs`, P10 | — |
-| P10, repeated events | Partly: P9 and the inbox | Repeated reconnects, S5 |
+| P10, repeated events | P9 and the inbox, and `three_failures.rs` for repeated reconnects since S5 | — |
 | RT-06-09, a stop | P15 | — |
-| Long traces | The long sequences | Reconnects after a backoff, S5. Heartbeats run in all of them since S4. |
+| Long traces | The long sequences. Heartbeats run in all of them since S4, and reconnects after a delay since S5. | — |
 
 ### Older tests that changed in step S3
 
@@ -314,6 +314,177 @@ Master Task 007.4.1 added 60 test functions, all of them in virtual time.
 Each has a small model of its own and minimum counts. CI uses the seed 1296172865 (`0x4D420741`). The final code also passed with 20261229 and 7004104. To run one again: `SAFETY_SEED=7004104 SAFETY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test safety_properties s3 -- --nocapture`.
 
 The tests that had to change are listed in the [record of the step](phase-1b3-s4-design.md#11-tests-that-had-to-change).
+
+## Tests of P1B-3, step S5
+
+The clock is virtual, the phone and the receiver are models, and the backend is the mock. **Nothing here is a measurement of a real reconnect.**
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 8 PASS, and P1B2-P08-02 and P08-03 | [Page of the contracts](phase-1b3-s5-contracts.md) |
+| The arithmetic: vectors of the delay, budget, window, cooldown, hints, lock, span | 12 unit tests | `src/retry.rs` |
+| The schedules of both sides with the reducer, ADR-0014, ADR-0025, ADR-0027 | 34 test functions | `retry.rs` |
+| The locked phone and the hints, ADR-0024 and ADR-0026, the bound of 110 starts | 32 | `retry_locks.rs` |
+| KI-36, before and after | 4 | `ki_36.rs` |
+| Three failures at once, levels 1 to 3 | 2 and 3 | `three_failures.rs`, `actor_three_failures.rs` |
+| The same with the actor, the executor and the mock; CR-44, KI-34 | 25 | `actor_retry.rs` |
+| Findings of the reviews, and gaps that mutation tests found | 21 and 38 | `retry_review.rs`, `retry_second_review.rs` |
+| Properties P1 to P20 | 5 test functions, below | `retry_properties.rs` |
+| Long replays | 6 test functions | `retry_properties.rs` |
+
+### Properties of the retries
+
+**Generator** (`support/line.rs`). A case is a whole session with a plan for each connection and each receiver: how it begins, how long it lasts and how it ends. Errors have any kind and any hint. In between, the phone locks and unlocks, events are lost, the user retries, authorizes, selects another target or stops, commands get lost, and the computer sleeps. A quarter of the cases has an actor that wakes up late and finds several events in one batch.
+
+**Judge** (`support/judge.rs`). It knows the inputs and the effects, and no number of the product. In every transition it calculates again when the next start of each side is allowed, from the text of the records. It also checks that a user action is refused exactly when a record says so. The properties are a second look, each at one rule.
+
+| Test function | Must occur at least, in 100,000 cases |
+|---|---|
+| `p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget` | 1,000 tenth attempts, 5,000 starts that the window held back, 10,000 cooldowns that ended with a start, 5,000 final errors, 3,000 stops, 15,000 hints that decided a time, 3,000 above the limit, 20,000 renewed budgets, 50,000 that a lock held back, 10,000 free refusals, 1,000 eleventh ones, 10,000 commands with a reconnect, 5,000 reconnects in doubt, 50,000 after a release |
+| `p1_p3_p7_p8_p10_p13_p18_the_stream_keeps_its_budget` | 1,000 fifth attempts, 1,000 starts that the window held back, 20,000 renewed budgets, 4,000 long stalls |
+| `p5_p6_the_jitter_is_deterministic_and_belongs_to_one_side` | 200,000 delays, 5,000 of them near each end, 30,000 cases in which both sides failed |
+| `p9_what_is_old_starts_nothing` | 50,000 old events that met a plan, 1,000 that met an attempt |
+| `p19_p20_the_sides_are_independent_and_a_replay_is_exact` | 30,000 cases in which both sides reconnected, 50,000 replays with a reconnect |
+
+| Property | Rule |
+|---|---|
+| P1, P2 | The stream never has a sixth charged start and control never an eleventh one without proven health |
+| P3 | Never more than five automatic starts in 60 s for one side |
+| P4 | Cycle 2 begins 30 s after the last failure of cycle 1 at the earliest |
+| P5, P6 | The delay follows from seed, side and number alone, between 0.8 and 1.2 of its base |
+| P7, P8 | One failure has one request, and one request has one start |
+| P9 | Nothing of an older connection moves or starts anything |
+| P10, P11 | No start after a final error or a stop |
+| P12 | No start before a hint, and none after one above the limit |
+| P13 | Only proofs fill the budget again |
+| P14 | A refusal by the lock is not charged, and the retries end |
+| P15, P16, P17 | A reconnect sends no command again, ends no doubt and forgets no release |
+| P18 | After every transition the next deadline is in the future |
+| P19, P20 | The sides do not touch each other, and the same input gives the same result |
+
+- **Long replays, each twice and compared:** an hour of mixed faults with a fixed hash, eight hours of a phone that locks again and again, a day, four hours in which every connection fails, twelve hours with sleep, and 16 hostile sequences with 20,000 transitions each.
+- **Seeds:** CI uses `0x4D420B35`. The final code also passed with 20261229 and 1592590965, 100,000 cases for every property.
+- **What the other seeds found:** at first, each of the two failed once, in the properties of control. Both were errors of the test world, and the product stayed as it was:
+  - *20261229:* a heartbeat was due in the same batch that brought a loss. The state rightly takes that check for void, but the judge believed its "not locked" and expected a start after 0.5 s instead of 30 s. The world now marks such a check, and `a_check_that_a_loss_made_void_is_no_unlock` shows both sides of the rule without the judge.
+  - *1592590965:* the actor was 2 s late and found six clicks. That made 14 transitions at one time, and P18 allows 12 without a crowd. They were clicks and ticks without any effect. The world now counts late clicks like those after sleep, and `p18_a_late_actor_finds_many_clicks` repeats the case.
+- **Shrinking:** `proptest` makes a failing case smaller and writes its seed into `retry_properties.regressions`. The three that are there are errors of the judge or the world (O-1 and the two above), and they run first.
+- **To run one again:** `RETRY_SEED=20261229 RETRY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test retry_properties p19 -- --nocapture`. It prints how often each situation occurred.
+
+### From the calls and not from the effects (CR-52)
+
+Added on 2026-12-30 under Master Task 007.5.1, after an external review had found two runs that broke RT-06-13 and ADR-0024 ([cause and correction](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52)). The two tests of that review came first. They failed on `7eb4061` with the numbers of the review, and so did 11 of the first 15 tests of `actor_starts.rs` and the first two properties.
+
+| Kind | Count | Where |
+|---|---|---|
+| The real actor, the executor and the mock. Every time comes from the record of the calls, and nothing from the state. | 18 | `actor_starts.rs` |
+| The same rules with the reducer: a late, repeated, old or impossible time, all 16 kinds of errors, a counter that is used up, the events around a stop, and `ReceiverStarted` | 25 | `retry_calls.rs` |
+| Random runs with the actor, 100,000 cases for each of two properties and 25,000 for the third | 3 | `actor_start_properties.rs` |
+| `disconnect` without a link, and the report of a late receiver | 3 unit tests | `src/actor.rs` |
+
+**The tests of `actor_starts.rs`** use three seeds and ten durations of `disconnect()`: 1 ms, the first delay and 1 µs less and more, 750 ms, 800 ms and 1 µs less and more, an hour, and for ever. They cover the first connection, the attempt of the user, a refused first release, a real unlock, an unlock before the call, a check that a loss made void, a thread that sleeps before a connection or a receiver, a stop, another target or a lost authorization while the link closes, a backend that says during a stop that the link is gone, the next session right after a stop, and a stream that does not wait.
+
+**The first property, `every_call_comes_when_the_text_says`,** is a model of the records in 60 lines. It reads the calls and the answers of the backend, and says for each automatic `connect()` when it has to come, to the microsecond. A copy of the run without control shows that the stream starts at the same times.
+
+**The second one, `the_limits_hold_whatever_happens`,** has a user, locks, losses, new sessions and a late thread, and checks only what must never happen: six calls within 60 s, two refused calls less than 30 s apart without a reported unlock, a connection after a stop, two calls of `disconnect()` for one connection, a session that ends before the backend is free.
+
+**The third one, `every_receiver_comes_when_the_text_says`,** is the first one for the stream, with a thread that sleeps before the application starts the receiver, and with senders that show nothing. Each case needs evidence for many seconds of a healthy stream, so there are only 25,000.
+
+What must occur at least, and what the seed of CI showed:
+
+| Situation | At least | Seen |
+|---|---|---|
+| First: a fast, a slow, and a `disconnect()` that is given up | 45,000, 55,000, 50,000 | 92,279, 114,207, 101,205 |
+| First: a start that waited for the end of `disconnect()` | 25,000 | 54,382 |
+| First: a start that the window decided, that the pace decided | 85,000, 90,000 | 178,987, 183,110 |
+| First: a thread that slept before the call | 40,000 | 85,505 |
+| Second: a fast, a slow, and a `disconnect()` that is given up | 45,000, 55,000, 50,000 | 88,285, 108,919, 96,852 |
+| Second: a stop while a link closes, and one while its `disconnect()` runs out of time | 2,500, 2,000 | 5,602, 4,788 |
+| Second: an unlock that ended the wait of 30 s | 1,000 | 2,517 |
+| Third: a start that the window decided, counted from a late receiver | 10,000 | 11,141 |
+| Third: only the receiver that waits for the user again was late | 2,000 | 3,453 |
+
+**Seeds:** CI uses `0x4D420B35`. The code of the product as it is now also passed with 20261229, 1592590965, 1, `0xDEADBEEF` and `0x20261230`: these three properties, P1 to P20 and the three failures at once, each with all its cases. With the six seeds, the numbers above differ by at most 6 percent. To run one again: `RETRY_SEED=1 cargo test -p mirrorbridge-orchestrator --test actor_start_properties -- --nocapture`.
+
+**In the older properties,** the thread between the decision and the call can now be late too, for both sides, and the judge of control knows that a link stays after a timeout.
+
+**Recorded hashes that changed, and why.** Both traces were compared line by line with those of the version before.
+
+| Test | First correction | Second correction |
+|---|---|---|
+| `scenarios.rs` | The same | The state has one more field. Without it, the trace is identical. |
+| `retry_properties.rs`: one long replay | The state asks for the `Disconnect` that the actor used to make alone | The same |
+| `actor_properties.rs` | The actor looks at the clock once more for each connection. Its calls and their times are the same. | A stop waits for the end of `disconnect()`. The first difference is a session that ends 1 ms later, and what the test does next follows from that. |
+
+**Errors of the test world that came out.** The product was right in each case, `7eb4061` or the version before does the same, and a test without the judge now shows the rule:
+
+| Found by | Error | Test |
+|---|---|---|
+| Seed 1 | If the message that completes 30 s of health and the close of the stream came in one batch, the judge of the stream did not count the message. ADR-0025 resets the budget at that proof. | `a_proof_and_a_close_in_one_batch_count_in_their_order`, `p13_a_late_actor_finds_the_last_proof_and_the_close` |
+| Another seed | The judge of control took the final error of an attempt that the user had already replaced for the end of the new one | `the_choice_of_the_user_survives_the_final_error_of_the_old_target`, `p10_the_choice_stands_against_the_final_error_of_the_old_target` |
+| The seed of CI, after the generator had changed | P4 counted the cooldown after a refused release from the unlock. ADR-0024 counts from the failure. | `p4_the_cooldown_counts_from_the_refused_release` |
+| `hardening_properties.rs` | The rig wanted the exact time of a call although the thread had slept during the first look at it. Now it accepts the later time only in that case. | The case is in the file of the regressions |
+
+### The end of the five minutes (CR-54)
+
+Added on 2026-12-30 under Master Task 007.5.2, after an external review had found two runs in which an automatic `connect()` began 5 minutes after the first refusal or later, against ADR-0024, rule 5 ([cause and correction](phase-1b3-s5-design.md#the-last-look-before-the-call-cr-54)). The two tests of that review ran first, unchanged, on `e4c729b`. All ten rows had the numbers of the review, and both tests failed.
+
+| Test | Shows |
+|---|---|
+| `actor_starts.rs`: `cr_54_no_call_begins_at_the_end_of_the_five_minutes` | The 11th start, the one after a hint of 299,999 ms, and one after a failure of the transport, three seeds, three places where the thread sleeps, seven durations from 0 to a day. The number of calls and the time of each one come from the record of the mock. |
+| `cr_54_no_look_at_the_clock_comes_between_the_last_one_and_the_call` | If the time passes before the first look at the clock, there is no call. Before the second or third look, the call has begun already. |
+| `cr_54_the_last_look_cannot_see_what_comes_after_it` | The gap that stays. The late call happens, once, and nothing follows. |
+| `cr_54_a_call_that_began_in_time_may_end` | A call that begins in the last microsecond may work, fail, be refused or run out of time after the end |
+| `cr_54_the_user_is_never_too_late` | The first connection, `RetryControl` and another target are called however long the thread sleeps |
+| `cr_54_the_user_acts_while_the_thread_sleeps` | A stop, a retry, another target and an unlock in the turn of the missing call |
+| `cr_54_a_start_that_is_not_made_settles_no_obligation` | `Unknown` and `ReleasePending` stay, no command is sent, and the stream stays live |
+| `ki_40_a_stop_in_the_batch_of_the_decision`, `ki_40_a_stop_after_the_decision`, `ki_40_a_lost_authorization_after_the_decision` | The three cases of [KI-40](known-issues.md). At most one call, no input, and the end of the session after the clean-up. |
+| `ki_40_the_five_minutes_begin_when_the_refusal_is_heard` | The other end of the 5 minutes: a thread that sleeps before it hears the first refusal |
+| `retry_calls.rs`: `cr_54_…` (4) | The same with the reducer: what is taken back, old, repeated and foreign events, the order in a batch, a missing call before the end |
+| `src/retry.rs`: 3 unit tests | The limit to the microsecond, the window and the number of starts |
+| `actor_start_properties.rs`: `no_call_begins_at_the_end_or_later` | 100,000 random cases, each played twice. The first run finds the calls and the end of the 5 minutes. In the second one the thread sleeps before one call and wakes up from 2 µs before the end to 2 µs after it, or up to an hour later. |
+
+With the seed of CI:
+
+| Situation | At least | Seen |
+|---|---|---|
+| A call in the last microsecond, which has to happen | 1,000 | 7,068 |
+| No call exactly at the end | 1,000 | 7,163 |
+| No call after the end | 1,000 | 32,055 |
+| The call that was not made was the 11th one | 1,000 | 2,600 |
+| The thread slept after the last look, so the call happened | 1,000 | 19,715 |
+| `every_call_comes_when_the_text_says`: a start came too late, and nobody called | 25 | 58 |
+| The same, and nobody could see it | 25 | 61 |
+| `the_limits_hold_whatever_happens`: a call in the second half of the 5 minutes | 1,000 | 8,434 |
+
+**Seeds:** the new property, the three of CR-52, P1 to P20 and the three failures at once passed with `0x4D420B35`, 20261229, 1592590965, 1, `0xDEADBEEF` and `0x20261230`, each with all its cases.
+
+**Expectations of older tests that changed.** No limit became wider, and no recorded hash changed.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `actor_start_properties.rs`: `every_call_comes_when_the_text_says` | A start whose thread sleeps past the 5 minutes still calls | It must not call, if the sleep comes before the last look | The rule of CR-54. The old expectation had the defect in it. |
+| The same | A call belongs to the start with the next time | With the next place in the record | Two calls can have the same time |
+| The same | A call that is given up counts as one that hangs only if it would have failed | For every outcome | After a long sleep, the limit of 5,000 ms can be over when the call begins |
+| `the_limits_hold_whatever_happens` | Did not look at the 5 minutes | No automatic call at their end or later, except for a sleep after the last look | Stricter |
+| `retry_properties.rs`: P2, P3, P7 | Each decision is a start | A start without a call takes no place in the window, and its number is given back | ADR-0024 counts calls |
+| `retry_properties.rs`: P14 | — | After a start without a call, control waits for the user, and nothing is charged | Stricter |
+
+### Older tests that changed in step S5
+
+Until S5, nothing connected again by itself. A test that waited for a request now waits for the start, and checks its time. The 1,031 tests of `main` are all still there.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `probes.rs`, `heartbeat.rs`, `events.rs`, `lifecycle.rs`, `cleanup.rs`, `actor_deadline.rs`, `actor_errors.rs`, `actor_lost_events.rs`, `actor_metrics_errors.rs`, `actor_review.rs`, `fix_review.rs` | "A reconnect is needed" | One start, at its exact time or not before 400 ms, and no second one | The scheduler exists |
+| `stream_model.rs`: `rt_02_02_…` | A stand-in started the reconnect | The reducer does, and the stand-in is gone | RT-02-02 is complete |
+| `probes.rs`: `a_recovered_picture_cancels_the_reconnect` | Any time before the stand-in | In the microsecond in which the start is due, and while a longer delay runs | A start at 2,000 ms no longer waits |
+| `properties.rs`: P4, late deadlines | The whole trace is the same | The same up to the first start. A late actor starts late. | A start happens when somebody looks |
+| `properties.rs`: P11, old pictures | Went on after a reconnect | Ends with the first new receiver | After it, everything is of an older epoch |
+| `safety_properties.rs`: S1 | No `connect` after an error that ends the link | None before 400 ms, never one after a final error, and at least 5,000 cases with one | Stricter |
+| `cleanup.rs`, `heartbeat.rs`, `scenarios.rs`: no effect after a loss | An empty log | One `Disconnect` if the old link was still open, and nothing else | KI-34 |
+| `probe_properties.rs`: the long replay | A stand-in with a fixed delay | The real one. After five failures the user begins a new session. | The budget ends |
+| Hashes in `scenarios.rs`, `queue_properties.rs`, `actor_properties.rs` | — | New | New fields in the state, and the old link closes at once |
+| Many lines | `Err(kind)` | `Err(kind.into())` | CR-44 |
 
 ## Mutation tests of the orchestrator
 
@@ -486,6 +657,119 @@ Run on 2026-12-28 in copies outside the repository. Each mutant ran against the 
 | Two about values that the barrier has already heard | What it has heard is also what it knows, so the first comparison finds every difference. The line is gone. |
 | A connection without authorization is checked | As [in S4](#mutation-tests-of-p1b-3-step-s4) |
 
+### Mutation tests of step S5
+
+Run on 2026-12-29 in copies outside the repository. 227 mutants are new, and 183 are those of the earlier steps, carried over to the lines that have the rules now. The copy without a mutation passed with the same settings.
+
+Each new mutant ran against the suites of S5, then `retry_properties` with 4,000 cases, then all other example suites, and then, if it survived, `actor_three_failures` and the properties of the actor, the heartbeat, the hardening and the reviews, with 6,000 to 10,000 cases. It did not run against the four oldest property suites with their 100,000 cases and against one test of two minutes. An older mutant first met the suites that had killed it before.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| The 40 that Master Task 007.5 lists (L01 to L40), in 68 variants | 68 | 67 | 1 | 0 |
+| From the first review | 37 | 34 | 1 | 2 |
+| From the second review | 71 | 59 | 6 | 6 |
+| From the third review | 46 | 34 | 2 | 10 |
+| Others | 5 | 2 | 0 | 3 |
+| **New** | **227** | **196** | **10** | **21** |
+| Of the earlier steps | 183 | 177 | 3 | 3 |
+
+All of them ran, and none is invalid or without a result. Two older ones did not compile at first and ran again after a correction. One older mutant hit the time limit of its suite, with three others running beside it. It is not counted as killed by that: alone and with 4,000 cases it survived, and it is one of the three that needed a new test.
+
+**Thirteen survivors showed gaps in the tests, and no defect in the code.** A test was added for each, and it fails with the mutant. For nine of them, a reviewer had read the code and seen no effect. So reading alone is weak evidence for "equivalent", and each reason below was checked against the code again.
+
+| Survivor | Test that covers it now |
+|---|---|
+| A reconnect that is planned and withdrawn is charged (L17) | `a_recovered_picture_cancels_the_reconnect`, a new assertion |
+| The limit of a late hint counts from the unlock and not from the refusal | `the_limit_of_a_late_hint_counts_from_the_refusal` |
+| A refusal on a link that failed before costs nothing | `a_refusal_on_a_link_that_failed_before_is_charged` |
+| A second answer of a check brings its hint again | `a_second_answer_of_a_check_brings_no_hint` |
+| The final error of a lost release undoes the new choice of the user | `the_choice_of_the_user_survives_the_final_error_of_a_lost_release` |
+| The same error counts while the session stops | `a_stopping_session_ignores_the_final_error_of_a_lost_release` |
+| The end of the old link hides the choice of the user | `the_end_of_the_old_link_does_not_hide_the_choice` |
+| In doubt, an old check leaves `Failed` after a final error of the release | `in_doubt_an_old_check_does_not_undo_a_final_error_of_the_release` |
+| A planned reconnect keeps the healthy span of the stream | `a_planned_reconnect_breaks_the_span_of_the_stream` |
+| A failed release in doubt keeps a span that is complete | `a_release_that_fails_during_a_lock_breaks_the_complete_span` |
+| Older: bad news of a check count only after the user action of the same batch | `bad_news_count_before_a_retry_of_the_same_batch` |
+| Older: a confirmation counts while the connection changes. It was equivalent before S5, when a retry connected at once. | `a_confirmation_of_the_old_connection_ends_with_a_retry` |
+| Older: the barrier reads the phone although only the user can go on. Only a recorded trace had noticed it. | `in_doubt_a_kept_link_is_not_asked_for_its_metrics` |
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| `begin` keeps the pace, or the cooldown (3) | An automatic start comes after both, and an action of the user has cleared both before |
+| `cancel` keeps the span | Only the user goes on after it, with a new budget, or the session ends |
+| A new sender keeps the span of the stream | Every way to a new sender begins with a start, which ended the span |
+| The time of a stall stays over a reconnect | The next `Live` clears it, and no span exists before that |
+| A close removes the rest of the first delay | Nothing is left of it when the request is made ([ADR-0014](adr/0014-first-reconnect-after-a-close.md)). The unit test of the rule kills the same change in `Retry`. |
+| The reason is not set again when an attempt in doubt starts | It was set when the doubt began |
+| `UserStop` keeps the limit for the first picture (2) | Nothing looks at it while the session stops |
+| The end of a counter keeps the plan | The state that needs the user cancels it too |
+| A plan is made although the user leaves | Each caller has asked before |
+| A click keeps a running proof, or asks for a check, or only `RetryControl` ends the check (3) | A click is refused while a proof runs, the waiting start goes before a check, and without authorization no check runs |
+| The time of an unlock from the future is not limited to now | The refused call began in the past, so the comparison is the same |
+| The pace compares with the newest known unlock | It is the maximum, and a newer one would have ended the pace before |
+| The pace of a later refusal replaces no older one | No plan exists while the link still works |
+| Three about a final error of a release in doubt: on a dying link, in the first release of an attempt, while the session stops | The link ends in the same transition in any case. While the session stops, the snapshot, the effects and the counters are the same. |
+| Older: a dying link waits for an unlock | New in S5: a refusal on such a link never leads to a wait. Without both guards, `a_dead_connection_waits_for_no_unlock` fails. |
+| Older: a connection without authorization is checked, and a teardown takes late errors | As [in S4](#mutation-tests-of-p1b-3-step-s4) and [in its hardening](#mutation-tests-of-the-hardening-of-s4) |
+
+### Mutation tests of the correction (CR-52)
+
+Run on 2026-12-30 in copies outside the repository, with the stages of step S5: first the unit tests, `actor_starts` and `retry_calls`, then `actor_start_properties` and `retry_properties` with 4,000 cases, then the other suites and properties, and for a survivor every test file of the crate. The copy without a mutation passed with the same settings. 50 of them first ran on the first version of the correction, and all of them ran on the last one.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| Accounting too early, among them the state of KI-39 before | 8 | 8 | 0 | 0 |
+| Accounting too late | 6 | 6 | 0 | 0 |
+| Impossible times | 4 | 3 | 1 | 0 |
+| Charged or entered twice, or not at all | 11 | 11 | 0 | 0 |
+| Old, repeated and unexpected answers | 5 | 3 | 2 | 0 |
+| The closing link | 8 | 7 | 1 | 0 |
+| An end that nobody reports, or that is reported twice | 5 | 5 | 0 | 0 |
+| The start of a receiver | 10 | 9 | 1 | 0 |
+| A stop | 4 | 2 | 2 | 0 |
+| The actor closes | 9 | 8 | 0 | 1 |
+| **New** | **70** | **62** | **7** | **1** |
+| Of step S5 and before, if they touch a line or a function that the correction changed | 93 | 89 | 1 | 3 |
+
+- They include the five that Master Task 007.5.1 names: accounting before the call (E1 to E8), an old answer (O1 to O5), an end that nobody reports (N1 to N5), a second charge (D4 to D6), and the pace from the schedule (E5).
+- **Seven survived at first and showed gaps in the tests, and no defect in the code:**
+
+| Survivor | Test that covers it now |
+|---|---|
+| A connection that works and claims a time in the future | `cr_52_an_impossible_time_of_a_connection_that_works` |
+| An end counts although nothing closes | `ki_39_an_end_that_nobody_asked_for_changes_nothing` |
+| An answer of `connect()` counts after the stop | `ki_39_an_answer_after_the_stop_changes_nothing` |
+| A stop closes a link that closes already | `ki_39_a_stop_waits_for_the_link_that_closes_already` |
+| The end of a stopped connection only closes the link, so a late release still counts | `cr_52_a_release_says_nothing_after_the_end_of_its_link` |
+| Every end is one of a connection that worked, so the window announces a reconnect during a stop | `cr_52_a_stop_during_a_lock_announces_no_reconnect` |
+| The report of a receiver is read after everything else of its batch, so it can come after the end of its session and count as stale | `cr_52_the_report_beside_other_events_shows_nothing` |
+
+- For the last two, reading the code had shown no effect. Copies that ran both ways side by side in the random tests found the differences within seconds.
+- **Of the older ones,** one survived at first: a `Disconnect` that no backend can take stays in its place. The correction had changed its unit test, `a_call_without_a_backend_ends`, and the new form no longer noticed a second answer. It does now. The three equivalent ones are in the table of step S5: `cancel` keeps the span, and `begin` keeps the pace, or the cooldown.
+- **Equivalent among the new ones:** the actor asks for the `Disconnect` after a timeout as well, as it did before. The state asks for the same one in the same turn, and the actor has one place for it. So one call goes out.
+- One more was equivalent in the first version: an attempt that is not automatic enters the window. The line that made it so is gone, and the mutant is killed now.
+
+### Mutation tests of the end of the five minutes (CR-54)
+
+Run on 2026-12-30 in copies outside the repository, with the stages of the correction before. The copy without a mutation passed with the same settings. After the last mutants, only a unit test of the inbox was added.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| Named by Master Task 007.5.2: `>=` becomes `>` (everywhere, or only at the call), no look before the call, the time of the decision instead of the one of the call, a start without a call still counts | 5 | 5 | 0 | 0 |
+| Where the look is, and what it asks | 8 | 8 | 0 | 0 |
+| What the actor does with a call that is not made | 6 | 4 | 1 | 1 |
+| What the state takes back | 9 | 9 | 0 | 0 |
+| What follows, and who may report it | 9 | 8 | 1 | 0 |
+| **New** | **37** | **34** | **2** | **1** |
+| Of the correction of CR-52, all of them again | 74 | 73 | 0 | 1 |
+| Of step S5 and before, if they touch a function or a rule that this correction changed | 25 | 25 | 0 | 0 |
+
+- **Two survived at first,** and showed gaps in the tests and no defect in the code. The actor reports the missing call twice: the state ignores the second report, so only a counter shows it, and `cr_54_no_call_begins_at_the_end_of_the_five_minutes` compares the counters now. The inbox takes the report from anybody: `only_the_actor_creates_some_events` had never tried an answer of the backend, and does now.
+- **One was killed only by a recorded trace:** the actor reads the clock again to begin the call. A second look that finds the end would then not prevent the call. `cr_54_no_look_at_the_clock_comes_between_the_last_one_and_the_call` kills it directly.
+- **Equivalent among the new ones:** after a call that was not made, the actor believes that a link may be open. That matters only for a later `Disconnect`. Until the next `connect()` the state asks for none, and that call sets the same flag. A copy that kept both values and compared them at each `Disconnect` found no difference in the tests with the actor and in the random runs.
+- **Equivalent among the older ones:** the one of the section before.
+- Two mutants did not compile at first. They were corrected and then killed.
+
 ## Structure of CI
 
 Changed on 2026-12-29 for Master Task 007.4.2, after a decision of the maintainer (option B). No command, test, case or seed was removed.
@@ -543,7 +827,7 @@ Where the time goes, run of `d09fc60`:
 
 | | Before | After | |
 |---|---|---|---|
-| Critical path | Linux or Windows, 50 to 67 min | Windows, 50 to 64 min | Before: measured. After: from the older Windows runs, because its commands did not change. |
+| Critical path | Linux or Windows, 50 to 67 min | Windows, 45 to 76 min | Measured |
 | Margin of the slowest Linux job | 4% of the limit | 51% of the limit | Measured, one run |
 | Compiling on Linux | 2.7 min | 7.1 min, three times | Measured, one run |
 | Jobs at the same time | 3 | 5 | Measured |
@@ -553,18 +837,34 @@ Where the time goes, run of `d09fc60`:
 
 **Limit of 50 minutes.** The slowest test job on Linux so far took 24.6 minutes. Twice that is 49. The first run met the target of 35 minutes for all of Linux with 24.8. The target is no limit.
 
-**Windows is the slowest path now.** 63.7 of 110 minutes.
+**Windows is the slowest path now.** 63.7 of 110 minutes at that time.
+
+### With step S5
+
+Minutes of each job. The three commits after the split have the same workflow, and only the last one has the code of S5.
+
+| Run of | Default | No default features | `test-fixtures` | Windows |
+|---|---|---|---|---|
+| `d787741` | 16.1 | 13.8 | 24.1 | 76.3 |
+| `1e63cce` (`main`) | 22.8 | 24.0 | 19.0 | 44.9 |
+| `58a456e` (S5) | 24.8 | 18.4 | 31.8 | 72.4 |
+
+- **The files of S5 need 2.1 to 4.4 minutes of each test run**, about 14%. `retry_properties` alone needs 92 to 140 s and more on a slow runner. The tests grew from 1,031 to 1,199.
+- **The runner matters more than the code:** the same programs took between 16.0 and 28.2 minutes in the three Linux jobs of `58a456e`.
+- **Margin:** the slowest Linux job used 64% of its 50 minutes, and Windows at most 69% of its 110. No limit was changed.
+- **One test uses one core for more than two minutes:** `an_overflow_without_an_end_stays_bounded` in `actor_overflow`, 117 to 135 s, older than S5. `cargo test` starts one program after the other, so three cores wait for it.
 
 ### Next steps, not done
 
 | Proposal | Effect | Price | Kind |
 |---|---|---|---|
-| Three Windows jobs, as on Linux | 25 to 30 min instead of 50 to 64 | About 10 more runner minutes for compiling and set-up | Estimated |
+| Three Windows jobs, as on Linux | 25 to 30 min instead of 45 to 76 | About 10 more runner minutes for compiling and set-up | Estimated |
+| Start the test programs side by side and not one after the other | The programs that use one core no longer hold the others up. Perhaps a third less for each test run. | A tool or a script of our own, and output that is harder to read. No test changes. | Assumption |
 | Long properties in parts, for example `actor_properties` and `queue_properties` in jobs of their own | A few minutes less for each job | More jobs and names. The cases and seeds must stay the same. | Estimated |
 | The second and third run become tests of the libraries without the fixtures | A third of the time, and a proof that is missing today | The specification asks for the three runs, so the maintainer decides | Assumption |
 | A build cache | At most 2.7 min on Linux and 4 on Windows for each job | One more action to trust. Hits and misses `UNVERIFIED`. | Estimated |
 
-**Recommendation:** split Windows the same way with the next change of the workflow, when its slowest run passes 80 minutes or the waiting time disturbs the work. It is not done here, because the maintainer kept Windows unchanged.
+**Recommendation:** split Windows the same way with the next change of the workflow. Its slowest run took 76.3 minutes before S5, and the files of S5 need about 9 more (measured once), so a slow runner can now pass the 80 minutes that were named as the time to act. It is not done here, because the maintainer kept it out of this change.
 
 ### What the three configurations prove
 
@@ -573,7 +873,7 @@ Asked again and independently for CR-47, because `--no-default-features` sounds 
 | Question | Answer | Evidence |
 |---|---|---|
 | Do the three test runs use different programs? | **No.** The 72 programs are the same files | Second and third build: 0 s, every artifact fresh, equal paths |
-| Do they run different tests? | No. 1,031 tests with the same names in each | Logs of `d09fc60`, Linux and Windows |
+| Do they run different tests? | No. The same tests in each: 1,031 then, 1,199 with S5 | Logs of `d09fc60` and `58a456e`, Linux and Windows |
 | Why? | `control` and `orchestrator` list themselves as development dependencies with `test-fixtures`. Cargo unites the features of one build. | `cargo metadata`, unit graph |
 | Is the feature in a product? | **No** | `cargo tree -e normal,build` has neither `test-fixtures` nor `proptest`. The isolation script checks it. |
 | Which tests run as a product would? | Those of `contracts` and `coord`, which have no features | Build output |

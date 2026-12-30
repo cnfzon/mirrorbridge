@@ -111,12 +111,7 @@ fn a_connection_attempt_has_a_limit_and_is_cleared_up() {
     let given_up = rig.times(|m| m == Method::Connect, Mark::Dropped);
     assert_eq!(given_up, [start + 5_000 * MS]);
     rig.stage().stuck = Stuck::default();
-    let attempt = rig.state().needed_attempt(Subsystem::Control);
-    rig.send(mirrorbridge_orchestrator::Event::AttemptDue {
-        session_id: SESSION,
-        subsystem: Subsystem::Control,
-        attempt_id: attempt.expect("the state asks for one"),
-    });
+    rig.attempt(Subsystem::Control);
     rig.run(100 * MS);
     let order: Vec<_> = rig
         .stage()
@@ -146,7 +141,7 @@ fn a_lost_link_is_followed_by_a_new_one() {
     rig.run(20 * MS);
     rig.clear();
     rig.fault(Fault::Disconnect);
-    rig.run(1_000 * MS);
+    rig.run(400 * MS - 1);
     assert_eq!(
         rig.calls(Method::Release),
         0,
@@ -156,12 +151,7 @@ fn a_lost_link_is_followed_by_a_new_one() {
         rig.has(ClosingCause::ReleasePending),
         "and nobody forgets it"
     );
-    let attempt = rig.state().needed_attempt(Subsystem::Control);
-    rig.send(mirrorbridge_orchestrator::Event::AttemptDue {
-        session_id: SESSION,
-        subsystem: Subsystem::Control,
-        attempt_id: attempt.expect("the state asks for one"),
-    });
+    rig.attempt(Subsystem::Control);
     rig.run(1_000 * MS);
     rig.frame();
     rig.run(1_000 * MS);

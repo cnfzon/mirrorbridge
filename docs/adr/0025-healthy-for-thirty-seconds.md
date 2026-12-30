@@ -1,11 +1,12 @@
 # ADR-0025: What "healthy for 30 seconds" means
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-29, option D, by the maintainer in Master Task 007.5, section B2
 - Date: 2026-12-29
-- Would amend: [ADR-0006](0006-session-derivation.md), the rule "Reset", and the same words in [ADR-0014](0014-first-reconnect-after-a-close.md) ("`Live` for 30 s without interruption")
+- Amends: [ADR-0006](0006-session-derivation.md), the rule "Reset", and the same words in [ADR-0014](0014-first-reconnect-after-a-close.md) ("`Live` for 30 s without interruption")
 - Classification: Contract ambiguity (CR-45)
 
-The maintainer rejected the time between the first evidence and the end of the connection as a measure, and prefers a predicate of its own or evidence that has to stay recent. Nothing here is implemented. The times are `[ASSUMPTION]`.
+The maintainer rejected the time between the first evidence and the end of the connection as a measure, and preferred a predicate of its own or evidence that has to stay recent. Step S5 implements option D. The times are `[ASSUMPTION]`.
 
 ## Original requirement
 
@@ -68,6 +69,26 @@ A check can come later than that, and still nothing is wrong: a command may run 
 | 18 | Stream `Stalled` or `Recovering` | Yes | The sides are independent |
 | 19 | Works for 29 s, fails, again and again | No | Each connection begins a new span |
 | 20 | A command of 5 s | Yes, or broken if the gap passes 5 s | See above |
+
+### A report that is heard late (CR-51)
+
+29 s are proven. The backend makes the next report 30 s after the first one, and nobody polls the actor for ten minutes. Then it hears that report, perhaps together with a failure, a lock or the end of the link. Four questions look alike and have different answers:
+
+| Question | Answer | Record |
+|---|---|---|
+| Was the connection healthy for 30 s? | Yes. The report was made for its check and within its limit, and it says when. The budget is reset at that moment. | This one, ADR-0021 |
+| Is it healthy now? | Nobody knows. The time in between adds nothing, and more than 5,000 ms to the next proof begin a new span. | This one |
+| May a command go out? | Not because of this report. A new effect needs evidence of the stream that is less than 250 ms old. | ADR-0002 |
+| May the report lift a closing cause? | As ADR-0021 says today. Whether it should, after so long a time, is the open question of [ADR-0023](0023-evidence-heard-late.md), which stays `Proposed`. | ADR-0018, ADR-0021 |
+
+So these records decide the case without a new rule. What comes with the report has its own effect:
+
+- **The end of the link in the same turn** is ranked first, and it ends the connection. The answer of a connection that is over is stale: no reset.
+- **The end of the link in a later turn** finds the budget reset. The failure is the first one of a new cycle.
+- **A lock in the same turn** is known before the report counts. The span grows, and the reset waits for the first proof without a lock.
+- **A failed check** cannot be in the same turn, because only one check runs at a time.
+
+The window is not cleared in any of these cases, so a late report can never allow more than 5 starts in 60 s.
 
 ## Compatibility impact
 

@@ -21,7 +21,8 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Clarified by | [ADR-0011](adr/0011-late-probe-answers.md), accepted 2026-12-27, option 1. It says what ADR-0002, point 7, means for a late probe answer. The existing code already agrees, so the baseline keeps its number. |
 | Amended by | [ADR-0015](adr/0015-grace-time-of-unlisted-causes.md), accepted 2026-12-28. It gives a grace time to the closing causes that ADR-0004, point 3, does not list. No value of ADR-0004 changes and the code already agrees, so the baseline keeps its number. |
 | Amended by | [ADR-0016](adr/0016-heartbeat-schedule.md), [ADR-0017](adr/0017-metrics-after-lost-events.md) and [ADR-0018](adr/0018-evidence-of-an-unlock.md), accepted 2026-12-28 with step S4. They fill gaps and settle one contradiction between ADR-0004 and ADR-0005. No frozen interface changes. |
-| Amended by | [ADR-0014](adr/0014-first-reconnect-after-a-close.md), accepted 2026-12-29, option B with twelve limits. It settles a contradiction between ADR-0002 and ADR-0006. Nothing starts a reconnect before step S5, so no code changes and the baseline keeps its number. |
+| Amended by | [ADR-0014](adr/0014-first-reconnect-after-a-close.md), accepted 2026-12-29, option B with twelve limits. It settles a contradiction between ADR-0002 and ADR-0006. The baseline keeps its number. |
+| Amended by | [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md), [ADR-0025](adr/0025-healthy-for-thirty-seconds.md), [ADR-0026](adr/0026-retry-hint-of-a-backend.md) and [ADR-0027](adr/0027-stream-attempt-without-a-picture.md), accepted 2026-12-29 with step S5. They fill gaps of ADR-0006 and settle one conflict in it. No frozen interface and none of its numbers changes, so the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -33,7 +34,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Dispatch | A new effect needs evidence less than 250 ms old, or periodic evidence where a probe on request is not possible. Waiting never extends a deadline. |
 | Input gate | A set of closing causes, open only when it is empty. One cleanup request for each invalidation. |
 | Session state | Always computed by the table in ADR-0006 |
-| Retries | 5 attempts for the stream, two cycles of 5 for control, at most 5 starts in any 60 s for each. The first automatic attempt of the stream after a reported close has no delay (ADR-0014). |
+| Retries | 5 attempts for the stream, two cycles of 5 for control, at most 5 starts in any 60 s for each. The first automatic attempt of the stream after a reported close has no delay (ADR-0014). A locked phone costs no attempt and has a pace of its own (ADR-0024). 30 s of proven health renew the budget (ADR-0025). A backend may ask for a wait of up to 5 minutes (ADR-0026). |
 | Control contract | Events with identity and fixed memory. A deterministic order for simultaneous events. Redacted `Debug`. |
 | Unknown operations | Never sent again. Input reopens only after a confirmed end, a rebuild with verified isolation, or the user's confirmation, each followed by cleanup and validation. |
 | Geometry | One writer of the epoch. Absolute input needs a `Valid` transform. An orientation counts only if W4 tested it. |
@@ -78,7 +79,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0021, and on 2026-12-29 by ADR-0014. |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0021, and on 2026-12-29 by ADR-0014 and ADR-0024 to ADR-0027. |
 
 ## Rules across several records
 
@@ -124,8 +125,12 @@ Each situation has exactly one result.
 | AM-22 | ADR-0016, point 7 | SR-14 | 0020 | While something is held, every new command went before an overdue check | Only the held gesture and what ends something |
 | AM-23 | ADR-0004, point 3, ADR-0016 | — | 0021 | Nobody says what a good report proves that was made after the limit | Nothing. Bad news always count. The results of commands keep the rule of ADR-0004. |
 | AM-24 | 3.6, ADR-0002, ADR-0006 | — | 0014 | After a reported close, ADR-0002 reconnects at once and ADR-0006 waits 400 to 600 ms | No delay for attempt 1 of the stream after `TransportClosed`. It counts as before. Control and every other loss are unchanged. |
+| AM-25 | 2.5, ADR-0006 | — | 0024 | A refusal by a locked phone counts as a failure | It costs a place in the window and no attempt. 30 s between two starts. After 5 minutes or 11 refusals, the user goes on. |
+| AM-26 | ADR-0006, ADR-0014 | CR-45 | 0025 | "Healthy for 30 s" is not defined | 30 s between the first and the newest proof of one epoch, with no gap over 5 s for control. Never while the phone is known to be locked. |
+| AM-27 | 2.5, ADR-0006 | CR-46 | 0026 | `retry_after_ms` has no meaning for a reconnect | A lower limit up to 5 minutes. Above it, the user goes on. Never cut short. |
+| AM-28 | 1.4, ADR-0006 | CR-49 | 0027 | A first-frame timeout uses no attempt, and every automatic start is one | It keeps its charge if an automatic start began the connection. An attempt without a sender ends after 5 s. |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, AM-17 was PP-16, and AM-24 was PP-15. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, AM-17 was PP-16, AM-24 was PP-15, and AM-25 to AM-27 were PP-19 to PP-21. AM-28 was question 5 of the S5 design. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
 
 ## Pending proposals
 
@@ -137,9 +142,6 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-14 | 3.10 | [0013](adr/0013-user-confirmed-recovery.md) | Path C within the original connection (ADR-0004) | Also in a later session, with a bound confirmation | ADR-0004 |
 | PP-17 | 3.6 | [0022](adr/0022-gesture-that-never-ends.md) | A held gesture that moves holds a check back without a bound (ADR-0020) | Four options, decided with measurements | ADR-0020 |
 | PP-18 | 3.6 | [0023](adr/0023-evidence-heard-late.md) | A report from within the limit counts however late it is heard (ADR-0021) | Three options | ADR-0021 |
-| PP-19 | 3.6, ADR-0006 | [0024](adr/0024-retries-while-the-phone-is-locked.md) | A refusal by a locked phone counts as a failure | A pace of 30 s without a charge, a pause after 5 minutes | ADR-0006. Nothing retries yet. |
-| PP-20 | ADR-0006 | [0025](adr/0025-healthy-for-thirty-seconds.md) | "Healthy for 30 s" is not defined | A span between proofs | Undecided. Nothing retries yet. |
-| PP-21 | 2.6, ADR-0006 | [0026](adr/0026-retry-hint-of-a-backend.md) | `retry_after_ms` has no meaning for a reconnect | A lower limit up to 5 minutes, above it the user | The hint has no effect |
 
 ## Decisions on open points of P1B-1
 
@@ -177,11 +179,11 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 |---|---|---|---|---|
 | AM-01 | UT-S04, UT-I12 | RT-03-01, -02, -11 | Done in P1B-2 | PASS, simulated |
 | AM-02 | UT-I04, CT-04, IT-16 | RT-03-03 to -06 | Done in P1B-2 and P1B-3 S2 | RT-03-03 to -06 PASS, simulated |
-| AM-03 | UT-I08, UT-S11, IT-15 | RT-03-07 to -10, RT-X-03 | Requests and attempts done in P1B-2. The actor is done in P1B-3 S3. The recovery is open, P1B-3 and P3. | RT-03-07, -08 and -10 PASS, simulated. The rest is UNVERIFIED. |
+| AM-03 | UT-I08, UT-S11, IT-15 | RT-03-07 to -10, RT-X-03 | Requests and attempts done in P1B-2. The actor is done in P1B-3 S3, the reconnect after a failed release in S5. | RT-03-07 to -10 PASS, simulated. The rest is UNVERIFIED. |
 | AM-04 | UT-S01 to UT-S12 | RT-06-01, -02, -08 to -12, RT-X-02, -06 | Done in P1B-2 | PASS, simulated. RT-X-02 and -06 are UNVERIFIED, P1B-4. |
-| AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2. The first-frame timeout is open, P1B-3. | RT-06-04 and -05 PASS, simulated. RT-06-03 is UNVERIFIED. |
-| AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Not started, P1B and P3 | UNVERIFIED |
-| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2. Reconnects are open, S5. | RT-02-01, -03, -04 and -06 to -23 PASS, simulated. RT-02-02 is PARTIAL, and RT-X-09 is UNVERIFIED. The times also need M4. |
+| AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2, the first-frame timeout in P1B-3 S5 | RT-06-03 to -05 PASS, simulated |
+| AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Done in P1B-3 S5 | PASS, simulated. Real times need M4 and M5. |
+| AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2, reconnects in S5 | RT-02-01 to -04 and -06 to -23 PASS, simulated. RT-X-09 is UNVERIFIED. The times also need M4. |
 | AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
 | AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor is done in P1B-3 S3 and the heartbeat in S4. The recovery is not started. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
@@ -198,14 +200,17 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-21 | — | `actor_metrics_errors.rs`, S1 in `safety_properties.rs` | Done with S4 | PASS, simulated |
 | AM-22 | — | `actor_gestures.rs`, S3 | Done with S4 | PASS, simulated |
 | AM-23 | — | `actor_deadline.rs`, S2 | Done with S4 | PASS, simulated |
-| AM-24 | IT-10 | Listed in ADR-0014, and RT-06-06 | Not started, S5 | UNVERIFIED |
+| AM-24 | IT-10 | A14-01 to A14-09 of ADR-0014, RT-06-06: `retry.rs`, `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated |
+| AM-25 | IT-10 | A24-01 to A24-27 of ADR-0024, CR-48: `retry_locks.rs`, `actor_retry.rs`. The 30 s from call to call, CR-52, and A24-27, the end of the 5 minutes at the call, CR-54: `retry_calls.rs`, `actor_starts.rs`, `actor_start_properties.rs` | Done in P1B-3 S5 | PASS, simulated. The times are UNVERIFIED. |
+| AM-26 | — | RT-06-14 and the table of ADR-0025, CR-51: `retry.rs`, `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated |
+| AM-27 | — | `retry_locks.rs`, CR-44 in `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated. No real backend gives a hint yet. |
+| AM-28 | IT-10 | RT-06-03 and CR-49: `retry.rs` | Done in P1B-3 S5 | PASS, simulated |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-13 | — | Listed in ADR-0012 | Waits for the maintainer | UNVERIFIED |
 | PP-14 | — | Listed in ADR-0013 | Waits for the maintainer | UNVERIFIED |
 | PP-17 | — | Listed in ADR-0022 | Waits for the maintainer | UNVERIFIED |
 | PP-18 | — | Listed in ADR-0023 | Waits for the maintainer | UNVERIFIED |
-| PP-19 to PP-21 | IT-10 | Listed in ADR-0024 to ADR-0026 | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 
@@ -218,7 +223,7 @@ Status: **Accepted** means that the contract is settled but not implemented. **P
 | SR-01 | Static screen counts as a stall | S4 | One eligibility table and a check at dispatch | `stream`, `orchestrator` | P1B logic, P2 evidence | 0002 | RT-02-01 to -23, IT-03, IT-06, M4 | Partly done |
 | SR-02 | Recovery waits for an event that never comes | S3 | Derived session state | `orchestrator` | P1B | 0006 | RT-06-02, UT-S12 | Done |
 | SR-03 | Session state derived and also assigned | S2 | Derived only | `orchestrator` | P1B | 0006 | RT-06-01, -11 | Done |
-| SR-04 | Cooldown contradicts final failure | S4 | Retry rules | `orchestrator` | P1B, P3 | 0006 | RT-06-06, -07, -13, -14, IT-10 | Accepted |
+| SR-04 | Cooldown contradicts final failure | S4 | Retry rules | `orchestrator` | P1B, P3 | 0006 | RT-06-06, -07, -13, -14, IT-10 | Done with the mock. IT-10 needs P3. |
 | SR-05 | Gate stores one cause | S5 | Set of causes | `orchestrator` | P1B | 0003 | RT-03-01, -02, -08, -11 | Done |
 | SR-06 | Release can be blocked by the guard | S5 | One cleanup path | `orchestrator`, `control` | P1B, P3 | 0003 | RT-03-03 to -10, UT-I04 | Partly done |
 | SR-07 | BLE can never become active | S3 | Rules by coordinate mode | `orchestrator` | P1B | 0005 | RT-05-11, -12, -33 | Done |

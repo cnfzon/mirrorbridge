@@ -13,7 +13,7 @@ use mirrorbridge_orchestrator::{
     Event, PipelineHealth, Report, SameDeviceProof, SenderAppearance, State, StreamEvent,
     Subsystem, UiEvent, UserEvent, STOP_LIMIT_US,
 };
-use support::{dpi, key, other_target, target, Auto, Sim, MS, SESSION};
+use support::{connect_failed, dpi, key, other_target, target, Auto, Sim, MS, SESSION};
 
 const PROOF: Option<SameDeviceProof> = Some(SameDeviceProof::for_test());
 
@@ -134,7 +134,7 @@ fn rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt() {
         // The last events of a connection that has ended.
         |sim| {
             lose_control(sim);
-            assert!(sim.state.needed_attempt(Subsystem::Control).is_some());
+            assert!(sim.reconnects(Subsystem::Control));
             let mut lost = snapshot(
                 sim,
                 &[
@@ -150,7 +150,7 @@ fn rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt() {
             lose_control(sim);
             sim.auto.connect = false;
             sim.attempt(Subsystem::Control);
-            sim.control(ControlEvent::ConnectFailed(ErrorKind::AuthExpired));
+            sim.control(connect_failed(ErrorKind::AuthExpired));
         },
     ];
     for way in ways {
@@ -171,11 +171,10 @@ fn rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt() {
             assert!(sim.has(ClosingCause::AuthorizationRequired));
 
             // Nothing starts by itself, and the stream goes on.
-            let stream_attempt = sim.state.needed_attempt(Subsystem::Stream);
-            assert_eq!(
-                stream_attempt.is_some(),
-                expected == SessionState::Reconnecting
-            );
+            let is_stream_lost = expected == SessionState::Reconnecting;
+            assert_eq!(sim.reconnects(Subsystem::Stream), is_stream_lost);
+            let starts = u64::from(is_stream_lost);
+            assert_eq!(sim.state.automatic_starts(Subsystem::Stream), starts);
             sim.clear();
             sim.user(UserEvent::RetryControl);
             sim.wait(100 * MS);
@@ -183,7 +182,7 @@ fn rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt() {
             sim.auto.connect = true;
             sim.user(UserEvent::Reauthorized);
             assert_eq!(sim.connects(), 1);
-            assert_eq!(sim.state.automatic_starts(Subsystem::Stream), 0);
+            assert_eq!(sim.state.automatic_starts(Subsystem::Stream), starts);
         }
     }
 }
@@ -404,6 +403,7 @@ fn p1b2_p10_02_a_new_session_waits_for_the_end_of_the_old_one() {
     let start = |session_id| Event::Start {
         session_id,
         control: Some(target()),
+        retry_seed: 0x4D42_0B35,
     };
     for session_id in [old, old + 1] {
         let before = sim.state.clone();

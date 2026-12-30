@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 09791b51d86ff53e65f7838c032e74835469639c10d1cfc83ff55b70d9d4c3a9 # shrinks to (Relative, [[Pipeline(Impaired)], [Sent, Answered(0), Wait(125000)], [Sent, Answered(0), Wait(125000)], [Wait(125000)], [Wait(125000)], [Sent, Answered(0), Wait(125000)], [Wait(125000)], [Wait(125000)], [Wait(500000)], [Sent, Answered(0), Wait(125000)], [Wait(125000)], [Sent, Answered(0), Wait(125000)], [Sent, Answered(0), Wait(125000)], [Sent, Answered(0), Wait(125000)]])
+cc b695790b2d8b8e07a9b9bf8958b4e89bc9088cf1131db6f6ccaa130e74f54fd1 # shrinks to (Relative, [[Pipeline(Impaired)], [Wait(1000000)], [Sent], [Frame(0)], [Wait(1000000)], [Sent, Answered(0), Wait(125000)], [Pipeline(Impaired), Pipeline(Healthy), Frame(0)]])
+cc c086e42100d49e0d0b9981fe6c916e8e9d747d08487ed41edf735fdd9d1303d0 # shrinks to ((Relative, false, [Recover]), 2000001)

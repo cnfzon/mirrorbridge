@@ -17,7 +17,9 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use mirrorbridge_contracts::{CoordinateMode, ErrorKind, SessionLifecycle, StreamEligibility};
+use mirrorbridge_contracts::{
+    CoordinateMode, ErrorKind, SessionLifecycle, StreamEligibility, StreamState,
+};
 use mirrorbridge_orchestrator::{
     next_deadline, Effect, Event, EvidenceSupport, EvidenceView, PartState, PipelineHealth,
     PipelineReport, Refusal, StreamEvent, Subsystem, UiEvent, UserEvent, MAX_EFFECTS,
@@ -391,10 +393,15 @@ impl Observer {
                 self.look();
             }
             Step::Reconnect => {
-                if self.sim.state.stream_reconnect().is_some() {
-                    self.sim.attempt(Subsystem::Stream);
+                if self.view().is_none() {
+                    if self.sim.state.needed_attempt(Subsystem::Stream).is_some() {
+                        self.sim.attempt(Subsystem::Stream);
+                    }
                     self.look();
                     self.sim.connect_sender(None);
+                    if self.view().is_none() {
+                        return; // The stream has failed for good.
+                    }
                     self.evidence_us = self.sim.now;
                     self.closed_us = self.sim.now;
                     self.was_closed = true;
@@ -563,8 +570,8 @@ fn check_answer(
         return Ok(());
     };
     let after = o.view().and_then(|view| view.fast_probes);
-    if !o.was_closed {
-        return Ok(());
+    if !o.was_closed || after.is_none() {
+        return Ok(()); // Without a valid picture in time, the receiver has begun again.
     }
     let fast = o.sim.now - probe.sent_us < SLOW_PROBE_US;
     if probe.sent_us < o.closed_us {
@@ -768,7 +775,6 @@ fn a_long_replay_stays_bounded_and_repeats_exactly() {
     const MINUTES: u64 = 75;
     fn run() -> (Model, Vec<(u64, u64)>, usize, usize) {
         let mut model = Model::open(Sim::new(CoordinateMode::Relative), BOTH);
-        model.backoff = Some(500 * MS);
         let mut state = 0x4D42_0B32_u64;
         let mut random = move |limit: u64| {
             // SplitMix64, so that no crate and no clock is needed.
@@ -781,6 +787,7 @@ fn a_long_replay_stays_bounded_and_repeats_exactly() {
         let end = model.now + MINUTES * 60_000 * MS;
         let mut most_effects = 0;
         let mut openings = 0;
+        let mut sessions = 0_usize;
         let mut epochs = BTreeSet::new();
         while model.now < end {
             let was_open = model.sim.is_open();
@@ -802,6 +809,11 @@ fn a_long_replay_stays_bounded_and_repeats_exactly() {
                 _ => model.repair(),
             }
             model.settle();
+            if model.sim.view().presentation.stream == StreamState::Failed {
+                // Five attempts in a row did not work. Only the user can begin again.
+                sessions += 1;
+                model.begin_again();
+            }
             let log = model.sim.log.len();
             model.run(random(3_000) * MS);
             most_effects = most_effects.max(model.sim.log.len() - log);
@@ -815,7 +827,7 @@ fn a_long_replay_stays_bounded_and_repeats_exactly() {
             let starts = model
                 .sim
                 .count(|e| matches!(e, Effect::StartReceiver { .. }));
-            assert!(starts <= epochs.len() + 1);
+            assert!(starts <= epochs.len() + 1 + sessions);
         }
         let requests = model
             .sim

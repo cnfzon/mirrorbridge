@@ -10,7 +10,7 @@ use mirrorbridge_contracts::{ControlCommand, CoordinateMode, Delivery, ErrorKind
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{ClosingCause, CommandOutcome, Refusal, Subsystem};
 use rig::{finish, Mark, Method, Rig};
-use support::{motion, tap, CENTER, MS};
+use support::{motion, reconnects, tap, CENTER, MS};
 
 const MODES: [CoordinateMode; 3] = [
     CoordinateMode::Relative,
@@ -52,7 +52,7 @@ fn began(rig: &Rig, method: Method) -> Vec<u64> {
 }
 
 fn needs_attempt(rig: &Rig) -> bool {
-    rig.state().needed_attempt(Subsystem::Control).is_some()
+    reconnects(&rig.state(), Subsystem::Control)
 }
 
 /// One millisecond with a new picture, because the barrier needs one from after the gap.
@@ -257,13 +257,22 @@ fn rt_04_26_one_failed_health_check_ends_control() {
             rig.stage().stuck.health = kind.is_none();
             let at = gap(&mut rig);
             rig.run(1_490 * MS);
-            assert_eq!(needs_attempt(&rig), kind.is_some(), "{context}");
-            rig.run(1_100 * MS);
-            assert!(needs_attempt(&rig), "{context}");
-            assert_eq!(rig.calls(Method::Health), 1, "{context}: no second try");
-            assert!(!rig.is_open());
-            assert!(began(&rig, Method::Health)[0] >= at);
-            assert_eq!(rig.state().automatic_starts(Subsystem::Control), 0);
+            // The first reconnect starts 400 to 600 ms after the failure.
+            let connects = rig.times(|m| m == Method::Connect, Mark::Called);
+            assert_eq!(!connects.is_empty(), kind.is_some(), "{context}");
+            assert_eq!(needs_attempt(&rig) || rig.is_open(), kind.is_some());
+            rig.run(400 * MS);
+            let connects = rig.times(|m| m == Method::Connect, Mark::Called);
+            let until = connects.first().copied().unwrap_or(rig.now());
+            let checks = began(&rig, Method::Health);
+            let before = checks.iter().filter(|at| **at < until).count();
+            assert_eq!(before, 1, "{context}: no second try");
+            assert!(checks[0] >= at);
+            let gates = rig.stage().gates.clone();
+            assert!(
+                gates.iter().all(|(at, opens)| !opens || *at > until),
+                "{context}"
+            );
             rig.check();
             rig.check_replay();
         }

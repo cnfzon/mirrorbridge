@@ -522,6 +522,11 @@ impl Liveness {
         self.transport_closed = true;
     }
 
+    /// The transport reported its end.
+    pub const fn is_closed(&self) -> bool {
+        self.transport_closed
+    }
+
     /// It is time to request a probe.
     pub fn probe_is_due(&self, now_us: u64) -> bool {
         matches!(self.schedule, Schedule::Due(at_us) if at_us <= now_us)
@@ -839,6 +844,11 @@ impl Liveness {
                 && now_us >= self.evidence_us.saturating_add(STREAM_RECONNECT_US))
     }
 
+    /// The transport does not answer any more. The picture may still look fine for a moment.
+    pub fn is_dead(&self, now_us: u64) -> bool {
+        self.transport(now_us) == TransportEvidence::Dead
+    }
+
     /// When the failure behind [`needs_reconnect`](Self::needs_reconnect) was found:
     /// the transport became `Dead`.
     pub fn dead_since_us(&self, now_us: u64) -> u64 {
@@ -853,7 +863,7 @@ impl Liveness {
     /// of the table applies only while the transport is not `Dead`. Asking for the
     /// decoder or the renderer counts as the request.
     pub fn take_recovery(&mut self, now_us: u64) -> Option<(RecoveryTarget, u64)> {
-        if self.transport(now_us) == TransportEvidence::Dead {
+        if self.is_dead(now_us) {
             return None;
         }
         let breakage = self.breakage?;
@@ -884,6 +894,11 @@ impl Liveness {
             ..breakage
         });
         Some((target, breakage.since_us))
+    }
+
+    /// The newest evidence, or the start of the epoch.
+    pub const fn evidence_us(&self) -> u64 {
+        self.evidence_us
     }
 
     pub const fn is_broken(&self) -> bool {

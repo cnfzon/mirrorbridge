@@ -128,7 +128,7 @@ fn run_actor() {
     let (sender, inbox) = inbox();
     let mut actor = pin!(Actor::new(State::new(), inbox, Zero, Zero, Zero).run());
     let mut cx = Context::from_waker(Waker::noop());
-    sender.send(Event::Start { session_id: 1, control: None }).expect("room");
+    sender.send(Event::Start { session_id: 1, control: None, retry_seed: 7 }).expect("room");
     assert!(actor.as_mut().poll(&mut cx).is_pending());
     sender.send(Event::User { session_id: 1, event: UserEvent::Stop }).expect("room");
     sender
@@ -147,7 +147,7 @@ fn run_actor() {
 
 fn main() {
     run_actor();
-    let start = Event::Start { session_id: 1, control: None };
+    let start = Event::Start { session_id: 1, control: None, retry_seed: 7 };
     let started = reduce(&State::new(), start, 1);
     assert!(matches!(started.effects[..], [Effect::StartReceiver { .. }]));
     assert!(started.next.closing_causes().is_some_and(|causes| !causes.is_empty()));
@@ -176,9 +176,9 @@ fi
 
 # 4. Control works in a product, and the feature only adds things. No test of the workspace
 # can show this, because every test program is built with the feature. A backend of the
-# program's own goes from the first picture to `Ready` and to a lost connection, and what
-# happens has to be the same with and without the feature. It sends no command: nothing in a
-# product can confirm the target yet (P3), so input never opens.
+# program's own goes from the first picture to `Ready`, to a lost connection and to the next
+# one, and what happens has to be the same with and without the feature. It sends no command:
+# nothing in a product can confirm the target yet (P3), so input never opens.
 cat >"$work/src/bin/control.rs" <<'RUST'
 use std::cell::Cell;
 use std::future::Future;
@@ -321,7 +321,7 @@ fn main() {
     let stream = |event| Event::Stream { session_id: 1, stream_epoch: 1, event };
     let backend = BackendKind::Wda;
     let target = ControlTarget { backend, device: None, allow_experimental: false };
-    sender.send(Event::Start { session_id: 1, control: Some(target) }).expect("room");
+    sender.send(Event::Start { session_id: 1, control: Some(target), retry_seed: 7 }).expect("room");
     run(1);
     let connected = StreamEvent::SenderConnected {
         support: EvidenceSupport::default(),
@@ -343,6 +343,8 @@ fn main() {
     assert_eq!(shown.get(), (Some(ControlState::Ready), false));
     run(2_000);
     assert_eq!(shown.get(), (Some(ControlState::Recovering), true), "the link is gone");
+    run(700);
+    assert_eq!(shown.get(), (Some(ControlState::Ready), false), "it reconnects by itself");
     sender.send(Event::User { session_id: 1, event: UserEvent::Stop }).expect("room");
     run(2_100);
 }
@@ -389,6 +391,8 @@ forbid derivation_inputs E0599 feature "$o::State::new().session_inputs();"
 forbid evidence_view E0599 feature "$o::State::new().evidence_view();"
 forbid no_merging E0599 feature "$o::State::new().without_merging();"
 forbid command_dispatched E0599 feature "let f = $o::ControlEvent::CommandDispatched;"
+forbid attempt_due E0599 feature \
+  "let due = $o::Event::AttemptDue { session_id: 1, subsystem: $o::Subsystem::Control, attempt_id: 1 };"
 forbid mock_backend E0433 feature \
   "let clock = mirrorbridge_control::mock::VirtualClock::new();
    mirrorbridge_control::mock::MockBackend::new(Default::default(), &clock);"
@@ -402,6 +406,7 @@ forbid proof_literal E0423 both "$o::SameDeviceProof(());"
 forbid proof_default E0277 both "let value: $o::SameDeviceProof = Default::default();"
 forbid records_literal E0451 both \
   "$o::OrientationRecords { versions: $versions, passed: [None; 4] };"
+forbid retry_budget E0603 both "use $o::retry::Retry;"
 forbid state_field E0616 both "$o::State::new().core;"
 forbid geometry_literal E0451 both \
   "let g: $o::GeometrySnapshot = todo!(); $o::GeometrySnapshot { validity: $o::TransformValidity::Valid, ..g };"

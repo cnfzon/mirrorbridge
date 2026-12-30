@@ -239,7 +239,7 @@ fn cr_16_every_kind_with_every_delivery() {
                 rig.run(2 * MS); // The release returns.
                 let attempt = rig.state().needed_attempt(Subsystem::Control);
                 assert_eq!(attempt.is_some(), verdict.is_over, "{context}");
-                assert_eq!(rig.calls(Method::Connect), 0, "{context}: S5 decides when");
+                assert_eq!(rig.calls(Method::Connect), 0, "{context}: after a delay");
                 if reports_events {
                     println!(
                         "{kind:?} | {delivery:?} | {} | {} | {:?} {:?} | {} | {} | {}",
@@ -256,6 +256,7 @@ fn cr_16_every_kind_with_every_delivery() {
                 // Later: nothing is sent again, and only the user or S5 can go on where the
                 // table says so.
                 rig.stage().is_manual = false;
+                rig.stage().stuck.connect = true; // The next connection is another story.
                 rig.run(5 * MS);
                 finish(&rig.shared); // The second command ends, if it was sent.
                 for _ in 0..4 {
@@ -274,7 +275,8 @@ fn cr_16_every_kind_with_every_delivery() {
                     rig.state().closing_causes()
                 );
                 assert_eq!(rig.executions(), 1 + usize::from(!closes), "{context}");
-                assert_eq!(rig.calls(Method::Connect), 0, "{context}");
+                let connects = usize::from(verdict.is_over);
+                assert_eq!(rig.calls(Method::Connect), connects, "{context}");
                 assert!(rig.calls(Method::Release) <= 1, "{context}: one release");
                 assert_eq!(rig.state().doubt().is_some(), in_doubt, "{context}");
                 rig.check();
@@ -533,7 +535,7 @@ fn cr_16_an_older_unlock_does_not_open_a_locked_phone() {
         sim.control(ControlEvent::CommandFinished {
             sequence,
             delivery: Delivery::BackendAcknowledged,
-            error: Some(ErrorKind::DeviceLocked),
+            error: Some(ErrorKind::DeviceLocked.into()),
         });
         assert!(sim.has(ClosingCause::DeviceLocked));
         let observed_us = if unlock_is_later {
@@ -595,7 +597,7 @@ fn cr_16_a_late_or_repeated_error_is_stale() {
                     ControlEvent::CommandFinished {
                         sequence,
                         delivery,
-                        error: Some(kind),
+                        error: Some(kind.into()),
                     },
                 );
                 assert!(sim.state.same_core(&before), "{kind:?} {delivery:?}");
@@ -616,7 +618,7 @@ fn cr_16_an_error_counts_once_in_a_batch() {
         event: ControlEvent::CommandFinished {
             sequence,
             delivery: Delivery::Unknown,
-            error: Some(ErrorKind::TransportLost),
+            error: Some(ErrorKind::TransportLost.into()),
         },
     };
     let batch = vec![end.clone(), end];
@@ -654,10 +656,13 @@ fn an_old_authorization_does_not_follow_to_the_next_backend() {
             end_with(&rig, ErrorKind::AuthExpired, Delivery::BackendAcknowledged);
         }
         rig.run(1_000 * MS);
-        let control = rig.state().snapshot().expect("a session").control;
-        assert_eq!(control.state, ControlState::Recovering, "{by_event}");
-        let attempt = rig.state().needed_attempt(Subsystem::Control);
-        assert!(attempt.is_some(), "{by_event}");
+        assert!(!rig.has(ClosingCause::AuthorizationRequired), "{by_event}");
+        assert_eq!(
+            rig.calls(Method::Connect),
+            3,
+            "{by_event}: the old one, and two"
+        );
+        assert_eq!(rig.state().automatic_starts(Subsystem::Control), 1);
         rig.check();
         rig.check_replay();
     }

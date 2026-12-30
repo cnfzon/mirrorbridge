@@ -117,6 +117,22 @@ For E1, P4A and P4B, with each real backend. In the mock phase nothing changes (
 
 **A backend that goes on with dropped work does not meet the requirements for real control** until that is solved.
 
+### Reconnect measurements (S5)
+
+Every time and every number of the [schedule](phase-1b3-s5-design.md) is `[ASSUMPTION]`. The mock shows that the rules hold, and not that they fit a phone. Needs P2 for the stream, and E1, P4A or P4B for control. Every result is `UNVERIFIED`.
+
+| ID | Measurement | Method `[ASSUMPTION]` | Report, and what it decides |
+|---|---|---|---|
+| R-1 | Return of the stream | Leave the Wi-Fi for 1, 3, 10 and 60 s, 20 times each | Whether the iPhone connects again by itself, and after how long. Decides 5,000 ms and the five attempts (ADR-0006, ADR-0027). |
+| R-2 | First picture | From `SenderConnected`, 100 connections, static and moving screen | P50, P95, P99, maximum. The limit is 5,000 ms. |
+| R-3 | Duration of `connect` | Each backend, 100 times, after a loss and after a stop | P50, P95, P99, maximum. The limit is 5,000 ms. |
+| R-4 | Locked phone | Lock for 1, 5 and 30 minutes, with each backend | What `connect`, a release and a check answer, whether an unlock is reported, when, and with which time (ADR-0018, ADR-0024) |
+| R-5 | Battery and prompts | A locked phone for 5 minutes with the pace of 30 s | Whether the phone wakes up, asks the user something or refuses for longer |
+| R-6 | Hints | Whatever a real server sends with an error | Whether `retry_after_ms` occurs and how large it is (ADR-0026) |
+| R-7 | Pressed keys and buttons | Break the link while something is held, then reconnect | Whether the first release of the new connection reaches it (RT-03-09, B6) |
+| R-8 | Sleep of the computer | 1 minute, 10 minutes, 8 hours | One start for each side at most, and what the first evidence looks like (ADR-0023, [KI-37](known-issues.md)) |
+| R-9 | A busy application | Block the thread of the actor for 1, 2 and 5 s | Whether a healthy stream is given up ([KI-37](known-issues.md)) |
+
 ## W: WebDriverAgent
 
 Prerequisites: iOS 18 or later, Apple's device drivers, Node.js for Appium, and a signed WDA build. The probe reports the Apple service under `appleSupport`. The build needs a Mac with Xcode, your own or a hosted one.

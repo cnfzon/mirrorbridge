@@ -25,9 +25,10 @@
 | [0021](0021-evidence-after-the-limit.md) | What an answer from after the limit of a check proves | **Accepted** 2026-12-28 | P1B-3, step S4 |
 | [0022](0022-gesture-that-never-ends.md) | A gesture that the user never ends | Proposed. Option D first. | First test with a device |
 | [0023](0023-evidence-heard-late.md) | Good evidence that was made in time and heard much later | Proposed. Option C first. | A real control backend |
-| [0024](0024-retries-while-the-phone-is-locked.md) | Reconnects of control while the phone is locked | Proposed | P1B-3, step S5 |
-| [0025](0025-healthy-for-thirty-seconds.md) | What "healthy for 30 seconds" means | Proposed | P1B-3, step S5 |
-| [0026](0026-retry-hint-of-a-backend.md) | How long a backend may ask to wait | Proposed | P1B-3, step S5 |
+| [0024](0024-retries-while-the-phone-is-locked.md) | Reconnects of control while the phone is locked | **Accepted** 2026-12-29 | P1B-3, step S5 |
+| [0025](0025-healthy-for-thirty-seconds.md) | What "healthy for 30 seconds" means | **Accepted** 2026-12-29, option D | P1B-3, step S5 |
+| [0026](0026-retry-hint-of-a-backend.md) | How long a backend may ask to wait | **Accepted** 2026-12-29, option D | P1B-3, step S5 |
+| [0027](0027-stream-attempt-without-a-picture.md) | A stream attempt that brings no sender or no picture | **Accepted** 2026-12-29 | P1B-3, step S5 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

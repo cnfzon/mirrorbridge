@@ -253,7 +253,7 @@ fn cr_10_an_old_picture_is_still_evidence_for_the_transport() {
     sim.wait(received + 2_000 * MS - 1 - sim.now);
     assert_eq!(sim.state.needed_attempt(Subsystem::Stream), None);
     sim.wait(1);
-    assert!(sim.state.needed_attempt(Subsystem::Stream).is_some());
+    assert!(sim.reconnects(Subsystem::Stream));
 }
 
 /// A barrier that waits for the current picture is visible to the user.
@@ -329,7 +329,7 @@ fn cr_11_a_late_answer_never_opens_input_and_counts_from_its_sending() {
         assert_eq!(next_deadline(&sim.state), Some(start + 2_500 * MS));
         assert!(!sim.is_open());
         sim.wait(1);
-        assert!(sim.state.needed_attempt(Subsystem::Stream).is_some());
+        assert!(sim.reconnects(Subsystem::Stream));
     }
 }
 
@@ -416,8 +416,7 @@ fn cr_11_answers_from_an_old_epoch_or_after_the_end_change_nothing() {
     let probe = send_probe(&mut sim);
     let old_epoch = sim.stream_epoch();
     sim.stream(StreamEvent::TransportClosed);
-    let attempt = sim.state.needed_attempt(Subsystem::Stream);
-    assert!(attempt.is_some());
+    assert!(sim.reconnects(Subsystem::Stream));
     let closed = sim.state.clone();
     answer(&mut sim, probe);
     assert!(sim.state.same_core(&closed), "after the end");

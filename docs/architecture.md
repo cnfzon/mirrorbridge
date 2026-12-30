@@ -54,7 +54,9 @@ CI checks these rules for the existing core crates with `scripts/check-dependenc
 - Input is open only when the set of closing causes is empty (ADR-0003).
 - Cleanup of pressed keys and buttons runs outside the command queue. Each invalidation creates one request (ADR-0003).
 - The command queue is part of the reducer's state, with at most 64 entries. A command that is not sent has a result with the reason. The reducer records a dispatch before the executor may start the I/O.
-- Each subsystem has its own retry budget and at most one reconnect task (ADR-0006).
+- Each subsystem has its own retry budget and at most one reconnect task (ADR-0006). The budget and the schedule are in the reducer's state, so a replay shows every start. The actor only waits for the next deadline.
+- An automatic reconnect starts at the end of a transition, after every event of the batch. So a stop, a lost authorization or a choice of the user always goes first ([design record](phase-1b3-s5-design.md#3-one-start)).
+- A reconnect ends no doubt, no owed release and no lock, and it sends no command again. A control failure never starts, delays or charges an attempt of the stream.
 - The stream's input eligibility comes from one table. A visible picture does not mean that input is allowed (ADR-0002).
 - A command that starts a new effect needs recent evidence from the iPhone at dispatch (ADR-0002), and again directly before the call of the backend.
 - The actor reacts to events while a command runs. A command with an unknown result is never sent again, and closes input until its end is confirmed (ADR-0004).

@@ -46,7 +46,9 @@ use mirrorbridge_control::{BackendEventReceiver, ControlBackend, EventSnapshot};
 
 use crate::admission::Refusal;
 use crate::effect::{Effect, Report};
-use crate::event::{ControlEvent, ControlTarget, Event, StateReading, UserEvent, MAX_BATCH_EVENTS};
+use crate::event::{
+    ControlEvent, ControlTarget, Event, Failure, StateReading, UserEvent, MAX_BATCH_EVENTS,
+};
 use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
 use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::inbox::{Inbox, MAX_WAITING};
@@ -63,11 +65,11 @@ use crate::state::State;
 const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
-/// Results that can wait for one turn. After a turn, a command in its place can go back
-/// without a start, and the running call can be given up. Nothing new begins before the next
-/// turn has taken both. Otherwise there is only one: a call that ended, or one that nobody
-/// can make any more.
-const MAX_ANSWERS: usize = 2;
+/// Results that can wait for one turn. After a turn, a receiver was started late, a command in
+/// its place can go back without a start, and the running call can be given up. Nothing new
+/// begins before the next turn has taken all three. Otherwise there is only one: a call that
+/// ended, or one that nobody can make any more.
+const MAX_ANSWERS: usize = 3;
 /// The most that one turn can collect: the inbox, one command, one read of the channel, the
 /// results, the stop that follows the last sender, and the time. The rest up to the limit
 /// of a batch is a reserve.
@@ -174,6 +176,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 current: None,
                 check: None,
                 link: None,
+                may_hold_link: false,
                 answers: Vec::new(),
                 batch: Vec::new(),
                 turns: 0,
@@ -200,6 +203,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 continue;
             };
             let mut device_ref = String::new();
+            let mut look_us = None;
             if let Purpose::Connect { target, .. } = purpose {
                 if backend.as_ref().is_none_or(|(old, _)| *old != target) {
                     // The old one is disconnected, so it goes before the new one comes.
@@ -208,18 +212,22 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                         Ok(new) => backend = Some((target, new)),
                         Err(kind) => {
                             core.places.remove(purpose);
-                            core.connect_failed(purpose, kind);
+                            core.connect_failed(purpose, core.clock.now_us(), kind.into());
                             continue;
                         }
                     }
                 }
                 device_ref = core.ports.device_ref(&target);
+                look_us = core.last_look(purpose);
+                if look_us.is_none() {
+                    continue;
+                }
             }
             let Some((_, device)) = &mut backend else {
                 core.answer_without_backend(purpose);
                 continue;
             };
-            let command = core.begin(purpose);
+            let command = core.begin(purpose, look_us);
             {
                 let call = pin!(perform(device.as_mut(), purpose, command, device_ref));
                 let mut call: Running<'_> = call;
@@ -247,7 +255,8 @@ struct Current {
     purpose: Purpose,
     /// The backend was called, or can have been.
     is_started: bool,
-    /// When it began and when it has to end. Neither is known of a command.
+    /// When it began and when it has to end. Neither is known of a command. A connection began
+    /// at this time at the latest, and every other call at the earliest.
     began_us: u64,
     until_us: u64,
     /// The state gave up on the command.
@@ -280,6 +289,8 @@ struct Core<C, T, P> {
     check: Option<Check>,
     /// The connection that is open.
     link: Option<Link>,
+    /// The backend was called to connect, and nobody has closed that since.
+    may_hold_link: bool,
 
     /// Results of calls that the state does not know yet. They come before anything new
     /// starts.
@@ -348,8 +359,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let (Some(call), Some(current)) = (call, &mut self.current) else {
             return false;
         };
-        current.is_started = true;
-        let Poll::Ready(answer) = call.as_mut().poll(cx) else {
+        let is_first = !std::mem::replace(&mut current.is_started, true);
+        let answer = call.as_mut().poll(cx);
+        if is_first && matches!(current.purpose, Purpose::Connect { .. }) {
+            // The state counts 30 s and 60 s from here. The backend was called before this look
+            // at the clock, so neither is ever too short.
+            current.began_us = self.clock.now_us();
+        }
+        let Poll::Ready(answer) = answer else {
             return false;
         };
         let current = *current;
@@ -504,7 +521,6 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 control_epoch,
             } => self.places.put(Purpose::Disconnect {
                 link: (session_id, control_epoch),
-                reported: true,
             }),
             Effect::Connect {
                 session_id,
@@ -556,6 +572,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 // Before the receiver exists, or its first event would be refused.
                 self.inbox.expect_stream(session_id, stream_epoch);
                 self.ports.perform(effect);
+                self.receiver_started(session_id, stream_epoch);
             }
             Effect::RebuildDecoder { .. }
             | Effect::RebuildRenderer { .. }
@@ -563,6 +580,23 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             | Effect::PresentGeometry(_)
             | Effect::Report(_) => self.ports.perform(effect),
         }
+    }
+
+    /// The thread may have slept since the state decided, and the limit of automatic starts is
+    /// about this moment (CR-52). If no time has passed, the state knows it already.
+    fn receiver_started(&mut self, session_id: u128, stream_epoch: u64) {
+        let called_us = self.clock.now_us();
+        if called_us <= self.state.now_us() {
+            return;
+        }
+        // Only the newest receiver exists.
+        let is_other = |event: &Event| !matches!(event, Event::ReceiverStarted { .. });
+        self.answers.retain(is_other);
+        self.answers.push(Event::ReceiverStarted {
+            session_id,
+            stream_epoch,
+            called_us,
+        });
     }
 
     fn drop_command(&mut self, identity: CommandIdentity) {
@@ -618,6 +652,13 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.read_failed(purpose, ErrorKind::TransportLost);
                 None
             }
+            // The backend was never called for this link: the user gave the connection up first,
+            // or `Ports::backend` said that it ran out of time.
+            Purpose::Disconnect { .. } if !self.may_hold_link => {
+                self.places.remove(purpose);
+                self.disconnected(purpose);
+                None
+            }
             Purpose::Execute(identity) => self.may_start(identity).then_some(purpose),
             _ => Some(purpose),
         }
@@ -660,8 +701,29 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         inbox.events || channel || self.must_stop()
     }
 
-    /// The call begins. Returns its command.
-    fn begin(&mut self, purpose: Purpose) -> Option<Box<CommandEnvelope>> {
+    /// The last look at the clock before `connect`. Returns its time, or `None` if the state does
+    /// not want the call any more: an automatic start must not begin at the end of the five
+    /// minutes or later (ADR-0024, rule 5). Then the state hears that nobody made the call.
+    ///
+    /// It comes after everything that the application does for the call, and nothing reads the
+    /// clock between the two. If the thread sleeps there, the call comes late, and no check of
+    /// this process can prevent that (KI-40).
+    fn last_look(&mut self, purpose: Purpose) -> Option<u64> {
+        let now_us = self.clock.now_us();
+        if self.state.may_connect(now_us) {
+            return Some(now_us);
+        }
+        self.places.remove(purpose);
+        if let Purpose::Connect { link, .. } = purpose {
+            let event = ControlEvent::ConnectWithheld;
+            self.answers.push(control(link, event));
+        }
+        None
+    }
+
+    /// The call begins. Returns its command. `look_us` is the time of the last look at the clock,
+    /// if there was one for this call.
+    fn begin(&mut self, purpose: Purpose, look_us: Option<u64>) -> Option<Box<CommandEnvelope>> {
         let command = match purpose {
             Purpose::Execute(identity) => self.places.take_command(identity),
             _ => {
@@ -673,7 +735,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             self.places.restart_check();
         }
         match purpose {
-            Purpose::Connect { .. } => self.events = None, // ADR-0004, point 6.
+            Purpose::Connect { .. } => {
+                self.events = None; // ADR-0004, point 6.
+                self.may_hold_link = true;
+            }
             Purpose::Disconnect { .. } => self.link = None,
             _ => {}
         }
@@ -683,7 +748,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         let (began_us, until_us) = match purpose.limit_us() {
             Some(limit_us) => {
                 let check = self.check.as_ref();
-                let began_us = check.map_or_else(|| self.clock.now_us(), |check| check.began_us);
+                let known_us = check.map(|check| check.began_us).or(look_us);
+                let began_us = known_us.unwrap_or_else(|| self.clock.now_us());
                 (began_us, began_us.saturating_add(limit_us))
             }
             // The state limits a command. Nothing comes between the last look and its call, not
@@ -747,11 +813,11 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     current.is_broken = true;
                 }
             }
-            Purpose::Connect { link, .. } => {
-                // The backend may hold half a link, also if nobody connects again.
-                self.places.clear_up(link);
+            // The backend may hold half a link. The state closes it after a timeout, and whatever
+            // else ends the attempt comes with a disconnect.
+            Purpose::Connect { .. } => {
                 if is_over {
-                    self.connect_failed(purpose, ErrorKind::Timeout);
+                    self.connect_failed(purpose, current.began_us, ErrorKind::Timeout.into());
                 }
             }
             // The health check was in time. Only the metrics are missing (ADR-0017).
@@ -797,11 +863,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     ControlEvent::Connected {
                         capabilities,
                         reports_events,
+                        called_us: began_us,
                     },
                 ));
             }
-            (Purpose::Connect { .. }, Answer::Connected(Err(kind))) => {
-                self.connect_failed(purpose, kind);
+            (Purpose::Connect { .. }, Answer::Connected(Err(failure))) => {
+                self.connect_failed(purpose, began_us, failure);
             }
             (Purpose::Execute(identity), Answer::Executed(result)) => {
                 self.executed(identity, result);
@@ -822,19 +889,22 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 };
                 self.answers.push(control(link, event));
             }
-            (Purpose::ReadState { .. }, Answer::Health(Err(kind))) => {
-                self.check_failed(purpose, began_us, kind);
+            (Purpose::ReadState { .. }, Answer::Health(Err(failure))) => {
+                self.check_failed(purpose, began_us, failure);
             }
             (Purpose::ReadMetrics { link, request_id }, Answer::Metrics(result)) => match result {
                 // The connection works, and the phone was locked after the health part.
-                Err(ErrorKind::DeviceLocked) => {
+                Err(Failure {
+                    kind: ErrorKind::DeviceLocked,
+                    ..
+                }) => {
                     if let Some(check) = &mut self.check {
                         check.found.0.device_locked = Some(true);
                     }
                     self.checked(link, request_id, None, false);
                 }
-                Err(kind) if is_about_the_phone(kind) => {
-                    self.check_failed(purpose, began_us, kind);
+                Err(failure) if is_about_the_phone(failure.kind) => {
+                    self.check_failed(purpose, began_us, failure);
                 }
                 // Everything else is about the metrics alone (ADR-0005, point 7).
                 other => {
@@ -843,8 +913,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 }
             },
             (Purpose::ReadGeometry { link, request_id }, Answer::Metrics(metrics)) => {
-                let refusal = metrics.err().filter(|kind| is_about_the_phone(*kind));
-                let refusal = refusal.map(|kind| ReadRefusal { kind, began_us });
+                let refusal = metrics.err();
+                let refusal = refusal.filter(|failure| is_about_the_phone(failure.kind));
+                let refusal = refusal.map(|failure| ReadRefusal { failure, began_us });
                 let reading = GeometryReading {
                     metrics: metrics.ok().flatten(),
                     orientations: self.ports.orientations(),
@@ -880,7 +951,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             // The state decides what the kind means for the connection, in the same turn and
             // before the next command (CR-16).
-            Err(error) => return self.ended(identity, error.delivery, Some(error.kind)),
+            Err(error) => {
+                return self.ended(identity, error.delivery, Some(Failure::from(&error)));
+            }
         };
         self.finished(identity, delivery);
     }
@@ -897,7 +970,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             Purpose::Connect { .. } => {
                 self.places.remove(purpose);
-                self.connect_failed(purpose, ErrorKind::Internal);
+                self.connect_failed(purpose, self.clock.now_us(), ErrorKind::Internal.into());
             }
             Purpose::Execute(identity) => {
                 self.places.take_command(identity);
@@ -918,7 +991,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         self.ended(identity, delivery, None);
     }
 
-    fn ended(&mut self, identity: CommandIdentity, delivery: Delivery, error: Option<ErrorKind>) {
+    fn ended(&mut self, identity: CommandIdentity, delivery: Delivery, error: Option<Failure>) {
         let link = (identity.session_id, identity.control_epoch);
         let event = ControlEvent::CommandFinished {
             sequence: identity.sequence,
@@ -936,10 +1009,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     /// The backend gave no answer.
     fn release_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
-        self.released(purpose, self.began_us(), Err(kind));
+        self.released(purpose, self.began_us(), Err(kind.into()));
     }
 
-    fn released(&mut self, purpose: Purpose, began_us: u64, result: Result<(), ErrorKind>) {
+    fn released(&mut self, purpose: Purpose, began_us: u64, result: Result<(), Failure>) {
         if let Purpose::Release {
             link,
             cleanup_id,
@@ -958,20 +1031,17 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     fn disconnected(&mut self, purpose: Purpose) {
         self.link = None;
+        self.may_hold_link = false;
         self.events = None;
-        if let Purpose::Disconnect {
-            link,
-            reported: true,
-        } = purpose
-        {
+        if let Purpose::Disconnect { link } = purpose {
             self.answers.push(control(link, ControlEvent::Disconnected));
         }
     }
 
-    fn connect_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
+    fn connect_failed(&mut self, purpose: Purpose, called_us: u64, failure: Failure) {
         if let Purpose::Connect { link, .. } = purpose {
-            self.answers
-                .push(control(link, ControlEvent::ConnectFailed(kind)));
+            let event = ControlEvent::ConnectFailed { called_us, failure };
+            self.answers.push(control(link, event));
         }
     }
 
@@ -1002,14 +1072,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         self.answers.push(control(link, event));
     }
 
-    fn check_failed(&mut self, purpose: Purpose, began_us: u64, kind: ErrorKind) {
+    fn check_failed(&mut self, purpose: Purpose, began_us: u64, failure: Failure) {
         if let Purpose::ReadState { link, request_id } | Purpose::ReadMetrics { link, request_id } =
             purpose
         {
             let event = ControlEvent::StateRead {
                 request_id,
                 began_us,
-                result: Err(kind),
+                result: Err(failure),
             };
             self.answers.push(control(link, event));
         }
@@ -1018,7 +1088,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn read_failed(&mut self, purpose: Purpose, kind: ErrorKind) {
         let (link, event) = match purpose {
             Purpose::ReadState { .. } | Purpose::ReadMetrics { .. } => {
-                return self.check_failed(purpose, self.began_us(), kind);
+                return self.check_failed(purpose, self.began_us(), kind.into());
             }
             Purpose::ReadGeometry { link, request_id } => {
                 let reading = GeometryReading::default();
@@ -1079,6 +1149,9 @@ fn observed(link: Link, snapshot: EventSnapshot) -> Event {
 /// What the reducer never does, so that only a defect could lead there.
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use mirrorbridge_contracts::{BackendKind, ControlCommand};
 
     use super::*;
@@ -1091,6 +1164,16 @@ mod tests {
     impl Clock for Still {
         fn now_us(&self) -> u64 {
             1_000_000
+        }
+    }
+
+    /// A clock that the test moves.
+    #[derive(Clone, Default)]
+    struct Moved(Rc<Cell<u64>>);
+
+    impl Clock for Moved {
+        fn now_us(&self) -> u64 {
+            self.0.get()
         }
     }
 
@@ -1157,11 +1240,22 @@ mod tests {
     #[test]
     fn a_call_without_a_backend_ends() {
         let (_sender, mut core) = core();
-        core.places.clear_up((7, 3));
+        core.may_hold_link = true;
+        core.places.put(Purpose::Disconnect { link: (7, 3) });
         let purpose = core.next_call().expect("the disconnect");
         core.answer_without_backend(purpose);
+        assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
+        assert!(core.places.is_empty(), "nobody answers it twice");
+    }
+
+    /// The state hears of the end, and the backend hears nothing.
+    #[test]
+    fn a_link_that_never_was_is_not_closed() {
+        let (_sender, mut core) = core();
+        core.places.put(Purpose::Disconnect { link: (7, 3) });
         assert!(core.next_call().is_none());
-        assert!(core.answers.is_empty(), "nobody hears of it");
+        assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
+        assert!(core.places.is_empty());
     }
 
     /// Whatever the old connection still reports is of no use (ADR-0004, point 6).
@@ -1172,7 +1266,7 @@ mod tests {
         core.events = Some(((7, 2), receiver));
         core.perform(attempt(), &mut None);
         let purpose = core.next_call().expect("the attempt");
-        core.begin(purpose);
+        core.begin(purpose, None);
         assert!(core.events.is_none());
     }
 
@@ -1209,6 +1303,34 @@ mod tests {
         };
         core.perform(start, &mut None);
         assert_eq!(sender.counters().stale, 0);
+    }
+
+    fn receiver_started(called_us: u64) -> Event {
+        Event::ReceiverStarted {
+            session_id: 7,
+            stream_epoch: 2,
+            called_us,
+        }
+    }
+
+    /// The state hears of the time only if it does not know it, and only of the newest receiver.
+    #[test]
+    fn a_receiver_that_started_late_is_reported_once() {
+        let (_sender, inbox) = inbox();
+        let clock = Moved::default();
+        let ports = Heard::default();
+        let mut core = Actor::new(State::new(), inbox, clock.clone(), Still, ports).core;
+        let start = |stream_epoch| Effect::StartReceiver {
+            session_id: 7,
+            stream_epoch,
+        };
+        core.perform(start(2), &mut None);
+        assert_eq!(core.answers, [], "no time has passed");
+        for epoch in [1, 2] {
+            clock.0.set(clock.0.get() + 1);
+            core.perform(start(epoch), &mut None);
+        }
+        assert_eq!(core.answers, [receiver_started(2)]);
     }
 
     fn attempt() -> Effect {
@@ -1287,7 +1409,7 @@ mod tests {
             Effect::Dispatch(command(4).identity()),
             &mut Some(command(4)),
         );
-        let begun = core.begin(Purpose::Execute(command(4).identity()));
+        let begun = core.begin(Purpose::Execute(command(4).identity()), None);
         assert_eq!(begun, Some(command(4)));
         core.perform(
             Effect::Dispatch(command(5).identity()),
@@ -1298,13 +1420,14 @@ mod tests {
     }
 
     /// The largest batch, built and not only calculated: the full inbox, one command, one read
-    /// of the channel, two results, the stop after the last sender, and a deadline that passed.
+    /// of the channel, three results, the stop after the last sender, and a deadline that passed.
     #[test]
     fn the_largest_batch_is_smaller_than_the_limit() {
         let (sender, inbox) = crate::inbox::tests::crowded();
         let start = Event::Start {
             session_id: 1,
             control: None,
+            retry_seed: 0x4D42_0B35,
         };
         let connected = Event::Stream {
             session_id: 1,
@@ -1332,13 +1455,14 @@ mod tests {
         let (events, receiver) = mirrorbridge_control::backend_events(1, 1);
         events.report_lost(1);
         core.events = Some(((1, 1), receiver));
-        core.answers.extend([not_sent(1), not_sent(2)]);
+        core.answers
+            .extend([receiver_started(1), not_sent(1), not_sent(2)]);
         drop(sender);
         assert!(core.is_ready(&mut Context::from_waker(Waker::noop())));
         let batch = core.collect();
         core.turn(batch);
         assert_eq!(core.ports.1, [MOST_EVENTS]);
-        assert_eq!(MOST_EVENTS, 85);
+        assert_eq!(MOST_EVENTS, 86);
         assert!(core.state.live_session().is_some(), "the new one waits");
     }
 
@@ -1350,7 +1474,7 @@ mod tests {
             let (_sender, mut core) = core();
             let identity = command(4).identity();
             core.perform(Effect::Dispatch(identity), &mut Some(command(4)));
-            core.begin(Purpose::Execute(identity));
+            core.begin(Purpose::Execute(identity), None);
             core.current.as_mut().expect("it began").is_started = is_started;
             assert!(!core.gives_up());
             core.perform(Effect::DropCommand(identity), &mut None);

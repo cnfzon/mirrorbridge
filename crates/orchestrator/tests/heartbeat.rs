@@ -95,7 +95,7 @@ fn fail(sim: &mut Sim, id: u64, kind: ErrorKind) {
     sim.control(ControlEvent::StateRead {
         request_id: id,
         began_us,
-        result: Err(kind),
+        result: Err(kind.into()),
     });
 }
 
@@ -110,7 +110,7 @@ fn failures(sim: &Sim) -> u8 {
 }
 
 fn needs_attempt(sim: &Sim) -> bool {
-    sim.state.needed_attempt(Subsystem::Control).is_some()
+    sim.reconnects(Subsystem::Control)
 }
 
 fn control(sim: &Sim) -> ControlState {
@@ -279,11 +279,14 @@ fn three_failures_in_a_row_end_the_connection_and_two_do_not() {
             assert_eq!(sim.releases(), released + 1, "whoever holds something");
             assert!(!needs_attempt(&sim), "after the release");
             let (epoch, id, attempt) = sim.release();
+            sim.auto.connect = false;
             sim.finish_cleanup(epoch, id, attempt, Ok(()));
             assert!(needs_attempt(&sim), "{mode:?} {kind:?}");
             sim.run(10 * S);
             assert_eq!(sim.releases(), released + 1);
-            assert_eq!(sim.connects(), 1, "S5 starts the next one");
+            // The first connection, and one more that nobody answers for 5 s.
+            assert_eq!(sim.connects(), 2, "{mode:?} {kind:?}");
+            assert_eq!(sim.state.automatic_starts(Subsystem::Control), 1);
             assert_eq!(checks(&sim).len(), asked, "nothing without a connection");
         }
     }
@@ -353,7 +356,7 @@ fn what_a_check_says_for_certain_counts_at_once() {
             sim.control(ControlEvent::StateRead {
                 request_id: id,
                 began_us,
-                result: Err(kind),
+                result: Err(kind.into()),
             });
             judge(&mut sim, expected, &format!("{mode:?} {kind:?}"));
         }
@@ -753,6 +756,7 @@ fn a_disconnect_ends_every_schedule() {
     let (mut sim, _) = checking(CoordinateMode::Both);
     let (sender, mut receiver) = backend_events(sim.session, sim.control_epoch());
     sender.send(BackendEventKind::Disconnected, sim.now);
+    sim.auto.connect = false;
     sim.observe(receiver.read());
     sim.clear();
     sim.run(10 * S);
@@ -762,7 +766,7 @@ fn a_disconnect_ends_every_schedule() {
 
 /// P1B2-P08-02 with a real loss of the heartbeat: the third check in a row fails while a release
 /// is pending, the release fails, and the channel closes. In every order, alone or in one turn,
-/// they ask for one reconnect. Who makes it, and when, belongs to the scheduler of P1B-3 step S5.
+/// they ask for one reconnect.
 #[test]
 fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_reconnect() {
     let orders = [
@@ -800,12 +804,12 @@ fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_re
                             cleanup_id,
                             attempt,
                             began_us: sim.now,
-                            result: Err(ErrorKind::Timeout),
+                            result: Err(ErrorKind::Timeout.into()),
                         },
                         1 => ControlEvent::StateRead {
                             request_id: third,
                             began_us: sim.now,
-                            result: Err(ErrorKind::Timeout),
+                            result: Err(ErrorKind::Timeout.into()),
                         },
                         // Its only sender is gone.
                         _ => ControlEvent::Observed(Box::new(channel.read())),
@@ -834,13 +838,31 @@ fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_re
                     stream,
                     "{context}: the stream goes on"
                 );
-                assert!(sim.log.is_empty(), "{context}: {:?}", sim.log);
-                // And nothing else comes by itself.
-                sim.auto.release = true;
+                let closes = |e: &Effect| matches!(e, Effect::Disconnect { .. });
+                // The failed release ends the connection, and the old link is closed for it. A
+                // link that is gone already needs no request.
+                let place = |signal| order.iter().position(|s| *s == signal);
+                let is_open_yet = !in_one_batch && place(0) < place(2);
+                assert_eq!(sim.count(closes), usize::from(is_open_yet), "{context}");
+                assert_eq!(
+                    sim.log.len(),
+                    usize::from(is_open_yet),
+                    "{context}: {:?}",
+                    sim.log
+                );
+                // Then one connection starts after its delay, and nothing else does.
+                sim.auto.connect = false;
+                let failed = sim.now;
                 sim.run(5 * S);
                 assert!(checks(&sim).is_empty() && sim.releases() == 0, "{context}");
-                let last = sim.state.needed_attempt(Subsystem::Control);
-                assert_eq!(last, needed.first().copied(), "{context}");
+                let connects = sim
+                    .log
+                    .iter()
+                    .filter(|(_, e)| matches!(e, Effect::Connect { .. }));
+                let connects: Vec<_> = connects.map(|(at, _)| at - failed).collect();
+                assert_eq!(connects.len(), 1, "{context}");
+                assert!((400 * MS..=600 * MS).contains(&connects[0]), "{context}");
+                assert_eq!(sim.state.automatic_starts(Subsystem::Control), 1);
             }
         }
     }
@@ -1005,7 +1027,7 @@ fn a_lock_without_events_never_waits_for_a_report() {
             cleanup_id,
             attempt,
             began_us,
-            result: Err(ErrorKind::DeviceLocked),
+            result: Err(ErrorKind::DeviceLocked.into()),
         });
         assert!(sim.has(ClosingCause::DeviceLocked), "{reports_events}");
         assert_eq!(needs_attempt(&sim), !reports_events, "{reports_events}");

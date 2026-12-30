@@ -489,12 +489,13 @@ impl World {
                         subsystem: Subsystem::Stream,
                         attempt_id,
                     });
-                    self.send(self.of_stream(StreamEvent::SenderConnected {
-                        support: self.sim.support,
-                        same_device: None,
-                        appearance: mirrorbridge_orchestrator::SenderAppearance::default(),
-                    }));
                 }
+                // The receiver may also have started by itself. Then the phone comes back too.
+                self.send(self.of_stream(StreamEvent::SenderConnected {
+                    support: self.sim.support,
+                    same_device: None,
+                    appearance: mirrorbridge_orchestrator::SenderAppearance::default(),
+                }));
             }
             What::Stop => self.stop(),
             What::Restart => self.restart(),

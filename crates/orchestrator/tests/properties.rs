@@ -32,7 +32,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use random::{mode, step, Step, World};
 use runner::Met;
-use support::{acknowledgement, dpi, key, other_target, Sim, MS};
+use support::{acknowledgement, connect_failed, dpi, key, other_target, Sim, MS};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B02;
@@ -199,7 +199,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         }
     }
     let foreign = [
-        ControlEvent::ConnectFailed(ErrorKind::AuthExpired),
+        connect_failed(ErrorKind::AuthExpired),
         ControlEvent::Disconnected,
         ControlEvent::CommandDispatched(Box::new(sim.envelope(None, key(true)))),
     ];
@@ -221,7 +221,7 @@ fn forged(sim: &Sim) -> Vec<Event> {
         ControlEvent::StateRead {
             request_id: u64::MAX,
             began_us: u64::MAX,
-            result: Err(ErrorKind::AuthExpired),
+            result: Err(ErrorKind::AuthExpired.into()),
         },
         ControlEvent::GeometryRead {
             request_id: u64::MAX,
@@ -289,10 +289,21 @@ fn p4_the_same_steps_give_the_same_trace() {
     });
 }
 
-/// A caller that serves deadlines late gets the same result as a punctual one.
+/// A caller that serves deadlines late gets the same result as a punctual one. The start of a
+/// receiver or of a connection is an act of the present: a late caller gets it once, at the time of
+/// its call, and with the new epoch everything after it is different. So the punctual caller of
+/// this test is late too from the first start on. Then the state and all effects are the same.
 #[test]
 fn p4_late_deadlines_give_the_same_trace() {
     let several = Met::new("several deadlines had passed at once");
+    let started = Met::new("a start was among them");
+    let served_before = Met::new("a deadline before the start was served on time");
+    let is_start = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::StartReceiver { .. } | Effect::Connect { .. }
+        )
+    };
     check(
         "P4 late deadlines",
         (case(), 0..4_000_000_u64),
@@ -304,20 +315,33 @@ fn p4_late_deadlines_give_the_same_trace() {
             let (mut state, mut effects, mut served) = (sim.state.clone(), Vec::new(), 0);
             while let Some(at) = next_deadline(&state).filter(|at| *at <= end) {
                 let step = reduce(&state, Event::Tick, at);
+                if step.effects.iter().any(is_start) {
+                    started.count(true);
+                    served_before.count(served > 0);
+                    break;
+                }
                 state = step.next;
                 effects.extend(step.effects);
                 served += 1;
             }
             let last = reduce(&state, Event::Tick, end);
             effects.extend(last.effects);
-            prop_assert_eq!(at_once.next, last.next);
             prop_assert!(at_once.effects.len() <= MAX_EFFECTS);
+            for is_kind in [
+                |e: &&Effect| matches!(e, Effect::StartReceiver { .. }),
+                |e: &&Effect| matches!(e, Effect::Connect { .. }),
+            ] {
+                prop_assert!(at_once.effects.iter().filter(is_kind).count() <= 1);
+            }
+            prop_assert_eq!(at_once.next, last.next);
             prop_assert_eq!(at_once.effects, effects);
             several.count(served > 1);
             Ok(())
         },
     );
     several.at_least(CASES / 5);
+    started.at_least(CASES / 100);
+    served_before.at_least(CASES / 100);
 }
 
 #[test]
@@ -378,7 +402,7 @@ fn p6_an_old_release_never_ends_a_new_request() {
                         cleanup_id: *cleanup_id,
                         attempt: *attempt,
                         began_us: sim.now,
-                        result,
+                        result: result.map_err(Into::into),
                     },
                 };
                 let after = reduce(&sim.state, event, sim.now);
@@ -552,7 +576,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
             session_id,
             event: UiEvent::DpiChanged(dpi(240)),
         },
-        control(ControlEvent::ConnectFailed(ErrorKind::Timeout)),
+        control(connect_failed(ErrorKind::Timeout)),
         control(ControlEvent::Disconnected),
         control(ControlEvent::CommandDispatched(Box::new(
             sim.envelope(None, key(true)),
@@ -591,7 +615,7 @@ fn repeatable(sim: &mut Sim) -> Vec<Event> {
                 cleanup_id,
                 attempt,
                 began_us: sim.now,
-                result,
+                result: result.map_err(Into::into),
             }));
         }
     }
@@ -761,6 +785,14 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
                 seen.broken = seen
                     .impaired_us
                     .is_some_and(|since| seen.broken || (alive && sim.now >= since + 2_000 * MS));
+                if !sim.receiver_starts().is_empty() {
+                    // A new connection begins, and the observer knows only the first one.
+                    let expired = sim.now >= seen.evidence_us + 2_000 * MS;
+                    prop_assert!(expired || seen.broken, "evidence at {}", seen.evidence_us);
+                    lost.count(expired);
+                    rebuilt.count(!expired);
+                    return Ok(());
+                }
                 let stale = sim.has(ClosingCause::StreamStale);
                 if stale && !was_stale {
                     (seen.closed, seen.fast) = (seen.order, 0);
@@ -780,14 +812,9 @@ fn p11_old_pictures_and_old_answers_never_open_input() {
                 }
             }
             let expired = sim.now >= seen.evidence_us + 2_000 * MS;
-            let needed = sim.state.needed_attempt(Subsystem::Stream).is_some();
+            let needed = sim.reconnects(Subsystem::Stream);
             let reason = expired || seen.broken;
             prop_assert_eq!(needed, reason, "evidence at {}", seen.evidence_us);
-            rebuilt.count(seen.broken && !expired);
-            if expired {
-                lost.count(true);
-                break; // The scheduler of P1B-3 takes over.
-            }
         }
         Ok(())
     });

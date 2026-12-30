@@ -37,7 +37,9 @@ use std::task::{Context, Waker};
 use mirrorbridge_contracts::{CommandEnvelope, ErrorKind};
 
 use crate::admission::Refusal;
-use crate::event::{Event, StreamEvent, Subsystem, UiEvent, UserEvent};
+#[cfg(feature = "test-fixtures")]
+use crate::event::Subsystem;
+use crate::event::{Event, StreamEvent, UiEvent, UserEvent};
 use crate::liveness::{Frame, PartState, PipelineHealth};
 use crate::queue::{discard_spare_memory, Rules, MAX_QUEUED, MAX_QUEUED_BYTES};
 
@@ -139,7 +141,7 @@ impl InboxSender {
     /// - [`ErrorKind::StaleSession`] for a command of a session that does not run. This is
     ///   its only result too.
     /// - [`ErrorKind::UnsupportedOperation`] for an event that only the actor may create:
-    ///   [`Event::Control`] and [`Event::Tick`].
+    ///   [`Event::Control`], [`Event::ReceiverStarted`] and [`Event::Tick`].
     /// - [`ErrorKind::TransportLost`] if the actor is gone.
     ///
     /// An accepted command has its result later. The only exception: if its session and the
@@ -156,7 +158,7 @@ impl InboxSender {
                 input_id,
                 envelope,
             }),
-            Event::Control { .. } | Event::Tick => {
+            Event::Control { .. } | Event::ReceiverStarted { .. } | Event::Tick => {
                 return Err(Refusal::Rejected(ErrorKind::UnsupportedOperation))
             }
             event => self.send_event(event),
@@ -385,7 +387,9 @@ enum Kind {
     Area,
     Dpi,
     Presented,
+    #[cfg(feature = "test-fixtures")]
     ReconnectStream,
+    #[cfg(feature = "test-fixtures")]
     ReconnectControl,
     Records,
     Versions,
@@ -437,6 +441,7 @@ impl Kind {
                 UiEvent::DpiChanged(_) => Self::Dpi,
                 UiEvent::GeometryPresented { .. } => Self::Presented,
             },
+            #[cfg(feature = "test-fixtures")]
             Event::AttemptDue { subsystem, .. } => match subsystem {
                 Subsystem::Stream => Self::ReconnectStream,
                 Subsystem::Control => Self::ReconnectControl,
@@ -459,7 +464,10 @@ impl Kind {
                 // Says nothing, in any state (ADR-0002, point 2).
                 StreamEvent::Other(_) => return None,
             },
-            Event::Command { .. } | Event::Control { .. } | Event::Tick => return None,
+            Event::Command { .. }
+            | Event::Control { .. }
+            | Event::ReceiverStarted { .. }
+            | Event::Tick => return None,
         })
     }
 
@@ -470,13 +478,13 @@ impl Kind {
             | Self::Reauthorized
             | Self::Confirmed
             | Self::Presented
-            | Self::ReconnectStream
-            | Self::ReconnectControl
             | Self::Revision
             | Self::Missing
             | Self::Periodic
             // The end of the connection stays, at the time of the last report.
             | Self::Closed => (1, Full::KeepNewest),
+            #[cfg(feature = "test-fixtures")]
+            Self::ReconnectStream | Self::ReconnectControl => (1, Full::KeepNewest),
             Self::Select | Self::Area | Self::Dpi | Self::Records | Self::Versions => {
                 (2, Full::KeepChange)
             }
@@ -688,7 +696,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::liveness::{EvidenceSupport, PipelineReport};
-    use crate::{ControlTarget, Crop, SenderAppearance, TargetConfirmation, Versions};
+    use crate::{
+        ControlEvent, ControlTarget, Crop, SenderAppearance, TargetConfirmation, Versions,
+    };
 
     const SESSION: u128 = 7;
     const EPOCH: u64 = 3;
@@ -861,6 +871,7 @@ pub(crate) mod tests {
         let start = |session_id| Event::Start {
             session_id,
             control: None,
+            retry_seed: 0x4D42_0B35,
         };
         sender.send(start(2)).expect("room");
         assert_eq!(take(&inbox).len(), 1); // Session 2 is the one that starts.
@@ -1017,6 +1028,27 @@ pub(crate) mod tests {
         let (sender, inbox) = live();
         let refused = Err(Refusal::Rejected(ErrorKind::UnsupportedOperation));
         assert_eq!(sender.send(Event::Tick), refused);
+        let started = Event::ReceiverStarted {
+            session_id: SESSION,
+            stream_epoch: EPOCH,
+            called_us: 1,
+        };
+        assert_eq!(sender.send(started), refused);
+        for event in [
+            ControlEvent::ConnectFailed {
+                called_us: 1,
+                failure: ErrorKind::DeviceLocked.into(),
+            },
+            ControlEvent::ConnectWithheld,
+            ControlEvent::Disconnected,
+        ] {
+            let answer = Event::Control {
+                session_id: SESSION,
+                control_epoch: EPOCH,
+                event,
+            };
+            assert_eq!(sender.send(answer), refused);
+        }
         let other = StreamEvent::Other(crate::OtherTraffic::Audio);
         sender.send(stream(other)).expect("ignored");
         assert_eq!(take(&inbox), []);

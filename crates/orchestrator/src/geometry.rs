@@ -14,10 +14,11 @@
 //! the picture. Only its pixels are used again, never an old layout or reading.
 
 use mirrorbridge_contracts::{
-    CoordinateMode, DeviceMetrics, ErrorKind, Orientation, Reliability, StreamEligibility,
+    CoordinateMode, DeviceMetrics, Orientation, Reliability, StreamEligibility,
 };
 use mirrorbridge_coord::{aspect_fit, CoordinateTransform, Dpi, PhysicalRect, PixelSize};
 
+use crate::event::Failure;
 use crate::evidence::{OrientationRecords, Versions};
 use crate::liveness::{Crop, Frame};
 
@@ -74,7 +75,7 @@ pub struct GeometryReading {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadRefusal {
     /// What the backend said.
-    pub kind: ErrorKind,
+    pub failure: Failure,
     /// When the backend was called. The answer says nothing about the time before.
     pub began_us: u64,
 }

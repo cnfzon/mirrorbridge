@@ -12,7 +12,9 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_orchestrator::{ClosingCause, CommandOutcome, Refusal, Subsystem, UiEvent};
 use rig::{Mark, Method, Rig};
-use support::{capabilities, dpi, landscape, metrics, motion, portrait, scroll, tap, CENTER, MS};
+use support::{
+    capabilities, dpi, landscape, metrics, motion, portrait, reconnects, scroll, tap, CENTER, MS,
+};
 
 const S: u64 = 1_000 * MS;
 const MODES: [CoordinateMode; 3] = [
@@ -254,7 +256,7 @@ fn rt_05_31_failures_of_both_parts_count_as_failures_of_the_health_check() {
     }
     assert_eq!(rig.calls(Method::Health), 3, "not before the third one");
     rig.run(1_100 * MS);
-    assert!(rig.state().needed_attempt(Subsystem::Control).is_some());
+    assert!(reconnects(&rig.state(), Subsystem::Control));
     assert_eq!(rig.calls(Method::Metrics), 0, "without health, no metrics");
     rig.check();
     rig.check_replay();

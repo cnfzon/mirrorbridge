@@ -17,9 +17,9 @@ Each entry has three independent properties: its class, the phase that implement
 
 | Status | Entries | P1B-2 | P1B-3 |
 |---|---|---|---|
-| PASS | 45 | 44 | 1 (D3-13) |
-| PARTIAL | 1 (P08-02) | 1 | 0 |
-| UNVERIFIED | 4 | 0 | 4 |
+| PASS | 47 | 45 | 2 (D3-13, P08-03) |
+| PARTIAL | 0 | 0 | 0 |
+| UNVERIFIED | 3 | 0 | 3 (D4-04, D4-06, P08-04) |
 | **Total** | **50** | **45** | **5** |
 
 42 entries count as tests of their own: 38 for P1B-2 and 4 for P1B-3. No entry needs a device. No number on this page may be added to the coverage of the 122 contracts.
@@ -78,8 +78,8 @@ All IDs start with `P1B2-`. "Original contract" names the covering contract for 
 | CL-02 | Attempt 1 succeeds after attempt 2 was requested | `ReleasePending` stays until attempt 2 succeeds | Two attempts | Additional | RT-03-07 has no attempt | P1B-2 | PASS |
 | CL-03 | Attempt 1 fails late, attempt 2 succeeds, in both orders | The late failure has no effect | Two attempts | Additional | — | P1B-2 | PASS |
 | P08-01 | Cleanup fails with each error kind | Control state and reconnect as in the table of P-08; no attempt used; `ReleasePending` stays; stream unchanged | Scripted cleanup errors | Policy | RT-X-03 covers the lock | P1B-2 | PASS |
-| P08-02 | Cleanup failure, heartbeat loss and `Disconnected` for one connection, in every order | One reconnect needed. The original command is not sent again. | Failure signals | Policy | ADR-0006, "One task" | P1B-2 | PARTIAL |
-| P08-03 | Cleanup fails after every reconnect; control never `Ready` for 30 s | Ten starts, at most 5 in 60 s, then `Failed`. Each start counts once. | Scheduler, clock, seed | Policy | RT-06-07, -13 have other causes | P1B-3 | UNVERIFIED |
+| P08-02 | Cleanup failure, heartbeat loss and `Disconnected` for one connection, in every order | One reconnect needed. The original command is not sent again. | Failure signals | Policy | ADR-0006, "One task" | P1B-2 | PASS |
+| P08-03 | Cleanup fails after every reconnect; control never `Ready` for 30 s | Ten starts, at most 5 in 60 s, then `Failed`. Each start counts once. | Scheduler, clock, seed | Policy | RT-06-07, -13 have other causes | P1B-3 | PASS |
 | P08-04 | First cleanup fails while in doubt | Only the rebuild of ADR-0004 starts, counted once | Actor | Policy | RT-04-05 | P1B-3 | UNVERIFIED |
 | P10-01 | `UserStop` repeated at random times during the teardown | One deadline, one set of effects | Clock | Policy | RT-04-08 has one stop | P1B-2 | PASS |
 | P10-02 | `Start` during `Stopping`, and after `Stopped` | Refused; new session ID | Backend that answers late | Policy | — | P1B-2 | PASS |
@@ -132,7 +132,7 @@ File names are in `crates/orchestrator/tests/`. The fixture and the expected res
 | CL-02 | `p1b2_cl_02_only_the_newest_attempt_ends_a_request` | `cleanup.rs` | PASS | Virtual time | B6 |
 | CL-03 | `p1b2_cl_03_a_late_failure_of_an_older_attempt_has_no_effect` | `cleanup.rs` | PASS | Virtual time | B6 |
 | P08-01 | `p1b2_p08_01_the_kind_of_a_failed_cleanup_decides_what_follows` | `cleanup.rs` | PASS | Virtual time | B6 |
-| P08-02 | `p1b2_p08_02_several_failure_signals_ask_for_one_reconnect` | `cleanup.rs` | PARTIAL | Virtual time | None |
+| P08-02 | `p1b2_p08_02_…` (7) | `cleanup.rs`, `heartbeat.rs`, `three_failures.rs` (2), `actor_three_failures.rs` (3) | PASS since step S5 of P1B-3 | Virtual time, actor, mock backend | P4A, P4B |
 | P10-01 | `p1b2_p10_01_a_second_stop_moves_no_deadline_and_repeats_no_effect` | `lifecycle.rs` | PASS | Virtual time | None |
 | P10-02 | `p1b2_p10_02_a_new_session_waits_for_the_end_of_the_old_one` | `lifecycle.rs` | PASS | Virtual time | None |
 | P10-03 | `rt_06_09_a_stop_ends_every_session_within_two_seconds` | `properties.rs` | PASS | Property, virtual time | None |
@@ -143,11 +143,12 @@ File names are in `crates/orchestrator/tests/`. The fixture and the expected res
 | P13-03 | `p1_no_sequence_of_events_breaks_an_invariant` | `properties.rs` | PASS | Property, virtual time | None |
 | P14-01 | `p1b2_p14_01_a_scroll_with_a_position_scrolls_as_its_mode_says` | `mock_backend.rs` | PASS | Mock backend | B5 |
 
-- **P08-02 is `PARTIAL`.** P1B-2 has no heartbeat, so a failed reading of the state stands for its loss. That is partial evidence and no test of a heartbeat. The complete test is an [exit criterion of P1B-3](phase-1b3-plan.md#exit-criteria). Since step S4, `p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_reconnect` in `heartbeat.rs` loses a real heartbeat in all six orders. The reconnect itself is part of S5.
+- **P08-02 is `PASS` since step S5 of P1B-3.** It was accepted as `PARTIAL` with P1B-2, because that phase has no heartbeat: in `cleanup.rs`, a failed reading of the state stands for its loss. Step S4 added a real loss of the heartbeat, and S5 the one reconnect, with the actor from the held button to the next connection. See the [three levels and the two ways to pass](phase-1b3-s5-design.md#7-three-failures-at-once).
 - P13-02 and P13-03 are checked by the test support after every transition of every test. The property is the test that reaches the most states.
 - `p1b2_p14_a_scroll_is_admitted_as_adr_0010_says` in `geometry.rs` tests the decision before the dispatch for P14-01.
 - D3-13 passes since step S2 of P1B-3: `p1b2_d3_13_…` in `dispatch.rs`.
-- D4-04, D4-06, P08-03 and P08-04 need the actor or the recovery. They stay `UNVERIFIED` until later steps of P1B-3.
+- P08-03 passes since step S5 of P1B-3: `p1b2_p08_03_a_first_release_that_always_fails` in `retry.rs` and `p1b2_p08_03_no_release_ever_works` in `actor_retry.rs`.
+- D4-04, D4-06 and P08-04 need the recovery. They stay `UNVERIFIED` until step S6 of P1B-3.
 
 ## Tests of the review findings
 

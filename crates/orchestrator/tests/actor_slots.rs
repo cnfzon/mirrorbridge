@@ -10,7 +10,9 @@ use mirrorbridge_contracts::{BackendEventKind, CommandIdentity, CoordinateMode, 
 use mirrorbridge_control::mock::{Answer, CommandScript, Fault, RemoteBehavior};
 use mirrorbridge_orchestrator::{ClosingCause, PipelineHealth, Refusal, StreamEvent, UiEvent};
 use rig::{Mark, Method, Rig};
-use support::{area, button, capabilities, dpi, key, landscape, portrait, tap, MS, SESSION};
+use support::{
+    area, button, capabilities, dpi, key, landscape, portrait, reconnects, tap, MS, SESSION,
+};
 
 /// A key is down, and the tap of a user waits. Everything in `pass` happens before the
 /// actor looks. The tap must not be sent, and the key must go up.
@@ -83,13 +85,16 @@ fn case_03_disconnected_and_connected() {
     rig.fault(Fault::Disconnect);
     rig.run(1);
     assert!(!rig.is_open());
-    rig.run(5_000 * MS);
+    rig.run(399 * MS);
     assert!(rig.refusal(old).is_some());
-    assert!(rig
-        .state()
-        .needed_attempt(mirrorbridge_orchestrator::Subsystem::Control)
-        .is_some());
-    assert_eq!(rig.state().control_epoch(), epoch, "S5 starts the next one");
+    assert!(reconnects(
+        &rig.state(),
+        mirrorbridge_orchestrator::Subsystem::Control
+    ));
+    assert_eq!(rig.state().control_epoch(), epoch, "the first delay");
+    rig.run(4_600 * MS);
+    assert_eq!(rig.state().control_epoch(), epoch.map(|epoch| epoch + 1));
+    assert_eq!(rig.calls(Method::Connect), 2, "the first one, and one more");
     assert_eq!(rig.executions(), 0);
     rig.check();
     rig.check_replay();

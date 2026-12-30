@@ -332,6 +332,8 @@ impl World {
                 let (mut left, clock) = (Some(places), self.rig.clock.clone());
                 let is_large = Arc::clone(&self.is_large);
                 self.rig.stage().hook = Some(Box::new(move |point, shared| match left {
+                    // It came later than the steps that the regressions name.
+                    _ if point == Point::Preparing => {}
                     Some(0) => {
                         left = None;
                         let now = mirrorbridge_contracts::Clock::now_us(&clock);
@@ -393,6 +395,7 @@ impl World {
         let (mut left, clock) = (Some(places), self.rig.clock.clone());
         let stalls = Arc::clone(&self.stalls);
         self.rig.stage().hook = Some(Box::new(move |point, _| match left {
+            _ if point == Point::Preparing => {}
             Some(0) if !matches!(point, Point::Called(_)) => {
                 left = None;
                 let now = mirrorbridge_contracts::Clock::now_us(&clock);

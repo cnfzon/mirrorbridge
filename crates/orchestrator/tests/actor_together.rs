@@ -111,12 +111,7 @@ fn begin(scene: Scene) -> Rig {
         Scene::Discovering => {
             rig.stream(StreamEvent::TransportClosed);
             rig.settle();
-            let attempt_id = rig.state().needed_attempt(Subsystem::Stream);
-            rig.send(Event::AttemptDue {
-                session_id: SESSION,
-                subsystem: Subsystem::Stream,
-                attempt_id: attempt_id.expect("the stream has to come back"),
-            });
+            rig.attempt(Subsystem::Stream);
             rig.run(MS);
         }
         Scene::Unauthorized => {

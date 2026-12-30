@@ -1111,6 +1111,7 @@ fn the_limits_hold_whatever_happens() {
         ("a slow clean-up", 55_000),
         ("a clean-up out of time", 50_000),
         ("a stop during a clean-up", 2_500),
+        ("a stop, and a clean-up out of time", 2_000),
         ("another target during a clean-up", 2_500),
         ("a retry during a clean-up", 3_500),
         ("the window decided", 70_000),

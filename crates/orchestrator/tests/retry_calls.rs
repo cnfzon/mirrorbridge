@@ -14,8 +14,8 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, RetryStatus, StreamEvent, Subsystem, TestCounter,
-    UserEvent,
+    ClosingCause, ControlEvent, Effect, Event, Report, RetryStatus, StreamEvent, Subsystem,
+    TestCounter, UserEvent, RELEASE_LIMIT_US,
 };
 use plan::{control_delay, LOCKED, LOST, S};
 use support::{connect_failed, other_target, target, Auto, Sim, MS};
@@ -326,6 +326,33 @@ fn cr_52_the_report_of_a_link_that_closes_does_not_end_the_session() {
         sim.control(ControlEvent::Disconnected);
         assert!(!is_running(&sim));
         assert_eq!(disconnects(&sim).len(), 1);
+    }
+}
+
+/// A release that is still owed answers during the stop. As long as the link closes, it counts. After
+/// that the connection is gone, and what it says about its fingers and keys is worth nothing.
+#[test]
+fn cr_52_a_release_says_nothing_after_the_end_of_its_link() {
+    for is_late in [false, true] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.auto = Auto::NONE;
+        sim.clear();
+        sim.user(UserEvent::Stop);
+        let (epoch, cleanup_id, attempt) = sim.release();
+        sim.wait(RELEASE_LIMIT_US);
+        assert_eq!(disconnects(&sim).len(), 1, "it does not wait any longer");
+        if is_late {
+            sim.control(ControlEvent::Disconnected);
+        }
+        sim.finish_cleanup(epoch, cleanup_id, attempt, Ok(()));
+        if !is_late {
+            sim.control(ControlEvent::Disconnected);
+        }
+        assert!(is_running(&sim), "the receiver has not stopped");
+        sim.stream(StreamEvent::Stopped);
+        assert!(!is_running(&sim));
+        let unconfirmed = sim.reports(Report::ReleaseUnconfirmed);
+        assert_eq!(unconfirmed, usize::from(is_late));
     }
 }
 

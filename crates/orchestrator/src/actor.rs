@@ -182,6 +182,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 batch: Vec::new(),
                 turns: 0,
                 looks: 0,
+                longest: None,
                 is_closed: false,
             },
         }
@@ -197,7 +198,8 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
         let mut backend: Option<(ControlTarget, Box<dyn ControlBackend>)> = None;
         loop {
             poll_fn(|cx| core.pause(cx)).await;
-            let Some(purpose) = core.next_call() else {
+            let device = backend.as_ref().map(|(_, device)| device.as_ref());
+            let Some(purpose) = core.next_call(device) else {
                 if poll_fn(|cx| core.poll(cx, None)).await == Next::Over {
                     return core.state;
                 }
@@ -229,12 +231,6 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 continue;
             };
             let command = core.begin(purpose, look_us);
-            if let (Some(current), Some(command)) = (&mut core.current, &command) {
-                // The answer belongs to this command, so nobody can ask later or somebody else
-                // (ADR-0013). It is no call to the phone and must return at once.
-                let longest = device.longest_operation(&command.command);
-                current.longest_us = longest.and_then(in_microseconds);
-            }
             {
                 let call = pin!(perform(device.as_mut(), purpose, command, device_ref));
                 let mut call: Running<'_> = call;
@@ -316,6 +312,8 @@ struct Core<C, T, P> {
     turns: u32,
     /// How often the actor looked for news since it decided to send the command.
     looks: u8,
+    /// The last command about which the backend was asked, and how long it can act.
+    longest: Option<(CommandIdentity, Option<u64>)>,
     /// Nobody can send any more.
     is_closed: bool,
 }
@@ -633,7 +631,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     /// The call to make now. `None` if the state has to hear something first, or if there is
     /// nothing to do.
-    fn next_call(&mut self) -> Option<Purpose> {
+    fn next_call(&mut self, backend: Option<&dyn ControlBackend>) -> Option<Purpose> {
         if !self.answers.is_empty() {
             return None;
         }
@@ -677,8 +675,28 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.disconnected(purpose);
                 None
             }
-            Purpose::Execute(identity) => self.may_start(identity).then_some(purpose),
+            Purpose::Execute(identity) => {
+                self.ask_limit(identity, backend);
+                self.may_start(identity).then_some(purpose)
+            }
             _ => Some(purpose),
+        }
+    }
+
+    /// Asks the backend how long the command can act after its result became unknown. The answer
+    /// belongs to this command and this moment, so nobody asks twice, later or somebody else
+    /// (ADR-0013).
+    ///
+    /// This runs code of the backend, and nobody knows how long that takes. So it comes before
+    /// the last look, which then sees everything that happened in the meantime (CR-55). It is no
+    /// call of `execute`: a command that goes no further is `NotSent`.
+    fn ask_limit(&mut self, identity: CommandIdentity, backend: Option<&dyn ControlBackend>) {
+        if self.longest.is_some_and(|(asked, _)| asked == identity) {
+            return;
+        }
+        if let (Some(command), Some(backend)) = (self.places.command(), backend) {
+            let longest = backend.longest_operation(&command.command);
+            self.longest = Some((identity, longest.and_then(in_microseconds)));
         }
     }
 
@@ -691,9 +709,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             self.looks += 1;
             return false;
         }
-        // Nothing reads the clock between this look and the call, so this is also the last
-        // proof that the evidence is recent. What the scheduler does in between is beyond
-        // any check of this process.
+        // Between this look and the call, nothing reads the clock, and no code of a port or of
+        // the backend runs. So this is also the last proof that the evidence is recent. What the
+        // scheduler does in between is beyond any check of this process (KI-43).
         let now_us = self.clock.now_us();
         let lost = Refusal::Rejected(ErrorKind::TransportLost);
         let checked = match self.places.command() {
@@ -774,12 +792,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             // even another look at the clock.
             None => (0, u64::MAX),
         };
+        let longest = self.longest;
+        let longest = longest.filter(|(asked, _)| Purpose::Execute(*asked) == purpose);
         self.current = Some(Current {
             purpose,
             is_started: false,
             began_us,
             until_us,
-            longest_us: None,
+            longest_us: longest.and_then(|(_, longest_us)| longest_us),
             is_dropped: false,
             is_broken: false,
         });
@@ -1279,7 +1299,7 @@ mod tests {
         let (_sender, mut core) = core();
         core.may_hold_link = true;
         core.places.put(Purpose::Disconnect { link: (7, 3) });
-        let purpose = core.next_call().expect("the disconnect");
+        let purpose = core.next_call(None).expect("the disconnect");
         core.answer_without_backend(purpose);
         assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
         assert!(core.places.is_empty(), "nobody answers it twice");
@@ -1290,7 +1310,7 @@ mod tests {
     fn a_link_that_never_was_is_not_closed() {
         let (_sender, mut core) = core();
         core.places.put(Purpose::Disconnect { link: (7, 3) });
-        assert!(core.next_call().is_none());
+        assert!(core.next_call(None).is_none());
         assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
         assert!(core.places.is_empty());
     }
@@ -1302,7 +1322,7 @@ mod tests {
         let (_events, receiver) = mirrorbridge_control::backend_events(7, 2);
         core.events = Some(((7, 2), receiver));
         core.perform(attempt(), &mut None);
-        let purpose = core.next_call().expect("the attempt");
+        let purpose = core.next_call(None).expect("the attempt");
         core.begin(purpose, None);
         assert!(core.events.is_none());
     }

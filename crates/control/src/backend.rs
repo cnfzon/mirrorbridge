@@ -79,8 +79,10 @@ pub trait ControlBackend: Send + Sync {
     /// Upper limit for the time that an operation can still act on the phone after its result
     /// became unknown (ADR-0013). `None`: not known.
     ///
-    /// The caller asks directly before [`execute`](Self::execute) and keeps the answer with the
-    /// command. No later answer and no other backend replaces it. The call must return at once.
+    /// The caller asks once for each command, right before it checks for the last time whether
+    /// the command may still start, and keeps the answer with the command. No later answer and
+    /// no other backend replaces it. The call must return at once: the time that it takes counts
+    /// against the command, and [`execute`](Self::execute) does not always follow.
     ///
     /// Only device evidence for this backend and its versions allows a value. The length of the
     /// gesture, a timeout and the longest time that anybody has measured are no such limit.

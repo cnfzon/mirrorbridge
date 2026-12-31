@@ -89,6 +89,29 @@ fn owing(second: ControlTarget) -> (Sim, ReleaseOwner) {
     (sim, owner)
 }
 
+/// An operation of the first backend is in doubt, and it could not release anything. The user chose
+/// another one, looked at its phone, and is asked about both.
+fn in_doubt_and_owing() -> (Sim, RecoveryQuestion) {
+    let mut sim = ready(|_| {});
+    sim.auto.release = false;
+    let sequence = sim.dispatch(None, key(true));
+    sim.finish(sequence, Delivery::Unknown);
+    sim.answer_release(Err(ErrorKind::Transient));
+    assert!(sim.state.doubt().is_some());
+    let owner = leave(&mut sim, other_target());
+    look(&mut sim);
+    // The release has no limit to wait for, so it is asked first and alone.
+    let first = sim.question().expect("about the release");
+    assert!(first.operation().is_none());
+    assert_eq!(first.release().map(|release| release.owner), Some(owner));
+    sim.run(LIMIT);
+    let question = sim.question().expect("about both");
+    assert!(question.operation().is_some() && question.release().is_some());
+    assert_ne!(question.request_id(), first.request_id());
+    assert!(withdrawn(&sim).contains(&first.request_id()));
+    (sim, question)
+}
+
 /// The link breaks, and the backend reports it.
 fn lose_the_link(sim: &mut Sim) {
     let mut snapshot = empty_snapshot();
@@ -1286,26 +1309,6 @@ fn ro_06_a_switch_while_the_release_runs() {
 /// answer. Input opens only after both.
 #[test]
 fn ro_07_the_doubt_and_the_release_end_separately() {
-    let both = || {
-        let mut sim = ready(|_| {});
-        sim.auto.release = false;
-        let sequence = sim.dispatch(None, key(true));
-        sim.finish(sequence, Delivery::Unknown);
-        sim.answer_release(Err(ErrorKind::Transient));
-        assert!(sim.state.doubt().is_some());
-        let owner = leave(&mut sim, other_target());
-        look(&mut sim);
-        // The release has no limit to wait for, so it is asked first and alone.
-        let first = sim.question().expect("about the release");
-        assert!(first.operation().is_none());
-        assert_eq!(first.release().map(|release| release.owner), Some(owner));
-        sim.run(LIMIT);
-        let question = sim.question().expect("about both");
-        assert!(question.operation().is_some() && question.release().is_some());
-        assert_ne!(question.request_id(), first.request_id());
-        assert!(withdrawn(&sim).contains(&first.request_id()));
-        (sim, question)
-    };
     let left = |sim: &Sim| {
         (
             sim.state.doubt().is_some(),
@@ -1313,13 +1316,13 @@ fn ro_07_the_doubt_and_the_release_end_separately() {
         )
     };
     // One answer to both parts.
-    let (mut sim, question) = both();
+    let (mut sim, question) = in_doubt_and_owing();
     sim.answer_recovery(question, YES, YES);
     assert_eq!(left(&sim), (false, false));
     assert!(sim.is_open(), "{:?}", sim.causes());
     // One part, then the other. Each has its own question then.
     for doubt_first in [true, false] {
-        let (mut sim, question) = both();
+        let (mut sim, question) = in_doubt_and_owing();
         let (yes, no) = if doubt_first { (YES, NO) } else { (NO, YES) };
         sim.answer_recovery(question, yes, no);
         assert_eq!(left(&sim), (!doubt_first, doubt_first));
@@ -1332,7 +1335,7 @@ fn ro_07_the_doubt_and_the_release_end_separately() {
         assert!(sim.is_open(), "{:?}", sim.causes());
     }
     // One half of each part is not one whole answer.
-    let (mut sim, question) = both();
+    let (mut sim, question) = in_doubt_and_owing();
     let phone = Statements {
         is_affected_phone: true,
         has_stopped: false,
@@ -1645,6 +1648,122 @@ fn uc_01_every_condition_is_needed() {
     assert_eq!((sim.question(), sim.ways().0), (None, Some(waits)));
 }
 
+/// The user confirms a phone for one connection and one picture. After either of them is another
+/// one, that confirmation no longer allows the question (condition 5): the phone at the other end
+/// can be another one than the phone of the command. The gate keeps its own rule and needs none.
+#[test]
+fn uc_01_the_target_is_confirmed_for_this_connection_and_this_picture() {
+    type Change = fn(&mut Sim);
+    let cases: [(&str, Change, (u64, u64)); 5] = [
+        ("another connection", lose_the_link, (0, 1)),
+        (
+            "a retry by the user",
+            |sim| {
+                sim.user(UserEvent::RetryControl);
+            },
+            (0, 1),
+        ),
+        (
+            "another picture of the same phone",
+            |sim| {
+                sim.stream(StreamEvent::TransportClosed);
+                sim.reconnect_stream(Some(SameDeviceProof::for_test()));
+            },
+            (1, 0),
+        ),
+        (
+            "both, the picture first",
+            |sim| {
+                sim.stream(StreamEvent::TransportClosed);
+                sim.reconnect_stream(Some(SameDeviceProof::for_test()));
+                lose_the_link(sim);
+            },
+            (1, 1),
+        ),
+        (
+            "both, the connection first",
+            |sim| {
+                lose_the_link(sim);
+                sim.run(5_000 * MS);
+                sim.stream(StreamEvent::TransportClosed);
+                sim.reconnect_stream(Some(SameDeviceProof::for_test()));
+            },
+            (1, 1),
+        ),
+    ];
+    // An operation, a release, and both.
+    for left in 0..3 {
+        for (name, change, moved) in cases {
+            if left == 1 && name == "a retry by the user" {
+                continue; // The connection works, so there is nothing to try again.
+            }
+            let name = format!("{name}, {left}");
+            let mut sim = match left {
+                0 => asked(|_| {}).0,
+                1 => owing(other_target()).0,
+                _ => in_doubt_and_owing().0,
+            };
+            let old = sim.question().expect("a question");
+            let is_about = (old.operation().is_some(), old.release().is_some());
+            assert_eq!(is_about, (left != 1, left != 0), "{name}");
+            let before = (sim.stream_epoch(), sim.control_epoch());
+            sim.clear();
+            change(&mut sim);
+            sim.run(5_000 * MS);
+            sim.frame();
+            sim.run(MS);
+            let now = (sim.stream_epoch(), sim.control_epoch());
+            assert_eq!(now, (before.0 + moved.0, before.1 + moved.1), "{name}");
+            let is_ready = sim.view().control.state == ControlState::Ready;
+            assert_eq!(is_ready, !is_about.0, "{name}: connected again");
+            assert!(!sim.is_open(), "{name}");
+            // Everything else is there, and time does not help.
+            sim.run(600_000 * MS);
+            assert_eq!(sim.question(), None, "{name}");
+            let needs_a_look = Some(Way::Unavailable(Obstacle::TargetUnconfirmed));
+            let expected = (
+                needs_a_look.filter(|_| is_about.0),
+                needs_a_look.filter(|_| is_about.1),
+            );
+            assert_eq!(sim.ways(), expected, "{name}");
+            assert!(!sim.has(ClosingCause::TargetUnconfirmed), "{name}");
+            sim.clear();
+            sim.send(confirmation(old));
+            assert_eq!((sim.releases(), ended(&sim)), (0, vec![]), "{name}");
+            // The same question again, with a number of its own.
+            sim.confirm();
+            let new = sim.question().unwrap_or_else(|| panic!("{name}"));
+            assert!(new.request_id() > old.request_id(), "{name}");
+            assert_eq!(new.operation(), old.operation(), "{name}");
+            assert_eq!(new.release(), old.release(), "{name}");
+            sim.answer_recovery(new, YES, YES);
+            assert!(sim.state.doubt().is_none(), "{name}");
+            assert_eq!(sim.state.release_owner(), None, "{name}");
+        }
+    }
+}
+
+/// The release of the same backend needs no word of the user. So the state does not ask for a look
+/// at the phone that would not help, also after a reconnect.
+#[test]
+fn uc_01_a_look_at_the_phone_is_no_reason_for_its_own_release() {
+    let mut sim = ready(|_| {});
+    sim.auto.release = false;
+    let sequence = sim.dispatch(None, key(true));
+    sim.finish(sequence, Delivery::Unknown);
+    sim.answer_release(Err(ErrorKind::Transient));
+    lose_the_link(&mut sim);
+    sim.run(5_000 * MS);
+    sim.answer_release(Err(ErrorKind::Transient));
+    sim.run(LIMIT);
+    assert_eq!(sim.control_epoch(), 2);
+    let needs_a_look = Way::Unavailable(Obstacle::TargetUnconfirmed);
+    let has_failed = Way::Unavailable(Obstacle::ReleaseFailed);
+    assert_eq!(sim.ways(), (Some(needs_a_look), Some(has_failed)));
+    sim.confirm();
+    assert_eq!(sim.ways(), (Some(Way::Offered), Some(has_failed)));
+}
+
 /// Exactly at the limit is late enough. One microsecond before is not.
 #[test]
 fn uc_02_the_limit_of_the_backend() {
@@ -1912,6 +2031,11 @@ fn uc_07_the_answer_ends_with_what_the_question_needed() {
         sim.run(1_500 * MS);
         assert!(is_closed(&sim, command), "lock: {is_lock}");
         assert_eq!(ended(&sim), [], "lock: {is_lock}");
+        if !is_lock {
+            // The picture is a new one, so the user looks at the phone again (condition 5).
+            assert_eq!(sim.question(), None);
+            sim.confirm();
+        }
         let next = sim.question().expect("everything is there again");
         assert!(next.request_id() > question.request_id());
         sim.confirm_recovery();

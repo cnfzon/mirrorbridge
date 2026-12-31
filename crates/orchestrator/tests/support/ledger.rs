@@ -10,7 +10,7 @@ use mirrorbridge_contracts::{
 };
 use mirrorbridge_orchestrator::{
     ControlEvent, ControlTarget, Effect, Event, Path, ReleaseOwner, Report, State, StateReading,
-    Statements, UserEvent,
+    Statements, TargetConfirmation, UserEvent,
 };
 
 /// Which target something was pressed on. The number grows with every choice of the user.
@@ -105,6 +105,8 @@ pub struct Ledger {
     /// Something said that the phone was locked, and no command was sent since. The books do not
     /// follow how a lock ends, so they do not claim that a check is good enough then.
     was_locked: bool,
+    /// Every confirmation of the target that the user gave, once.
+    looks: Vec<TargetConfirmation>,
     /// How often each path ended a doubt, and how often each way ended an obligation.
     pub ends: [u64; 3],
     pub releases: [u64; 2],
@@ -181,6 +183,18 @@ impl Ledger {
         if self.is_lost {
             return Ok(());
         }
+        if effects.iter().any(|e| matches!(e, Effect::AskRecovery(_))) {
+            let epochs = after.stream_epoch().zip(after.control_epoch());
+            let session = after.snapshot().map(|view| view.session_id).zip(epochs);
+            let needed = session.map(|(session, (stream, control))| {
+                TargetConfirmation::for_test(session, stream, control)
+            });
+            // Condition 5 of ADR-0013.
+            rule!(
+                needed.is_some_and(|needed| self.looks.contains(&needed)),
+                "asked without a look at the phone: {needed:?}"
+            );
+        }
         self.ends(seen(before), effects)?;
         self.begins(effects)
     }
@@ -197,6 +211,9 @@ impl Ledger {
             } if self.target != Some(*target) => {
                 self.choice += 1;
                 self.target = Some(*target);
+            }
+            Event::TargetConfirmed(look) if !self.looks.contains(look) => {
+                self.looks.push(*look);
             }
             Event::RecoveryConfirmed(answer) => {
                 let question = before.recovery().and_then(|status| status.question);

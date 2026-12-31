@@ -6,7 +6,9 @@
 
 use mirrorbridge_contracts::{BackendKind, CommandIdentity, OperationIsolation};
 use mirrorbridge_control::mock::{MockHandle, TraceEntry, TraceStep, RECORD_CAPACITY};
-use mirrorbridge_orchestrator::{ControlTarget, Path, RecoveryQuestion, ReleaseOwner};
+use mirrorbridge_orchestrator::{
+    ControlTarget, Path, RecoveryQuestion, ReleaseOwner, TargetConfirmation,
+};
 
 use super::{Mark, Method, Note, Stage};
 
@@ -25,8 +27,12 @@ pub enum Fact {
     Reported(CommandIdentity),
     /// A check answered, and the phone is locked.
     FoundLocked,
-    /// The window shows this question, or not any more.
+    /// The user confirmed the target for this session, this picture and this connection.
+    Looked(TargetConfirmation),
+    /// The window shows this question, or not any more. The first one comes with the only
+    /// confirmation of the target that allows it (ADR-0013, condition 5).
     Asked(RecoveryQuestion),
+    AskedFor(TargetConfirmation),
     Withdrawn(u64),
     /// The user answered. The flags tell which part has both statements.
     Answered {
@@ -417,6 +423,13 @@ impl Stage {
                         if let Some((_, own)) = &mut now {
                             *own = Some(isolation);
                         }
+                    }
+                    Fact::AskedFor(needed) => {
+                        let mut before = self.past.iter().take_while(|own| *own != entry);
+                        rule!(
+                            before.any(|own| own.fact == Fact::Looked(needed)),
+                            "the user is asked without a look at the phone: {needed:?}"
+                        );
                     }
                     Fact::Unknown(command) if doubt.is_none() => {
                         doubt = Some((command, *entry, now));

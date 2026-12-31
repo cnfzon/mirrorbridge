@@ -1018,6 +1018,14 @@ impl Ports for Desk {
             if let Some(fact) = fact {
                 stage.fact(now, fact);
             }
+            if let Effect::AskRecovery(_) = effect {
+                let session = stage.state.snapshot().map(|view| view.session_id);
+                let epochs = (stage.state.stream_epoch(), stage.state.control_epoch());
+                let (session, stream) = session.zip(epochs.0).expect("a session");
+                let control = epochs.1.expect("a connection");
+                let needed = TargetConfirmation::for_test(session, stream, control);
+                stage.fact(now, Fact::AskedFor(needed));
+            }
             (
                 stage.receiver_stops,
                 stage.shows_geometry,
@@ -1104,6 +1112,9 @@ impl Ports for Desk {
                 }
                 if let Some(failure) = failure(&stage, events.len(), event, now_us) {
                     stage.failures.push(failure);
+                }
+                if let Event::TargetConfirmed(confirmation) = event {
+                    stage.fact(now_us, Fact::Looked(*confirmation));
                 }
                 if let Some(fact) = learned(event) {
                     let has = |stage: &Stage, own| stage.past.iter().any(|e| e.fact == own);
@@ -1991,8 +2002,11 @@ impl Stage {
     pub fn forget_journal(&mut self) {
         self.journal.clear();
         self.past.retain(|entry| {
-            use Fact::{Backend, Connected, Connecting};
-            matches!(entry.fact, Backend(_) | Connecting(_) | Connected(_))
+            use Fact::{Backend, Connected, Connecting, Looked};
+            matches!(
+                entry.fact,
+                Backend(_) | Connecting(_) | Connected(_) | Looked(_)
+            )
         });
         for entry in &mut self.past {
             entry.index = 0;

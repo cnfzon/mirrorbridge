@@ -935,6 +935,39 @@ fn rt_04_17_no_promise_without_an_authorization() {
 
 // --- ADR-0013: the user ends the doubt ---------------------------------------------------
 
+/// The link breaks and comes back. The target and the picture are the same, and only the number of
+/// the connection is new. The user looked at the phone before that, so nobody is asked about the
+/// past until they look again (ADR-0013, condition 5).
+#[test]
+fn uc_01_a_new_connection_needs_a_new_look_at_the_phone() {
+    let (mut rig, since_us) = doubtful(LOST, |_| {});
+    prepare(&rig, |_| {});
+    let epochs = |rig: &Rig| (rig.state().stream_epoch(), rig.state().control_epoch());
+    assert_eq!(epochs(&rig), (Some(1), Some(1)));
+    rig.run_until(since_us + LIMIT);
+    let old = rig.question().expect("a question");
+    rig.fault(Fault::Disconnect);
+    rig.run(3 * S);
+    assert_eq!(epochs(&rig), (Some(1), Some(2)));
+    rig.frame();
+    rig.run(3_600 * S);
+    assert_eq!(rig.question(), None);
+    let needs_a_look = Some(Way::Unavailable(Obstacle::TargetUnconfirmed));
+    assert_eq!(ways(&rig).0, needs_a_look);
+    // The gate keeps its own rule: it does not ask for this look.
+    assert!(!rig.has(ClosingCause::TargetUnconfirmed));
+    assert!(is_closed(&rig));
+    rig.answer_recovery(old, YES, NO);
+    rig.run(100 * MS);
+    assert!(is_closed(&rig), "the old answer is worth nothing");
+    look(&mut rig);
+    rig.confirm_recovery();
+    rig.run(100 * MS);
+    assert_eq!(ended(&rig), [Path::User]);
+    works(&mut rig);
+    done(&rig);
+}
+
 /// The limit that the backend declared for this command, one microsecond before, at it and
 /// after.
 #[test]

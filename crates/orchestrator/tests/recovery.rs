@@ -2179,6 +2179,26 @@ fn uc_07_the_answer_ends_with_what_the_question_needed() {
     }
 }
 
+/// The same, if no new receiver starts. The numbers of the stream and of control stay as they were
+/// then, so the confirmed target alone does not show that the picture is gone.
+#[test]
+fn uc_07_the_answer_ends_with_the_picture_also_without_a_new_receiver() {
+    let (mut sim, question) = asked(|_| {});
+    let command = question.operation().expect("a command").command;
+    sim.auto.release = false;
+    sim.answer_recovery(question, YES, NO);
+    let epochs = (sim.stream_epoch(), sim.control_epoch());
+    sim.stream(StreamEvent::Fatal);
+    sim.auto.release = true;
+    sim.answer_release(Ok(()));
+    sim.run(1_500 * MS);
+    assert_eq!((sim.stream_epoch(), sim.control_epoch()), epochs);
+    assert!(is_closed(&sim, command));
+    assert_eq!(ended(&sim), []);
+    let no_picture = Some(Way::Unavailable(Obstacle::NoPicture));
+    assert_eq!((sim.ways().0, sim.question()), (no_picture, None));
+}
+
 /// The limit passes, and the same turn takes away what the question needs. No window gets a
 /// question that is over already.
 #[test]

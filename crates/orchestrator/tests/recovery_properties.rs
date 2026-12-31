@@ -7,7 +7,7 @@
 //! time, one end for each doubt, one rebuild for each doubt with isolation and none without.
 //! If nothing else happens, the user is asked as soon as the time has come. R5: from everywhere
 //! there is a way back, as soon as everything works. R6: the user is asked only when ADR-0013
-//! allows it.
+//! allows it. R7: a release or a check that fails after the answer of the user uses it up.
 //!
 //! `Sim` checks every transition of every case against its own books (`support/ledger.rs`). The
 //! rules here are other ones, and they read only what went in and what came out.

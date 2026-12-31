@@ -439,13 +439,20 @@ impl Ledger {
                 }
             }
             ControlEvent::StateRead {
+                request_id,
                 began_us,
                 result: Ok(reading),
-                ..
             } if reading.health.device_locked != Some(true) => {
                 let is_old = reading.capabilities.capability_revision < self.revision;
-                let is_bad = is_old || !super::is_from_the_check(&reading.health, *began_us, now);
-                self.use_up_if(is_bad || lacks_metrics(reading), *began_us);
+                let is_bad = is_old
+                    || !super::is_from_the_check(&reading.health, *began_us, now)
+                    || lacks_metrics(reading);
+                self.use_up_if(is_bad, *began_us);
+                // Something came after the state had asked for this one, so it waits for the next.
+                let is_replaced = *request_id < self.check.0;
+                if is_bad || is_replaced {
+                    return;
+                }
                 let is_good = !self.was_locked && has_metrics(reading);
                 for evidence in self.proofs.iter_mut().chain(&mut self.words) {
                     let is_later = evidence.released_us.is_some_and(|at| at <= *began_us);

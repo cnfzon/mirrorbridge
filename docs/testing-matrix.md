@@ -4,15 +4,15 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 94 | The complete contract is tested |
-| Partly implemented | 4 | One part is tested: the backend's, or for RT-04-06 everything but the recovery. The part of a later phase is missing, so the contract counts as **not** implemented. |
-| Not implemented | 24 | No test exists |
+| Implemented | 102 | The complete contract is tested |
+| Partly implemented | 1 | RT-04-30: one part is tested. The part of a later phase is missing, so the contract counts as **not** implemented. |
+| Not implemented | 19 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
 - The three test runs of CI use the [same programs](testing.md#what-the-three-configurations-prove), so a `PASS` is one configuration and not three.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) reached it with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Those of step S5 (7 contracts and the rest of RT-02-02) are on the branch `feat/retry-reconnect`.
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) reached it with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Those of step S5 (7 contracts and the rest of RT-02-02) reached it with [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). Those of step S6 (7 contracts and the rest of RT-04-06) are on the branch `feat/unknown-recovery`.
 
 ## Implemented contracts of P1B-1
 
@@ -147,7 +147,7 @@ All tests run the real actor or `reduce_batch()` with the mock, in virtual time.
 |---|---|---|---|
 | RT-03-10 | PASS | `actor_stop.rs`: `rt_03_10_…` (2) | A stop with a stuck release ends after 2,000 ms, and the release is reported as unconfirmed |
 | RT-04-03 | PASS | `actor_races.rs`: `rt_04_03_…`; `actor_defects.rs`: `rt_04_03_…` (2); `control/tests/mock.rs`: `rt_04_03_…` | Every event at every point of the actor where something can arrive |
-| RT-04-06 | **PARTIAL** | `actor_grace.rs`, `grace.rs`: `rt_04_06_…` | Close, discard, drop, record, release. "Recover" needs S6, and nothing simulates it. |
+| RT-04-06 | PASS, was PARTIAL until [S6](#contracts-of-p1b-3-step-s6) | `actor_grace.rs`, `grace.rs`: `rt_04_06_…` | Close, discard, drop, record, release |
 | RT-04-07 | PASS | `actor_grace.rs`: `rt_04_07_…` (3); `grace.rs`: `rt_04_07_…`; `grace_causes.rs` | One cleanup request, `Unknown` without a proof |
 | RT-04-08 | PASS | `actor_stop.rs`: `case_01_…`, `case_03_…`, `case_08_…` | Counts requests. A second attempt of one request is allowed (ADR-0004). |
 | RT-04-22 | PASS | `batch.rs`: `rt_04_22_…` (2); `actor_simultaneous.rs`: `rt_04_22_…` | All 1,957 ordered subsets of the six events, and all of nine. The expected result comes from the test's own table. |
@@ -180,13 +180,27 @@ File names are in `crates/orchestrator/tests/`. The [page of these contracts](ph
 
 P1B2-P08-02, counted apart from the 122, is `PASS` too: `three_failures.rs` (2) and `actor_three_failures.rs` (3).
 
+## Contracts of P1B-3, step S6
+
+File names are in `crates/orchestrator/tests/`. The [record of the step](phase-1b3-s6-design.md#6-tests) has the times, the limits and the entries of the ADRs (RO, UC, A28).
+
+| Contract | State | Tests with the reducer, in `recovery.rs` | Tests with the actor, in `actor_recovery.rs` |
+|---|---|---|---|
+| RT-04-04 | PASS | `rt_04_04_…` | `rt_04_04_…` |
+| RT-04-05 | PASS | `rt_04_05_…` | `rt_04_05_…` |
+| RT-04-06 | PASS, was PARTIAL | `rt_04_06_…`, and `grace.rs` for the first steps | `rt_04_06_…`, and `actor_grace.rs` |
+| RT-04-17 | PASS, was PARTIAL | `rt_04_17_…` (25); `ki_18_ki_38.rs`: `ki_38_…` (2) | `rt_04_17_…` (11) |
+| RT-04-18 | PASS, was PARTIAL | `rt_04_18_…` (2) | `rt_04_18_…` |
+| RT-04-19 | PASS | `rt_04_19_…` | `rt_04_19_uc_10_…` |
+| RT-04-20 | PASS | `rt_04_20_…` | `rt_04_20_uc_12_…` |
+| RT-04-21 | PASS | `rt_04_21_…` | `rt_04_21_…` |
+
+The part of the backend in RT-04-17 and RT-04-18 is in `crates/control/tests/`: `mock.rs`: `a_late_answer_…` (3), `an_old_operation_never_reports_to_the_new_connection`; `events.rs`: `an_end_counts_only_…`, `a_stale_end_…`; `properties.rs`: `only_the_latest_new_end_is_evidence`. Random runs for all of them: `recovery_properties.rs` (4 tests) and `actor_recovery_properties.rs` (3).
+
 ## Partly implemented contracts
 
 | Contract | Tests of the part that exists, in `crates/control/tests/` if no crate is named | Missing |
 |---|---|---|
-| RT-04-06 | Orchestrator: `actor_grace.rs`, `grace.rs`: `rt_04_06_…` | The recovery, S6 |
-| RT-04-17 | `mock.rs`: `a_late_answer_…` (3), `events.rs`: `an_end_counts_only_…`, `a_stale_end_…`, `properties.rs`: `only_the_latest_new_end_is_evidence` | Ending the doubt |
-| RT-04-18 | `mock.rs`: `an_old_operation_never_reports_to_the_new_connection` | Paths B and C |
 | RT-04-30 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | Real adapters, diagnostics and logs |
 
 ## ADR-0002: stream liveness and dispatch
@@ -246,9 +260,9 @@ Situations and expected results: [source](adr/0004-control-contract-amendments.m
 | RT-04-01 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-02 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-03 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | No |
-| RT-04-04 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
-| RT-04-05 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
-| RT-04-06 | orchestrator | P1B-3 | Actor | Partly | PASS for the part | No |
+| RT-04-04 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
+| RT-04-05 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
+| RT-04-06 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-07 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-08 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-09 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |
@@ -259,11 +273,11 @@ Situations and expected results: [source](adr/0004-control-contract-amendments.m
 | RT-04-14 | `contracts`, orchestrator | P1B-2 | Queue entry, reducer events, effects | Yes | PASS | No |
 | RT-04-15 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
 | RT-04-16 | `contracts`, `control` | P1B-1 | None | Yes | PASS | No |
-| RT-04-17 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | W tests, P4B |
-| RT-04-18 | `control`, orchestrator | P1B-3 | Actor | Partly | PASS for the part | W tests, P4B |
-| RT-04-19 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
-| RT-04-20 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
-| RT-04-21 | orchestrator | P1B-3 | Actor | No | UNVERIFIED | No |
+| RT-04-17 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | W tests, P4B |
+| RT-04-18 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | W tests, P4B |
+| RT-04-19 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
+| RT-04-20 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
+| RT-04-21 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-22 | `control`, orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-23 | orchestrator | P1B-3 | Actor | Yes | PASS | No |
 | RT-04-24 | `control`, orchestrator | P1B-2 | Reducer | Yes | PASS | No |

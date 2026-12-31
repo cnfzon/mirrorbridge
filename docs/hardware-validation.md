@@ -133,6 +133,24 @@ Every time and every number of the [schedule](phase-1b3-s5-design.md) is `[ASSUM
 | R-8 | Sleep of the computer | 1 minute, 10 minutes, 8 hours | One start for each side at most, and what the first evidence looks like (ADR-0023, [KI-37](known-issues.md)) |
 | R-9 | A busy application | Block the thread of the actor for 1, 2 and 5 s | Whether a healthy stream is given up ([KI-37](known-issues.md)) |
 
+### Recovery measurements (S6)
+
+The [recovery](phase-1b3-s6-design.md) asks a backend for three things that only a phone can show: the report of an end, isolation after a reconnect, and the longest time that an operation still acts. **Until then, every backend keeps the careful defaults:** no report of an end, `NotGuaranteed`, and no limit. With them, a lost command closes input until the process ends. The mock shows that the rules hold, and not that any phone behaves like that. Needs E1, P4A or P4B. Every result is `UNVERIFIED`.
+
+Use a screen where a late touch does no harm, such as an empty note or a drawing. Never use real text. A film stays on your own computer, and only the numbers go into the record.
+
+| ID | Measurement | Method `[ASSUMPTION]` | Report, and what it decides |
+|---|---|---|---|
+| U-1 | How long an operation still acts | For each kind of command: break the link at a random moment, then film the phone. 200 times, near and far, with a busy phone. | The longest time after the result became unknown. **The longest measured time is no limit** ([ADR-0013](adr/0013-user-confirmed-recovery.md)): it needs a reason in the protocol or the system as well. Decides whether `longest_operation` may ever return a value (KI-19). |
+| U-2 | Reports of an end | Let commands time out while the link stays | Whether the backend reports the end, for which command, how late, twice, or before the result ([KI-41](known-issues.md)) |
+| U-3 | Truth of a report | U-2, filmed | Whether the phone acts after a report. One case is enough to forbid it. |
+| U-4 | Isolation | Break the link during a long swipe and connect again within 1 s | Whether the old operation goes on or arrives later. One case means `NotGuaranteed`. |
+| U-5 | A release on a new connection | Hold a key or a button, break the link, connect again, release | Whether it reaches what the old connection pressed (RT-03-09, R-7) |
+| U-6 | Two backends | Press with one, switch to the other, release there | Whether anything stays pressed. The rule of [ADR-0012](adr/0012-release-ownership.md) assumes that it does. |
+| U-7 | Two phones | The doubt begins on A, then B is the target | Input stays closed for B until the user has answered, and the question names what happened |
+| U-8 | A release after the end | Break the link during a swipe, let the phone finish, then release | Whether a contact or a key is still down after the first release (KI-38) |
+| U-9 | The question itself | Five people who did not build the program | Whether they look at the phone before they confirm. Needs the dialog of P5. |
+
 ## W: WebDriverAgent
 
 Prerequisites: iOS 18 or later, Apple's device drivers, Node.js for Appium, and a signed WDA build. The probe reports the Apple service under `appleSupport`. The build needs a Mac with Xcode, your own or a hosted one.

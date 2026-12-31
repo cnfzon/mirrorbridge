@@ -259,8 +259,8 @@ Rule in `scripts/check-dependencies.sh`: `mirrorbridge-orchestrator: mirrorbridg
 
 | Question | Recommendation | Until decided | Needed before |
 |---|---|---|---|
-| May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. The maintainer approved the direction. [ADR-0012](adr/0012-release-ownership.md) is proposed. | ADR-0003 applies. Only the mock can switch backends. | A second real backend |
-| How does the user state in path C, in a later session, that this is the affected phone? | Accepted as a design, with safety constraints. [ADR-0013](adr/0013-user-confirmed-recovery.md) is proposed for the formal ruling. | No doubt ends in a later session | P1B-3 |
+| May the cleanup of a **new** backend remove a `ReleasePending` that the old backend left? ADR-0003 allows it today, but the new backend cannot release a button that the old one still holds. Test B6 covers only one backend. | No. [ADR-0012](adr/0012-release-ownership.md), accepted on 2026-12-30 | Until step S6 of P1B-3, ADR-0003 applied. Only the mock can switch backends. | A second real backend |
+| How does the user state in path C, in a later session, that this is the affected phone? | [ADR-0013](adr/0013-user-confirmed-recovery.md), accepted on 2026-12-30 | Until step S6 of P1B-3, no doubt ended in a later session | P1B-3 |
 | What does a late answer to a probe change besides the reopening? ADR-0002, points 2 and 7 differ if point 7 is read literally. | Points 2 to 4 apply. [ADR-0011](adr/0011-late-probe-answers.md) was accepted with this answer on 2026-12-27. | As recommended | P1B-3 |
 | Accept [ADR-0008](adr/0008-unknown-operation-persistence.md) about the doubt after a restart? | Decide after its open points are tested | The gap after a restart or crash remains | A real backend is used |
 
@@ -282,6 +282,8 @@ They fill gaps, always on the closed side, and change no accepted record.
 
 ## KI-18: who owns a pending release
 
+**Decided and fixed.** ADR-0012 was accepted on 2026-12-30, and [step S6 of P1B-3](phase-1b3-s6-design.md) implements it. The test has a new name and the opposite expectation: `ro_01_the_new_backend_does_not_end_what_the_old_one_owes`. The text below is the analysis of P1B-2.
+
 **Scenario.** Backend A holds a button. The user switches to backend B. The release of A times out, so `ReleasePending` stays. B connects, its own `release_all()` succeeds, and `ReleasePending` ends, because ADR-0003 asks only for a success in the newest control epoch. Input can open, although A never confirmed that its button is up. The test `ki_18_the_new_backend_ends_the_request_of_the_old_one` in `crates/orchestrator/tests/cleanup.rs` reproduces it. It documents the behavior and does not approve it.
 
 **What the state knows.** It records which target and control epoch a pending release belongs to (`State::release_owner`). The rule of ADR-0003 does not look at it, so it is only information today.
@@ -293,4 +295,4 @@ They fill gaps, always on the closed side, and change no accepted record.
 | 3. As 2, and the user can confirm that nothing is pressed, as in path C of ADR-0004 | As 2, with a way out | A question in the user interface |
 | 4. Forbid a switch while a release is pending | Closes the gap, but a broken backend blocks the change to a working one | Small |
 
-**Proposal.** The maintainer approved the direction of option 3 on 2026-12-26. [ADR-0012](adr/0012-release-ownership.md) develops it. It binds the release to the exact target instead of the backend kind, and needs only one entry. It is proposed, nothing of it is implemented, and ADR-0003 stays in force.
+**Proposal.** The maintainer approved the direction of option 3 on 2026-12-26. [ADR-0012](adr/0012-release-ownership.md) develops it. It binds the release to the exact target instead of the backend kind, and needs only one entry. It was accepted on 2026-12-30.

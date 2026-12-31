@@ -208,9 +208,9 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-26 | — | RT-06-14 and the table of ADR-0025, CR-51: `retry.rs`, `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated |
 | AM-27 | — | `retry_locks.rs`, CR-44 in `actor_retry.rs` | Done in P1B-3 S5 | PASS, simulated. No real backend gives a hint yet. |
 | AM-28 | IT-10 | RT-06-03 and CR-49: `retry.rs` | Done in P1B-3 S5 | PASS, simulated |
-| AM-29 | IT-15 | RO-01 to RO-12 of ADR-0012 | Step S6 of P1B-3 | UNVERIFIED until S6 is done |
-| AM-30 | IT-11, IT-12 | RT-04-19 to -21, UC-01 to UC-17 of ADR-0013 | Step S6 of P1B-3 | UNVERIFIED until S6 is done |
-| AM-31 | — | RT-04-18, A28-01 to A28-08 of ADR-0028 | Step S6 of P1B-3 | UNVERIFIED until S6 is done |
+| AM-29 | IT-15 | RO-01 to RO-12 of ADR-0012 | Step S6 of P1B-3 | PASS with the mock and virtual time |
+| AM-30 | IT-11, IT-12 | RT-04-19 to -21, UC-01 to UC-17 of ADR-0013 | Step S6 of P1B-3 | PASS with the mock and virtual time |
+| AM-31 | — | RT-04-18, A28-01 to A28-08 of ADR-0028 | Step S6 of P1B-3 | PASS with the mock and virtual time |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-17 | — | Listed in ADR-0022 | Waits for the maintainer | UNVERIFIED |

@@ -35,7 +35,7 @@ cargo build --workspace --release --locked
 | [Specification amendments](docs/spec-amendments.md) | The contract in force, and the status of every finding |
 | [Roadmap](docs/roadmap.md) | Phases P0 to P7 |
 | [Phase 1B-2 readiness](docs/phase-1b2-readiness.md) | Plan and entry conditions of the session logic. The [crate README](crates/orchestrator/README.md) describes the result. |
-| [Phase 1B-3 plan](docs/phase-1b3-plan.md) | Scope, architecture and exit criteria of the current phase. The first four steps ([probes](docs/phase-1b3-s1-design.md), [command queue](docs/phase-1b3-s2-design.md), [actor](docs/phase-1b3-s3-design.md), [heartbeat](docs/phase-1b3-s4-design.md)) are done. The fifth one, [retries and reconnects](docs/phase-1b3-s5-design.md) with its [contracts](docs/phase-1b3-s5-contracts.md), is in review. The sixth one, recovery from a command with an unknown result, has not begun. |
+| [Phase 1B-3 plan](docs/phase-1b3-plan.md) | Scope, architecture and exit criteria of the current phase. The first five steps ([probes](docs/phase-1b3-s1-design.md), [command queue](docs/phase-1b3-s2-design.md), [actor](docs/phase-1b3-s3-design.md), [heartbeat](docs/phase-1b3-s4-design.md), [retries and reconnects](docs/phase-1b3-s5-design.md)) are done. The sixth one, [recovery from a command with an unknown result](docs/phase-1b3-s6-design.md), is in review. |
 | [Safety before a device](docs/pre-device-safety.md) | Designs that must be settled before a real backend or iPhone is used |
 | [Progress](docs/progress.md) | What is done and what is blocked |
 | [Hardware validation](docs/hardware-validation.md) | Tests to run on a Windows PC with an iPhone |

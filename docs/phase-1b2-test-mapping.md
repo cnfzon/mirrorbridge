@@ -1,6 +1,6 @@
 # Phase 1B-2 test mapping
 
-Additional tests for the [design record](phase-1b2-design.md). They are tracked apart from the [122 regression contracts](testing-matrix.md), whose number and text stay the same. The entries of P1B-2 are implemented: of the 38 tests of their own, 37 are `PASS` and one is `PARTIAL`. The maintainer accepted P08-02 as `PARTIAL` for this phase on 2026-12-26. Virtual time and mocks are never evidence about a device.
+Additional tests for the [design record](phase-1b2-design.md). They are tracked apart from the [122 regression contracts](testing-matrix.md), whose number and text stay the same. The entries of P1B-2 are implemented: all 38 tests of their own are `PASS`, the last one since step S5 of P1B-3. The four of P1B-3 are `PASS` too. The maintainer accepted P08-02 as `PARTIAL` for this phase on 2026-12-26. Virtual time and mocks are never evidence about a device.
 
 The first round of 2026-12-26 had 29 entries. The second round narrowed some of them to what no contract covers yet, and added 21.
 
@@ -17,9 +17,9 @@ Each entry has three independent properties: its class, the phase that implement
 
 | Status | Entries | P1B-2 | P1B-3 |
 |---|---|---|---|
-| PASS | 47 | 45 | 2 (D3-13, P08-03) |
+| PASS | 50 | 45 | 5 |
 | PARTIAL | 0 | 0 | 0 |
-| UNVERIFIED | 3 | 0 | 3 (D4-04, D4-06, P08-04) |
+| UNVERIFIED | 0 | 0 | 0 |
 | **Total** | **50** | **45** | **5** |
 
 42 entries count as tests of their own: 38 for P1B-2 and 4 for P1B-3. No entry needs a device. No number on this page may be added to the coverage of the 122 contracts.
@@ -70,9 +70,9 @@ All IDs start with `P1B2-`. "Original contract" names the covering contract for 
 | D4-01 | Property: any order of stop, restart, reconnect, backend switch, new epoch and time | Doubt stays, input closed | Random event sequences | Additional | RT-04-05, -21 stay in one session | P1B-2 | PASS |
 | D4-02 | Late answer to the command after a restart | Record stays `Unknown` | Old answer | Existing | RT-06-10 | P1B-2 | PASS |
 | D4-03 | New session with another, an unproven and no device identity | Input closed, mirroring works | Three device cases | Additional | — | P1B-2 | PASS |
-| D4-04 | Commands offered while a doubt exists | None accepted | Doubt from an old session | Existing | RT-04-04 | P1B-3 | UNVERIFIED |
+| D4-04 | Commands offered while a doubt exists | None accepted | Doubt from an old session | Existing | RT-04-04 | P1B-3 | PASS |
 | D4-05 | `OperationEnded` from the old session in a new one | Discarded, doubt stays | Old event | Existing | RT-04-12, -17 | P1B-2 | PASS |
-| D4-06 | Paths B and C in a later session, and each missing condition | Only a complete path ends the doubt | Actor, `Verified` mock | Additional | RT-04-18, -19 stay in one session | P1B-3 | UNVERIFIED |
+| D4-06 | Paths B and C in a later session, and each missing condition | Only a complete path ends the doubt | Actor, `Verified` mock | Additional | RT-04-18, -19 stay in one session | P1B-3 | PASS |
 | D4-07 | `Debug` output of a doubt | No device reference or command content | Known secrets | Additional | RT-04-14 covers commands | P1B-2 | PASS |
 | CL-01 | Cleanup success with a wrong session, epoch or cleanup ID | Ignored and counted | Old results | Existing | RT-03-07 | P1B-2 | PASS |
 | CL-02 | Attempt 1 succeeds after attempt 2 was requested | `ReleasePending` stays until attempt 2 succeeds | Two attempts | Additional | RT-03-07 has no attempt | P1B-2 | PASS |
@@ -80,7 +80,7 @@ All IDs start with `P1B2-`. "Original contract" names the covering contract for 
 | P08-01 | Cleanup fails with each error kind | Control state and reconnect as in the table of P-08; no attempt used; `ReleasePending` stays; stream unchanged | Scripted cleanup errors | Policy | RT-X-03 covers the lock | P1B-2 | PASS |
 | P08-02 | Cleanup failure, heartbeat loss and `Disconnected` for one connection, in every order | One reconnect needed. The original command is not sent again. | Failure signals | Policy | ADR-0006, "One task" | P1B-2 | PASS |
 | P08-03 | Cleanup fails after every reconnect; control never `Ready` for 30 s | Ten starts, at most 5 in 60 s, then `Failed`. Each start counts once. | Scheduler, clock, seed | Policy | RT-06-07, -13 have other causes | P1B-3 | PASS |
-| P08-04 | First cleanup fails while in doubt | Only the rebuild of ADR-0004 starts, counted once | Actor | Policy | RT-04-05 | P1B-3 | UNVERIFIED |
+| P08-04 | First cleanup fails while in doubt | Only the rebuild of ADR-0004 starts, counted once. Without isolation nothing starts (ADR-0028). | Actor | Policy | RT-04-05 | P1B-3 | PASS |
 | P10-01 | `UserStop` repeated at random times during the teardown | One deadline, one set of effects | Clock | Policy | RT-04-08 has one stop | P1B-2 | PASS |
 | P10-02 | `Start` during `Stopping`, and after `Stopped` | Refused; new session ID | Backend that answers late | Policy | — | P1B-2 | PASS |
 | P10-03 | Closing causes added and removed in any order during `Stopping` | Gate never open, also with an empty set | Random event sequences | Additional | RT-03-01 has no stop | P1B-2 | PASS |
@@ -148,7 +148,7 @@ File names are in `crates/orchestrator/tests/`. The fixture and the expected res
 - `p1b2_p14_a_scroll_is_admitted_as_adr_0010_says` in `geometry.rs` tests the decision before the dispatch for P14-01.
 - D3-13 passes since step S2 of P1B-3: `p1b2_d3_13_…` in `dispatch.rs`.
 - P08-03 passes since step S5 of P1B-3: `p1b2_p08_03_a_first_release_that_always_fails` in `retry.rs` and `p1b2_p08_03_no_release_ever_works` in `actor_retry.rs`.
-- D4-04, D4-06 and P08-04 need the recovery. They stay `UNVERIFIED` until step S6 of P1B-3.
+- D4-04, D4-06 and P08-04 pass since step S6 of P1B-3: `p1b2_d4_04_…`, `p1b2_d4_06_…` and `p1b2_p08_04_…` in `recovery.rs`, the last two also in `actor_recovery.rs`. D4-04 with the actor is a part of `rt_04_04_…`. [ADR-0028](adr/0028-no-rebuild-without-isolation.md) changed what P08-04 expects without isolation.
 
 ## Tests of the review findings
 

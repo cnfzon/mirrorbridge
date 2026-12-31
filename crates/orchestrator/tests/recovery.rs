@@ -8,15 +8,16 @@ mod support;
 
 use mirrorbridge_contracts::{
     BackendEventKind, BackendKind, CommandIdentity, ControlState, CoordinateMode, Delivery,
-    ErrorKind, OperationIsolation, RecoveryReason, SessionLifecycle, SessionState, StreamState,
+    ErrorKind, OperationIsolation, Orientation, RecoveryReason, SessionLifecycle, SessionState,
+    StreamState,
 };
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     next_deadline, AskedOperation, AskedRelease, ClosingCause, CommandOutcome, ControlEvent,
     ControlTarget, DeviceHandle, Effect, Event, Obstacle, Path, PipelineHealth,
     RecoveryConfirmation, RecoveryQuestion, Refusal, ReleaseOwner, Report, SameDeviceProof,
-    Statements, StreamEvent, Subsystem, TargetConfirmation, TestCounter, UiEvent, UserEvent, Way,
-    PATH_A_US,
+    StateReading, Statements, StreamEvent, Subsystem, TargetConfirmation, TestCounter, UiEvent,
+    UserEvent, Way, PATH_A_US,
 };
 use support::{
     button, connect_failed, empty_snapshot, key, motion, other_target, scroll, second_target, tap,
@@ -2427,94 +2428,291 @@ fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
     assert_eq!(on_the_same_link.len(), 8, "{on_the_same_link:?}");
 }
 
-/// The first check after the release fails, and news had replaced it before that. The next check is
-/// good, but it does not make up for the failure: the answer is used up, and the user is asked
-/// again (ADR-0013, point 4).
-#[test]
-fn uc_10_a_check_that_was_replaced_uses_the_answer_up_too() {
-    type Replace = fn(&Sim) -> Event;
-    let reasons: [Replace; 2] = [
-        |sim| {
-            let mut snapshot = empty_snapshot();
-            snapshot.lost_events = 1;
-            snapshot.last_sequence = 1;
-            let event = ControlEvent::Observed(Box::new(snapshot));
-            Event::Control {
-                session_id: sim.session,
-                control_epoch: sim.control_epoch(),
-                event,
-            }
-        },
-        |sim| {
-            let kind = BackendEventKind::CapabilitiesChanged {
-                capability_revision: 2,
-            };
-            news(sim, kind)
-        },
-    ];
-    // The barrier after the news needs more than one picture.
-    let show = |sim: &mut Sim| {
-        for _ in 0..5 {
-            sim.frame();
-            sim.run(1_000 * MS);
+/// Another check replaces the one that runs: an event was lost, or the abilities changed.
+fn replace_the_check(sim: &mut Sim, by_abilities: bool) {
+    let before = sim.last_state_request().1;
+    let event = if by_abilities {
+        sim.capabilities.capability_revision += 1;
+        let capability_revision = sim.capabilities.capability_revision;
+        news(
+            sim,
+            BackendEventKind::CapabilitiesChanged {
+                capability_revision,
+            },
+        )
+    } else {
+        let mut snapshot = empty_snapshot();
+        snapshot.lost_events = 1;
+        snapshot.last_sequence = 1;
+        Event::Control {
+            session_id: sim.session,
+            control_epoch: sim.control_epoch(),
+            event: ControlEvent::Observed(Box::new(snapshot)),
         }
     };
-    let failures = [
+    sim.send(event);
+    assert_ne!(sim.last_state_request().1, before, "another check");
+}
+
+/// The user has answered about a release, or about both. The release has worked, and the check
+/// runs. Returns the question.
+fn checking(with_doubt: bool, mode: CoordinateMode) -> (Sim, RecoveryQuestion) {
+    let (mut sim, question) = if with_doubt {
+        in_doubt_and_owing()
+    } else {
+        let (sim, _) = owing(other_target());
+        let question = sim.question().expect("a question");
+        (sim, question)
+    };
+    sim.capabilities.coordinate_mode = mode;
+    if mode.accepts_absolute() {
+        sim.metrics = Some(support::portrait());
+        sim.orientation = Some(Orientation::Portrait);
+    }
+    sim.auto.read_state = false;
+    sim.clear();
+    sim.send(confirmation(question));
+    assert_eq!(sim.releases(), 1);
+    (sim, question)
+}
+
+/// So many pictures, one after each pause.
+fn show(sim: &mut Sim, count: u32, pause_us: u64) {
+    for _ in 0..count {
+        sim.frame();
+        sim.run(pause_us);
+    }
+}
+
+/// The check that replaced the other one is good. Either everything is over now, or nothing is,
+/// and the user is asked again.
+fn next_check_is_good(sim: &mut Sim, question: RecoveryQuestion, still_counts: bool, name: &str) {
+    let is_left = |sim: &Sim| {
+        (
+            sim.state.doubt().is_some(),
+            sim.state.release_owner().is_some(),
+        )
+    };
+    let before = is_left(sim);
+    assert!(before.1, "{name}: too early");
+    sim.wait(MS);
+    sim.answer_state(Ok(()));
+    let after = if still_counts { (false, false) } else { before };
+    assert_eq!(is_left(sim), after, "{name}");
+    sim.auto.read_state = true;
+    show(sim, 5, 1_000 * MS);
+    assert_eq!(sim.is_open(), still_counts, "{name}: {:?}", sim.causes());
+    if !still_counts {
+        let new = sim.question().expect("asked again");
+        assert!(new.request_id() > question.request_id(), "{name}");
+        sim.send(confirmation(new));
+        assert_eq!(is_left(sim), (false, false), "{name}");
+        show(sim, 5, 1_000 * MS);
+        assert!(sim.is_open(), "{name}: {:?}", sim.causes());
+    }
+}
+
+/// Changes a good reading of a check that began at this time.
+type Spoil = fn(&mut StateReading, u64);
+
+/// Everything that makes a check a bad one although the backend answered, and whether only a
+/// backend with positions is concerned.
+const SPOILS: [(&str, bool, Spoil); 7] = [
+    ("no metrics", true, |reading, _| reading.metrics = None),
+    ("late metrics", true, |reading, _| {
+        reading.are_metrics_late = true
+    }),
+    ("metrics that cannot be", true, |reading, _| {
+        reading.metrics.as_mut().expect("metrics").width_pt = 0.0;
+    }),
+    (
+        "a report from before the check",
+        false,
+        |reading, began_us| {
+            reading.health.observed_us = began_us - 1;
+        },
+    ),
+    (
+        "a report from after the limit",
+        false,
+        |reading, began_us| {
+            reading.health.observed_us = began_us + 1_500 * MS + 1;
+        },
+    ),
+    ("a report from the future", false, |reading, _| {
+        reading.health.observed_us = u64::MAX;
+    }),
+    ("abilities that are too old", false, |reading, _| {
+        reading.capabilities.capability_revision = 0;
+    }),
+];
+
+/// After the release that follows the answer, news replace the check that runs, and its result
+/// comes after that. If it is a bad one, it is a failure after the answer like any other: the
+/// good check after it ends nothing (ADR-0013, point 4). If it is good, the answer still counts.
+#[test]
+fn uc_10_a_check_that_was_replaced_uses_the_answer_up_too() {
+    let errors = [
         ErrorKind::Transient,
         ErrorKind::Timeout,
         ErrorKind::Internal,
     ];
-    for (number, replace) in reasons.into_iter().enumerate() {
+    let mut cases: Vec<(String, Option<ErrorKind>, Option<Spoil>, bool)> = Vec::new();
+    cases.push(("good".into(), None, None, false));
+    cases.push(("good, with positions".into(), None, None, true));
+    cases.extend(errors.map(|kind| (format!("{kind:?}"), Some(kind), None, false)));
+    for (name, needs_positions, spoil) in SPOILS {
+        cases.push((name.into(), None, Some(spoil), needs_positions));
+    }
+    for by_abilities in [false, true] {
         for with_doubt in [false, true] {
-            for failure in failures.map(Some).into_iter().chain([None]) {
-                let name = format!("{number}, {with_doubt}, {failure:?}");
-                let (mut sim, question) = if with_doubt {
-                    in_doubt_and_owing()
+            for (case, error, spoil, is_absolute) in &cases {
+                let name = format!("{case}, {by_abilities}, {with_doubt}");
+                let mode = if *is_absolute {
+                    CoordinateMode::Absolute
                 } else {
-                    let (sim, _) = owing(other_target());
-                    let question = sim.question().expect("a question");
-                    (sim, question)
+                    CoordinateMode::Relative
                 };
-                sim.auto.read_state = false;
-                sim.clear();
-                sim.send(confirmation(question));
-                assert_eq!(sim.releases(), 1, "{name}");
-                let first = sim.last_state_request();
-                sim.wait(MS);
-                sim.send(replace(&sim));
-                assert_ne!(sim.last_state_request().1, first.1, "{name}: another check");
-                if number == 1 {
-                    sim.capabilities.capability_revision = 2;
+                let (mut sim, question) = checking(with_doubt, mode);
+                let (began_us, request_id) = sim.last_state_request();
+                show(&mut sim, 4, 500 * MS);
+                replace_the_check(&mut sim, by_abilities);
+                let mut reading = sim.state_reading();
+                reading.health.observed_us = began_us;
+                if let Some(spoil) = spoil {
+                    spoil(&mut reading, began_us);
                 }
-                // `None`: the replaced check was good. Then the answer still counts.
-                let reading = Ok(Box::new(sim.state_reading()));
                 sim.control(ControlEvent::StateRead {
-                    request_id: first.1,
-                    began_us: first.0,
-                    result: failure.map_or(reading, |kind| Err(kind.into())),
+                    request_id,
+                    began_us,
+                    result: error.map_or(Ok(Box::new(reading)), |kind| Err(kind.into())),
                 });
-                assert!(sim.state.release_owner().is_some(), "{name}: too early");
-                sim.answer_state(Ok(()));
-                let is_over = failure.is_none();
-                assert_eq!(sim.state.release_owner().is_none(), is_over, "{name}");
-                assert_eq!(
-                    sim.state.doubt().is_none(),
-                    !with_doubt || is_over,
-                    "{name}"
-                );
-                sim.auto.read_state = true;
-                show(&mut sim);
-                assert_eq!(sim.is_open(), is_over, "{name}: {:?}", sim.causes());
-                if is_over {
-                    continue;
-                }
-                let new = sim.question().expect("asked again");
-                assert!(new.request_id() > question.request_id(), "{name}");
-                sim.send(confirmation(new));
-                assert_eq!(sim.state.release_owner(), None, "{name}");
-                show(&mut sim);
-                assert!(sim.is_open(), "{name}: {:?}", sim.causes());
+                let still_counts = error.is_none() && spoil.is_none();
+                next_check_is_good(&mut sim, question, still_counts, &name);
             }
+        }
+    }
+}
+
+/// The health report of a check with positions comes first. If it was no good one, the answer is
+/// used up, also if news end the check before its metrics are there. Then nobody hears its end.
+#[test]
+fn uc_10_a_bad_report_uses_the_answer_up_before_the_check_ends() {
+    let spoils = SPOILS
+        .iter()
+        .filter(|(_, needs_positions, _)| !needs_positions);
+    let spoils = spoils.map(|(name, _, spoil)| (*name, Some(*spoil)));
+    for (case, spoil) in spoils.chain([("good", None)]) {
+        for is_replaced_first in [false, true] {
+            for with_doubt in [false, true] {
+                let name = format!("{case}, {is_replaced_first}, {with_doubt}");
+                let (mut sim, question) = checking(with_doubt, CoordinateMode::Absolute);
+                let (began_us, request_id) = sim.last_state_request();
+                show(&mut sim, 4, 500 * MS);
+                let mut reading = sim.state_reading();
+                reading.health.observed_us = began_us;
+                if let Some(spoil) = spoil {
+                    spoil(&mut reading, began_us);
+                }
+                let report = ControlEvent::HealthChecked {
+                    request_id,
+                    began_us,
+                    health: reading.health,
+                    capability_revision: reading.capabilities.capability_revision,
+                };
+                if is_replaced_first {
+                    replace_the_check(&mut sim, false);
+                    sim.control(report);
+                } else {
+                    sim.control(report);
+                    replace_the_check(&mut sim, false);
+                }
+                next_check_is_good(&mut sim, question, spoil.is_none(), &name);
+            }
+        }
+    }
+}
+
+/// A check that began before the release says nothing about the time after it.
+#[test]
+fn uc_10_a_check_from_before_the_release_uses_nothing_up() {
+    for with_doubt in [false, true] {
+        for is_error in [false, true] {
+            let name = format!("{with_doubt}, {is_error}");
+            let (mut sim, question) = if with_doubt {
+                in_doubt_and_owing()
+            } else {
+                let (sim, _) = owing(other_target());
+                let question = sim.question().expect("a question");
+                (sim, question)
+            };
+            // A heartbeat runs when the user answers.
+            sim.auto.read_state = false;
+            let before = sim.last_state_request().1;
+            sim.run(1_000 * MS);
+            let (began_us, request_id) = sim.last_state_request();
+            assert_ne!(request_id, before, "{name}: a heartbeat");
+            sim.wait(MS);
+            sim.auto.release = false;
+            sim.send(confirmation(question));
+            sim.wait(MS);
+            sim.answer_release(Ok(()));
+            sim.auto.release = true;
+            assert_ne!(
+                sim.last_state_request().1,
+                request_id,
+                "{name}: a new check"
+            );
+            let mut reading = sim.state_reading();
+            reading.health.observed_us = began_us - 1;
+            let result = if is_error {
+                Err(ErrorKind::Transient.into())
+            } else {
+                Ok(Box::new(reading))
+            };
+            sim.control(ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result,
+            });
+            next_check_is_good(&mut sim, question, true, &name);
+        }
+    }
+}
+
+/// What the backend has proved stays true if a check fails, also if another one has replaced it.
+#[test]
+fn uc_10_a_check_that_was_replaced_takes_no_proof_away() {
+    for path in [Path::ReportedEnd, Path::Isolation] {
+        for error in [Some(ErrorKind::Transient), None] {
+            let (mut sim, command, _) = doubtful(|sim| {
+                if path == Path::Isolation {
+                    sim.isolation = VERIFIED;
+                }
+            });
+            sim.auto.read_state = false;
+            let before = sim.last_state_request().1;
+            if path == Path::ReportedEnd {
+                let end = sim.end_of(command.session_id, command.control_epoch, command.sequence);
+                sim.observe(end);
+            } else {
+                sim.run(PATH_A_US + 1_000 * MS);
+            }
+            let (began_us, request_id) = sim.last_state_request();
+            assert_ne!(request_id, before, "{path:?}: a check after the release");
+            sim.wait(MS);
+            replace_the_check(&mut sim, path == Path::ReportedEnd);
+            let mut reading = sim.state_reading();
+            reading.health.observed_us = began_us - 1;
+            sim.control(ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result: error.map_or(Ok(Box::new(reading)), |kind| Err(kind.into())),
+            });
+            assert!(is_closed(&sim, command), "{path:?}: too early");
+            sim.wait(MS);
+            sim.answer_state(Ok(()));
+            assert_eq!(ended(&sim), [path], "{error:?}");
         }
     }
 }

@@ -39,8 +39,8 @@ pub mod past;
 use past::Fact;
 
 use crate::support::{
-    acknowledgement, area, capabilities, check_invariants, dpi, target, ALL_VERIFIED,
-    E1_ON_REQUEST, MS, PORTRAIT_FRAME, SESSION, VERSIONS, YES,
+    acknowledgement, area, capabilities, check_invariants, dpi, is_from_the_check, target,
+    ALL_VERIFIED, E1_ON_REQUEST, MS, PORTRAIT_FRAME, SESSION, VERSIONS, YES,
 };
 
 /// A method of the backend.
@@ -1132,7 +1132,7 @@ impl Ports for Desk {
                 if let Event::TargetConfirmed(confirmation) = event {
                     stage.fact(now_us, Fact::Looked(*confirmation));
                 }
-                if let Some(fact) = learned(event) {
+                if let Some(fact) = learned(event, now_us) {
                     let has = |stage: &Stage, own| stage.past.iter().any(|e| e.fact == own);
                     if let Fact::Reported(command) = fact {
                         // Path A begins, so the connection has to prove itself again.
@@ -1226,8 +1226,8 @@ impl Ports for Desk {
     }
 }
 
-/// What an event says about a command in doubt.
-fn learned(event: &Event) -> Option<Fact> {
+/// What an event says about a command in doubt or about a check.
+fn learned(event: &Event, now_us: u64) -> Option<Fact> {
     let Event::Control {
         session_id,
         control_epoch,
@@ -1251,6 +1251,24 @@ fn learned(event: &Event) -> Option<Fact> {
             result: Ok(reading),
             ..
         } if reading.health.device_locked == Some(true) => Some(Fact::FoundLocked),
+        ControlEvent::StateRead {
+            began_us, result, ..
+        } => {
+            let is_good = result.as_ref().is_ok_and(|reading| {
+                let mode = reading.capabilities.coordinate_mode;
+                let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
+                let is_known = metrics.is_some_and(|metrics| metrics.validate().is_ok());
+                let is_complete = mode.accepts_relative() || is_known;
+                is_complete && is_from_the_check(&reading.health, *began_us, now_us)
+            });
+            (!is_good).then_some(Fact::BadCheck(*began_us))
+        }
+        ControlEvent::HealthChecked {
+            began_us, health, ..
+        } => {
+            let is_good = is_from_the_check(health, *began_us, now_us);
+            (!is_good).then_some(Fact::BadCheck(*began_us))
+        }
         // Among lost events, the report is no proof.
         ControlEvent::Observed(snapshot)
             if snapshot.operation.new_events > 0 && snapshot.lost_events == 0 =>

@@ -605,12 +605,23 @@ fn fit_answer(session: &Session, event: &ControlEvent) -> Fit {
         // An answer that nobody waits for any more can still show a lock, and only a proof ends
         // one (ADR-0003). A newer check may not be able to tell. An answer that ends the link is
         // final too, as long as there is one. And a call that failed says that the backend does
-        // not work, whatever it was asked for.
-        ControlEvent::StateRead { request_id, .. }
-        | ControlEvent::HealthChecked { request_id, .. } => {
+        // not work, whatever it was asked for. After the user has answered and the release has
+        // worked, every check decides whether the answer still counts.
+        ControlEvent::StateRead {
+            request_id,
+            began_us,
+            ..
+        }
+        | ControlEvent::HealthChecked {
+            request_id,
+            began_us,
+            ..
+        } => {
             let is_live = control.connected && session.teardown.is_none();
             let has_failed = matches!(event, ControlEvent::StateRead { result: Err(_), .. });
-            let is_news = (is_live && has_failed) || ends_connection(session, event);
+            let is_news = (is_live && has_failed)
+                || ends_connection(session, event)
+                || session.recovery.tests_the_answer(*began_us);
             let counts = control.awaits_state(*request_id)
                 || (is_news && control.is_unanswered(*request_id))
                 || (event.shows_lock() && control.was_asked(*request_id));
@@ -1182,6 +1193,9 @@ impl Step<'_> {
                     health,
                     capability_revision,
                 };
+                if !self.is_good_report(&health, capability_revision, began_us) {
+                    self.check_was_bad(began_us);
+                }
                 if is_awaited {
                     self.health_checked(&event, &health, capability_revision, began_us);
                 } else {
@@ -1198,7 +1212,12 @@ impl Step<'_> {
                     ..
                 } = event
                 {
-                    self.replaced_check_answered(began_us, result.as_deref());
+                    let is_good = result
+                        .as_ref()
+                        .is_ok_and(|reading| self.is_good_reading(reading, began_us));
+                    if !is_good {
+                        self.check_was_bad(began_us);
+                    }
                     self.late_news(&event, began_us);
                 }
             }
@@ -1840,7 +1859,7 @@ impl Step<'_> {
         } else {
             // A report from the future does not become good while the metrics are read.
             let known = self.s.control.known_revision();
-            let is_good = capability_revision >= known && self.is_fresh(health, began_us);
+            let is_good = self.is_good_report(health, capability_revision, began_us);
             self.s.control.report_came(is_good);
             if is_good {
                 self.s.control.heartbeat.succeeded();
@@ -1850,6 +1869,24 @@ impl Step<'_> {
                 self.abilities_changed(capability_revision);
             }
         }
+    }
+
+    /// The health part of a check is from its time, and the abilities are not older than the ones
+    /// that are known now.
+    fn is_good_report(&self, health: &HealthReport, revision: u64, began_us: u64) -> bool {
+        revision >= self.s.control.known_revision() && self.is_fresh(health, began_us)
+    }
+
+    /// The same for a whole check, which also needs the metrics if the backend cannot work without
+    /// them. A lock and the end of the link are found elsewhere.
+    fn is_good_reading(&self, reading: &StateReading, began_us: u64) -> bool {
+        let capabilities = &reading.capabilities;
+        let mode = capabilities.coordinate_mode;
+        let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
+        let is_known = metrics.is_some_and(|metrics| metrics.validate().is_ok());
+        let is_complete = is_known || !mode.accepts_absolute() || mode.accepts_relative();
+        let revision = capabilities.capability_revision;
+        is_complete && self.is_good_report(&reading.health, revision, began_us)
     }
 
     /// The backend made the report for this check and within its limit, by the clock of the

@@ -112,6 +112,8 @@ pub struct Ledger {
     /// Something said that the phone was locked, and no command was sent since. The books do not
     /// follow how a lock ends, so they do not claim that a check is good enough then.
     was_locked: bool,
+    /// The newest abilities that this connection has mentioned, on connecting or as news.
+    revision: u64,
     /// Every confirmation of the target that the user gave, once.
     looks: Vec<TargetConfirmation>,
     /// How often each path ended a doubt, and how often each way ended an obligation.
@@ -292,6 +294,16 @@ impl Ledger {
 
     fn hear_control(&mut self, event: &ControlEvent, link: Link, now: u64) {
         self.hear_lock(event);
+        if let ControlEvent::Observed(snapshot) = event {
+            let latest = snapshot.capabilities.latest.as_ref();
+            let own = latest.filter(|event| event.belongs_to(link.session, link.epoch));
+            if let Some(BackendEventKind::CapabilitiesChanged {
+                capability_revision,
+            }) = own.map(|event| event.kind)
+            {
+                self.revision = self.revision.max(capability_revision);
+            }
+        }
         match event {
             ControlEvent::CommandFinished {
                 sequence,
@@ -347,7 +359,12 @@ impl Ledger {
                     });
                 }
             }
-            ControlEvent::Connected { isolation, .. } => {
+            ControlEvent::Connected {
+                isolation,
+                capabilities,
+                ..
+            } => {
+                self.revision = capabilities.capability_revision;
                 let is_isolated = *isolation == OperationIsolation::Verified;
                 let link = Link {
                     is_isolated,
@@ -414,7 +431,9 @@ impl Ledger {
                 result: Ok(reading),
                 ..
             } if reading.health.device_locked != Some(true) => {
-                self.use_up_if(lacks_metrics(reading), *began_us);
+                let is_old = reading.capabilities.capability_revision < self.revision;
+                let is_bad = is_old || !super::is_from_the_check(&reading.health, *began_us, now);
+                self.use_up_if(is_bad || lacks_metrics(reading), *began_us);
                 let is_good = !self.was_locked && has_metrics(reading);
                 for evidence in self.proofs.iter_mut().chain(&mut self.words) {
                     let is_later = evidence.released_us.is_some_and(|at| at <= *began_us);
@@ -428,6 +447,16 @@ impl Ledger {
                 result: Err(_),
                 ..
             } => self.use_up_if(true, *began_us),
+            ControlEvent::HealthChecked {
+                began_us,
+                health,
+                capability_revision,
+                ..
+            } => {
+                let is_old = *capability_revision < self.revision;
+                let is_bad = is_old || !super::is_from_the_check(health, *began_us, now);
+                self.use_up_if(is_bad, *began_us);
+            }
             _ => {}
         }
     }

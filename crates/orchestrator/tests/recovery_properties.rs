@@ -31,6 +31,7 @@ use mirrorbridge_orchestrator::{
     PATH_A_US,
 };
 use proptest::collection::vec;
+use proptest::option;
 use proptest::prelude::*;
 use proptest::sample::select;
 use runner::{check_in_parts, Counts};
@@ -93,6 +94,8 @@ enum Turn {
     Checks(Next),
     /// An event of the backend was lost, so another check replaces the one that runs.
     LoseEvent,
+    /// The first part of the running check comes alone.
+    Report(Option<Odd>),
     LoseLink,
     Retry,
     Switch(u8),
@@ -136,7 +139,26 @@ enum Next {
     Hang,
     Good,
     Bad(ErrorKind),
+    /// The backend answers, and the answer is no good one. A release fails.
+    Odd(Odd),
 }
+
+/// What is wrong with a check that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Odd {
+    OldReport,
+    LateReport,
+    OldAbilities,
+    /// Of a backend that cannot work without them.
+    NoMetrics,
+}
+
+const ODD: [Odd; 4] = [
+    Odd::OldReport,
+    Odd::LateReport,
+    Odd::OldAbilities,
+    Odd::NoMetrics,
+];
 
 fn next() -> impl Strategy<Value = Next> {
     let kinds = vec![
@@ -149,6 +171,7 @@ fn next() -> impl Strategy<Value = Next> {
         2 => Just(Next::Hang),
         2 => Just(Next::Good),
         2 => select(kinds).prop_map(Next::Bad),
+        1 => select(ODD.to_vec()).prop_map(Next::Odd),
     ]
 }
 
@@ -258,7 +281,9 @@ fn answered() -> impl Strategy<Value = Case> {
     };
     let step = prop_oneof![
         3 => Just(Turn::Checks(Next::Good)),
-        3 => kinds().prop_map(|kind| Turn::Checks(Next::Bad(kind))),
+        2 => kinds().prop_map(|kind| Turn::Checks(Next::Bad(kind))),
+        2 => select(ODD.to_vec()).prop_map(|odd| Turn::Checks(Next::Odd(odd))),
+        1 => option::weighted(0.6, select(ODD.to_vec())).prop_map(Turn::Report),
         4 => Just(Turn::LoseEvent),
         1 => Just(Turn::Releases(Next::Good)),
         1 => Just(Turn::Look),
@@ -524,6 +549,7 @@ impl World {
                 let result = match next {
                     Next::Hang => return,
                     Next::Bad(kind) => Err(kind),
+                    Next::Odd(_) => Err(ErrorKind::Transient),
                     Next::Work | Next::Good => Ok(()),
                 };
                 if let Some((epoch, id, attempt)) = self.held.take() {
@@ -535,8 +561,11 @@ impl World {
                 let result = match next {
                     Next::Hang => return,
                     Next::Bad(kind) => Err(kind.into()),
+                    Next::Odd(odd) => Ok(Box::new(self.reading(Some(odd)))),
                     Next::Work | Next::Good => Ok(Box::new(self.sim.state_reading())),
                 };
+                let is_odd = matches!(next, Next::Odd(_)) && self.next_check.is_some();
+                self.met("replaced checks that are no good", is_odd);
                 self.end_check(result);
                 if next == Next::Work {
                     self.end_checks();
@@ -548,6 +577,19 @@ impl World {
                 snapshot.last_sequence = self.sim.ends_reported;
                 snapshot.lost_events = 1;
                 self.sim.observe(snapshot);
+            }
+            Turn::Report(odd) => {
+                if let Some((epoch, request_id, began_us)) = self.checks {
+                    let reading = self.reading(odd);
+                    self.met("bad reports that came alone", odd.is_some());
+                    let event = ControlEvent::HealthChecked {
+                        request_id,
+                        began_us,
+                        health: reading.health,
+                        capability_revision: reading.capabilities.capability_revision,
+                    };
+                    self.sim.send_control(epoch, event);
+                }
             }
             Turn::LoseLink => {
                 let mut snapshot = empty_snapshot();
@@ -758,14 +800,31 @@ impl World {
         self.unlock();
     }
 
+    /// What the running check finds.
+    fn reading(&self, odd: Option<Odd>) -> StateReading {
+        let mut reading = self.sim.state_reading();
+        let began_us = self.checks.map_or(self.sim.now, |(.., began_us)| began_us);
+        match odd {
+            None => {}
+            Some(Odd::OldReport) => reading.health.observed_us = began_us - 1,
+            Some(Odd::LateReport) => reading.health.observed_us = began_us + 1_500 * MS + 1,
+            Some(Odd::OldAbilities) => reading.capabilities.capability_revision = 0,
+            Some(Odd::NoMetrics) => {
+                reading.capabilities.coordinate_mode = CoordinateMode::Absolute;
+                reading.metrics = None;
+            }
+        }
+        reading
+    }
+
     /// The running check ends, and the one that has replaced it begins. An executor makes one
     /// call at a time.
     fn end_check(&mut self, result: Result<Box<StateReading>, Failure>) {
         if let Some((epoch, request_id, began_us)) = self.checks.take() {
             let next = self.next_check.take();
             self.checks = next.map(|(epoch, request_id)| (epoch, request_id, self.sim.now));
-            let is_replaced = self.checks.is_some() && result.is_err();
-            self.met("replaced checks that fail", is_replaced);
+            let is_replaced = self.checks.is_some();
+            self.met("replaced checks that fail", is_replaced && result.is_err());
             let event = ControlEvent::StateRead {
                 request_id,
                 began_us,
@@ -1023,7 +1082,9 @@ fn r7_a_failure_after_the_answer_uses_it_up() {
         },
         &[
             ("answers", 50_000),
-            ("replaced checks that fail", 20_000),
+            ("replaced checks that fail", 10_000),
+            ("replaced checks that are no good", 10_000),
+            ("bad reports that came alone", 10_000),
             ("doubts that the user ended (C)", 20_000),
             ("releases that the user confirmed", 6_000),
         ],

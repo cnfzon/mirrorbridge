@@ -1086,31 +1086,41 @@ fn cr_55_new_evidence_during_the_question_counts_too() {
 /// News that never stop end the command after the same number of looks as without a question.
 #[test]
 fn cr_55_a_question_is_no_way_around_the_limit_of_looks() {
-    let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
-    // It has this number already, so nothing closes.
-    let mut again = by_the_window(UiEvent::DpiChanged(dpi(96)));
-    let mut more = by_the_window(UiEvent::DpiChanged(dpi(96)));
-    during_the_question(&rig, move |shared| again(shared));
-    rig.run_until(sent + 20 * MS);
-    rig.submit(None, tap()).expect("room");
-    let mut turns = 0;
-    rig.stage().hook = Some(Box::new(move |point, shared| {
-        // The first turn decides, and the news of the question end the first look.
-        if point == Point::Transitioned {
-            turns += 1;
-            if turns > 1 && turns < 100 {
+    let turns = [false, true].map(|during| {
+        let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+        // It has this number already, so nothing closes.
+        let mut again = by_the_window(UiEvent::DpiChanged(dpi(96)));
+        let mut more = by_the_window(UiEvent::DpiChanged(dpi(96)));
+        if during {
+            during_the_question(&rig, move |shared| again(shared));
+        }
+        rig.run_until(sent + 20 * MS);
+        rig.submit(None, tap()).expect("room");
+        let turns = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = std::sync::Arc::clone(&turns);
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            if point != Point::Transitioned || !shared.lock().expect("no panic").withheld.is_empty()
+            {
+                return;
+            }
+            // The first turn decides. The first news come after it, or during the question.
+            let before = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if before < 100 && (before > 0 || !during) {
                 more(shared);
             }
-        }
-    }));
-    rig.settle();
-    rig.stage().hook = None;
-    rig.run(100 * MS);
-    assert_eq!(rig.withheld(1), Some(Refusal::Unsettled));
-    assert_eq!((rig.executions(), rig.stage().questions), (0, 1));
-    assert_eq!(rig.delivery(1), Some(Delivery::NotSent));
-    rig.check();
-    rig.check_replay();
+        }));
+        rig.settle();
+        rig.stage().hook = None;
+        rig.run(100 * MS);
+        assert_eq!(rig.withheld(1), Some(Refusal::Unsettled));
+        assert_eq!(rig.executions(), 0);
+        assert_eq!(rig.stage().questions, usize::from(during));
+        assert_eq!(rig.delivery(1), Some(Delivery::NotSent));
+        rig.check();
+        rig.check_replay();
+        turns.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    assert_eq!(turns[0], turns[1]);
 }
 
 /// After the last look, the next code outside the actor is the call itself.

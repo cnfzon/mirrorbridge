@@ -27,6 +27,10 @@ pub enum Fact {
     Reported(CommandIdentity),
     /// A check answered, and the phone is locked.
     FoundLocked,
+    /// A check that began then was a bad one: it failed, its report is not from its time, or the
+    /// metrics are missing that the backend cannot work without. It does not matter whether
+    /// anybody still waited for it.
+    BadCheck(u64),
     /// The user confirmed the target for this session, this picture and this connection.
     Looked(TargetConfirmation),
     /// The window shows this question, or not any more. The first one comes with the only
@@ -233,8 +237,14 @@ impl Judge<'_> {
             !(answer..heard).any(is_bad_release),
             "the answer was used up by a release"
         );
+        let released_us = self.note(heard).map_or(0, |(at_us, _)| *at_us);
+        let mut past = self.stage.past.iter();
+        let is_bad_answer = past.any(|entry| {
+            let is_later = heard < entry.index && entry.index <= until;
+            is_later && matches!(entry.fact, Fact::BadCheck(began_us) if began_us >= released_us)
+        });
         rule!(
-            !(heard..until).any(is_bad_check),
+            !is_bad_answer && !(heard..until).any(is_bad_check),
             "the answer was used up by a check"
         );
         Ok(())

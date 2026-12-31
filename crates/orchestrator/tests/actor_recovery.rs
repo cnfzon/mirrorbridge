@@ -434,6 +434,82 @@ fn rt_04_19_uc_10_what_follows_the_answer_can_fail() {
     }
 }
 
+/// What the user confirmed, and then the first check after the release is replaced by another one
+/// and was a bad one: its report is old, or the metrics fail in the turn in which the news come.
+/// The good one after it does not make up for that (ADR-0013, point 4).
+#[test]
+fn uc_10_a_check_that_was_replaced_was_no_good_one() {
+    for mode in [CoordinateMode::Relative, CoordinateMode::Absolute] {
+        let is_absolute = mode == CoordinateMode::Absolute;
+        for (is_old, no_metrics) in [(false, false), (true, false), (false, is_absolute)] {
+            let context = format!("{mode:?}, old: {is_old}, no metrics: {no_metrics}");
+            let mut rig = Rig::active(mode, |script| {
+                script.longest_operation = Some(Duration::from_micros(LIMIT));
+                script.commands.insert(FIRST, LOST);
+            });
+            rig.begin(None, key(true));
+            rig.run(TIMEOUT + LIMIT + 10 * MS);
+            let question = rig.question().expect("the limit has passed");
+            let calls = |rig: &Rig| (rig.calls(Method::Health), rig.calls(Method::Metrics));
+            let before = calls(&rig);
+            rig.stage().asks_first = true; // The answer waits for the thread.
+            if is_absolute {
+                rig.stage().metrics_us = 50 * MS;
+            } else {
+                rig.stage().health_us = 50 * MS;
+            }
+            if is_old {
+                rig.stage().made_us.push_back(0);
+            }
+            if no_metrics {
+                rig.stage().metrics_fail = Some(Err(ErrorKind::Transient));
+            }
+            rig.answer_recovery(question, YES, NO);
+            let is_running = |rig: &Rig| {
+                let (health, metrics) = calls(rig);
+                health > before.0 && (!is_absolute || metrics > before.1)
+            };
+            while !is_running(&rig) {
+                rig.run(100);
+            }
+            assert_eq!(calls(&rig).0, before.0 + 1, "{context}");
+            rig.run(30 * MS);
+            assert!(is_closed(&rig), "{context}: it still runs");
+            if no_metrics {
+                // The thread wakes up late and finds both.
+                rig.fault(Fault::EventsLost(1));
+                rig.stall(30 * MS);
+            } else {
+                rig.fault(Fault::EventsLost(1));
+            }
+            rig.run(MS);
+            {
+                let mut stage = rig.stage();
+                stage.metrics_fail = None;
+                (stage.metrics_us, stage.health_us) = (0, 0);
+            }
+            rig.run(500 * MS);
+            assert!(calls(&rig).0 > before.0 + 1, "{context}: another check");
+            let is_good = !is_old && !no_metrics;
+            assert_eq!(in_doubt(&rig).is_none(), is_good, "{context}");
+            assert_eq!(ended(&rig).len(), usize::from(is_good), "{context}");
+            for _ in 0..5 {
+                rig.frame();
+                rig.run(S);
+            }
+            assert_eq!(rig.is_open(), is_good, "{context}");
+            if !is_good {
+                let new = rig.question().expect("asked again");
+                assert!(new.request_id() > question.request_id(), "{context}");
+                rig.answer_recovery(new, YES, NO);
+                rig.run(200 * MS);
+                assert_eq!(ended(&rig), [Path::User], "{context}");
+            }
+            done(&rig);
+        }
+    }
+}
+
 /// Events are lost while the check after the answer runs, so another check replaces it. If the
 /// first one fails, the answer is used up, although the second one is good (ADR-0013, point 4).
 #[test]

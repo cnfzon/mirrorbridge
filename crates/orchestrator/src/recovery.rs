@@ -337,6 +337,16 @@ pub(crate) struct Recovery {
     pub clearing: Option<Clearing>,
 }
 
+impl Recovery {
+    /// The user has answered, the release has worked, and this check began after it.
+    pub fn tests_the_answer(&self, began_us: u64) -> bool {
+        self.clearing.is_some_and(|clearing| {
+            let is_users = clearing.obligation || clearing.doubt == Some(Path::User);
+            is_users && clearing.released_us.is_some_and(|at_us| began_us >= at_us)
+        })
+    }
+}
+
 /// The doubt began on the connection that exists now, so only this one can report its end.
 pub(crate) fn is_original(core: &Core, s: &Session) -> bool {
     core.doubt.is_some_and(|doubt| {

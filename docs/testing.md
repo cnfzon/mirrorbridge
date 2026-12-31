@@ -22,7 +22,7 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,453 test functions. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,459 test functions. |
 | L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 93 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 11 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54), 8 of [S6](#properties-of-the-recovery) for 10 rules), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
@@ -495,7 +495,7 @@ The clock is virtual, the phone is a model, and the backend is the mock. **Nothi
 |---|---|---|
 | Regression contracts | 8 PASS: RT-04-04 to -06 and -17 to -21. Also P1B2-D4-04, D4-06 and P08-04. | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s6) |
 | KI-18 and KI-38, before and after | 6 | `ki_18_ki_38.rs` |
-| The rules with the reducer | 90 | `recovery.rs` |
+| The rules with the reducer | 95 | `recovery.rs` |
 | The same with the actor, the executor and the mock | 49 | `actor_recovery.rs` |
 | CR-55: whatever happens while the backend is asked how long a command can act | 10, 1 | `actor_authorization.rs`, `actor_recovery.rs`. Up to 48 cases in one test. |
 | Random runs with news and times during that question, H11 | 1 test function | `hardening_properties.rs` |
@@ -530,20 +530,20 @@ What must occur at least in 100,000 cases, and what the seed of CI showed:
 
 | Property | Situation | At least | Seen |
 |---|---|---|---|
-| R1, R2, R6 | Turns in which something was left | 800,000 | 1,112,052 |
+| R1, R2, R6 | Turns in which something was left | 800,000 | 1,112,144 |
 | R1, R2, R6 | Turns in which input was open | 100,000 | 209,683 |
 | R1, R2, R6 | Ends by path A, B and C | 5,000, 7,000 and 4,000 | 14,750, 9,690 and 5,129 |
 | R1, R2, R6 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 83,661 and 3,522 |
 | R1, R2, R6 | Commands offered in doubt, and sent after it | 14,000 and 1,500 | 18,850 and 2,513 |
-| R1, R2, R6 | Questions about an operation, a release, and both | 30,000, 40,000 and 3,000 | 34,570, 75,686 and 4,975 |
-| R3 | Wrong events, and wrong reports of an end | 50,000 each | 107,226 and 194,344 |
+| R1, R2, R6 | Questions about an operation, a release, and both | 30,000, 40,000 and 3,000 | 34,570, 75,690 and 4,975 |
+| R3 | Wrong events, and wrong reports of an end | 50,000 each | 107,226 and 194,352 |
 | R3 | Wrong answers, answers to an old question, half answers | 5,000, 2,500 and 2,000 | 6,480, 4,774 and 3,252 |
-| R4 | Rebuilds, and cases that never rebuild | 20,000 and 30,000 | 30,340 and 47,489 |
-| R4 | Several doubts in one case | 10,000 | 31,572 |
-| R5 | Ways out of a doubt, and of a pending release | 30,000 and 5,000 | 44,339 and 35,142 |
+| R4 | Rebuilds, and cases that never rebuild | 20,000 and 30,000 | 30,344 and 47,489 |
+| R4 | Several doubts in one case | 10,000 | 31,576 |
+| R5 | Ways out of a doubt, and of a pending release | 30,000 and 5,000 | 44,343 and 35,142 |
 | R5 | Ways out through a report that had come before | 4,000 | 7,544 |
 | R5 | No way out, and the state says why | 1,000 | 4,497 |
-| R7 | Answers, and bad reports that came without the rest of their check | 50,000 and 10,000 | 111,379 and 13,472 |
+| R7 | Answers, and bad reports that came without the rest of their check | 50,000 and 10,000 | 111,387 and 13,472 |
 | R7 | Checks that another one has replaced: they failed, or their answer was no good one | 10,000 each | 25,003 and 24,799 |
 | R7 | Doubts and releases that the user ended | 20,000 and 6,000 | 45,512 and 13,101 |
 | A1 | Ends by path A, B and C | 8,500, 12,000 and 9,500 | 16,209, 22,698 and 17,798 |
@@ -922,6 +922,44 @@ Run on 2026-12-30 and 2026-12-31 in copies outside the repository. The first sta
 
 **Run again after the new tests were written:** the 18 are killed. The copy without a mutation and the equivalent mutants also meet every test of the crate as it is at the end. The [pull request](https://github.com/cnfzon/mirrorbridge/pull/14) has the result, because that run is longer than CI.
 
+### Mutation tests of the correction (CR-55)
+
+Run on 2026-12-31 for Master Task 007.6.1 with the same runner, in copies outside the repository. 82 mutants are new. 59 mutants of step S6 ran again, because their lines or their tests have changed. The copy without a mutation passed with the same settings.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| CR-55: when the backend is asked, what counts as the answer, and what the last look sees | 27 | 25 | 0 | 2 |
+| Condition 5: for which connection and picture the target is confirmed | 21 | 16 | 2 | 3 |
+| A confirmed release ends without its check, or with an older one | 6 | 5 | 0 | 1 |
+| A bad check uses the answer up, and only the right one | 23 | 19 | 4 | 0 |
+| A reported end outlives a failed release only on its connection and for its command | 5 | 5 | 0 | 0 |
+| Mutants of step S6, again | 59 | 52 | 1 | 6 |
+| **All** | **141** | **122** | **7** | **12** |
+
+The first mutant is the defect of the external review itself: the question after the last look.
+
+**The seven gaps.** None hid a defect in the code. The tests did not ask:
+
+- whether the choice of another target ends the confirmation at once,
+- which obstacle the state names for its own release,
+- whether abilities from before a change use the answer up,
+- whether a replaced check without an answer counts as stale,
+- whether a check from before a running release uses the answer up,
+- whether the counter shows a replaced check,
+- whether an answer ends with the picture if no new receiver starts. A test of step S6 had covered this. Since the correction, the number of the new receiver alone ends the answer there, so that test no longer noticed.
+
+**The six new equivalent ones.** Each reason stood as an assertion in a copy of the code, and the tests ran through it. The other six are in the table of step S6, and their reasons went through the same run.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| The last answer about the limit counts, whatever is called | A command starts only after a question about itself |
+| Any call takes the answer about the limit away | No other call begins while a command waits whose limit is known |
+| The check after the answer needs any confirmation, or none (2) | Whatever ends the confirmation of the target also ends the answer for another reason |
+| The replaced target keeps the confirmation | The choice has ended it already, and nobody can confirm while the old target leaves |
+| A check from before the release is enough for the release | A release takes the running check away, and none begins before the release has ended |
+
+**Run again at the end.** The last of the seven gaps came from a mutant whose own lines had not changed, only the behavior around its test. So the other 73 mutants of step S6 run again too. The equivalent ones and the copy without a mutation also meet every test of the crate, as in step S6. The [pull request](https://github.com/cnfzon/mirrorbridge/pull/14) has both results, because these runs are longer than CI.
+
 ## Structure of CI
 
 Changed on 2026-12-29 for Master Task 007.4.2, after a decision of the maintainer (option B). No command, test, case or seed was removed.
@@ -1014,6 +1052,7 @@ The first run of the step that reached the tests, [run 52856504688](https://gith
 |---|---|---|---|---|
 | `fca172b` | 25.0 | 22.5 | 34.5 | **Stopped at 110, `BLOCKED`** |
 | `67d9c5c`, with the three changes below | 18.3 | 24.5 | 24.6 | 62.1 |
+| `885d87e`, the correction (CR-55) | 29.2 | 25.2 | 33.5 | 109.9 |
 
 - **Windows did not finish.** Two of the three test runs passed in 45.1 and 37.3 minutes, and the third was still running at the limit. No test failed. The runner needed 1.4 to 1.6 times as long for the older programs as the slowest one of S5. The new files of S6 took about 2 minutes of each run, and the older files about 7% longer than before.
 - **The limit stays, and so does the single Windows job.** The maintainer keeps both. So the tests became faster, with the same cases, seeds and assertions:
@@ -1025,6 +1064,7 @@ The first run of the step that reached the tests, [run 52856504688](https://gith
 | `[profile.test]` with `opt-level = 3` and `codegen-units = 1`, before 2 and the default. Overflow checks and debug assertions stay on, and the release profile is the same. | `actor_properties` 200 s, before 245 s. `properties` 95 s, before 114 s. Compiling takes longer. |
 
 - All 1,429 tests passed after the first two changes, with the same hashes of the traces. The two longest property files passed after the third. CI and the fresh clone run everything with all three.
+- **`885d87e` passed on Windows seven seconds before the limit.** The runner was slow: the test files that had not changed since `67d9c5c` took 1.76 times as long as in the run before. The new random runs of the correction (H11 and R7) account for about 100 s of 101 minutes of tests. So a run on a slow runner can still end as `BLOCKED`. The table below has the ways out that the maintainer can choose.
 - The remark about `an_overflow_without_an_end_stays_bounded` in the section on S5 is history now.
 
 ### Next steps, not done

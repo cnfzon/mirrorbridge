@@ -216,6 +216,7 @@ In review. Authorized by Master Task 007.6 on 2026-12-30 with the rulings D1 to 
 | RO-01 to RO-12, UC-01 to UC-17, A28-01 to A28-08 | PASS | [Mapping](phase-1b3-s6-design.md#6-tests) |
 | Properties R1 to R7 and A1 to A3 with 100,000 cases and five seeds | PASS | [Tests](testing.md#tests-of-p1b-3-step-s6) |
 | Mutation tests: 134 mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-step-s6) |
+| Mutation tests of CR-55 and condition 5: 82 new and 59 older mutants, no unexplained survivor | PASS | [Result](testing.md#mutation-tests-of-the-correction-cr-55). Seven gaps in the tests, none in the product. |
 | CPU time and memory against `main` | Measured on a cloud VM | [Baseline](performance-baseline.md#step-s6-the-recovery). No result for Windows or an iPhone. |
 | First CI run of the step that reached the tests | Linux PASS, Windows BLOCKED | Windows reached its limit of 110 minutes on a slow runner, and no test failed. Two runs before it had failed at an old name in the isolation script. The tests are faster now, with the [same cases and limits](testing.md#with-step-s6). The [pull request](https://github.com/cnfzon/mirrorbridge/pull/14) shows the later runs. |
 | Review by independent AI contexts, four rounds | Done | It is no human review. The last round found no defect in the product. [All findings](phase-1b3-s6-design.md#9-what-the-reviews-found) |

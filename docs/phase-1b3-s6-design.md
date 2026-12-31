@@ -163,7 +163,7 @@ A look at the phone counts from the moment when a sender is connected, also if n
 
 The full list with counts, seeds and mutation tests is in [testing.md](testing.md#tests-of-p1b-3-step-s6). Three levels, as in S5, and none replaces another:
 
-1. **Reducer** (`recovery.rs`, 90 tests): events that the test writes itself. It shows that the rules hold, also for orders that no actor can produce, and nothing about the actor.
+1. **Reducer** (`recovery.rs`, 95 tests): events that the test writes itself. It shows that the rules hold, also for orders that no actor can produce, and nothing about the actor.
 2. **Actor and mock** (`actor_recovery.rs`, 49 tests): the real actor, the real executor and a phone that acts. It counts the calls that the backend got.
 3. **An independent judge.** On the reducer: the books of `support/ledger.rs`, which watch every transition of every test of the crate. With the actor: `support/past.rs`, which knows the calls, the words of the user and what the phone really did. Neither asks the state whether something may end.
 
@@ -197,15 +197,15 @@ Counted apart from the 122 contracts.
 | RO-03, RO-06, RO-07, RO-10, RO-11 | One each | One each | Own |
 | RO-08, RO-09 | One each | `ro_08_ro_09_…` | Own |
 | RO-12, UC-17 | `ro_12_uc_17_…` | — | Own. Pure `Debug` output. |
-| UC-01 | `uc_01_…` (4) | `uc_01_a_new_connection_needs_a_new_look_at_the_phone` | Own. Both judges know condition 5. |
+| UC-01 | `uc_01_…` (5) | `uc_01_a_new_connection_needs_a_new_look_at_the_phone` | Own. Both judges know condition 5. |
 | UC-02 | `uc_02_…` | `uc_02_…` (2) | Own |
 | UC-03 | `uc_03_…` (2) | `uc_03_…` (2) | Own. The default and the mock in `crates/control/tests`. |
 | UC-04 | `uc_04_…` | `uc_04_…` | Own |
 | UC-05, UC-06 | One each | R3 only without the actor | Own |
-| UC-07 | `uc_07_…` (4) | `uc_07_the_answer_races_a_change` | Own |
+| UC-07 | `uc_07_…` (5) | `uc_07_the_answer_races_a_change` | Own |
 | UC-08 | `uc_08_…` | `uc_08_…` | Own |
 | UC-09 | `uc_09_a_later_session` | `p1b2_d4_06_…` | Own |
-| UC-10 | `uc_10_…` (6) | `rt_04_19_uc_10_…`, `uc_10_…` (3) | R7, and a parameter of RT-04-19 |
+| UC-10 | `uc_10_…` (9) | `rt_04_19_uc_10_…`, `uc_10_…` (3) | R7, and a parameter of RT-04-19 |
 | UC-11 | `uc_11_…` (2) | — | Own |
 | UC-12 | `rt_04_20_…` | `rt_04_20_uc_12_…` | Parameter of RT-04-20 |
 | UC-13 | R1 | A1 | Property |
@@ -261,7 +261,7 @@ Two runs of the real actor on `cd7a3fa`, from the failing tests. Times in ms of 
 | The six tests of `ki_18_ki_38.rs` | FAIL on `cd7a3fa`, PASS here |
 | Contracts, entries of the ADRs, properties R1 to R7 and A1 to A3 with 100,000 cases and five seeds | PASS, [tests](testing.md#tests-of-p1b-3-step-s6) |
 | Every older test | PASS. What changed in them and why is in [a table of its own](testing.md#older-tests-that-changed-in-step-s6). |
-| Mutation tests | 134 mutants, no unexplained survivor. [Result](testing.md#mutation-tests-of-step-s6) |
+| Mutation tests | 134 mutants of the step, and 82 new and 59 older ones of the correction. No unexplained survivor. [Step](testing.md#mutation-tests-of-step-s6), [correction](testing.md#mutation-tests-of-the-correction-cr-55) |
 | Outside events | The inbox refuses every `Event::Control`, as before, so nobody outside the actor can report an end, a limit, isolation or a release (`only_the_actor_creates_some_events`). New there is only the answer of the user. Outside the crate, no production build can make a question (`scripts/check-production-isolation.sh`). |
 | Private data | Question, answer and state show no device, no command and no text in their `Debug` output (UC-17, RT-04-14) |
 | CPU time, sizes and heap | [Baseline](performance-baseline.md#step-s6-the-recovery) |

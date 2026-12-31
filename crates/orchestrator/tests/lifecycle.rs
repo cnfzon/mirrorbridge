@@ -245,6 +245,29 @@ fn p1b2_d2_03_a_lookalike_is_no_proof() {
     }
 }
 
+/// The confirmation is about one target. It ends when the user chooses another one, and not only
+/// when the old backend has cleaned up. A look while it still does that counts for neither.
+#[test]
+fn another_target_needs_a_confirmation_of_its_own() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto.release = false;
+    sim.user(UserEvent::SelectControl(other_target()));
+
+    assert!(sim.has(ClosingCause::TargetUnconfirmed), "at once");
+    sim.confirm();
+    assert!(
+        sim.has(ClosingCause::TargetUnconfirmed),
+        "nobody knows which"
+    );
+    sim.auto = Auto::ALL;
+    sim.answer_release(Ok(()));
+    sim.run(300 * MS);
+    sim.frame();
+    assert_only(&sim, ClosingCause::TargetUnconfirmed);
+    sim.confirm();
+    assert!(sim.is_open());
+}
+
 // --- D4: a doubt outlives its session ----------------------------------------
 
 fn stop_and_start(sim: &mut Sim, control: Option<ControlTarget>) {

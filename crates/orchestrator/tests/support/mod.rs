@@ -1256,7 +1256,7 @@ impl Sim {
         self.last_state_request().0
     }
 
-    fn last_state_request(&self) -> (u64, u64) {
+    pub fn last_state_request(&self) -> (u64, u64) {
         self.log
             .iter()
             .rev()

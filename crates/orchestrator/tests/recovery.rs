@@ -2427,6 +2427,98 @@ fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
     assert_eq!(on_the_same_link.len(), 8, "{on_the_same_link:?}");
 }
 
+/// The first check after the release fails, and news had replaced it before that. The next check is
+/// good, but it does not make up for the failure: the answer is used up, and the user is asked
+/// again (ADR-0013, point 4).
+#[test]
+fn uc_10_a_check_that_was_replaced_uses_the_answer_up_too() {
+    type Replace = fn(&Sim) -> Event;
+    let reasons: [Replace; 2] = [
+        |sim| {
+            let mut snapshot = empty_snapshot();
+            snapshot.lost_events = 1;
+            snapshot.last_sequence = 1;
+            let event = ControlEvent::Observed(Box::new(snapshot));
+            Event::Control {
+                session_id: sim.session,
+                control_epoch: sim.control_epoch(),
+                event,
+            }
+        },
+        |sim| {
+            let kind = BackendEventKind::CapabilitiesChanged {
+                capability_revision: 2,
+            };
+            news(sim, kind)
+        },
+    ];
+    // The barrier after the news needs more than one picture.
+    let show = |sim: &mut Sim| {
+        for _ in 0..5 {
+            sim.frame();
+            sim.run(1_000 * MS);
+        }
+    };
+    let failures = [
+        ErrorKind::Transient,
+        ErrorKind::Timeout,
+        ErrorKind::Internal,
+    ];
+    for (number, replace) in reasons.into_iter().enumerate() {
+        for with_doubt in [false, true] {
+            for failure in failures.map(Some).into_iter().chain([None]) {
+                let name = format!("{number}, {with_doubt}, {failure:?}");
+                let (mut sim, question) = if with_doubt {
+                    in_doubt_and_owing()
+                } else {
+                    let (sim, _) = owing(other_target());
+                    let question = sim.question().expect("a question");
+                    (sim, question)
+                };
+                sim.auto.read_state = false;
+                sim.clear();
+                sim.send(confirmation(question));
+                assert_eq!(sim.releases(), 1, "{name}");
+                let first = sim.last_state_request();
+                sim.wait(MS);
+                sim.send(replace(&sim));
+                assert_ne!(sim.last_state_request().1, first.1, "{name}: another check");
+                if number == 1 {
+                    sim.capabilities.capability_revision = 2;
+                }
+                // `None`: the replaced check was good. Then the answer still counts.
+                let reading = Ok(Box::new(sim.state_reading()));
+                sim.control(ControlEvent::StateRead {
+                    request_id: first.1,
+                    began_us: first.0,
+                    result: failure.map_or(reading, |kind| Err(kind.into())),
+                });
+                assert!(sim.state.release_owner().is_some(), "{name}: too early");
+                sim.answer_state(Ok(()));
+                let is_over = failure.is_none();
+                assert_eq!(sim.state.release_owner().is_none(), is_over, "{name}");
+                assert_eq!(
+                    sim.state.doubt().is_none(),
+                    !with_doubt || is_over,
+                    "{name}"
+                );
+                sim.auto.read_state = true;
+                show(&mut sim);
+                assert_eq!(sim.is_open(), is_over, "{name}: {:?}", sim.causes());
+                if is_over {
+                    continue;
+                }
+                let new = sim.question().expect("asked again");
+                assert!(new.request_id() > question.request_id(), "{name}");
+                sim.send(confirmation(new));
+                assert_eq!(sim.state.release_owner(), None, "{name}");
+                show(&mut sim);
+                assert!(sim.is_open(), "{name}: {:?}", sim.causes());
+            }
+        }
+    }
+}
+
 /// The path is complete, and any other cause still keeps input closed.
 #[test]
 fn uc_11_every_other_cause_still_counts() {

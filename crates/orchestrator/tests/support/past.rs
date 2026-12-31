@@ -220,6 +220,26 @@ impl Judge<'_> {
         begins.into_iter().any(is_good)
     }
 
+    /// Any failure after the answer of the user uses it up: of a release before the one that
+    /// counts, and of a check after that (ADR-0013, point 4).
+    fn is_still_good(&self, answer: usize, heard: usize, until: usize) -> Result<(), String> {
+        let is_bad_release =
+            |index| matches!(self.note(index), Some((_, Note::Cleaned(_, _, false))));
+        let is_bad_check = |index| {
+            matches!(self.note(index), Some((_, Note::Failed(Method::Health))))
+                || self.is_call(index, Method::Health, Mark::Dropped)
+        };
+        rule!(
+            !(answer..heard).any(is_bad_release),
+            "the answer was used up by a release"
+        );
+        rule!(
+            !(heard..until).any(is_bad_check),
+            "the answer was used up by a check"
+        );
+        Ok(())
+    }
+
     /// The last time before `until` at which `connect` was called.
     fn connect(&self, from: usize, until: usize) -> Option<usize> {
         let mut calls = (from..until).rev();
@@ -330,6 +350,9 @@ impl Judge<'_> {
             self.is_checked(heard, end.index),
             "{path:?}: no good check after the release"
         );
+        if path == Path::User {
+            self.is_still_good(from, heard, end.index)?;
+        }
         // The truth. A careful user looks at the phone.
         if let Some(over_us) = over_us(&self.stage.phones, command) {
             let is_over = over_us.is_some_and(|over_us| over_us <= called_us);
@@ -361,6 +384,7 @@ impl Judge<'_> {
                 .ok_or("release: nobody confirmed it")?;
             let release = self.release(answer, end.index);
             let (_, heard) = release.ok_or("release: none after the answer")?;
+            self.is_still_good(answer, heard, end.index)?;
             rule!(
                 self.is_checked(heard, end.index),
                 "release: no good check after the answer"

@@ -10,6 +10,7 @@ use mirrorbridge_contracts::{ControlState, RecoveryReason};
 use super::{Moment, Step};
 use crate::control::{EndReport, RunningCommand};
 use crate::effect::{Effect, Report};
+use crate::event::{Failure, StateReading};
 use crate::recovery::{
     is_original, is_rebuilt, is_target_confirmed_now, must_rebuild, proof, wanted, Clearing,
     Obligation, Path, RecoveryConfirmation, RecoveryQuestion,
@@ -224,6 +225,27 @@ impl Step<'_> {
     pub(super) fn answer_was_used(&mut self) {
         let clearing = self.s.recovery.clearing;
         if clearing.is_some_and(|clearing| clearing.released_us.is_some()) {
+            self.forget_answer();
+        }
+    }
+
+    /// News came during a check after the release, so another check has replaced it, and it can
+    /// end nothing. If it failed, it is a failure after the answer like any other one: the next
+    /// good check does not make up for it, and the user is asked again.
+    pub(super) fn replaced_check_answered(
+        &mut self,
+        began_us: u64,
+        result: Result<&StateReading, &Failure>,
+    ) {
+        let has_failed = result.map_or(true, |reading| {
+            let mode = reading.capabilities.coordinate_mode;
+            let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
+            let is_known = metrics.is_some_and(|metrics| metrics.validate().is_ok());
+            mode.accepts_absolute() && !mode.accepts_relative() && !is_known
+        });
+        let clearing = self.s.recovery.clearing;
+        let released_us = clearing.and_then(|clearing| clearing.released_us);
+        if has_failed && released_us.is_some_and(|at_us| began_us >= at_us) {
             self.forget_answer();
         }
     }

@@ -134,6 +134,11 @@ fn has_metrics(reading: &StateReading) -> bool {
     !needs_them || (reading.metrics.is_some_and(are_good) && !reading.are_metrics_late)
 }
 
+/// The same, but only if nothing else than an absolute position can be sent.
+fn lacks_metrics(reading: &StateReading) -> bool {
+    !reading.capabilities.coordinate_mode.accepts_relative() && !has_metrics(reading)
+}
+
 /// A test can send a command without the queue.
 fn sent_by(event: &Event) -> Option<CommandIdentity> {
     match event {
@@ -409,6 +414,7 @@ impl Ledger {
                 result: Ok(reading),
                 ..
             } if reading.health.device_locked != Some(true) => {
+                self.use_up_if(lacks_metrics(reading), *began_us);
                 let is_good = !self.was_locked && has_metrics(reading);
                 for evidence in self.proofs.iter_mut().chain(&mut self.words) {
                     let is_later = evidence.released_us.is_some_and(|at| at <= *began_us);
@@ -417,8 +423,24 @@ impl Ledger {
                     evidence.good_checks += u32::from(is_later && is_good);
                 }
             }
+            ControlEvent::StateRead {
+                began_us,
+                result: Err(_),
+                ..
+            } => self.use_up_if(true, *began_us),
             _ => {}
         }
+    }
+
+    /// A check failed. What the user said before the release in front of it counts no more, also
+    /// if another check has replaced this one (ADR-0013, point 4).
+    fn use_up_if(&mut self, has_failed: bool, began_us: u64) {
+        let is_left = |own: &Evidence| {
+            let is_later = own.released_us.is_some_and(|at_us| at_us <= began_us);
+            own.path != Path::User || !is_later || !has_failed
+        };
+        self.proofs.retain(is_left);
+        self.words.retain(is_left);
     }
 
     fn is_about(&self, command: CommandIdentity) -> bool {
@@ -515,10 +537,6 @@ impl Ledger {
         if before.1.is_none() {
             self.words.clear();
         }
-        // One check after the release decides about the answer of the user (ADR-0013, point 4).
-        let is_left = |own: &Evidence| own.path != Path::User || own.checks == 0;
-        self.proofs.retain(is_left);
-        self.words.retain(is_left);
         Ok(())
     }
 

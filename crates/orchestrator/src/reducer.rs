@@ -1192,7 +1192,13 @@ impl Step<'_> {
                 if !self.s.control.awaits_state(request_id) =>
             {
                 self.s.control.check_ended(request_id);
-                if let ControlEvent::StateRead { began_us, .. } = event {
+                if let ControlEvent::StateRead {
+                    began_us,
+                    ref result,
+                    ..
+                } = event
+                {
+                    self.replaced_check_answered(began_us, result.as_deref());
                     self.late_news(&event, began_us);
                 }
             }

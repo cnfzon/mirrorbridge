@@ -434,6 +434,54 @@ fn rt_04_19_uc_10_what_follows_the_answer_can_fail() {
     }
 }
 
+/// Events are lost while the check after the answer runs, so another check replaces it. If the
+/// first one fails, the answer is used up, although the second one is good (ADR-0013, point 4).
+#[test]
+fn uc_10_a_check_that_was_replaced_fails() {
+    for (fails, with_doubt) in [(false, true), (true, true), (false, false), (true, false)] {
+        let context = format!("fails: {fails}, with a doubt: {with_doubt}");
+        let mut rig = if with_doubt {
+            let (mut rig, since_us) = doubtful(LOST, |_| {});
+            rig.run_until(since_us + LIMIT);
+            rig
+        } else {
+            owing(other_target()).0
+        };
+        let is_left = |rig: &Rig| in_doubt(rig).is_some() || owner(rig).is_some();
+        let question = rig.question().expect("a question");
+        let checks = rig.calls(Method::Health);
+        let error = ControlError::new(ErrorKind::Transient, Delivery::NotSent);
+        if fails {
+            rig.stage().planned.push((Method::Health, Err(error)));
+        }
+        rig.answer_recovery(question, YES, YES);
+        // Exactly until the check runs.
+        while rig.calls(Method::Health) == checks {
+            rig.run(100);
+        }
+        assert_eq!(rig.calls(Method::Health), checks + 1, "{context}");
+        assert!(is_left(&rig), "{context}: it still runs");
+        rig.fault(Fault::EventsLost(1));
+        rig.run(200 * MS);
+        assert_eq!(rig.calls(Method::Health), checks + 2, "{context}");
+        assert_eq!(is_left(&rig), fails, "{context}");
+        for _ in 0..5 {
+            rig.frame();
+            rig.run(S);
+        }
+        assert_eq!(rig.is_open(), !fails, "{context}");
+        if fails {
+            let new = rig.question().expect("asked again");
+            assert!(new.request_id() > question.request_id(), "{context}");
+            rig.answer_recovery(new, YES, YES);
+            rig.run(100 * MS);
+            assert!(!is_left(&rig), "{context}");
+        }
+        works(&mut rig);
+        done(&rig);
+    }
+}
+
 /// Nobody answers for an hour.
 #[test]
 fn rt_04_20_uc_12_the_question_waits_for_an_hour() {

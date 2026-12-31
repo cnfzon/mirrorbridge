@@ -26,8 +26,9 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     AskedOperation, ClosingCause, CommandOutcome, ControlEvent, ControlTarget, DeviceHandle,
-    Effect, Event, InputIdentity, Obstacle, Path, RecoveryConfirmation, RecoveryQuestion, Report,
-    SameDeviceProof, Statements, StreamEvent, Subsystem, UserEvent, Way, PATH_A_US,
+    Effect, Event, Failure, InputIdentity, Obstacle, Path, RecoveryConfirmation, RecoveryQuestion,
+    Report, SameDeviceProof, StateReading, Statements, StreamEvent, Subsystem, UserEvent, Way,
+    PATH_A_US,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -90,6 +91,8 @@ enum Turn {
     /// The next releases and checks: they work, nobody answers, or the running one ends.
     Releases(Next),
     Checks(Next),
+    /// An event of the backend was lost, so another check replaces the one that runs.
+    LoseEvent,
     LoseLink,
     Retry,
     Switch(u8),
@@ -241,6 +244,49 @@ fn case(
     })
 }
 
+/// The user is asked about an operation, a release or both, and answers. After that, the steps of
+/// the backend come one by one, and some of them fail.
+fn answered() -> impl Strategy<Value = Case> {
+    // Only the last one leaves the connection, if the check had to prove something.
+    let kinds = || {
+        select(vec![
+            ErrorKind::Transient,
+            ErrorKind::Timeout,
+            ErrorKind::Internal,
+            ErrorKind::CapabilityChanged,
+        ])
+    };
+    let step = prop_oneof![
+        3 => Just(Turn::Checks(Next::Good)),
+        3 => kinds().prop_map(|kind| Turn::Checks(Next::Bad(kind))),
+        4 => Just(Turn::LoseEvent),
+        1 => Just(Turn::Releases(Next::Good)),
+        1 => Just(Turn::Look),
+        1 => (0..2 * S).prop_map(Turn::Wait),
+    ];
+    let release = prop_oneof![
+        5 => Just(Next::Good),
+        1 => kinds().prop_map(Next::Bad),
+    ];
+    let start = (select(LIMITS.to_vec()), any::<bool>(), 0..4_u8);
+    let round = (release, vec(step, 1..7));
+    (start, vec(round, 1..4)).prop_map(|((limit, fails, leaves), rounds)| {
+        let mut turns = vec![Turn::Lose(limit, fails)];
+        turns.extend((leaves < 3).then_some(Turn::Leave(leaves)));
+        for (release, steps) in rounds {
+            turns.extend([Turn::Releases(Next::Hang), Turn::Checks(Next::Hang)]);
+            turns.push(Turn::Settle(true, true));
+            turns.push(Turn::Releases(release));
+            turns.extend(steps);
+            turns.extend([Turn::Releases(Next::Work), Turn::Checks(Next::Work)]);
+        }
+        Case {
+            isolation: false,
+            turns,
+        }
+    })
+}
+
 /// What a question is about: its number, the session, the epochs of stream and control, and the
 /// operation.
 type Asked = (u64, u128, (u64, u64), AskedOperation);
@@ -263,6 +309,8 @@ struct World {
     held: Option<(u64, u64, u32)>,
     asked: HashSet<(u64, u64, u32)>,
     checks: Option<(u64, u64, u64)>,
+    /// The check that replaced it. The backend gets it as soon as the first one has ended.
+    next_check: Option<(u64, u64)>,
     refused: Vec<InputIdentity>,
 }
 
@@ -285,6 +333,7 @@ impl World {
             held: None,
             asked: HashSet::new(),
             checks: None,
+            next_check: None,
             refused: Vec::new(),
         };
         world.read();
@@ -323,7 +372,17 @@ impl World {
                     control_epoch,
                     request_id,
                     ..
-                } if !state => self.checks = Some((control_epoch, request_id, *at_us)),
+                } if !state => {
+                    if self
+                        .checks
+                        .is_some_and(|(epoch, ..)| epoch == control_epoch)
+                    {
+                        self.next_check = Some((control_epoch, request_id));
+                    } else {
+                        self.checks = Some((control_epoch, request_id, *at_us));
+                        self.next_check = None;
+                    }
+                }
                 Effect::AskRecovery(question) => self.questions.push(question),
                 Effect::WithdrawRecovery { request_id, .. } => {
                     assert!(self.withdrawn.insert(request_id), "taken back twice");
@@ -478,14 +537,17 @@ impl World {
                     Next::Bad(kind) => Err(kind.into()),
                     Next::Work | Next::Good => Ok(Box::new(self.sim.state_reading())),
                 };
-                if let Some((epoch, request_id, began_us)) = self.checks.take() {
-                    let event = ControlEvent::StateRead {
-                        request_id,
-                        began_us,
-                        result,
-                    };
-                    self.sim.send_control(epoch, event);
+                self.end_check(result);
+                if next == Next::Work {
+                    self.end_checks();
                 }
+            }
+            Turn::LoseEvent => {
+                self.sim.ends_reported += 1;
+                let mut snapshot = empty_snapshot();
+                snapshot.last_sequence = self.sim.ends_reported;
+                snapshot.lost_events = 1;
+                self.sim.observe(snapshot);
             }
             Turn::LoseLink => {
                 let mut snapshot = empty_snapshot();
@@ -692,8 +754,18 @@ impl World {
         if let Some((epoch, id, attempt)) = self.held.take() {
             self.sim.finish_cleanup(epoch, id, attempt, Ok(()));
         }
+        self.end_checks();
+        self.unlock();
+    }
+
+    /// The running check ends, and the one that has replaced it begins. An executor makes one
+    /// call at a time.
+    fn end_check(&mut self, result: Result<Box<StateReading>, Failure>) {
         if let Some((epoch, request_id, began_us)) = self.checks.take() {
-            let result = Ok(Box::new(self.sim.state_reading()));
+            let next = self.next_check.take();
+            self.checks = next.map(|(epoch, request_id)| (epoch, request_id, self.sim.now));
+            let is_replaced = self.checks.is_some() && result.is_err();
+            self.met("replaced checks that fail", is_replaced);
             let event = ControlEvent::StateRead {
                 request_id,
                 began_us,
@@ -701,7 +773,13 @@ impl World {
             };
             self.sim.send_control(epoch, event);
         }
-        self.unlock();
+    }
+
+    fn end_checks(&mut self) {
+        while self.checks.is_some() {
+            let reading = self.sim.state_reading();
+            self.end_check(Ok(Box::new(reading)));
+        }
     }
 }
 
@@ -924,6 +1002,30 @@ fn r4_every_doubt_is_settled_once() {
             ("several doubts in one case", 10_000),
             ("doubts that ended by themselves (A)", 10_000),
             ("doubts that the user ended (C)", 10_000),
+        ],
+    );
+}
+
+/// The books follow the answer: any failure of a release or a check after it uses it up, also of a
+/// check that another one has replaced (ADR-0013, point 4).
+#[test]
+fn r7_a_failure_after_the_answer_uses_it_up() {
+    check_in_parts(
+        file!(),
+        "R7",
+        0,
+        answered,
+        |case, counts| {
+            run(&case, counts, |world, _| {
+                r1_nothing_opens_before_the_path_is_complete(world)?;
+                r6_the_user_is_asked_only_when_it_is_allowed(world)
+            })
+        },
+        &[
+            ("answers", 50_000),
+            ("replaced checks that fail", 20_000),
+            ("doubts that the user ended (C)", 20_000),
+            ("releases that the user confirmed", 6_000),
         ],
     );
 }

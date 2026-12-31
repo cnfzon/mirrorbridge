@@ -217,6 +217,42 @@ pub struct Failure {
     pub kind: ErrorKind,
 }
 
+/// Submitted ends without a result, and how many of them each gesture has. The count is here
+/// because looking through all of them after each transition took minutes in the long tests.
+#[derive(Default)]
+struct Ends {
+    inputs: HashMap<InputIdentity, Option<u64>>,
+    in_gesture: HashMap<u64, usize>,
+}
+
+impl Ends {
+    fn insert(&mut self, input: InputIdentity, gesture: Option<u64>) {
+        assert_eq!(
+            self.inputs.insert(input, gesture),
+            None,
+            "an input ID is new"
+        );
+        if let Some(gesture) = gesture {
+            *self.in_gesture.entry(gesture).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, input: &InputIdentity) {
+        let Some(gesture) = self.inputs.remove(input).flatten() else {
+            return;
+        };
+        let left = self.in_gesture.get_mut(&gesture).expect("it was counted");
+        *left -= 1;
+        if *left == 0 {
+            self.in_gesture.remove(&gesture);
+        }
+    }
+
+    fn has(&self, gesture: u64) -> bool {
+        self.in_gesture.contains_key(&gesture)
+    }
+}
+
 /// Everything that the test, the ports and the backend share.
 #[derive(Default)]
 pub struct Stage {
@@ -305,7 +341,7 @@ pub struct Stage {
     pub scripts: VecDeque<MockScript>,
     pub phones: Vec<MockHandle>,
     /// Submitted ends that have no result yet, with their gestures.
-    ends_of: HashMap<InputIdentity, Option<u64>>,
+    ends_of: Ends,
     /// The gestures of the submitted movements.
     moves_of: HashMap<InputIdentity, u64>,
     /// The next backends cannot be created.
@@ -1080,9 +1116,9 @@ impl Ports for Desk {
                 CommandOutcome::NotSent(refusal) => !matches!(refusal, Refusal::GateClosed(_)),
                 _ => false,
             };
-            let is_end = stage.ends_of.contains_key(&result.input);
+            let is_end = stage.ends_of.inputs.contains_key(&result.input);
             let gesture = stage.moves_of.remove(&result.input);
-            let has_end = gesture.is_some() && stage.ends_of.values().any(|g| *g == gesture);
+            let has_end = gesture.is_some_and(|gesture| stage.ends_of.has(gesture));
             if is_loss && (is_end || has_end) {
                 stage.journal.push((turn.now_us, Note::LostEnd));
             }
@@ -1650,7 +1686,9 @@ impl Rig {
     // --- Commands -----------------------------------------------------------
 
     pub fn envelope(&self, gesture_id: Option<u64>, command: ControlCommand) -> CommandEnvelope {
-        let state = self.state();
+        let created_us = self.now();
+        let stage = self.stage(); // A copy of the state for each command costs too much.
+        let state = &stage.state;
         CommandEnvelope {
             session_id: self.session,
             control_epoch: state.control_epoch().unwrap_or(1),
@@ -1658,7 +1696,7 @@ impl Rig {
             capability_revision: state.capability_revision().unwrap_or(1),
             sequence: 0,
             gesture_id,
-            created_us: self.now(),
+            created_us,
             deadline_us: u64::MAX,
             command,
         }
@@ -1682,7 +1720,7 @@ impl Rig {
         }
         let envelope = Box::new(self.envelope(gesture_id, command));
         let event = Event::Command {
-            stream_epoch: self.state().stream_epoch().unwrap_or(1),
+            stream_epoch: self.stage().state.stream_epoch().unwrap_or(1),
             input_id: self.input_id,
             envelope,
         };

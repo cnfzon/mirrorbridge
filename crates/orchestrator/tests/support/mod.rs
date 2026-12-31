@@ -745,9 +745,8 @@ impl Sim {
         );
         let routine =
             submitted.is_some() || finished.is_some() || probes || matches!(event, Event::Tick);
-        let before = self.state.clone();
         let Transition { next, effects } = reduce(&self.state, event.clone(), self.now);
-        self.state = next;
+        let before = std::mem::replace(&mut self.state, next);
         self.check_past(&before, std::slice::from_ref(&event), &effects);
         if let Some(tape) = &mut self.tape {
             let open = |state: &State| {

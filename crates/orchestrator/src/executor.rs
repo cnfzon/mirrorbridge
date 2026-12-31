@@ -23,7 +23,7 @@ use std::future::Future;
 
 use mirrorbridge_contracts::{
     Capabilities, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext, ControlError,
-    DeviceMetrics, ErrorKind, HealthReport,
+    DeviceMetrics, ErrorKind, HealthReport, OperationIsolation,
 };
 use mirrorbridge_control::{BackendEventReceiver, ControlBackend};
 
@@ -235,12 +235,20 @@ impl Places {
     }
 }
 
+/// What the backend says about a new connection.
+pub(crate) struct Connection {
+    /// Boxed, because they are large.
+    pub capabilities: Box<Capabilities>,
+    pub events: Option<BackendEventReceiver>,
+    pub isolation: OperationIsolation,
+}
+
 /// What a call returned.
 pub(crate) enum Answer {
     Released(Result<(), Failure>),
     /// Whether it worked or not, the link is not used again.
     Disconnected,
-    Connected(Result<(Box<Capabilities>, Option<BackendEventReceiver>), Failure>),
+    Connected(Result<Connection, Failure>),
     Executed(Result<CommandAck, ControlError>),
     /// Boxed, because the abilities are large.
     Health(Result<Box<(HealthReport, Capabilities)>, Failure>),
@@ -276,7 +284,11 @@ pub(crate) async fn perform(
             match backend.connect(context).await {
                 Ok(capabilities) => {
                     let events = backend.take_events();
-                    Answer::Connected(Ok((Box::new(capabilities), events)))
+                    Answer::Connected(Ok(Connection {
+                        capabilities: Box::new(capabilities),
+                        events,
+                        isolation: backend.operation_isolation(),
+                    }))
                 }
                 Err(error) => Answer::Connected(Err(Failure::from(&error))),
             }

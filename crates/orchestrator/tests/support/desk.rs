@@ -665,6 +665,7 @@ impl Desk {
                         sequence,
                         delivery,
                         error: None,
+                        longest_us: None,
                     };
                     self.sim().send_control(epoch, event);
                 }

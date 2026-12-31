@@ -353,6 +353,10 @@ fn a_stop_and_another_target_take_the_command_back_at_once() {
             rig.confirm();
             rig.frame();
             rig.run(1_000 * MS);
+            // The old backend never released what may have been pressed (ADR-0012).
+            assert!(!rig.is_open() && rig.has(ClosingCause::ReleasePending));
+            rig.confirm_recovery();
+            rig.run(1_000 * MS);
             assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
         }
         assert_eq!(rig.executions(), 0, "{event:?}");

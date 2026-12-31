@@ -246,7 +246,7 @@ fn rt_04_03_every_event_at_every_point_of_the_actor() {
         }
         let kinds: std::collections::HashSet<_> =
             log.points.iter().map(std::mem::discriminant).collect();
-        assert_eq!(kinds.len(), 7, "every kind of place");
+        assert_eq!(kinds.len(), 8, "every kind of place");
     });
     assert!(points > 40, "{points}");
     let mut runs = 0;

@@ -8,6 +8,7 @@ mod support;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, BackendKind, Capabilities, Clock, CommandAck, CommandIdentity,
@@ -479,6 +480,26 @@ fn an_exhausted_capability_revision_ends_the_connection() {
     )));
     assert_eq!(backend.capabilities().capability_revision, u64::MAX);
     assert!(receiver.read().connection_ended());
+}
+
+/// The mock passes on what the script declares, also a limit that no caller can add to a time.
+/// Whoever writes the script answers for it: the simulated phone does not look at it.
+#[test]
+fn the_script_declares_how_long_an_operation_can_still_act() {
+    for declared in [
+        None,
+        Some(Duration::ZERO),
+        Some(Duration::from_micros(1)),
+        Some(Duration::MAX),
+    ] {
+        let (_, backend, _) = connected(MockScript {
+            longest_operation: declared,
+            ..MockScript::default()
+        });
+        for (_, command) in every_command() {
+            assert_eq!(backend.longest_operation(&command), declared);
+        }
+    }
 }
 
 /// The backend's part of RT-04-18, RT-04-12 and CT-07: an operation of an old

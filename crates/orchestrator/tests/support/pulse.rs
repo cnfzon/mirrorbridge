@@ -671,6 +671,9 @@ struct Judge {
     /// Nobody knows whether the last lock or the last unlock was first.
     is_unclear: bool,
     unclear_at: Option<u64>,
+    /// When the last good answer came, and the failures before it.
+    before_good: Option<(u64, u8)>,
+    unclear_good: Option<(u64, u8)>,
     unlocked_at: Option<u64>,
     is_unusable: bool,
     /// The last answer about the metrics, if there is one.
@@ -746,6 +749,7 @@ impl Judge {
         self.ended(&check, at)?;
         self.tally.good += 1;
         self.tally.good_in_doubt += u64::from(self.view.in_doubt);
+        self.before_good = Some((at, self.failures));
         self.failures = 0;
         self.last_good = Some(check.began);
         // A check from before the pause proves nothing about it.
@@ -941,6 +945,7 @@ impl Judge {
                 }
                 if !check.is_useless {
                     if is_fresh {
+                        self.before_good = Some((at, self.failures));
                         self.failures = 0; // This question is answered.
                     }
                     // P10: newer abilities count at once, and the metrics do not matter any more.
@@ -1114,6 +1119,8 @@ impl Judge {
             }
             Act::Unproven => {
                 spoil();
+                // News from the same moment as a good answer can take it back.
+                self.unclear_good = self.before_good.filter(|(good, _)| *good == at);
                 self.proof_from = Some(at);
                 self.needs_proof = true;
             }
@@ -1156,7 +1163,11 @@ impl Judge {
             self.tally.revisions += u64::from(is_newer);
         }
         self.tally.doubts += u64::from(new.in_doubt && !old.in_doubt);
-        rule!(new.in_doubt || !old.in_doubt, "P13: a doubt ended at {at}");
+        // The judge of the past looks for the proof (S6).
+        rule!(
+            new.in_doubt || !old.in_doubt || new.is_ready,
+            "P13: a doubt ended at {at} without a check"
+        );
         if new.attempt.is_some() && old.attempt.is_none() {
             rule!(self.may_end, "P3/P8: an attempt at {at} without a reason");
         }
@@ -1188,8 +1199,13 @@ impl Judge {
     }
 
     /// Nothing more happens at this moment.
-    fn settled(&self, at: u64) -> Result<(), String> {
+    fn settled(&mut self, at: u64) -> Result<(), String> {
         let shown = self.view.failures;
+        if let Some((_, failures)) = self.unclear_good.take() {
+            if shown == Some(failures) {
+                self.failures = failures;
+            }
+        }
         // The end of a connection may still have to wait for its release.
         rule!(
             shown.is_none() || self.may_end || shown == Some(self.failures),
@@ -1203,6 +1219,9 @@ impl Judge {
 impl World {
     pub fn judge(&self) -> Result<Tally, String> {
         let stage = self.rig.stage();
+        stage
+            .judge_past()
+            .map_err(|broken| format!("P13: {broken}"))?;
         let looks = stage.looks.as_ref().expect("they were asked for");
         let has_positions = self.mode != CoordinateMode::Relative;
         let mut judge = Judge {

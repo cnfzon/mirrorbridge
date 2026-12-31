@@ -42,5 +42,9 @@ harness = false
 name = "retry"
 harness = false
 
+[[bench]]
+name = "recovery"
+harness = false
+
 [lints]
 workspace = true

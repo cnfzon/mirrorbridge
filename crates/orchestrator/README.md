@@ -1,6 +1,6 @@
 # mirrorbridge-orchestrator
 
-The deterministic core of a session and the actor that runs it, of phases P1B-2 and P1B-3 (steps S1 to S4). The core decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md), [S2](../../docs/phase-1b3-s2-design.md), [S3](../../docs/phase-1b3-s3-design.md) and [S4](../../docs/phase-1b3-s4-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
+The deterministic core of a session and the actor that runs it, of phases P1B-2 and P1B-3 (steps S1 to S6). The core decides when input is open, which command is sent and when, what has to be released, which geometry is valid and what a session shows. It follows [baseline CB-3](../../docs/spec-amendments.md#contract-baseline-cb-3) and the design records of [P1B-2](../../docs/phase-1b2-design.md), [P1B-3 S1](../../docs/phase-1b3-s1-design.md), [S2](../../docs/phase-1b3-s2-design.md), [S3](../../docs/phase-1b3-s3-design.md), [S4](../../docs/phase-1b3-s4-design.md), [S5](../../docs/phase-1b3-s5-design.md) and [S6](../../docs/phase-1b3-s6-design.md). The API documentation is in the code: `cargo doc -p mirrorbridge-orchestrator --open`.
 
 It is a library without a runtime, a window or a real backend. Everything was tested in virtual time with the mock, and nothing with an iPhone, a receiver or a real control backend.
 
@@ -24,6 +24,8 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | `liveness` | Evidence, schedule of probes, limits of the pipeline, eligibility and reopening of ADR-0002 |
 | `gate` | The set of closing causes and the displayed gate |
 | `cleanup` | Release requests and attempts |
+| `recovery`, `reducer/recovery` | What is left of the past on a phone: the doubt, the release that is owed, the question to the user, and the three ways out (S6) |
+| `retry` | Budget and schedule of the reconnects of one side (S5) |
 | `geometry` | Barrier, snapshot, validity of the transform |
 | `control` | The connection, and what one read of the event channel newly shows |
 | `heartbeat` | When the next check of the connection is due, since when it waits, and the failures in a row |
@@ -165,7 +167,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 |---|---|
 | Ownership | The actor owns the `State`, the backend, the running call and the command on its way out. Nobody else can call the backend. |
 | Batch | Everything that is ready goes into one `reduce_batch()`. The end of the running command comes first, then everything that closes input, then what can open it. At most one command is sent, after all of it. |
-| Inbox | A fixed number of places for each kind of event, 79 in all, and 64 commands with 64 KiB of contents. It has one mutex, so it is not lock-free. |
+| Inbox | A fixed number of places for each kind of event, 82 in all, and 64 commands with 64 KiB of contents. It has one mutex, so it is not lock-free. |
 | Lost events | An event that is replaced never hides a change that closes input. A refused end of a press becomes `InputLost`, which closes input and releases everything. A refused command has its result at once. |
 | Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. After a connect timeout, the state closes what may be left of the link. |
 | Cancellation | Dropping a call ends only the waiting. `NotSent` needs a proof: `execute` was never called, or the backend says so. Everything else is `Unknown`, and is never sent again. |
@@ -195,19 +197,19 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |
 | One batch | 92 events and 96 effects |
-| Inbox | 79 events, and 64 commands with 64 KiB of text and contacts |
-| `Event`, `Effect` | 144 and 112 bytes. Large events are boxed. |
+| Inbox | 82 events, and 64 commands with 64 KiB of text and contacts |
+| `Event`, `Effect` | 144 and 128 bytes. Large events are boxed. |
 | Probes | 1 requested, and the 4 newest unanswered ones |
-| Running commands, doubts, cleanup requests, reconnects for each side | 1 each |
+| Running commands, doubts, releases that are owed, questions to the user, cleanup requests, reconnects for each side | 1 each |
 | Heap allocations in one transition | None without effects, gestures and commands. See the [baseline](../../docs/performance-baseline.md#memory). |
 
 The CPU times are in the [performance baseline](../../docs/performance-baseline.md).
 
 ## Not in this phase
 
-- Every way out of a doubt (S6). A connection in doubt still reconnects, but input stays closed until the user starts a new process.
+- The dialog that asks the user about a doubt or a release (P5). The state says what has to be asked and what an answer needs.
 - The ways to confirm a target or a W4 record: P3 and P4B. Until then a product build cannot open the gate at all, because `TargetUnconfirmed` always stays.
-- A doubt does not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
+- A doubt and a release that is owed do not survive the end of the process. [ADR-0008](../../docs/adr/0008-unknown-operation-persistence.md) is only a proposal.
 
 An `Absolute` backend whose first state reading has no metrics stays not `Ready` until a heartbeat reads them.
 
@@ -252,6 +254,9 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/actor_starts.rs`, `tests/retry_calls.rs` | The limits of the reconnects, from the calls that the backend saw (CR-52, CR-54) |
 | `tests/actor_start_properties.rs` | The same with random runs of the actor, and two judges that read only the calls |
 | `tests/retry_properties.rs` | P1 to P20 and long replays. The judge is `support/judge.rs`, the random world `support/line.rs`. |
-| `benches/reducer.rs`, `benches/actor.rs`, `benches/retry.rs` | CPU time |
+| `tests/recovery.rs`, `tests/actor_recovery.rs` | The contracts of S6, and the entries of ADR-0012, ADR-0013 and ADR-0028, without and with the actor |
+| `tests/ki_18_ki_38.rs` | KI-18 and KI-38. All six tests failed before S6. |
+| `tests/recovery_properties.rs`, `tests/actor_recovery_properties.rs` | Random runs for S6. The judge is `support/past.rs`. The books of `support/ledger.rs` watch every test of the crate. |
+| `benches/reducer.rs`, `benches/actor.rs`, `benches/retry.rs`, `benches/recovery.rs` | CPU time |
 
 The [test matrix](../../docs/testing-matrix.md) maps the regression contracts to these tests, and the [test mapping](../../docs/phase-1b2-test-mapping.md) the additional ones.

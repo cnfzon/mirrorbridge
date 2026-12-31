@@ -13,7 +13,7 @@ Implemented under Master Task 007.5 on 2026-12-29, and corrected on 2026-12-30 u
 | RT-03-09, RT-06-03, -06, -07, -13, -14, -15 | +7 | | −7 | |
 | After S5 | **94** | **4** | **24** | 122 |
 
-The four that stay `PARTIAL` are RT-04-06 (waits for S6), RT-04-17, RT-04-18 and RT-04-30. P1B2-P08-02 is counted apart from the 122, so its `PASS` does not change these numbers.
+The four that stay `PARTIAL` are RT-04-06 (waits for S6), RT-04-17, RT-04-18 and RT-04-30. P1B2-P08-02 is counted apart from the 122, so its `PASS` does not change these numbers. [S6](phase-1b3-s6-design.md) completed the first three.
 
 How to read the tables:
 

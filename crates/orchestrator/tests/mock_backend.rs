@@ -127,6 +127,7 @@ impl Rig {
                         capabilities: Box::new(capabilities),
                         reports_events: self.events.is_some(),
                         called_us: 0,
+                        isolation: self.backend.operation_isolation(),
                     },
                     Err(error) => connect_failed(&error),
                 };
@@ -170,6 +171,7 @@ impl Rig {
                 let mut sent = self.sim.sent.iter().map(|(_, envelope)| envelope);
                 let envelope = sent.find(|e| e.identity() == identity).cloned();
                 let envelope = envelope.expect("the command of the effect");
+                let longest = self.backend.longest_operation(&envelope.command);
                 let result = self.clock.block_on(self.backend.execute(envelope));
                 let (delivery, error) = match result {
                     Ok(answer) => (answer.delivery, None),
@@ -180,6 +182,7 @@ impl Rig {
                     sequence,
                     delivery,
                     error: error.map(Into::into),
+                    longest_us: longest.map(|it| u64::try_from(it.as_micros()).expect("short")),
                 };
                 self.catch_up();
                 self.sim.send_control(identity.control_epoch, event);

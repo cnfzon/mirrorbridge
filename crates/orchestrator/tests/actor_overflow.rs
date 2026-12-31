@@ -204,10 +204,12 @@ fn an_overflow_while_the_press_is_running() {
     rig.run(100 * MS);
     let end = rig.times(|m| matches!(m, Method::Execute(_)), Mark::Dropped);
     assert_eq!(end, [start], "no grace time");
-    assert_eq!(rig.times(|m| m == Method::Release, Mark::Called), end);
+    let releases = rig.times(|m| m == Method::Release, Mark::Called);
+    assert_eq!(releases[0], end[0]);
+    assert_eq!(releases.len(), 2, "one more after the end of the press");
     let marks: Vec<_> = rig.stage().calls.iter().map(|(.., mark)| *mark).collect();
     let order = [Mark::Dropped, Mark::Called, Mark::Returned];
-    assert_eq!(marks, order, "never at the same time");
+    assert_eq!(marks[..3], order, "never at the same time");
     assert_eq!(rig.delivery(press), Some(Delivery::Unknown));
     assert_eq!(rig.phone().pressed(), 0);
     rig.check();

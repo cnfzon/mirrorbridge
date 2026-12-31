@@ -521,6 +521,7 @@ fn a_due_start_follows_the_command_that_says_the_link_is_gone() {
             sequence,
             delivery: Delivery::NotSent,
             error: kind.map(Failure::from),
+            longest_us: None,
         });
         assert_eq!(sim.connects(), 1, "{kind:?}");
     }
@@ -575,6 +576,7 @@ fn a_working_link_is_closed_when_only_the_user_can_go_on() {
             sequence,
             delivery: Delivery::NotSent,
             error: Some(kind.into()),
+            longest_us: None,
         });
         assert_eq!(sim.view().control.state, state);
         assert_eq!((sim.releases(), disconnects(&sim)), (1, 0), "{kind:?}");

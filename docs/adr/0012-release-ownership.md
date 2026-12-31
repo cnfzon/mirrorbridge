@@ -1,11 +1,12 @@
 # ADR-0012: A pending release belongs to the backend that caused it
 
-- Status: Proposed
+- Status: Accepted
+- Accepted: 2026-12-30, by the maintainer in Master Task 007.6, rulings D1 and D5, as a pair with [ADR-0013](0013-user-confirmed-recovery.md). The [ruling](#ruling) answers both open points.
 - Date: 2026-12-26
-- Amends: [ADR-0003](0003-input-gate-and-release.md), "Logical cleanup" and G2
+- Amends: [ADR-0003](0003-input-gate-and-release.md), "Logical cleanup" and G2; [ADR-0013](0013-user-confirmed-recovery.md), point 1, for an obligation without a doubt
 - Classification: Software defect in the contract
 
-Not accepted, and nothing of it is implemented. ADR-0003 stays in force. The maintainer approved the direction on 2026-12-26: a release keeps the identity of its origin. Needed before a second real backend.
+Implemented by step S6 of P1B-3. Before it, ADR-0003 was in force without this record.
 
 ## Original requirement
 
@@ -119,7 +120,11 @@ Counted apart from the 122 contracts.
 | RO-11 | New control epoch whose first cleanup fails, then a switch | No obligation, because nothing was pressed. The new connection cleans up for itself. |
 | RO-12 | `Debug` output of the obligation | No device reference |
 
-## Open points for the ruling
+## Ruling
 
-1. Does an obligation close input for another phone, too? Proposed: yes, as for a doubt, because no device identity is reliable (KI-07).
-2. May one dialog ask for the doubt and the obligation together? Proposed: yes, with two separate answers.
+The maintainer decided on 2026-12-30:
+
+1. **An obligation closes input for another phone, too.** The same as for a doubt, because no device identity is reliable (KI-07). A choice of another target without a proof of the device is another origin.
+2. **One dialog may ask for the doubt and the obligation together, with separate answers.** Each part shows which operation or release it is about, and each needs both statements of ADR-0013 for itself. There is no common state "everything is released". If the origins differ or cannot be matched, one answer never ends both.
+3. **An obligation can be ended without a doubt.** It needs a usable connection, a confirmed target, the user's answer to a question that was already shown, and a cleanup that began after the answer. Nobody invents an `Unknown` for it. **Clarified on 2026-12-31:** it ends with the good check after that cleanup, see [ADR-0013, point 8](0013-user-confirmed-recovery.md#clarifications-of-2026-12-31).
+4. **It holds inside one process**, also over a stop, a new session, another choice and the way back to the origin. The end of the process is [KI-17](../known-issues.md) and [ADR-0008](0008-unknown-operation-persistence.md), which stays proposed.

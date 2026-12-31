@@ -1,15 +1,16 @@
 //! The control connection as the reducer sees it.
 
 use mirrorbridge_contracts::{
-    BackendEventKind, BackendKind, Capabilities, CommandIdentity, ControlState, CoordinateMode,
-    RecoveryReason,
+    BackendEventKind, Capabilities, CommandIdentity, ControlState, CoordinateMode,
+    OperationIsolation, RecoveryReason,
 };
 use mirrorbridge_control::{CommandValidator, EventSnapshot, SlotReading};
 
-use crate::event::{ControlTarget, DeviceHandle};
+use crate::event::ControlTarget;
 use crate::heartbeat::Heartbeat;
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
+use crate::recovery::Origin;
 use crate::retry::Retry;
 
 /// An event that nobody read for so long counts as lost (ADR-0004, point 7).
@@ -35,13 +36,26 @@ pub(crate) enum Validation {
     },
 }
 
+/// What the backend has said about the end of a command on the phone. One operation ends once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EndReport {
+    #[default]
+    None,
+    /// Events were lost beside the report, so it does not count.
+    AmongLosses,
+    /// The first part of path A, also if the result is not known yet.
+    Valid,
+}
+
 /// A command that was handed to the backend and has not ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RunningCommand {
     pub identity: CommandIdentity,
     pub duration_ms: u32,
-    pub backend: BackendKind,
-    pub device: Option<DeviceHandle>,
+    pub origin: Origin,
+    /// What the backend had declared for its connection. Nothing that it or another one says
+    /// later replaces this.
+    pub isolation: OperationIsolation,
     /// It changes what is pressed.
     pub holds: bool,
     /// Something may be pressed on the phone while it runs: by itself, or since before. No
@@ -57,6 +71,8 @@ pub(crate) struct RunningCommand {
     pub grace_until_us: Option<u64>,
     /// The actor was told to give up on it. Its result is still to come.
     pub is_dropped: bool,
+    /// The end can be reported while the call still waits for an answer.
+    pub end: EndReport,
 }
 
 impl RunningCommand {
@@ -114,9 +130,8 @@ pub(crate) struct News {
     pub capabilities: Option<u64>,
     pub geometry: bool,
     pub events_lost: bool,
-    /// The snapshot proves the end of the command in doubt, and nothing in it
-    /// casts doubt on that proof.
-    pub operation_ended: bool,
+    /// What the snapshot newly says about the end of the command that runs or is in doubt.
+    pub end: EndReport,
     /// Events of other connections.
     pub stale: u64,
     pub dropped_notices: u64,
@@ -129,6 +144,8 @@ pub(crate) struct Control {
     pub target: Option<ControlTarget>,
     /// The target to use as soon as the old backend cleaned up.
     pub replacement: Option<ControlTarget>,
+    /// The number of the choice of `target`. Every choice has a new one, also of the same target.
+    pub selection: u64,
     pub state: ControlState,
     pub recovery: Option<RecoveryReason>,
     pub was_ready: bool,
@@ -142,6 +159,8 @@ pub(crate) struct Control {
     /// A command said that the connection is gone. Only a last release may still use it.
     pub is_dying: bool,
     pub capabilities: Option<Capabilities>,
+    /// What the backend declares for this connection.
+    pub isolation: OperationIsolation,
     /// The backend says by itself when the phone is locked and unlocked.
     pub reports_events: bool,
     /// Oldest capability revision that a read may report.
@@ -175,7 +194,12 @@ pub(crate) struct Control {
     /// The user left a locked phone, so every later target of this session has to prove that
     /// its phone is not locked.
     left_locked: bool,
-    pub target_confirmed: bool,
+    /// The stream epoch and the control epoch for which the user confirmed the target last.
+    ///
+    /// The gate asks only whether there is one: it ends with another target or a new sender
+    /// without a proof (ADR-0002, D2). A question about the past needs one for the epochs of
+    /// now, see [`is_target_confirmed_now`](crate::recovery::is_target_confirmed_now).
+    pub target_confirmed: Option<(u64, u64)>,
 
     pub last_sequence: u64,
     pub running: Option<RunningCommand>,
@@ -191,10 +215,11 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub const fn new(target: Option<ControlTarget>, retry_seed: u64) -> Self {
+    pub const fn new(target: Option<ControlTarget>, selection: u64, retry_seed: u64) -> Self {
         Self {
             target,
             replacement: None,
+            selection,
             state: match target {
                 Some(_) => ControlState::Offline,
                 None => ControlState::Disabled,
@@ -207,6 +232,7 @@ impl Control {
             connected: false,
             is_dying: false,
             capabilities: None,
+            isolation: OperationIsolation::NotGuaranteed,
             reports_events: false,
             min_revision: 0,
             validator: None,
@@ -232,7 +258,7 @@ impl Control {
             unlock_from_us: None,
             unlocked_us: None,
             left_locked: false,
-            target_confirmed: false,
+            target_confirmed: None,
             last_sequence: 0,
             running: None,
             has_released: false,
@@ -248,14 +274,33 @@ impl Control {
     /// unlock of a phone that was left, and a target need not name its phone. So once a locked
     /// phone was left, a health check that cannot tell is not enough for any target. Neither
     /// is an unlock from before the change, which may have been another phone.
-    pub fn change_target(&mut self, next: ControlTarget, now_us: u64) {
+    pub fn change_target(&mut self, next: ControlTarget, selection: u64, now_us: u64) {
         self.left_locked |= self.locked;
         self.locked = self.left_locked;
         self.awaits_unlock = self.left_locked;
         self.unlock_from_us = self.left_locked.then(|| now_us.saturating_add(1));
         self.target = Some(next);
+        self.selection = selection;
         self.replacement = None;
-        self.target_confirmed = false;
+        self.target_confirmed = None;
+    }
+
+    /// Where everything comes from that this connection presses. `None` without control.
+    pub fn origin(&self) -> Option<Origin> {
+        self.target.map(|target| Origin {
+            backend: target.backend,
+            device: target.device,
+            selection: self.selection,
+        })
+    }
+
+    /// The state of the connection still has to be proven.
+    pub const fn is_unproven(&self) -> bool {
+        self.owes_proof
+            || matches!(
+                self.validation,
+                Validation::Needed | Validation::Reading { is_proof: true, .. }
+            )
     }
 
     /// This is the answer to the last health check, and nothing happened since that makes it
@@ -400,6 +445,7 @@ impl Control {
         self.connected = false;
         self.is_dying = false;
         self.capabilities = None;
+        self.isolation = OperationIsolation::NotGuaranteed;
         self.validator = None;
         self.keys.clear();
         self.validation = Validation::NotNeeded;
@@ -432,18 +478,24 @@ impl Control {
         )
     }
 
+    /// This connection works, and no other one follows. So it still gets its checks.
+    pub fn can_be_checked(&self) -> bool {
+        self.connected && !self.is_dying && !self.needs_user() && !self.is_leaving()
+    }
+
     pub fn set(&mut self, state: ControlState, recovery: Option<RecoveryReason>) {
         self.state = state;
         self.recovery = recovery;
         self.was_ready |= state == ControlState::Ready;
     }
 
-    /// Compares a snapshot with everything that was seen before.
+    /// Compares a snapshot with everything that was seen before. `command` is the one that runs
+    /// or is in doubt. There is never one of each.
     pub fn observe(
         &mut self,
         snapshot: &EventSnapshot,
         session_id: u128,
-        doubt: Option<CommandIdentity>,
+        command: Option<CommandIdentity>,
         now_us: u64,
     ) -> News {
         let epoch = self.epoch;
@@ -518,11 +570,15 @@ impl Control {
         news.events_lost = news.lost_events > 0 || (newer && slots.into_iter().any(is_old));
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
-        // that reports it still exists.
-        news.operation_ended = operations > 0
-            && !news.events_lost
+        // that reports it still exists. A report that waited is as true as before.
+        let is_end = operations > 0
             && !news.ended
-            && doubt.is_some_and(|command| snapshot.proves_end_of(command));
+            && command.is_some_and(|command| snapshot.proves_end_of(command));
+        news.end = match is_end {
+            false => EndReport::None,
+            true if news.lost_events > 0 => EndReport::AmongLosses,
+            true => EndReport::Valid,
+        };
 
         let foreign = snapshot.stale.counter.saturating_sub(seen.stale);
         seen.stale = seen.stale.max(snapshot.stale.counter);

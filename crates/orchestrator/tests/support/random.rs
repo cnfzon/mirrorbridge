@@ -492,6 +492,7 @@ impl World {
                     sequence,
                     delivery,
                     error: Some(kind.into()),
+                    longest_us: None,
                 });
             }
             Step::InputLost => {

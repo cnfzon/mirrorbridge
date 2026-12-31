@@ -245,6 +245,28 @@ fn p1b2_d2_03_a_lookalike_is_no_proof() {
     }
 }
 
+/// The confirmation is about one target. It ends when the user chooses another one, and not only
+/// when the old backend has cleaned up. A look while it still does that counts for neither.
+#[test]
+fn another_target_needs_a_confirmation_of_its_own() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto.release = false;
+    sim.user(UserEvent::SelectControl(other_target()));
+    assert!(sim.has(ClosingCause::TargetUnconfirmed), "at once");
+    sim.confirm();
+    assert!(
+        sim.has(ClosingCause::TargetUnconfirmed),
+        "nobody knows which"
+    );
+    sim.auto = Auto::ALL;
+    sim.answer_release(Ok(()));
+    sim.run(300 * MS);
+    sim.frame();
+    assert_only(&sim, ClosingCause::TargetUnconfirmed);
+    sim.confirm();
+    assert!(sim.is_open());
+}
+
 // --- D4: a doubt outlives its session ----------------------------------------
 
 fn stop_and_start(sim: &mut Sim, control: Option<ControlTarget>) {
@@ -293,11 +315,13 @@ fn p1b2_d4_03_a_doubt_closes_input_for_every_device_and_not_the_picture() {
     assert!(sim.state.doubt().is_some());
 }
 
-/// The old connection reports the end during the session, and again after it
-/// (P1B2-D4-05). The late answer to the command counts as little (P1B2-D4-02).
+/// The report alone ends nothing: without a release after it, the doubt stays. And after the
+/// session, the report of the old connection counts as little as the late answer to the
+/// command (P1B2-D4-02, P1B2-D4-05).
 #[test]
-fn a_reported_end_does_not_remove_the_doubt() {
+fn a_reported_end_alone_does_not_remove_the_doubt() {
     let mut sim = Sim::active(CoordinateMode::Relative);
+    sim.auto.release = false;
     let sequence = sim.lose_a_command();
     let ended = BackendEventKind::OperationEnded {
         command_sequence: sequence,
@@ -320,6 +344,7 @@ fn a_reported_end_does_not_remove_the_doubt() {
             sequence,
             delivery: Delivery::BackendAcknowledged,
             error: None,
+            longest_us: None,
         },
     ] {
         sim.send(Event::Control {

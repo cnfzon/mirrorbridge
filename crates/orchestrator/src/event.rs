@@ -8,7 +8,7 @@ use std::fmt;
 
 use mirrorbridge_contracts::{
     BackendKind, Capabilities, CommandEnvelope, ControlError, Delivery, DeviceMetrics, ErrorKind,
-    HealthReport,
+    HealthReport, OperationIsolation,
 };
 use mirrorbridge_control::EventSnapshot;
 use mirrorbridge_coord::{Dpi, PhysicalRect};
@@ -16,6 +16,7 @@ use mirrorbridge_coord::{Dpi, PhysicalRect};
 use crate::evidence::{OrientationRecords, SameDeviceProof, TargetConfirmation, Versions};
 use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::liveness::{EvidenceSupport, Frame, PipelineHealth, PipelineReport};
+use crate::recovery::RecoveryConfirmation;
 
 /// An opaque in-process name for a device. The application maps it to the real
 /// identifier, which never reaches this crate.
@@ -123,6 +124,9 @@ pub enum Event {
     },
     /// The user confirmed the target.
     TargetConfirmed(TargetConfirmation),
+    /// The user answered an [`Effect::AskRecovery`](crate::Effect::AskRecovery). It opens
+    /// nothing: a new release and a new check follow, and only they end something.
+    RecoveryConfirmed(Box<RecoveryConfirmation>),
     /// From the window.
     Ui {
         /// The session.
@@ -177,7 +181,7 @@ pub enum Event {
 }
 
 /// Largest number of events in one call of [`reduce_batch`](crate::reduce_batch). The actor
-/// can collect 86 at most, so 6 are a reserve.
+/// can collect 89 at most, so 3 are a reserve.
 pub const MAX_BATCH_EVENTS: usize = 92;
 
 impl Event {
@@ -194,6 +198,7 @@ impl Event {
             #[cfg(feature = "test-fixtures")]
             Self::AttemptDue { session_id, .. } => Some(*session_id),
             Self::TargetConfirmed(confirmation) => Some(confirmation.session_id),
+            Self::RecoveryConfirmed(confirmation) => Some(confirmation.session_id()),
             Self::Command { envelope, .. } => Some(envelope.session_id),
             Self::RecordsChanged(_) | Self::VersionsChanged(_) | Self::Tick => None,
         }
@@ -252,8 +257,9 @@ impl Event {
             Self::AttemptDue { .. } => 11,
             Self::Control { .. } => 12,
             Self::TargetConfirmed(_) => 14,
-            Self::Tick => 15,
-            Self::Command { .. } => 16,
+            Self::RecoveryConfirmed(_) => 15,
+            Self::Tick => 16,
+            Self::Command { .. } => 17,
         }
     }
 
@@ -263,6 +269,7 @@ impl Event {
         matches!(
             self,
             Self::TargetConfirmed(_)
+                | Self::RecoveryConfirmed(_)
                 | Self::User {
                     event: UserEvent::Reauthorized | UserEvent::RetryControl,
                     ..
@@ -451,6 +458,8 @@ pub enum ControlEvent {
         capabilities: Box<Capabilities>,
         /// The backend handed over an event receiver.
         reports_events: bool,
+        /// What the backend declares for this connection, read after `connect` returned.
+        isolation: OperationIsolation,
         /// When the backend was called, at the latest. That can be long after the state asked
         /// for it, and the limits of the reconnects count from here (CR-52).
         called_us: u64,
@@ -524,6 +533,11 @@ pub enum ControlEvent {
         /// Why it failed, if the backend said so. It tells something about the connection
         /// and never about the command: whether it may be sent again is no question.
         error: Option<Failure>,
+        /// How long the operation can still act after an unknown result, in microseconds. The
+        /// backend declared it for this command before the call
+        /// ([`longest_operation`](mirrorbridge_control::ControlBackend::longest_operation)).
+        /// `None` if it declared nothing. The state uses it only for a doubt.
+        longest_us: Option<u64>,
     },
     /// `disconnect` returned.
     Disconnected,

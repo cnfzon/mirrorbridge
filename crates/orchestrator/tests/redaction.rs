@@ -157,6 +157,7 @@ fn rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator() {
                 sequence: envelope.sequence,
                 delivery: Delivery::Unknown,
                 error: None,
+                longest_us: None,
             },
             connect_failed(ErrorKind::Transient),
         ] {

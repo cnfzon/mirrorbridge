@@ -203,6 +203,8 @@ Six times are kept apart, and none of them changes another one:
 
 **The last look.** Directly before `execute`, the actor looks into the channel of the backend and into the inbox. Then it reads the clock once and asks the state whether this command may still start. No pause lies between this reading and the call.
 
+Since step S6, the actor also asks the backend once for each command how long it can act (`longest_operation`, [ADR-0013](adr/0013-user-confirmed-recovery.md)). That is code of the backend, so it comes **before** the last look, and only about a command that could start at that moment. The first version of S6 asked after the last look (CR-55, [record](phase-1b3-s6-design.md#cr-55-the-question-about-the-limit)).
+
 1. If there is news, the actor takes another turn first. It does so **4 times at most for one command**. If the fifth look finds news again, the command is taken back as `NotSent` with the reason `Unsettled`. So a lock behind a stream of harmless events is never overtaken, and a stream of events cannot hold a command back for ever. The deadline of the command is not extended.
 2. Without news, the state checks everything again with the time of this moment: session, connection, epochs, revision, sequence, deadline, the gate, the stream (D1 to D3), the position, and the recent evidence (D4).
 3. If a check fails, the command is `NotSent`, and `Ports::withheld` tells the window the reason. Nothing sends it again. Its identity is never used again, and only a new input of the user makes a new command. What was already pressed is released.
@@ -217,7 +219,7 @@ Six times are kept apart, and none of them changes another one:
 
 - Exactly 250 ms is not recent.
 - These are **no** evidence: a probe that was sent and not answered, an answer of an old epoch, a periodic message, a transport that is alive, and an old frame that is shown again.
-- **What remains.** Between the reading of the clock and the first byte of the backend, the system can stop the thread. The way from the reading to the call took 264 ns in the median, 474 ns at P99 and 23 µs at most, in five runs with 10,000 samples each on a cloud VM. An earlier run had one sample of 30 µs. That is an observation and no bound. `[VERIFY_ON_DEVICE]` in P4: a backend should compare `deadline_us` with the same clock directly before it writes.
+- **What remains.** Between the reading of the clock and the first byte of the backend, the system can stop the thread. The way from the reading to the call took 264 ns in the median, 474 ns at P99 and 23 µs at most, in five runs with 10,000 samples each on a cloud VM. An earlier run had one sample of 30 µs. That is an observation and no bound. The same holds for news that arrive after the look into the channels, also while the clock is read ([KI-43](known-issues.md)). `[VERIFY_ON_DEVICE]` in P4: a backend should compare `deadline_us` with the same clock directly before it writes.
 
 ## 10. Calls of the backend
 

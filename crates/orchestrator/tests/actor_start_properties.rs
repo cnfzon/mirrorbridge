@@ -1125,7 +1125,9 @@ fn the_backend_is_left_in_peace(
         if is_refused {
             refusals += 1;
             attempts -= i32::from(attempts > 0);
-            first_refusal = first_refusal.or(Some(connect.ended()));
+            // The phone can also accept the connection and refuse its first release.
+            let refused = release.filter(|_| call.outcome == Outcome::Refuses);
+            first_refusal = first_refusal.or(Some(refused.unwrap_or(connect).ended()));
             // The five minutes begin again after a wait for a reported unlock.
             if case.reports_events && call.outcome == Outcome::Refuses {
                 first_refusal = None;

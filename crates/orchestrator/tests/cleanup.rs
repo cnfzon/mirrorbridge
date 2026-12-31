@@ -11,7 +11,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, ControlEvent, Effect, Event, GeometryReading, OtherTraffic, PipelineHealth,
     Report, StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
 };
-use support::{area, button, dpi, key, motion, other_target, Sim, MS};
+use support::{area, button, dpi, key, motion, other_target, Auto, Sim, MS};
 
 /// What a new channel of the current connection shows after these events.
 fn snapshot(sim: &Sim, kinds: &[BackendEventKind]) -> EventSnapshot {
@@ -91,6 +91,7 @@ fn rt_03_02_no_ordinary_event_removes_a_pending_release() {
             sequence: 1,
             delivery: Delivery::BackendAcknowledged,
             error: None,
+            longest_us: None,
         }),
         control(ControlEvent::GeometryRead {
             request_id: 1,
@@ -274,7 +275,9 @@ fn p1b2_cl_02_only_the_newest_attempt_ends_a_request() {
     sim.finish_cleanup(epoch, id, 2, Ok(()));
     assert!(!sim.has(ClosingCause::ReleasePending));
     assert_eq!(sim.releases(), 2);
-    assert!(!sim.is_open(), "the doubt stays");
+    // The counting release has succeeded, and the check after it ends the doubt (path A).
+    assert_eq!(sim.state.doubt(), None);
+    assert!(sim.is_open(), "{:?}", sim.causes());
 }
 
 #[test]
@@ -534,11 +537,10 @@ fn a_press_that_failed_to_release_blocks_the_new_connection_until_it_cleaned_up(
     assert_eq!(sim.state.release_owner(), None);
 }
 
-/// KI-18. ADR-0003 lets the cleanup of the next epoch end the request, also after
-/// a backend switch. This test documents the present behavior, which must not
-/// reach a second real backend before the maintainer decided.
+/// RO-01 (ADR-0012), the scenario of KI-18. Until S6, the success of the new backend ended what
+/// the old one owed.
 #[test]
-fn ki_18_the_new_backend_ends_the_request_of_the_old_one() {
+fn ro_01_the_new_backend_does_not_end_what_the_old_one_owes() {
     let mut sim = Sim::active(CoordinateMode::Relative);
     sim.perform(Some(1), button(true));
     let old = sim.control_epoch();
@@ -552,8 +554,16 @@ fn ki_18_the_new_backend_ends_the_request_of_the_old_one() {
     assert_eq!(owner.control_epoch, old, "the old backend holds the button");
     let (epoch, id, attempt) = sim.release();
     sim.finish_cleanup(epoch, id, attempt, Ok(()));
-    assert!(!sim.has(ClosingCause::ReleasePending));
-    assert_eq!(sim.state.release_owner(), None);
+    assert!(sim.has(ClosingCause::ReleasePending));
+    assert_eq!(sim.state.release_owner(), Some(owner));
+    sim.auto = Auto::ALL;
+    sim.run(500 * MS);
+    sim.confirm();
+    sim.frame();
+    sim.run(3_600_000 * MS);
+    assert_eq!(sim.view().control.state, ControlState::Ready);
+    assert_eq!(sim.gate(), InputGate::ReleasePending, "no time ends it");
+    assert_eq!(sim.state.release_owner(), Some(owner));
 }
 
 #[test]

@@ -214,7 +214,12 @@ fn in_doubt_a_final_error_of_the_release_keeps_the_link() {
             }),
         );
         assert!(sim.state.doubt().is_some_and(|doubt| doubt.end_reported()));
+        // Except for the release after the end, whatever the first one said (KI-38).
+        assert_eq!(disconnects(&sim), 0, "{kind:?}");
+        assert_eq!(sim.release(), (epoch, id, attempt + 1), "{kind:?}");
+        sim.finish_cleanup(epoch, id, attempt + 1, Err(kind));
         assert_eq!(disconnects(&sim), 1, "{kind:?}");
+        assert!(sim.state.doubt().is_some(), "{kind:?}");
         assert!(sim.has(ClosingCause::ReleasePending), "{kind:?}");
     }
 }
@@ -503,6 +508,7 @@ fn the_hint_of_a_stale_session_counts_like_that_of_a_lost_transport() {
             sequence,
             delivery: Delivery::NotSent,
             error: Some(hinted(kind, 20_000).into()),
+            longest_us: None,
         });
         let next = status(&sim).next_start_us;
         assert_eq!(next, Some(sim.now + 20 * S), "{kind:?}");

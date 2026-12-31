@@ -7,8 +7,9 @@
 #![allow(dead_code)] // Each test binary uses only a part.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, CommandIdentity, ControlCommand, CoordinateMode, Delivery,
@@ -279,6 +280,19 @@ pub struct World {
     late_us: u64,
     /// `Stale` does nothing with it, for comparisons that need the same steps.
     pub ignores_stale: bool,
+    /// How often something happened while the backend was asked about a command.
+    pub disturbed: Arc<AtomicU64>,
+}
+
+/// What happens while the backend is asked how long a command can act (CR-55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum During {
+    Nothing,
+    /// The answer takes this long.
+    Time(u64),
+    News(News),
+    /// First the news, and then the answer still takes so long.
+    Both(News, u64),
 }
 
 /// The key of the pointer button in `held`. No keyboard has it.
@@ -291,8 +305,9 @@ impl World {
             script.cleanups = [0, 0, 300, 0, 900, 0, 0]
                 .map(|ms| Outcome::SucceedAfterUs(MS + ms * MS))
                 .into();
+            script.longest_operation = Some(Duration::from_secs(10));
         });
-        rig.stage().journal.clear();
+        rig.stage().forget_journal();
         rig.stage().turns.clear();
         let mut world = Self {
             rig,
@@ -303,6 +318,7 @@ impl World {
             stalls: Arc::default(),
             late_us: 0,
             ignores_stale: false,
+            disturbed: Arc::default(),
         };
         world.rig.is_strict = true;
         world.rig.run(1);
@@ -332,13 +348,16 @@ impl World {
                 let (mut left, clock) = (Some(places), self.rig.clock.clone());
                 let is_large = Arc::clone(&self.is_large);
                 self.rig.stage().hook = Some(Box::new(move |point, shared| match left {
-                    // It came later than the steps that the regressions name.
-                    _ if point == Point::Preparing => {}
+                    // They came later than the steps that the regressions name.
+                    _ if matches!(point, Point::Preparing | Point::Asked) => {}
                     Some(0) => {
                         left = None;
                         let now = mirrorbridge_contracts::Clock::now_us(&clock);
+                        // Before the backend was asked, another look follows.
+                        let is_asked = shared.lock().expect("no panic").has_asked();
                         let when = match point {
-                            Point::Clock | Point::Called(Method::Execute(_)) => When::InTheGap,
+                            Point::Clock if is_asked => When::InTheGap,
+                            Point::Called(Method::Execute(_)) => When::InTheGap,
                             _ => When::Within,
                         };
                         happen(shared, news, &is_large, now, when);
@@ -395,7 +414,7 @@ impl World {
         let (mut left, clock) = (Some(places), self.rig.clock.clone());
         let stalls = Arc::clone(&self.stalls);
         self.rig.stage().hook = Some(Box::new(move |point, _| match left {
-            _ if point == Point::Preparing => {}
+            _ if matches!(point, Point::Preparing | Point::Asked) => {}
             Some(0) if !matches!(point, Point::Called(_)) => {
                 left = None;
                 let now = mirrorbridge_contracts::Clock::now_us(&clock);
@@ -404,6 +423,32 @@ impl World {
             }
             Some(places) => left = Some(places.saturating_sub(1)),
             None => {}
+        }));
+    }
+
+    /// This happens while the backend is asked about the next command. It replaces what was
+    /// planned before.
+    pub fn during_the_question(&mut self, during: During) {
+        let (clock, stalls) = (self.rig.clock.clone(), Arc::clone(&self.stalls));
+        let is_large = Arc::clone(&self.is_large);
+        let disturbed = Arc::clone(&self.disturbed);
+        let mut left = Some(during);
+        self.rig.stage().on_question = Some(Box::new(move |_, shared| {
+            let (news, time) = match left.take() {
+                None | Some(During::Nothing) => return,
+                Some(During::Time(time)) => (None, time),
+                Some(During::News(news)) => (Some(news), 0),
+                Some(During::Both(news, time)) => (Some(news), time),
+            };
+            disturbed.fetch_add(1, Ordering::Relaxed);
+            let now = mirrorbridge_contracts::Clock::now_us(&clock);
+            if let Some(news) = news {
+                happen(shared, news, &is_large, now, When::Within);
+            }
+            if time > 0 {
+                stalls.lock().expect("no panic").push((now, time));
+                clock.advance_by(time);
+            }
         }));
     }
 
@@ -552,9 +597,6 @@ impl World {
             });
         }
         self.rig.run(300 * MS);
-        if self.rig.state().doubt().is_some() {
-            return; // Nothing ends it before S6.
-        }
         if !self.rig.is_live() {
             self.rig.session += 1;
             self.rig.input_id = 0;
@@ -584,6 +626,20 @@ impl World {
             self.rig.confirm();
         }
         self.rig.run(50 * MS);
+        if self.rig.state().recovery().is_some() {
+            self.confirm_recovery();
+        }
+    }
+
+    /// The user waits until nothing can still act, looks at the phone and answers.
+    fn confirm_recovery(&mut self) {
+        for _ in 0..12 {
+            self.rig.run(1_000 * MS);
+            if self.rig.question().is_some() {
+                self.rig.confirm_recovery();
+                return self.rig.run(1_500 * MS);
+            }
+        }
     }
 
     /// Lets everything end that can end.
@@ -801,15 +857,19 @@ impl World {
         let mut is_blocked = false;
         let mut is_useless = false; // The reason leaves no grace time.
         let mut is_gap = false;
-        let mut has_unknown = false;
+        let past = stage
+            .judge_past()
+            .map_err(|broken| format!("P3/P8: {broken}"))?;
         let mut last_cleanup: Option<(u64, u32)> = None;
         let mut is_new_request = true;
         let mut is_clean = false;
         let mut lost_end = None;
         // The backend was done with this command before the actor looked again.
         let mut done = None;
+        // The last command that the state sent, and when.
+        let mut decided = None;
         let mut has_operation_ended = false;
-        for (at, note) in &stage.journal {
+        for (index, (at, note)) in stage.journal.iter().enumerate() {
             let at = *at;
             let was_gap = std::mem::take(&mut is_gap);
             match note {
@@ -818,7 +878,7 @@ impl World {
                     active = Some(*method);
                     if let Method::Execute(identity) = method {
                         rule!(executed.insert(*identity), "P2: {identity:?} runs again");
-                        rule!(!has_unknown, "P3: a command after a doubt");
+                        rule!(!past.is_in_doubt(index), "P3: a command in doubt");
                         rule!(
                             !is_blocked || was_gap,
                             "P11: {identity:?} starts at {at} although input has to close"
@@ -867,7 +927,10 @@ impl World {
                     }
                 }
                 Note::Began(identity, own_us, may_hold) => {
-                    let mut limit_us = at + own_us;
+                    // Its time runs since the decision, and not since the call.
+                    let own = decided.filter(|(own, _)| own == identity);
+                    let (_, decided_us) = own.ok_or("P6: nobody decided to send it")?;
+                    let mut limit_us: u64 = decided_us + own_us;
                     if is_blocked || !is_open {
                         // It started in the gap, so its reason is already here.
                         limit_us = limit_us.min(if is_useless { at } else { at + GRACE });
@@ -935,7 +998,6 @@ impl World {
                         (*delivery, *kind) == expected,
                         "P4/P5: {delivery:?} {kind:?} instead of {expected:?} for {identity:?}"
                     );
-                    has_unknown |= *delivery == Delivery::Unknown;
                     tally.unknown += u64::from(*delivery == Delivery::Unknown);
                     tally.not_sent += u64::from(*delivery == Delivery::NotSent);
                 }
@@ -963,7 +1025,8 @@ impl World {
                     rule!(waiting.remove(input), "P12: a second result for {input:?}");
                     if let Some(identity) = sent {
                         rule!(dispatched.insert(*identity), "P2: {identity:?} twice");
-                        rule!(!has_unknown, "P3: a dispatch after a doubt");
+                        decided = Some((*identity, at));
+                        rule!(!past.is_in_doubt(index), "P3: a dispatch in doubt");
                     }
                 }
                 Note::Test(Deed::Submitted(input)) => {
@@ -994,6 +1057,10 @@ impl World {
                     done = running.as_ref().map(|running| running.identity);
                 }
                 Note::Test(Deed::Gone) => is_gap = was_gap,
+                Note::Test(Deed::Answered) => {
+                    is_gap = was_gap;
+                    is_new_request = true;
+                }
                 Note::Test(Deed::Stop(session)) => {
                     is_gap = was_gap;
                     let is_new = !open_stops.contains_key(session);

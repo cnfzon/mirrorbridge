@@ -361,7 +361,7 @@ P1B2-P08-02: cleanup failure, heartbeat loss and `Disconnected`. Whatever the or
 | Reconnect | One automatic attempt | One automatic attempt |
 | After the first release and check of the new epoch | Control is `Ready`, and input opens when everything else allows it | Control stays `Recovering` with the reason `UnknownOperation`. **`Unknown` stays, and input stays closed.** |
 | The command | Never sent again | Never sent again |
-| What S6 adds | Nothing | A way out of the doubt (ADR-0012, ADR-0013, both `Proposed`) |
+| What S6 adds | Nothing | A [way out of the doubt](phase-1b3-s6-design.md) (ADR-0012, ADR-0013, ADR-0028) |
 
 A test that asks for `Ready` in path B would ask for a defect, so both paths are tested by name.
 
@@ -471,7 +471,7 @@ The maintainer decided all questions of the design in Master Task 007.5:
 | The disconnect at the beginning of a wait (KI-34) | [Section 3](#the-old-link). Closed. |
 | KI-36 | Corrected first, in a commit of its own, with a failing test before it |
 
-Open, and not a part of S5:
+Open when S5 ended, and not a part of it. The two rows for S6 are [done](phase-1b3-s6-design.md):
 
 | Topic | Needed before |
 |---|---|

@@ -17,4 +17,5 @@ missing_docs = "warn"
 # The property tests run 100,000 cases each. Overflow checks and debug
 # assertions stay on.
 [profile.test]
-opt-level = 2
+opt-level = 3
+codegen-units = 1

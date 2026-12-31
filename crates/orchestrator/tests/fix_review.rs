@@ -9,7 +9,7 @@ mod support;
 
 use mirrorbridge_contracts::{
     BackendEventKind, BackendKind, ControlCommand, ControlError, ControlState, CoordinateMode,
-    Delivery, ErrorKind, Orientation, RecoveryReason,
+    Delivery, ErrorKind, InputGate, Orientation, RecoveryReason,
 };
 use mirrorbridge_control::mock::{Fault, MockScript, Outcome};
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
@@ -438,6 +438,12 @@ fn wait_and_confirm(sim: &mut Sim) {
     sim.confirm();
     sim.frame();
     sim.run(500 * MS);
+    // What a backend owes that could not release it, only the user can end after a change
+    // (ADR-0012). Nobody asks as long as the phone is locked.
+    if sim.question().is_some() {
+        sim.confirm_recovery();
+        sim.run(500 * MS);
+    }
 }
 
 /// The other backend of the same phone.
@@ -468,6 +474,7 @@ fn an_unlock_that_is_older_than_the_lock_proves_nothing() {
                 sequence,
                 delivery: Delivery::BackendAcknowledged,
                 error: (!is_event).then(|| ErrorKind::DeviceLocked.into()),
+                longest_us: None,
             });
             sim.locked = None;
             sim.run(10 * MS);
@@ -556,6 +563,7 @@ fn a_time_from_the_future_opens_nothing() {
                             sequence,
                             delivery: Delivery::NotSent,
                             error: Some(ErrorKind::DeviceLocked.into()),
+                            longest_us: None,
                         });
                     } else {
                         channel.report(&mut sim, &[(LOCKED, locked_us + AHEAD_US)]);
@@ -1490,6 +1498,9 @@ fn a_locked_release_does_not_hide_the_last_news() {
         assert!(sim.has(ClosingCause::GeometryPending), "{kind:?}");
         sim.frame();
         sim.run(500 * MS);
+        assert_eq!(sim.gate(), InputGate::ReleasePending, "ADR-0012");
+        sim.confirm_recovery();
+        sim.run(500 * MS);
         assert!(sim.is_open(), "{kind:?}: {:?}", sim.causes());
 
         let mut sim = Sim::active(CoordinateMode::Both);
@@ -1942,6 +1953,7 @@ fn stale_geometry_counts_without_a_connection() {
             sequence,
             delivery: Delivery::BackendAcknowledged,
             error: Some(ErrorKind::StaleGeometry.into()),
+            longest_us: None,
         });
         if !is_ended_first {
             sim.observe(receiver.read());
@@ -2009,6 +2021,7 @@ fn a_lost_link_does_not_hide_a_lost_authorization() {
             sequence,
             delivery: Delivery::BackendAcknowledged,
             error: Some(kind.into()),
+            longest_us: None,
         });
         sim.run(100 * MS);
         assert!(sim.has(ClosingCause::AuthorizationRequired), "{kind:?}");

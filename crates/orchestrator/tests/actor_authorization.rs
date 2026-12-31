@@ -16,12 +16,12 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::mock::{Fault, TraceStep};
 use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, Effect, Event, EvidenceSupport, OrientationRecords,
-    PipelineHealth, Refusal, StreamEvent, UiEvent, UserEvent, TAP_TTL_US, TEXT_TTL_US,
+    PipelineHealth, Refusal, StreamEvent, UiEvent, UserEvent, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
 };
-use rig::{Method, Point, Rig, Shared};
+use rig::{Mark, Method, Point, Rig, Shared};
 use support::{
-    button, dpi, key, motion, scroll, tap, ALL_VERIFIED, BOTH, CENTER, E1, E1_ON_REQUEST, E2, MS,
-    NO_EVIDENCE, SESSION, VERSIONS,
+    area, button, capabilities, dpi, key, motion, other_target, scroll, tap, ALL_VERIFIED, BOTH,
+    CENTER, E1, E1_ON_REQUEST, E2, MS, NO_EVIDENCE, SESSION, VERSIONS,
 };
 
 const GESTURE: u64 = 7;
@@ -636,4 +636,518 @@ fn the_last_look_also_sees_the_deadline() {
     let times = [20, 30, 220].map(|ms| sent + ms * MS);
     assert_eq!(send(&mut rig, (None, tap()), times).executed_us, None);
     assert_eq!(rig.withheld(1), Some(Refusal::Rejected(ErrorKind::Timeout)));
+}
+
+// --- CR-55: the backend is asked how long a command can act ---------------------------------
+//
+// Path C needs that answer (ADR-0013), so the actor asks right before it starts a command. The
+// answer comes from code of the backend, and that code can take time. Whatever happens while it
+// runs has to count as if it had happened before the last look.
+
+type During = Box<dyn FnMut(&Shared) + Send>;
+
+/// Happens once, while the backend is asked about the next command.
+fn during_the_question(rig: &Rig, mut happens: impl FnMut(&Shared) + Send + 'static) {
+    let mut is_over = false;
+    rig.stage().on_question = Some(Box::new(move |_, shared| {
+        if !std::mem::replace(&mut is_over, true) {
+            happens(shared);
+        }
+    }));
+}
+
+/// The answer takes this long.
+fn takes(rig: &Rig, time: u64) {
+    let clock = rig.clock.clone();
+    during_the_question(rig, move |_| clock.advance_by(time));
+}
+
+fn tell(shared: &Shared, event: Event) {
+    let outbox = shared.lock().expect("no panic").outbox.clone();
+    outbox.expect("a sender").send(event).expect("room");
+}
+
+fn breaks(shared: &Shared, fault: Fault) {
+    let phone = shared.lock().expect("no panic").phones.last().cloned();
+    phone.expect("a backend").inject(fault);
+}
+
+fn by_the_user(event: UserEvent) -> During {
+    Box::new(move |shared| {
+        let session_id = SESSION;
+        tell(shared, Event::User { session_id, event });
+    })
+}
+
+fn by_the_window(event: UiEvent) -> During {
+    Box::new(move |shared| {
+        let session_id = SESSION;
+        tell(shared, Event::Ui { session_id, event });
+    })
+}
+
+fn by_the_stream(event: StreamEvent) -> During {
+    Box::new(move |shared| {
+        let event = Event::Stream {
+            session_id: SESSION,
+            stream_epoch: 1,
+            event,
+        };
+        tell(shared, event);
+    })
+}
+
+fn by_the_phone(fault: Fault) -> During {
+    Box::new(move |shared| breaks(shared, fault.clone()))
+}
+
+/// Nothing of the command reached the phone, nobody is in doubt, and nobody sends it later.
+fn assert_never_sent(rig: &mut Rig, id: u64, name: &str) {
+    assert_eq!(rig.executions(), 0, "{name}");
+    assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{name}");
+    assert_eq!(rig.state().doubt(), None, "{name}");
+    rig.stage().probe_latency = Some(10 * MS);
+    if rig.is_live() {
+        rig.user(UserEvent::Reauthorized);
+    }
+    for _ in 0..30 {
+        rig.run(100 * MS);
+        if rig.is_live() {
+            rig.confirm_if_connected();
+            rig.frame();
+        }
+    }
+    rig.settle();
+    assert_eq!(rig.executions(), 0, "{name}: nobody sends it again");
+    assert!(!rig.steps().contains(&TraceStep::RemoteExecuted), "{name}");
+    rig.check();
+    rig.check_replay();
+}
+
+/// The counterexample of the external review. The probe was sent at 0, the tap was created at
+/// 240 ms and decided at 249 ms, and the actor asks at 249,999 us.
+#[test]
+fn cr_55_the_evidence_is_recent_after_the_question() {
+    let mut wrong = Vec::new();
+    for (gesture_id, command) in new_effects() {
+        for extra in [0, 1, 2, 1_000] {
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            takes(&rig, extra);
+            let times = [sent + 240 * MS, sent + 249 * MS, sent + 249_999];
+            let fate = send(&mut rig, (gesture_id, command.clone()), times);
+            let name = command.name();
+            assert!(fate.dispatched.is_some(), "{name}: {:?}", rig.outcome(1));
+            let is_sent = rig.steps().contains(&TraceStep::RemoteExecuted);
+            let found = (fate.delivery, rig.withheld(1), is_sent);
+            let expected = if extra == 0 {
+                (Some(Delivery::BackendAcknowledged), None, true)
+            } else {
+                let reason = Refusal::NoRecentEvidence;
+                (Some(Delivery::NotSent), Some(reason), false)
+            };
+            if found != expected || fate.executed_us.is_some() != (extra == 0) {
+                wrong.push((name, extra, fate.executed_us.map(|at| at - sent), found));
+            }
+            assert_eq!(rig.stage().questions, 1, "{name}");
+            assert_eq!(rig.state().doubt(), None, "{name}");
+            // A press that was not sent counts as pressed until a release says otherwise.
+            let releases = usize::from(extra > 0 && command.is_press());
+            if expected == found {
+                assert_eq!(rig.calls(Method::Release), releases, "{name}");
+            }
+            rig.run(3_000 * MS);
+            assert!(rig.executions() <= 1, "{name}: nobody sends it again");
+            rig.check();
+            rig.check_replay();
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 44: {wrong:#?}", wrong.len());
+}
+
+/// The same for the deadline of the command itself, also if it needs no evidence.
+#[test]
+fn cr_55_the_deadline_is_checked_after_the_question() {
+    let short = new_effects();
+    let mut cases: Vec<_> = short
+        .into_iter()
+        .filter(|(_, command)| command.ttl() == TAP_TTL_US)
+        .map(|command| (command, TAP_TTL_US))
+        .collect();
+    cases.push(((None, motion()), MOVE_TTL_US));
+    let mut wrong = Vec::new();
+    for ((gesture_id, command), ttl) in cases {
+        for extra in [0, 1, 2, 1_000, 10_000 * MS] {
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            takes(&rig, extra);
+            let created = sent + 20 * MS;
+            let times = [created, created + 10 * MS, created + ttl - 1];
+            let fate = send(&mut rig, (gesture_id, command.clone()), times);
+            let name = command.name();
+            assert!(fate.dispatched.is_some(), "{name}: {:?}", rig.outcome(1));
+            let expected = if extra == 0 {
+                (Some(Delivery::BackendAcknowledged), None)
+            } else {
+                let reason = Refusal::Rejected(ErrorKind::Timeout);
+                (Some(Delivery::NotSent), Some(reason))
+            };
+            let found = (fate.delivery, rig.withheld(1));
+            if found != expected || fate.executed_us.is_some() != (extra == 0) {
+                wrong.push((name, extra, found));
+            }
+            assert_eq!(rig.state().doubt(), None, "{name}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// The end of a press that comes too late is not sent, and the release takes its place.
+#[test]
+fn cr_55_an_end_that_expires_during_the_question_is_released() {
+    for (press, end) in [(None, key(true)), (Some(GESTURE), button(true))]
+        .into_iter()
+        .zip([(None, key(false)), (Some(GESTURE), button(false))])
+    {
+        let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+        rig.begin(press.0, press.1);
+        rig.run(5 * MS);
+        takes(&rig, 1);
+        let created = sent + 20 * MS;
+        let times = [created, created + 10 * MS, created + TAP_TTL_US - 1];
+        let fate = send(&mut rig, end, times);
+        assert_eq!(fate.delivery, Some(Delivery::NotSent));
+        assert_eq!(rig.withheld(2), Some(Refusal::Rejected(ErrorKind::Timeout)));
+        assert_eq!((rig.executions(), rig.calls(Method::Release)), (1, 1));
+        assert_eq!(rig.phone().pressed(), 0);
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// Which epoch is another one in the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    Nothing,
+    Session,
+    Stream,
+    Control,
+    Geometry,
+}
+
+type Make = fn() -> During;
+
+/// Everything that ends the authorization of a command.
+const CAUSES: [(&str, Moves, Make); 16] = [
+    ("a stop", Moves::Session, || by_the_user(UserEvent::Stop)),
+    ("a lock", Moves::Nothing, || {
+        by_the_phone(Fault::DeviceLocked)
+    }),
+    ("a lock and an unlock", Moves::Nothing, || {
+        Box::new(|shared| {
+            breaks(shared, Fault::DeviceLocked);
+            breaks(shared, Fault::DeviceUnlocked);
+        })
+    }),
+    ("no authorization", Moves::Control, || {
+        by_the_phone(Fault::AuthenticationExpired)
+    }),
+    ("an authorization that comes back", Moves::Control, || {
+        Box::new(|shared| {
+            breaks(shared, Fault::AuthenticationExpired);
+            breaks(shared, Fault::Reauthorized);
+        })
+    }),
+    ("no link", Moves::Control, || {
+        by_the_phone(Fault::Disconnect)
+    }),
+    ("another backend", Moves::Control, || {
+        by_the_user(UserEvent::SelectControl(other_target()))
+    }),
+    ("other abilities", Moves::Nothing, || {
+        let new = Box::new(capabilities(CoordinateMode::Both));
+        by_the_phone(Fault::CapabilitiesChanged(new))
+    }),
+    ("another geometry of the phone", Moves::Geometry, || {
+        by_the_phone(Fault::GeometryChanged(None))
+    }),
+    ("another geometry of the picture", Moves::Geometry, || {
+        by_the_stream(StreamEvent::GeometryRevised { revision: 2 })
+    }),
+    ("another scale of the window", Moves::Geometry, || {
+        by_the_window(UiEvent::DpiChanged(dpi(144)))
+    }),
+    ("another size of the window", Moves::Geometry, || {
+        by_the_window(UiEvent::AreaChanged(Some(area(700.0, 900.0))))
+    }),
+    ("no stream", Moves::Stream, || {
+        by_the_stream(StreamEvent::TransportClosed)
+    }),
+    ("no picture", Moves::Nothing, || {
+        by_the_stream(StreamEvent::PipelineChanged(PipelineHealth::Impaired))
+    }),
+    ("a lost input", Moves::Nothing, || {
+        Box::new(|shared| {
+            let session_id = SESSION;
+            tell(shared, Event::InputLost { session_id });
+        })
+    }),
+    ("lost reports of the phone", Moves::Nothing, || {
+        by_the_phone(Fault::EventsLost(1))
+    }),
+];
+
+#[test]
+fn cr_55_news_during_the_question_come_first() {
+    let epochs = |rig: &Rig| {
+        let state = rig.state();
+        let own = [state.stream_epoch(), state.control_epoch()];
+        own.map(|epoch| epoch.expect("a session"))
+    };
+    let mut wrong = Vec::new();
+    for (cause, moves, make) in CAUSES {
+        // With and without a position, and nothing that stays pressed.
+        for command in [tap(), scroll(Some(CENTER)), key(true)] {
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            let geometry = rig.state().geometry_epoch().expect("a session");
+            during_the_question(&rig, make());
+            let name = format!("{cause}, {}", command.name());
+            let times = [20, 21, 22].map(|ms| sent + ms * MS);
+            let fate = send(&mut rig, (None, command), times);
+            assert!(fate.dispatched.is_some(), "{name}: {:?}", rig.outcome(1));
+            assert_eq!(rig.stage().questions, 1, "{name}");
+            if fate.executed_us.is_some() || fate.delivery != Some(Delivery::NotSent) {
+                wrong.push((name, fate.delivery));
+                continue;
+            }
+            // The numbers of the command are those of the past then.
+            let is_live = rig.is_live();
+            assert_never_sent(&mut rig, 1, &name);
+            match moves {
+                Moves::Nothing => assert!(is_live, "{name}"),
+                Moves::Session => assert!(!is_live, "{name}"),
+                Moves::Stream => assert_eq!(epochs(&rig), [2, 1], "{name}"),
+                Moves::Control => assert_eq!(epochs(&rig), [1, 2], "{name}"),
+                Moves::Geometry => {
+                    let now = rig.state().geometry_epoch().expect("a session");
+                    assert!(now > geometry, "{name}");
+                    assert_eq!(epochs(&rig), [1, 1], "{name}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 48: {wrong:#?}", wrong.len());
+}
+
+/// Whatever was there before the question comes before it, too: nobody asks, and no release waits
+/// for an answer that nobody needs.
+#[test]
+fn cr_55_nobody_asks_while_there_is_news() {
+    const LONG: u64 = 700 * MS;
+    for (cause, _, make) in CAUSES {
+        for command in [tap(), scroll(Some(CENTER)), key(true)] {
+            let name = format!("{cause}, {}", command.name());
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            rig.run_until(sent + 20 * MS);
+            rig.submit(None, command).expect("room");
+            takes(&rig, LONG);
+            let (mut happens, mut is_over) = (make(), false);
+            rig.stage().hook = Some(Box::new(move |point, shared| {
+                // The turn that decides to send it.
+                if point == Point::Transitioned && !std::mem::replace(&mut is_over, true) {
+                    let is_sent = shared.lock().expect("no panic").dispatches.len() == 1;
+                    assert!(is_sent, "the first turn sends it");
+                    happens(shared);
+                }
+            }));
+            rig.settle();
+            rig.stage().hook = None;
+            assert_eq!(rig.stage().questions, 0, "{name}");
+            assert_eq!(rig.now(), sent + 20 * MS, "{name}: no time was lost");
+            assert_never_sent(&mut rig, 1, &name);
+        }
+    }
+}
+
+/// A key is down, and the next command is about to start. The stop does not wait for the answer
+/// about that command, so the key comes up at once.
+#[test]
+fn cr_55_a_stop_releases_before_anybody_is_asked() {
+    let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+    rig.begin(None, key(true));
+    rig.run_until(sent + 30 * MS);
+    assert_eq!((rig.phone().pressed(), rig.stage().questions), (1, 1));
+    rig.submit(None, tap()).expect("room");
+    takes(&rig, 700 * MS);
+    let mut stop = Some(by_the_user(UserEvent::Stop));
+    rig.stage().hook = Some(Box::new(move |point, shared| {
+        if point == Point::Transitioned {
+            if let Some(mut stop) = stop.take() {
+                stop(shared);
+            }
+        }
+    }));
+    rig.settle();
+    rig.stage().hook = None;
+    rig.run(3_000 * MS);
+    assert_eq!((rig.executions(), rig.stage().questions), (1, 1));
+    let releases = rig.times(|method| matches!(method, Method::Release), Mark::Called);
+    assert_eq!(releases, [sent + 30 * MS]);
+    assert_eq!(rig.phone().pressed(), 0);
+    assert_eq!(rig.delivery(2), Some(Delivery::NotSent));
+    rig.check();
+    rig.check_replay();
+}
+
+/// The thread sleeps after the decision, and the command comes too late. Nobody asks about it, and
+/// what is pressed is released at once.
+#[test]
+fn cr_55_nobody_asks_about_a_command_that_comes_too_late() {
+    const LONG: u64 = 100 * MS;
+    // The deadline of the end of a press, and the evidence for something new.
+    let cases = [
+        (key(false), 100 * MS, Refusal::Rejected(ErrorKind::Timeout)),
+        (key(true), 240 * MS, Refusal::NoRecentEvidence),
+    ];
+    for (command, decided, reason) in cases {
+        for late in [0, 1, 1_000] {
+            let name = format!("{}, {late}", command.name());
+            let is_end = !command.is_press();
+            let limit = if is_end {
+                decided + TAP_TTL_US
+            } else {
+                250 * MS
+            };
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            if is_end {
+                rig.begin(None, key(true));
+            }
+            let (id, before) = (1 + u64::from(is_end), usize::from(is_end));
+            rig.run_until(sent + decided);
+            let clock = rig.clock.clone();
+            let until = sent + limit + late - 1;
+            rig.submit(None, command.clone()).expect("room");
+            takes(&rig, LONG);
+            let mut sleeps = Some(until);
+            rig.stage().hook = Some(Box::new(move |point, _| {
+                if point == Point::Transitioned {
+                    if let Some(until) = sleeps.take() {
+                        clock.advance_to(until);
+                    }
+                }
+            }));
+            rig.settle();
+            rig.stage().hook = None;
+            assert_eq!(
+                rig.executions(),
+                before,
+                "{name}: the question took too long"
+            );
+            let asked = usize::from(late == 0);
+            assert_eq!(rig.stage().questions, before + asked, "{name}");
+            assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{name}");
+            assert_eq!(rig.withheld(id), Some(reason), "{name}");
+            rig.run(100 * MS);
+            let releases = rig.times(|method| matches!(method, Method::Release), Mark::Called);
+            let wait = if late == 0 { LONG } else { 0 };
+            assert_eq!(releases, [until + wait], "{name}");
+            assert_eq!(rig.phone().pressed(), 0, "{name}");
+            rig.check();
+            rig.check_replay();
+        }
+    }
+}
+
+/// Whatever is new is not only bad news. The command starts with the evidence that came while
+/// the backend was asked, and nobody asks a second time.
+#[test]
+fn cr_55_new_evidence_during_the_question_counts_too() {
+    for has_frame in [true, false] {
+        let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+        let (clock, mut frame) = (rig.clock.clone(), rig.next_frame());
+        during_the_question(&rig, move |shared| {
+            clock.advance_by(2);
+            if has_frame {
+                frame.received_us = clock.now_us();
+                let event = StreamEvent::FramePresented(frame);
+                by_the_stream(event)(shared);
+            }
+        });
+        let times = [sent + 240 * MS, sent + 249 * MS, sent + 249_999];
+        let fate = send(&mut rig, (None, tap()), times);
+        let expected = has_frame.then_some(sent + 250_001);
+        assert_eq!(fate.executed_us, expected);
+        let reason = (!has_frame).then_some(Refusal::NoRecentEvidence);
+        assert_eq!(rig.withheld(1), reason);
+        assert_eq!(rig.stage().questions, 1);
+        rig.check();
+        rig.check_replay();
+    }
+}
+
+/// News that never stop end the command after the same number of looks as without a question.
+#[test]
+fn cr_55_a_question_is_no_way_around_the_limit_of_looks() {
+    // The turn after which only the question brings news. Without one, nobody is ever asked.
+    let turns = [None, Some(0), Some(3)].map(|quiet_turn| {
+        let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+        // It has this number already, so nothing closes.
+        let mut again = by_the_window(UiEvent::DpiChanged(dpi(96)));
+        let mut more = by_the_window(UiEvent::DpiChanged(dpi(96)));
+        if quiet_turn.is_some() {
+            during_the_question(&rig, move |shared| again(shared));
+        }
+        rig.run_until(sent + 20 * MS);
+        rig.submit(None, tap()).expect("room");
+        let turns = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = std::sync::Arc::clone(&turns);
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            if point != Point::Transitioned || !shared.lock().expect("no panic").withheld.is_empty()
+            {
+                return;
+            }
+            let before = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if before < 100 && Some(before) != quiet_turn {
+                more(shared);
+            }
+        }));
+        rig.settle();
+        rig.stage().hook = None;
+        rig.run(100 * MS);
+        assert_eq!(rig.withheld(1), Some(Refusal::Unsettled));
+        assert_eq!(rig.executions(), 0);
+        assert_eq!(rig.stage().questions, usize::from(quiet_turn.is_some()));
+        assert_eq!(rig.delivery(1), Some(Delivery::NotSent));
+        rig.check();
+        rig.check_replay();
+        turns.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    assert_eq!(turns, [turns[0]; 3]);
+}
+
+/// After the last look, the next code outside the actor is the call itself.
+#[test]
+fn cr_55_nothing_runs_between_the_last_look_and_the_call() {
+    for (gesture_id, command) in new_effects() {
+        let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+        let points = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&points);
+        rig.run_until(sent + 20 * MS);
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            let getters = shared.lock().expect("no panic").getters;
+            log.lock().expect("no panic").push((point, getters));
+        }));
+        let name = command.name();
+        rig.submit(gesture_id, command).expect("room");
+        rig.run(50 * MS);
+        rig.stage().hook = None;
+        let points = points.lock().expect("no panic");
+        let (points, getters): (Vec<_>, Vec<_>) = points.iter().copied().unzip();
+        let is_start = |point: &Point| matches!(point, Point::Called(Method::Execute(_)));
+        let start = points.iter().position(is_start).expect("a start");
+        assert_eq!(points[start - 1], Point::Clock, "{name}: {points:?}");
+        assert_eq!(getters[start - 1], getters[start], "{name}: asked for more");
+        let asked = points.iter().filter(|point| **point == Point::Asked);
+        assert_eq!(asked.count(), 1, "{name}: {points:?}");
+        let question = points.iter().position(|point| *point == Point::Asked);
+        assert!(question.is_some_and(|at| at < start), "{name}: {points:?}");
+    }
 }

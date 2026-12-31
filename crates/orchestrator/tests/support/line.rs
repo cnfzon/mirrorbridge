@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mirrorbridge_contracts::{
     BackendEventKind, CommandEnvelope, ControlCommand, ControlState, CoordinateMode, Delivery,
-    ErrorKind, InputGate, StreamState,
+    ErrorKind, InputGate, OperationIsolation, StreamState,
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
@@ -703,7 +703,7 @@ impl Line {
         if let Some(tape) = &mut self.tape {
             tape.push((self.now, events.clone(), Vec::new()));
         }
-        let transition = reduce_batch(&before, events, self.now);
+        let transition = reduce_batch(&before, events.clone(), self.now);
         if std::mem::take(&mut self.brings_doubt) {
             // Without the news, time alone asks the same.
             let was_due = checks(&reduce_batch(&before, [], self.now).effects);
@@ -727,6 +727,8 @@ impl Line {
         let after = &self.sim.state;
         check_invariants(after)?;
         check_transition(&before, after, &effects)?;
+        let books = &mut self.sim.ledger;
+        books.step((&before, after), &events, &effects, self.now)?;
         if self.steps.is_multiple_of(8) {
             // Nothing that could be done now is left for later.
             let again = reduce_batch(after, [], after.now_us());
@@ -1116,6 +1118,7 @@ impl Line {
                     sequence: command.sequence,
                     delivery: self.delivery,
                     error,
+                    longest_us: None,
                 };
                 self.plan_control(5 * MS, command.control_epoch, event);
             }
@@ -1124,6 +1127,7 @@ impl Line {
                     sequence: command.sequence,
                     delivery: Delivery::Unknown,
                     error: None,
+                    longest_us: None,
                 };
                 self.plan_control(0, command.control_epoch, event);
             }
@@ -1175,6 +1179,7 @@ impl Line {
                     capabilities: Box::new(self.sim.capabilities.clone()),
                     reports_events: self.reports_events,
                     called_us,
+                    isolation: OperationIsolation::NotGuaranteed,
                 };
                 self.plan_control(late_us + CALL_US, epoch, event);
                 self.busy_until_us = called_us + CALL_US;

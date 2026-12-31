@@ -8,6 +8,7 @@ use mirrorbridge_contracts::{diagnostic, CommandIdentity};
 use mirrorbridge_coord::{Dpi, PhysicalRect};
 
 use crate::event::ControlTarget;
+use crate::recovery::{Path, RecoveryQuestion};
 
 /// Upper limit for the effects of one transition.
 pub const MAX_EFFECTS: usize = 16;
@@ -116,6 +117,18 @@ pub enum Effect {
     /// already counts it as sent, so the result has to be reported with
     /// [`CommandFinished`](crate::ControlEvent::CommandFinished) in any case.
     Dispatch(CommandIdentity),
+    /// Close this question. Something that it depends on has changed, so no answer to it counts
+    /// any more. An answered question gets no such effect.
+    WithdrawRecovery {
+        /// The session.
+        session_id: u128,
+        /// The number of the question.
+        request_id: u64,
+    },
+    /// Ask the user this question, see [`RecoveryQuestion`]. The answer is
+    /// [`Event::RecoveryConfirmed`](crate::Event::RecoveryConfirmed). There is one question at a
+    /// time.
+    AskRecovery(RecoveryQuestion),
     /// Tell the diagnostics.
     Report(Report),
 }
@@ -157,6 +170,11 @@ pub enum Report {
     /// The backend reported an error that this call cannot cause, or the actor
     /// dispatched a command that was not admitted.
     InternalDefect,
+    /// The doubt about an unknown result ended on this path. The result stays unknown.
+    DoubtEnded(Path),
+    /// The user confirmed that nothing from before is pressed any more, and a release and a
+    /// check after that worked.
+    ReleaseConfirmed,
 }
 
 impl Report {
@@ -168,7 +186,10 @@ impl Report {
             Self::ReleaseUnconfirmed => diagnostic::RELEASE_UNCONFIRMED,
             Self::DeviceLocked => diagnostic::DEVICE_LOCKED,
             Self::GeometryMismatch => "GEO-001",
-            Self::GeometryDelayed | Self::InternalDefect => diagnostic::NONE,
+            Self::GeometryDelayed
+            | Self::InternalDefect
+            | Self::DoubtEnded(_)
+            | Self::ReleaseConfirmed => diagnostic::NONE,
         }
     }
 }
@@ -189,7 +210,9 @@ impl Effect {
             Self::ReadGeometry { .. } => 10,
             Self::PresentGeometry(_) => 11,
             Self::Dispatch(_) => 12,
-            Self::Report(_) => 13,
+            Self::WithdrawRecovery { .. } => 13,
+            Self::AskRecovery(_) => 14,
+            Self::Report(_) => 15,
         }
     }
 }

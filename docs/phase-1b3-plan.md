@@ -1,6 +1,6 @@
 # Phase 1B-3 plan
 
-The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. It authorized **step S4** (Master Task 007.4) on 2026-12-28. It authorized **step S5** (Master Task 007.5) on 2026-12-29. **S6 is not authorized.** Status of 2026-12-29: S1 to S4 are merged, and S5 is in review. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
+The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. It authorized **step S4** (Master Task 007.4) on 2026-12-28. It authorized **step S5** (Master Task 007.5) on 2026-12-29. It authorized **step S6** (Master Task 007.6) on 2026-12-30. Status of 2026-12-30: S1 to S5 are merged, and S6 is in review. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
 
 P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effects, sends probes and health checks, queues commands and starts reconnects. It still uses the mock and virtual time. It contains no real backend, receiver, window or file.
 
@@ -99,18 +99,18 @@ Sections 5, 6 and 9 are done in S2, see its [design](phase-1b3-s2-design.md). It
 ### 10. Recovery from `Unknown`
 
 - The grace time is 0 or up to 500 ms by cause (ADR-0004, point 3).
-- Path A waits at most 2,000 ms on the usable connection. After that the session is rebuilt, counted once. Path B needs `Verified`, which only the mock can declare.
-- P1B-2 has no transition that ends a doubt. P1B-3 adds one function for it, with the proof as its argument.
+- Path A has the usable connection for itself for 2,000 ms. After that the session is rebuilt, counted once, but only with `Verified`, which only the mock can declare. Without it, the connection stays and path A can still end the doubt ([ADR-0028](adr/0028-no-rebuild-without-isolation.md)).
+- P1B-2 has no transition that ends a doubt. P1B-3 adds one place for it, after a release and a check that follow the proof ([record of S6](phase-1b3-s6-design.md)).
 
 ### 11. Path C
 
-[ADR-0013](adr/0013-user-confirmed-recovery.md) has the conditions, the identity of a confirmation, the states and the tests. The maintainer accepted the design with safety constraints. The record is proposed, because it extends ADR-0004.
+[ADR-0013](adr/0013-user-confirmed-recovery.md) has the conditions, the identity of a confirmation, the states and the tests. It was accepted on 2026-12-30.
 
-Without a source for the longest possible duration of an operation, path C cannot be offered. This is an open problem of the contract.
+The backend declares the longest possible duration of an operation. Until a real one has measured it ([KI-19](known-issues.md)), path C cannot be offered with it.
 
 ### 12. Dependency on KI-18
 
-[ADR-0012](adr/0012-release-ownership.md) uses the confirmation of path C and stores one entry next to the doubt. If it is accepted before step S6, both are built together. If not, ADR-0003 stays in force and the gap stays documented. A second real backend must not come before it.
+[ADR-0012](adr/0012-release-ownership.md) uses the confirmation of path C and stores one entry next to the doubt. It was accepted together with ADR-0013, and step S6 built both.
 
 ## Steps
 
@@ -126,9 +126,11 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is merged: 9 contracts `PASS`, and RT-02-02, which stayed `PARTIAL` until S5 started reconnects. S2 is merged: 10 contracts `PASS`. S3 is merged: 6 contracts `PASS`, and RT-04-06 `PARTIAL` until S6 recovers. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. S4 is merged: 3 contracts `PASS`, see its [record](phase-1b3-s4-design.md). S5 is implemented and in review: its 7 contracts and RT-02-02 are `PASS`, see its [record](phase-1b3-s5-design.md) and its [contracts](phase-1b3-s5-contracts.md). Where section 7 above differs from the record, the record wins.
+S1 is merged: 9 contracts `PASS`, and RT-02-02, which stayed `PARTIAL` until S5 started reconnects. S2 is merged: 10 contracts `PASS`. S3 is merged: 6 contracts `PASS`, and RT-04-06, which stayed `PARTIAL` until S6 recovered. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. S4 is merged: 3 contracts `PASS`, see its [record](phase-1b3-s4-design.md). S5 is merged: its 7 contracts and RT-02-02 are `PASS`, see its [record](phase-1b3-s5-design.md) and its [contracts](phase-1b3-s5-contracts.md). S6 is implemented and in review: its 7 contracts and RT-04-06 are `PASS`, see its [record](phase-1b3-s6-design.md). Where section 7 above differs from the record, the record wins.
 
 ## Exit criteria
+
+The table at the end says where each one stands.
 
 1. All 44 contracts are `PASS`.
 2. **P1B2-P08-02 is complete.** Done with [step S5](phase-1b3-s5-contracts.md#p1b2-p08-02). P1B-2 was accepted with `PARTIAL`, because it has no heartbeat. The test has to use a real heartbeat loss, together with a cleanup failure and `Disconnected`, in all six orders, and show:
@@ -137,11 +139,23 @@ S1 is merged: 9 contracts `PASS`, and RT-02-02, which stayed `PARTIAL` until S5 
    - no repeated command
    - `ReleasePending` stays until a cleanup of the new connection succeeds
    - the stream is not touched
-3. P1B2-D3-13, D4-04, D4-06, P08-03 and P08-04 are `PASS`. D3-13 and P08-03 are.
+3. P1B2-D3-13, D4-04, D4-06, P08-03 and P08-04 are `PASS`.
 4. The property tests of P1B-2 also run with the actor, with 100,000 cases for each property. S3 covers the ones that need no later step, see the [mapping](testing.md#properties-of-p1b-2-with-the-actor).
 5. Every queue, loop and time limit has a test of its bound.
 6. The mutation tests cover the queue, the schedulers and every path that ends a doubt.
 7. Nothing of the actor uses a real clock or an unseeded random value.
+
+| # | State on 2026-12-30, with the pull request of S6 | Evidence |
+|---|---|---|
+| 1 | Met: 44 of 44 | [Matrix](testing-matrix.md) |
+| 2 | Met with S5 | `three_failures.rs`, `actor_three_failures.rs` |
+| 3 | Met: 5 of 5 | [Mapping](phase-1b2-test-mapping.md) |
+| 4 | Met. The rules about the end of a doubt came with S6. | [Mapping of the properties](testing.md#properties-of-p1b-2-with-the-actor) |
+| 5 | Met | [Bounds of S6](phase-1b3-s6-design.md#5-bounds), and those of S2 to S5 |
+| 6 | Met | [Mutation tests](testing.md#mutation-tests-of-the-orchestrator) |
+| 7 | Met | `scripts/check-production-isolation.sh`, the replays |
+
+Whether P1B-3 is finished is for the maintainer to say.
 
 ## Needed from the maintainer
 
@@ -149,7 +163,4 @@ The eight decisions about the heartbeat were made on 2026-12-28 (Master Task 007
 
 | Decision | Before | Without it |
 |---|---|---|
-| Authorize S6 | S6 | No start |
 | [Open points of S4](phase-1b3-s4-design.md#12-open-points-for-the-maintainer) | With the review of S4, or before P4 | The safe side of each |
-| [ADR-0013](adr/0013-user-confirmed-recovery.md): path C in a later session, and the declared limit | S6 | Only what ADR-0004 says, within the original connection. Without a limit it is not available. |
-| [ADR-0012](adr/0012-release-ownership.md): origin of a release | S6, at the latest a second real backend | ADR-0003 |

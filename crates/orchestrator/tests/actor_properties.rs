@@ -366,8 +366,8 @@ struct Run {
     trace: u64,
 }
 
-/// Plays all steps. Nothing ends a doubt before S6, so a new process begins after one. The
-/// judge reads the whole journal of every process.
+/// Plays all steps. After a doubt, the user repairs whatever they can. A new process begins only
+/// if that does not end it. The judge reads the whole journal of every process.
 fn long_run(name: &str, steps: Vec<Step>) -> Run {
     let mut run = Run {
         trace: 0xCBF2_9CE4_8422_2325,
@@ -391,6 +391,9 @@ fn long_run(name: &str, steps: Vec<Step>) -> Run {
     };
     for step in steps {
         world.apply(step);
+        if world.rig.state().doubt().is_some() {
+            world.apply(Step::Recover);
+        }
         if world.rig.state().doubt().is_some() {
             close(&mut world, start);
             world = World::new();
@@ -474,5 +477,5 @@ fn an_hour_of_faults_replays_to_the_same_trace() {
     println!("{first:?}, {:#x}", first.trace);
     assert_eq!(first, second);
     assert!(first.virtual_us >= 3_600_000 * support::MS);
-    assert_eq!(first.trace, 0xB2C2_6D2E_B793_0481, "{:#x}", first.trace);
+    assert_eq!(first.trace, 0x7074_F1BF_D83D_EFB1, "{:#x}", first.trace);
 }

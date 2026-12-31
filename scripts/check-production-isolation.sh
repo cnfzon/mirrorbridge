@@ -393,6 +393,7 @@ forbid no_merging E0599 feature "$o::State::new().without_merging();"
 forbid command_dispatched E0599 feature "let f = $o::ControlEvent::CommandDispatched;"
 forbid attempt_due E0599 feature \
   "let due = $o::Event::AttemptDue { session_id: 1, subsystem: $o::Subsystem::Control, attempt_id: 1 };"
+forbid question_for_test E0599 feature "$o::RecoveryQuestion::for_test(1, 1, (1, 1), None, None);"
 forbid mock_backend E0433 feature \
   "let clock = mirrorbridge_control::mock::VirtualClock::new();
    mirrorbridge_control::mock::MockBackend::new(Default::default(), &clock);"
@@ -406,6 +407,17 @@ forbid proof_literal E0423 both "$o::SameDeviceProof(());"
 forbid proof_default E0277 both "let value: $o::SameDeviceProof = Default::default();"
 forbid records_literal E0451 both \
   "$o::OrientationRecords { versions: $versions, passed: [None; 4] };"
+forbid question_literal E0451 both \
+  "let q: $o::RecoveryQuestion = todo!(); $o::RecoveryQuestion { request_id: 1, ..q };"
+forbid question_default E0277 both "let value: $o::RecoveryQuestion = Default::default();"
+forbid answer_literal E0451 both \
+  "let a: $o::RecoveryConfirmation = todo!(); $o::RecoveryConfirmation { question: todo!(), ..a };"
+forbid answer_default E0277 both "let value: $o::RecoveryConfirmation = Default::default();"
+# The report of the end is a part of the command.
+forbid doubt_command E0451 both "let d: $o::Doubt = todo!(); $o::Doubt { command: todo!(), ..d };"
+forbid doubt_limit E0451 both "let d: $o::Doubt = todo!(); $o::Doubt { limit_us: Some(0), ..d };"
+forbid obligation E0603 both "use $o::recovery::Obligation;"
+forbid proof_of_recovery E0603 both "use $o::recovery::Clearing;"
 forbid retry_budget E0603 both "use $o::retry::Retry;"
 forbid state_field E0616 both "$o::State::new().core;"
 forbid geometry_literal E0451 both \

@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,286 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 84 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54)), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,459 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 93 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 11 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54), 8 of [S6](#properties-of-the-recovery) for 10 rules), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -50,15 +50,15 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 |---|---|---|---|---|---|---|---|---|
 | RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 23 | 23 | 23 | 0 |
 | RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 11 | 11 | 11 | 0 |
-| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 21 (4 partly) | 21 | 21 | 0 |
+| RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 29 (1 partly) | 29 | 29 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 24 | 24 | 24 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 15 | 15 | 15 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **94** (4 partly) | **94** | **94** | **0** |
+| **Total** | | | | **122** | **102** (1 partly) | **102** | **102** | **0** |
 
 The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
-The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. The 38 that belong to P1B-2 pass, P08-02 since step S5 of P1B-3. Of the four of P1B-3, D3-13 passes since step S2 and P08-03 since step S5.
+The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. The 38 that belong to P1B-2 pass, P08-02 since step S5 of P1B-3. Of the four of P1B-3, D3-13 passes since step S2, P08-03 since step S5, and D4-06 and P08-04 since step S6. So does D4-04, a case of RT-04-04.
 
 ## Tests of P1B-3, step S1
 
@@ -183,7 +183,7 @@ Tests of Master Task 007.3.1. Each confirmed defect has tests that failed on the
 
 | Topic | Test functions | Where |
 |---|---|---|
-| CR-15: evidence at the moment of the call | 10 | `actor_authorization.rs`. 77 cases around the limit of 250 ms: 50 of them started something with old evidence before the fix. |
+| CR-15: evidence at the moment of the call | 10 | `actor_authorization.rs`, which also has the 10 tests of CR-55 since. 77 cases around the limit of 250 ms: 50 of them started something with old evidence before the fix. |
 | CR-16: errors of a command | 16 | `actor_errors.rs`. All 16 kinds with all 4 deliveries, with and without events, also in one batch with other causes. |
 | CR-17: deferrals | 10 | `actor_looks.rs`, with 9 kinds of news |
 | Bound of a poll | 5 | `actor_poll.rs`. 1,003 turns in one poll before the fix. |
@@ -207,6 +207,7 @@ Tests of Master Task 007.3.1. Each confirmed defect has tests that failed on the
 | H8, every poll ends within 8 turns | 20,000 long polls |
 | H9, an error never asks for a second cleanup | 1,000 second attempts, 10,000 failures while input is closed |
 | H10, the end of a command with an error is never lost in a batch | 30,000 failures, 5,000 next to other causes |
+| H11, what happens while the backend is asked for a limit comes before the start (CR-55, added in S6) | 40,000 questions in which something happened, 15,000 commands started, 15,000 refused, 200 of them for old evidence |
 
 They also pass with the seeds 1001 and 20261227. To run them again:
 
@@ -242,7 +243,7 @@ The invariants of the [crate](../crates/orchestrator/README.md#invariants) are c
 | P5, limits | P13 | — |
 | P6, one cleanup | P8 | — |
 | P7, P11, geometry and late evidence | P9 with old layouts, answers and pictures | — |
-| P8, doubts | P3 | The end of a doubt, S6 |
+| P8, doubts | P3, and A1 to A3 of [step S6](#properties-of-the-recovery) for their end | — |
 | P9, order of closing causes | `actor_together.rs`, P10 | — |
 | P10, repeated events | P9 and the inbox, and `three_failures.rs` for repeated reconnects since S5 | — |
 | RT-06-09, a stop | P15 | — |
@@ -485,6 +486,118 @@ Until S5, nothing connected again by itself. A test that waited for a request no
 | `probe_properties.rs`: the long replay | A stand-in with a fixed delay | The real one. After five failures the user begins a new session. | The budget ends |
 | Hashes in `scenarios.rs`, `queue_properties.rs`, `actor_properties.rs` | — | New | New fields in the state, and the old link closes at once |
 | Many lines | `Err(kind)` | `Err(kind.into())` | CR-44 |
+
+## Tests of P1B-3, step S6
+
+The clock is virtual, the phone is a model, and the backend is the mock. **Nothing here says how a real phone or backend behaves.** The contracts and the entries of ADR-0012, ADR-0013 and ADR-0028 are mapped to these tests in the [record of the step](phase-1b3-s6-design.md#6-tests).
+
+| Kind | Count | Where |
+|---|---|---|
+| Regression contracts | 8 PASS: RT-04-04 to -06 and -17 to -21. Also P1B2-D4-04, D4-06 and P08-04. | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s6) |
+| KI-18 and KI-38, before and after | 6 | `ki_18_ki_38.rs` |
+| The rules with the reducer | 95 | `recovery.rs` |
+| The same with the actor, the executor and the mock | 49 | `actor_recovery.rs` |
+| CR-55: whatever happens while the backend is asked how long a command can act | 10, 1 | `actor_authorization.rs`, `actor_recovery.rs`. Up to 48 cases in one test. |
+| Random runs with news and times during that question, H11 | 1 test function | `hardening_properties.rs` |
+| Random runs with the reducer, R1 to R7 | 5 test functions | `recovery_properties.rs` |
+| Random runs with the actor, A1 to A3 | 3 test functions | `actor_recovery_properties.rs` |
+| The default of `longest_operation`, and what the mock declares | 2 | `crates/control/tests` |
+| The place of the answer in the inbox (added to the older tests), and the limit in microseconds | 1 new unit test | `src/inbox.rs`, `src/actor.rs` |
+
+**Times around each limit.** 2,000,000 µs, the declared limit, and one microsecond less and more, with the reducer and with the actor. The evidence, the limit and the answer of the user also come at the same microsecond, in one batch and in two. Limits: none, zero, 1 µs, 500 ms, 5 s, one hour, the largest number, and one that makes the sum overflow.
+
+**Two judges that read no state of the product:**
+
+- **The books** (`support/ledger.rs`) watch every transition of every test in this crate that uses `Sim`, not only those of S6. They note what was sent, reported, released and checked, and on which connection. A doubt or an obligation may end only if its path is complete in the books. And if a path has been complete for three good checks, the doubt must have ended.
+- **The past** (`support/past.rs`) does the same for the actor. It knows when each call of the backend began and ended, what the user said, and what the phone really did.
+
+### Properties of the recovery
+
+| Property | Rule |
+|---|---|
+| R1 | Nothing opens input before the whole path of every doubt and every pending release is complete (UC-13, RO-05) |
+| R2 | No command is sent twice, and none that was offered in doubt is sent later |
+| R3 | An event or an answer that is wrong in one field changes nothing but a counter |
+| R4 | One release at a time, one end for each doubt, one rebuild for each doubt with isolation and none without. The question comes exactly at its time. |
+| R5 | From everywhere there is a way back as soon as everything works. If not, the state says why. |
+| R6 | The user is asked only when ADR-0013 allows it |
+| R7 | A release or a check that fails after the answer of the user uses it up, also a check that another one has replaced |
+| A1 | Whatever happens and in which order, the judge agrees. No command is sent twice, and no call overlaps another one. |
+| A2 | A model of a few lines foretells the path of every doubt, and how many connections it costs, from the times of the evidence alone |
+| A3 | A report that counts is never ignored, whenever it comes and however late the thread hears it |
+
+What must occur at least in 100,000 cases, and what the seed of CI showed:
+
+| Property | Situation | At least | Seen |
+|---|---|---|---|
+| R1, R2, R6 | Turns in which something was left | 800,000 | 1,112,144 |
+| R1, R2, R6 | Turns in which input was open | 100,000 | 209,683 |
+| R1, R2, R6 | Ends by path A, B and C | 5,000, 7,000 and 4,000 | 14,750, 9,690 and 5,129 |
+| R1, R2, R6 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 83,661 and 3,522 |
+| R1, R2, R6 | Commands offered in doubt, and sent after it | 14,000 and 1,500 | 18,850 and 2,513 |
+| R1, R2, R6 | Questions about an operation, a release, and both | 30,000, 40,000 and 3,000 | 34,570, 75,690 and 4,975 |
+| R3 | Wrong events, and wrong reports of an end | 50,000 each | 107,226 and 194,352 |
+| R3 | Wrong answers, answers to an old question, half answers | 5,000, 2,500 and 2,000 | 6,480, 4,774 and 3,252 |
+| R4 | Rebuilds, and cases that never rebuild | 20,000 and 30,000 | 30,344 and 47,489 |
+| R4 | Several doubts in one case | 10,000 | 31,576 |
+| R5 | Ways out of a doubt, and of a pending release | 30,000 and 5,000 | 44,343 and 35,142 |
+| R5 | Ways out through a report that had come before | 4,000 | 7,544 |
+| R5 | No way out, and the state says why | 1,000 | 4,497 |
+| R7 | Answers, and bad reports that came without the rest of their check | 50,000 and 10,000 | 111,387 and 13,472 |
+| R7 | Checks that another one has replaced: they failed, or their answer was no good one | 10,000 each | 25,003 and 24,799 |
+| R7 | Doubts and releases that the user ended | 20,000 and 6,000 | 45,512 and 13,101 |
+| A1 | Ends by path A, B and C | 8,500, 12,000 and 9,500 | 16,209, 22,698 and 17,798 |
+| A1 | Doubts and releases that are left at the end | 7,000 and 900 | 18,435 and 3,055 |
+| A1 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 102,264 and 4,815 |
+| A1 | Reports before the result, and wrong reports | 750 and 12,000 | 1,510 and 25,842 |
+| A1 | Commands offered in doubt, and sent after it | 13,000 and 6,500 | 23,556 and 12,989 |
+| A2 | Path A, B, C, and no way out | 28,000, 14,000, 2,700 and 4,300 | 57,727, 27,937, 5,569 and 8,771 |
+| A2 | An end within 1 µs of a limit | 7,500 | 15,856 |
+| A2 | The end and an answer at the same time | 1,600 | 3,297 |
+| A3 | Path A, and path B | 30,000 and 6,000 | 52,644 and 17,183 |
+| A3 | One release is enough, because it began after the report | 3,600 | 7,268 |
+| A3 | The release after the report fails | 6,000 | 12,172 |
+| A3 | Reports before the result, and in the turn of the rebuild | 10,000 and 3,700 | 21,504 and 7,957 |
+| A3 | Reports that nobody read for 1 s, and reports among lost events | 3,300 and 4,000 | 6,856 and 8,332 |
+| A3 | The thread sleeps through the 2,000 ms | 6,000 | 13,175 |
+
+- **Seeds:** CI uses `0x4D420B35`. The final code also passed with the seeds `1`, `20261230`, `3735928559` and `1592590965`, each with 100,000 cases for every property of both files and for H11.
+- **Not counted:** A2 leaves out 407 cases in which two results are possible, because the evidence and the limit are too close for a model that does not know the order of the turns. A3 leaves the times out in 18,777 cases in which the thread slept in the middle of a step, and still checks the result. Nothing is filtered before a case runs.
+- **Shrinking:** no failing case is left. The line in `recovery_properties.regressions` comes from seed `20261230` under Master Task 007.6.1 and is an error of the books: they counted checks that nobody waited for any more ([L1](phase-1b3-s6-design.md#what-the-reviews-of-the-correction-found)).  The two lines that S6 added to `properties.regressions` are errors of the books and not of the product: a good report that the books forgot after a report about something else, and a check on a locked phone that they took for a good one. The line in `actor_recovery_properties.regressions` comes from seed `1592590965` and is an error of A3: its model did not know that a sleep in the first check of a new connection costs that connection too. The line in `actor_start_properties.regressions` comes from seed `20261230` and is an error of a test of S5, which fails on `main` with the same case. The five minutes of a locked phone begin when the phone refuses. The test counted them from the end of the call to connect, but the first release was refused 1 ms later.
+- **To run one again:** `RETRY_SEED=1 RETRY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test actor_recovery_properties a1 -- --nocapture`.
+
+**What S6 added to the older properties.** The long replays go on after a doubt, because it can end now. H4, P3 and P8 of the older files accept the end of a doubt only with a proof that a judge has found. The world of S5 with an hour of mixed faults, and the worlds of the actor, answer the questions of the state.
+
+### Older tests that changed in step S6
+
+The 1,286 tests of `main` are all still there, one with a new name. No limit became wider. A test that said "nothing ends a doubt" now says what ends it.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `cleanup.rs`: `ki_18_the_new_backend_ends_the_request_of_the_old_one`, now `ro_01_the_new_backend_does_not_end_what_the_old_one_owes` | The success of B ends what A owed | It does not, and neither does an hour | ADR-0012. The old name said itself that the maintainer had to decide. |
+| `cleanup.rs`: `p1b2_cl_02_…` | "The doubt stays" at the end | The release that counts and the check after it end the doubt | Path A |
+| `lifecycle.rs`: `a_reported_end_alone_does_not_remove_the_doubt` (was without "alone"), `events.rs`: `an_end_among_lost_events_…` | The end was reported, and nothing followed | The release after it is held back, and the doubt stays | Path A would end it otherwise |
+| `actor_slots.rs`: `case_08_an_overwritten_end_does_not_end_the_doubt` | The report was noted, input stayed closed | Input opens if the last report is about this command, and only then | Path A |
+| `actor_lost_events.rs`: `rt_04_26_busy_…` | The doubt stays for all commands | It ends for the long press, which reports its end later. Two releases then. | Path A, KI-38 |
+| `actor_overflow.rs`: `an_overflow_while_the_press_is_running`, `actor_gestures.rs`: `news_during_the_gesture_count_at_once` | Exactly one release | One more if the end was reported | KI-38 |
+| `retry_second_review.rs`: `in_doubt_a_final_error_of_the_release_keeps_the_link` | The link closes when the end is reported | After one more release | KI-38 |
+| `actor_looks.rs`: `a_stop_and_another_target_take_the_command_back_at_once`, `fix_review.rs` (3) | Input opens with the new target | First the user has to answer for the release that the old backend owes | ADR-0012 |
+| `properties.rs`: P8, P10; `hardening_properties.rs`: H4; the worlds of `actor_properties.rs` and `heartbeat_properties.rs` | A doubt never ends | Never without a proof in the books of a judge. The case ends then, and enough cases must have none. P10 also repeats answers and forbids a second question. | S6 |
+| `actor_properties.rs`: the long runs | A new process after every doubt | Only if the user cannot end it | S6 |
+| Hashes in `scenarios.rs`, `actor_properties.rs`, `retry_properties.rs` | — | New | New fields in the state, a second release after a reported end, and the answers of the user. For `scenarios.rs`, the effects and their times are the same as before. |
+| Many lines | — | `longest_us: None`, `isolation: NotGuaranteed` | New fields of two events of the actor |
+| `actor_start_properties.rs`: `the_limits_hold_whatever_happens` | Five minutes from the end of the call to connect | From the refusal, if the first release was refused | An error of the test, see "Shrinking" above. The limit is the same. |
+| `support/rig.rs`, `support/mod.rs` | Each turn looked through all ends that were ever submitted, and the state was copied more often than needed | A count for each gesture, and no needless copy | [Time of CI](#with-step-s6). The assertions are the same. |
+
+**Under Master Task 007.6.1** (CR-55 and the reviews after it). No case, seed, limit or test was removed.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `actor_races.rs`: `rt_04_03_every_event_at_every_point_of_the_actor` | 7 kinds of places | 8 | The question about the limit is a place of its own, and it was the one with the defect |
+| `scenarios.rs`: `a_recorded_trace_…` | Old hash | New hash | The text of the state shows two epochs for the confirmed target, and no longer `true`. With the old text for this field the hash is the old one. |
+| `actor_properties.rs`: `an_hour_of_faults_replays_to_the_same_trace` | Old hash | New hash | The first look reads the clock once more for each command, and the test counts these reads as places. The old code with one unused read has the new hash too. |
+| `recovery.rs`, one test about both parts | A closure that built its situation | A function for several tests | The new tests need the same situation |
+| The books, the past and the world (`support/`) | Accepted more than ADR-0013 allows | Stricter | [Findings](phase-1b3-s6-design.md#what-the-reviews-of-the-correction-found) B1 to B5, G3, J2, K1, K2, L1 |
 
 ## Mutation tests of the orchestrator
 
@@ -770,6 +883,83 @@ Run on 2026-12-30 in copies outside the repository, with the stages of the corre
 - **Equivalent among the older ones:** the one of the section before.
 - Two mutants did not compile at first. They were corrected and then killed.
 
+### Mutation tests of step S6
+
+Run on 2026-12-30 and 2026-12-31 in copies outside the repository. The first stage has the tests of S6 and the cleanup. A mutant that lives on meets every test of the crate. The copy without a mutation passed with the same settings.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| Wrong origin of a release | 5 | 5 | 0 | 0 |
+| A doubt or a pending release ends too early | 8 | 8 | 0 | 0 |
+| The second release is missing, or is a wrong one | 5 | 5 | 0 | 0 |
+| The answer of an older attempt counts | 2 | 2 | 0 | 0 |
+| One microsecond around each time | 7 | 7 | 0 | 0 |
+| A question or an answer that is over | 5 | 4 | 1 | 0 |
+| One statement is missing | 5 | 5 | 0 | 0 |
+| No limit is zero, or an overflow is a time | 8 | 6 | 2 | 0 |
+| Isolation that nobody has proved | 6 | 5 | 0 | 1 |
+| Path B costs nothing, or twice | 7 | 3 | 3 | 1 |
+| Input opens for a wrong reason | 4 | 3 | 1 | 0 |
+| The fixes from the four reviews | 36 | 23 | 5 | 8 |
+| Other lines of the three paths and the public status | 36 | 29 | 6 | 1 |
+| **All** | **134** | **105** | **18** | **11** |
+
+**The 18 gaps.** None hid a defect in the code. The tests did not ask for: the end of a question after its answer, a limit that is too large for the clock, the limit of a command that never got an answer, a rebuild without an attempt that is left, its one place in the window and its one charge, the target after the end of a doubt, the public status on a link that ends or has no events and while a session stops (3), the newest of two answers in the inbox, a new question right after missing metrics, an answer that outlives a lock or the picture, a question in the middle of a turn, a question while a check is owed, the number of a choice before the first connection, and the report when a session ends with the release of an older one.
+
+**The 11 equivalent ones.** Reading the code was wrong once in each direction, so it is no evidence. Each reason below stood as an assertion in a copy of the code, which ran through every test of the crate (random runs with 3,000 cases) and through both recovery properties with 30,000 cases and another seed. No assertion failed. The same method showed that "an empty answer stays" is not equivalent. It is one of the 18.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| The isolation of the last connection stays | It is read only while a connection stands, and `Connected` has replaced it then |
+| The rebuild is charged twice | `charge()` counts only an attempt that is under way, and none is at that moment. Three new mutants change the numbers themselves and are killed. |
+| An early end from another session begins path A | While a connection stands and the session runs, the end of a command belongs to that connection. Older reports do not get so far. |
+| A release that this turn asks for does not count | Without an unknown result in the same turn, that release needs an open gate, and input is closed in doubt |
+| Only a good report stops the call | A report beside losses is no good one. The losses close input in the same turn, and the last look refuses the call for that reason. |
+| The proof counts in a session that ends, or on a connection without checks (2) | The end of the same turn removes it again, and no check begins there |
+| The confirmed release stays after its answer is used, and path A forgets it (2) | A proof of the backend and an answer about a release never exist together: the doubt and the release have the same origin, and nobody is asked about a release that its own backend can make |
+| Path A counts a release from before | A check begins only after the newest release, and a failed release removes everything |
+| The question stays open beside path A | The end of the same turn takes it back, because the state does not want it any more |
+
+**Run again after the new tests were written:** the 18 are killed. The copy without a mutation and the equivalent mutants also meet every test of the crate as it is at the end. The [pull request](https://github.com/cnfzon/mirrorbridge/pull/14) has the result, because that run is longer than CI.
+
+### Mutation tests of the correction (CR-55)
+
+Run on 2026-12-31 for Master Task 007.6.1 with the same runner, in copies outside the repository. 82 mutants are new. 59 mutants of step S6 ran again, because their lines or their tests have changed. The copy without a mutation passed with the same settings.
+
+| Group | Mutants | Killed at first | Killed by a new test | Equivalent |
+|---|---|---|---|---|
+| CR-55: when the backend is asked, what counts as the answer, and what the last look sees | 27 | 25 | 0 | 2 |
+| Condition 5: for which connection and picture the target is confirmed | 21 | 16 | 2 | 3 |
+| A confirmed release ends without its check, or with an older one | 6 | 5 | 0 | 1 |
+| A bad check uses the answer up, and only the right one | 23 | 19 | 4 | 0 |
+| A reported end outlives a failed release only on its connection and for its command | 5 | 5 | 0 | 0 |
+| Mutants of step S6, again | 59 | 52 | 1 | 6 |
+| **All** | **141** | **122** | **7** | **12** |
+
+The first mutant is the defect of the external review itself: the question after the last look.
+
+**The seven gaps.** None hid a defect in the code. The tests did not ask:
+
+- whether the choice of another target ends the confirmation at once,
+- which obstacle the state names for its own release,
+- whether abilities from before a change use the answer up,
+- whether a replaced check without an answer counts as stale,
+- whether a check from before a running release uses the answer up,
+- whether the counter shows a replaced check,
+- whether an answer ends with the picture if no new receiver starts. A test of step S6 had covered this. Since the correction, the number of the new receiver alone ends the answer there, so that test no longer noticed.
+
+**The six new equivalent ones.** Each reason stood as an assertion in a copy of the code, and the tests ran through it. The other six are in the table of step S6, and their reasons went through the same run.
+
+| Equivalent mutant | Why nothing can show it |
+|---|---|
+| The last answer about the limit counts, whatever is called | A command starts only after a question about itself |
+| Any call takes the answer about the limit away | No other call begins while a command waits whose limit is known |
+| The check after the answer needs any confirmation, or none (2) | Whatever ends the confirmation of the target also ends the answer for another reason |
+| The replaced target keeps the confirmation | The choice has ended it already, and nobody can confirm while the old target leaves |
+| A check from before the release is enough for the release | A release takes the running check away, and none begins before the release has ended |
+
+**Run again at the end.** The last of the seven gaps came from a mutant whose own lines had not changed, only the behavior around its test. So the other 73 mutants of step S6 run again too. The equivalent ones and the copy without a mutation also meet every test of the crate, as in step S6. The [pull request](https://github.com/cnfzon/mirrorbridge/pull/14) has both results, because these runs are longer than CI.
+
 ## Structure of CI
 
 Changed on 2026-12-29 for Master Task 007.4.2, after a decision of the maintainer (option B). No command, test, case or seed was removed.
@@ -853,6 +1043,29 @@ Minutes of each job. The three commits after the split have the same workflow, a
 - **The runner matters more than the code:** the same programs took between 16.0 and 28.2 minutes in the three Linux jobs of `58a456e`.
 - **Margin:** the slowest Linux job used 64% of its 50 minutes, and Windows at most 69% of its 110. No limit was changed.
 - **One test uses one core for more than two minutes:** `an_overflow_without_an_end_stays_bounded` in `actor_overflow`, 117 to 135 s, older than S5. `cargo test` starts one program after the other, so three cores wait for it.
+
+### With step S6
+
+The first run of the step that reached the tests, [run 52856504688](https://github.com/cnfzon/mirrorbridge/actions/runs/52856504688) of `fca172b`. Same workflow, same limits. Two runs before it, of `09115eb` and `551f071`, had failed in "Format and Clippy": a program of the isolation script that must not compile failed for a wrong reason, because it used an old name. `fca172b` corrected the script.
+
+| Run of | Default | No default features | `test-fixtures` | Windows |
+|---|---|---|---|---|
+| `fca172b` | 25.0 | 22.5 | 34.5 | **Stopped at 110, `BLOCKED`** |
+| `67d9c5c`, with the three changes below | 18.3 | 24.5 | 24.6 | 62.1 |
+| `885d87e`, the correction (CR-55) | 29.2 | 25.2 | 33.5 | 109.9 |
+
+- **Windows did not finish.** Two of the three test runs passed in 45.1 and 37.3 minutes, and the third was still running at the limit. No test failed. The runner needed 1.4 to 1.6 times as long for the older programs as the slowest one of S5. The new files of S6 took about 2 minutes of each run, and the older files about 7% longer than before.
+- **The limit stays, and so does the single Windows job.** The maintainer keeps both. So the tests became faster, with the same cases, seeds and assertions:
+
+| Change | Effect, measured on one cloud VM with Linux |
+|---|---|
+| The world of the actor counts the open ends of each gesture. Before, it looked through all ends that were ever submitted, after each transition. | `actor_overflow` 3.7 s, before 120 to 136 s |
+| No copy of the state where the old one can be moved | `actor_recovery_properties` with the next row 27 s, before 45 s |
+| `[profile.test]` with `opt-level = 3` and `codegen-units = 1`, before 2 and the default. Overflow checks and debug assertions stay on, and the release profile is the same. | `actor_properties` 200 s, before 245 s. `properties` 95 s, before 114 s. Compiling takes longer. |
+
+- All 1,429 tests passed after the first two changes, with the same hashes of the traces. The two longest property files passed after the third. CI and the fresh clone run everything with all three.
+- **`885d87e` passed on Windows seven seconds before the limit.** The runner was slow: the test files that had not changed since `67d9c5c` took 1.76 times as long as in the run before. The new random runs of the correction (H11 and R7) account for about 100 s of 101 minutes of tests. So a run on a slow runner can still end as `BLOCKED`. The table below has the ways out that the maintainer can choose.
+- The remark about `an_overflow_without_an_end_stays_bounded` in the section on S5 is history now.
 
 ### Next steps, not done
 

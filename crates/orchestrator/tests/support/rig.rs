@@ -11,12 +11,14 @@ use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ConnectContext,
-    ControlCommand, ControlError, ControlState, CoordinateMode, Delivery, DeviceMetrics, ErrorKind,
-    HealthReport, InputGate, OperationIsolation, Orientation, Phase, Reliability, SessionLifecycle,
+    BackendEventKind, BackendKind, Capabilities, Clock, CommandAck, CommandEnvelope,
+    CommandIdentity, ConnectContext, ControlCommand, ControlError, ControlState, CoordinateMode,
+    Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, OperationIsolation, Orientation,
+    Phase, Reliability, SessionLifecycle,
 };
 use mirrorbridge_control::mock::{
     Fault, MockBackend, MockHandle, MockScript, Sleep, TraceStep, VirtualClock,
@@ -26,13 +28,19 @@ use mirrorbridge_orchestrator::{
     inbox, reduce_batch, Actor, ClosingCause, CommandOutcome, CommandResult, ControlEvent,
     ControlTarget, Crop, Effect, Event, EvidenceSupport, Frame, GeometrySnapshot, InboxSender,
     InputIdentity, OrientationReading, OrientationRecords, OrientationSource, PipelineHealth,
-    Ports, Refusal, Report, SenderAppearance, State, StreamEvent, Subsystem, TargetConfirmation,
-    Timer, Transition, Turn, UiEvent, UserEvent,
+    Ports, RecoveryConfirmation, RecoveryQuestion, Refusal, Report, SenderAppearance, State,
+    Statements, StreamEvent, Subsystem, TargetConfirmation, Timer, Transition, Turn, UiEvent,
+    UserEvent,
 };
 
+#[path = "past.rs"]
+pub mod past;
+
+use past::Fact;
+
 use crate::support::{
-    acknowledgement, area, capabilities, check_invariants, dpi, target, ALL_VERIFIED,
-    E1_ON_REQUEST, MS, PORTRAIT_FRAME, SESSION, VERSIONS,
+    acknowledgement, area, capabilities, check_invariants, dpi, is_from_the_check, target,
+    ALL_VERIFIED, E1_ON_REQUEST, MS, PORTRAIT_FRAME, SESSION, VERSIONS, YES,
 };
 
 /// A method of the backend.
@@ -171,6 +179,8 @@ pub enum Deed {
     Ready,
     /// The link to the phone is gone.
     Gone,
+    /// The user answered a question about the past.
+    Answered,
 }
 
 /// What a backend does that ignores its own time limits.
@@ -207,6 +217,42 @@ pub struct Failure {
     pub kind: ErrorKind,
 }
 
+/// Submitted ends without a result, and how many of them each gesture has. The count is here
+/// because looking through all of them after each transition took minutes in the long tests.
+#[derive(Default)]
+struct Ends {
+    inputs: HashMap<InputIdentity, Option<u64>>,
+    in_gesture: HashMap<u64, usize>,
+}
+
+impl Ends {
+    fn insert(&mut self, input: InputIdentity, gesture: Option<u64>) {
+        assert_eq!(
+            self.inputs.insert(input, gesture),
+            None,
+            "an input ID is new"
+        );
+        if let Some(gesture) = gesture {
+            *self.in_gesture.entry(gesture).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, input: &InputIdentity) {
+        let Some(gesture) = self.inputs.remove(input).flatten() else {
+            return;
+        };
+        let left = self.in_gesture.get_mut(&gesture).expect("it was counted");
+        *left -= 1;
+        if *left == 0 {
+            self.in_gesture.remove(&gesture);
+        }
+    }
+
+    fn has(&self, gesture: u64) -> bool {
+        self.in_gesture.contains_key(&gesture)
+    }
+}
+
 /// Everything that the test, the ports and the backend share.
 #[derive(Default)]
 pub struct Stage {
@@ -218,12 +264,21 @@ pub struct Stage {
     /// The same for the look that ended in a refusal.
     pub refusals: Vec<(usize, CommandIdentity, Refusal)>,
     pub calls: Vec<(u64, Method, Mark)>,
+    /// What the judge of the past needs beside the journal.
+    pub past: Vec<past::Entry>,
+    turn_count: usize,
+    /// The rig began with a state that already had a past.
+    pub is_resumed: bool,
+    /// The user or the backend of this test says something that is not true.
+    pub is_untrue: bool,
     /// How often the actor polled the future of a call.
     pub call_polls: usize,
     active: Option<Method>,
     pub overlaps: u32,
     /// The time of the last turn.
     turned_us: u64,
+    /// The newest abilities that the connection has mentioned, on connecting or as news.
+    revision: u64,
     /// When the last health check and the last release began: not before the last turn, and not
     /// after the mock was called. The test may move the clock in between.
     began_us: [(u64, u64); 2],
@@ -274,6 +329,20 @@ pub struct Stage {
     pub metrics_fail: Option<Result<(), ErrorKind>>,
     /// The metrics that every read finds instead of those of the mock, without any event.
     pub metrics_are: Option<DeviceMetrics>,
+    /// What the backend declares from now on instead of the word of its script. One object can
+    /// serve several connections.
+    pub isolation_is: Option<OperationIsolation>,
+    /// The same for the longest time of each command.
+    pub limit_of: Option<fn(&ControlCommand) -> Option<Duration>>,
+    /// Happens while the backend is asked for that time, also beside a `hook`.
+    pub on_question: Option<Hook>,
+    /// How often the actor asked for that time.
+    pub questions: usize,
+    /// How often the actor asked the backend or a port for anything else that has no `Point`.
+    pub getters: usize,
+    /// The last question that no call has followed: how many commands were dispatched until then,
+    /// and what it was about.
+    question: Option<(usize, ControlCommand)>,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -283,7 +352,7 @@ pub struct Stage {
     pub scripts: VecDeque<MockScript>,
     pub phones: Vec<MockHandle>,
     /// Submitted ends that have no result yet, with their gestures.
-    ends_of: HashMap<InputIdentity, Option<u64>>,
+    ends_of: Ends,
     /// The gestures of the submitted movements.
     moves_of: HashMap<InputIdentity, u64>,
     /// The next backends cannot be created.
@@ -323,6 +392,8 @@ pub enum Point {
     Preparing,
     /// The actor has looked at the clock and is about to call `connect`.
     Calling,
+    /// The backend is asked how long a command can act. Its own code runs, and that takes time.
+    Asked,
     /// A call of the backend is about to begin.
     Called(Method),
     /// The future of a command was polled and is still pending. No waker of the inbox or the
@@ -353,6 +424,38 @@ impl Stage {
     /// When the last health check began.
     pub fn check_began_us(&self) -> u64 {
         self.began_us[0].1
+    }
+
+    /// Only one command waits at a time, so the question is about the newest one. Nobody asks
+    /// twice about the same command.
+    fn asked(&mut self, command: &ControlCommand) {
+        if self.is_quiet {
+            return;
+        }
+        self.questions += 1;
+        let dispatched = self.dispatches.len();
+        let last = self.question.replace((dispatched, command.clone()));
+        let is_new = last.is_none_or(|(before, _)| before < dispatched);
+        assert!(is_new, "asked twice about one command");
+    }
+
+    /// The backend was asked about the command that waits for its start.
+    pub fn has_asked(&self) -> bool {
+        let last = self.question.as_ref();
+        last.is_some_and(|(dispatched, _)| *dispatched == self.dispatches.len())
+    }
+
+    /// The backend was asked about this command, and about no other one since.
+    fn was_asked(&mut self, command: &ControlCommand) {
+        if self.is_quiet {
+            return;
+        }
+        let expected = (self.dispatches.len(), command);
+        let last = self.question.take();
+        let last = last
+            .as_ref()
+            .map(|(dispatched, about)| (*dispatched, about));
+        assert!(last == Some(expected), "started without its own question");
     }
 }
 
@@ -540,21 +643,31 @@ macro_rules! visit {
 #[async_trait]
 impl ControlBackend for Watched {
     fn kind(&self) -> BackendKind {
+        enter(&self.shared).getters += 1;
         self.inner.kind()
     }
 
     fn capabilities(&self) -> Capabilities {
+        enter(&self.shared).getters += 1;
         self.inner.capabilities()
     }
 
     async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {
         reach(&self.shared, Point::Calling);
-        visit!(
+        let called = Fact::Connecting(context.control_epoch);
+        enter(&self.shared).fact(self.clock.now_us(), called);
+        let result = visit!(
             self,
             Method::Connect,
             |s| s.connect,
             self.inner.connect(context)
-        )
+        );
+        if result.is_ok() {
+            let isolation = self.operation_isolation();
+            let now = self.clock.now_us();
+            enter(&self.shared).fact(now, Fact::Connected(isolation));
+        }
+        result
     }
 
     async fn health_check(&mut self) -> Result<HealthReport, ControlError> {
@@ -641,7 +754,28 @@ impl ControlBackend for Watched {
     }
 
     fn operation_isolation(&self) -> OperationIsolation {
-        self.inner.operation_isolation()
+        let mut stage = enter(&self.shared);
+        stage.getters += 1;
+        let other = stage.isolation_is;
+        drop(stage);
+        other.unwrap_or_else(|| self.inner.operation_isolation())
+    }
+
+    fn longest_operation(&self, command: &ControlCommand) -> Option<Duration> {
+        let (other, on_question) = {
+            let mut stage = enter(&self.shared);
+            stage.asked(command);
+            (stage.limit_of, stage.on_question.take())
+        };
+        reach(&self.shared, Point::Asked);
+        if let Some(mut on_question) = on_question {
+            on_question(Point::Asked, &self.shared);
+            enter(&self.shared).on_question.get_or_insert(on_question);
+        }
+        other.map_or_else(
+            || self.inner.longest_operation(command),
+            |limit_of| limit_of(command),
+        )
     }
 }
 
@@ -743,6 +877,7 @@ impl Watched {
             };
             stage.starts.push(start);
             stage.finish_waker = None;
+            stage.was_asked(&command.command);
         }
         let visit = Visit::begin(self, Method::Execute(identity));
         if is_aimed(&command.command) {
@@ -845,11 +980,12 @@ fn send(shared: &Shared, event: Event) {
 }
 
 impl Ports for Desk {
-    fn backend(&mut self, _: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
+    fn backend(&mut self, target: &ControlTarget) -> Result<Box<dyn ControlBackend>, ErrorKind> {
         let mut stage = enter(&self.shared);
         if let Some(kind) = stage.no_backend {
             return Err(kind);
         }
+        stage.fact(self.clock.now_us(), Fact::Backend(*target));
         let script = stage.scripts.pop_front().unwrap_or(MockScript {
             capabilities: capabilities(self.mode),
             ..MockScript::default()
@@ -870,7 +1006,10 @@ impl Ports for Desk {
     }
 
     fn orientations(&mut self) -> [Option<OrientationReading>; 2] {
-        let orientation = enter(&self.shared).orientation;
+        let mut stage = enter(&self.shared);
+        stage.getters += 1;
+        let orientation = stage.orientation;
+        drop(stage);
         let observed_us = self.clock.now_us();
         let reading = orientation.map(|orientation| OrientationReading {
             source: OrientationSource::Interface,
@@ -887,6 +1026,24 @@ impl Ports for Desk {
         let (stops, shows, latency) = {
             let mut stage = enter(&self.shared);
             stage.performed.push((now, effect));
+            let fact = match effect {
+                Effect::AskRecovery(question) => Some(Fact::Asked(question)),
+                Effect::WithdrawRecovery { request_id, .. } => Some(Fact::Withdrawn(request_id)),
+                Effect::Report(Report::DoubtEnded(path)) => Some(Fact::Ended(path)),
+                Effect::Report(Report::ReleaseConfirmed) => Some(Fact::Confirmed),
+                _ => None,
+            };
+            if let Some(fact) = fact {
+                stage.fact(now, fact);
+            }
+            if let Effect::AskRecovery(_) = effect {
+                let session = stage.state.snapshot().map(|view| view.session_id);
+                let epochs = (stage.state.stream_epoch(), stage.state.control_epoch());
+                let (session, stream) = session.zip(epochs.0).expect("a session");
+                let control = epochs.1.expect("a connection");
+                let needed = TargetConfirmation::for_test(session, stream, control);
+                stage.fact(now, Fact::AskedFor(needed));
+            }
             (
                 stage.receiver_stops,
                 stage.shows_geometry,
@@ -974,6 +1131,33 @@ impl Ports for Desk {
                 if let Some(failure) = failure(&stage, events.len(), event, now_us) {
                     stage.failures.push(failure);
                 }
+                if let Event::TargetConfirmed(confirmation) = event {
+                    stage.fact(now_us, Fact::Looked(*confirmation));
+                }
+                if let Some(revision) = mentioned(event) {
+                    let is_new = matches!(
+                        event,
+                        Event::Control {
+                            event: ControlEvent::Connected { .. },
+                            ..
+                        }
+                    );
+                    stage.revision = if is_new {
+                        revision
+                    } else {
+                        stage.revision.max(revision)
+                    };
+                }
+                if let Some(fact) = learned(event, now_us, stage.revision) {
+                    let has = |stage: &Stage, own| stage.past.iter().any(|e| e.fact == own);
+                    if let Fact::Reported(command) = fact {
+                        // Path A begins, so the connection has to prove itself again.
+                        if has(&stage, Fact::Unknown(command)) && !has(&stage, fact) {
+                            stage.look(now_us, Look::Test(Act::Unproven));
+                        }
+                    }
+                    stage.fact(now_us, fact);
+                }
                 stage
                     .journal
                     .extend(heard(event).map(|note| (now_us, note)));
@@ -994,6 +1178,17 @@ impl Ports for Desk {
         }
         let mut stage = enter(&self.shared);
         stage.turns.push(*turn);
+        stage.turn_count += 1;
+        // What ends comes before the next command, and what begins comes after it closes.
+        let command = |state: &State| state.doubt().map(|doubt| doubt.command());
+        let doubts = (command(&stage.state), command(state));
+        let owners = (stage.state.release_owner(), state.release_owner());
+        if doubts.0.is_some() && doubts.0 != doubts.1 {
+            stage.fact(turn.now_us, Fact::Doubt(None));
+        }
+        if owners.0.is_some() && owners.0 != owners.1 {
+            stage.fact(turn.now_us, Fact::Owes(None));
+        }
         let results = state.results().iter().map(|result| (turn.now_us, *result));
         stage.results.extend(results);
         for result in state.results() {
@@ -1009,9 +1204,9 @@ impl Ports for Desk {
                 CommandOutcome::NotSent(refusal) => !matches!(refusal, Refusal::GateClosed(_)),
                 _ => false,
             };
-            let is_end = stage.ends_of.contains_key(&result.input);
+            let is_end = stage.ends_of.inputs.contains_key(&result.input);
             let gesture = stage.moves_of.remove(&result.input);
-            let has_end = gesture.is_some() && stage.ends_of.values().any(|g| *g == gesture);
+            let has_end = gesture.is_some_and(|gesture| stage.ends_of.has(gesture));
             if is_loss && (is_end || has_end) {
                 stage.journal.push((turn.now_us, Note::LostEnd));
             }
@@ -1023,6 +1218,12 @@ impl Ports for Desk {
         if std::mem::replace(&mut stage.was_open, open) != open {
             stage.gates.push((turn.now_us, open));
             stage.journal.push((turn.now_us, Note::Gate(open)));
+        }
+        if doubts.1.is_some() && doubts.0 != doubts.1 {
+            stage.fact(turn.now_us, Fact::Doubt(doubts.1));
+        }
+        if owners.1.is_some() && owners.0 != owners.1 {
+            stage.fact(turn.now_us, Fact::Owes(owners.1));
         }
         let ended = |state: &State| {
             let view = state.snapshot()?;
@@ -1038,6 +1239,86 @@ impl Ports for Desk {
         stage.state = state.clone();
         drop(stage);
         reach(&self.shared, Point::Transitioned);
+    }
+}
+
+/// The abilities that a new connection has, or that its backend reports as news.
+fn mentioned(event: &Event) -> Option<u64> {
+    let Event::Control { event, .. } = event else {
+        return None;
+    };
+    match event {
+        ControlEvent::Connected { capabilities, .. } => Some(capabilities.capability_revision),
+        ControlEvent::Observed(snapshot) => match snapshot.capabilities.latest.as_ref()?.kind {
+            BackendEventKind::CapabilitiesChanged {
+                capability_revision,
+            } => Some(capability_revision),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What an event says about a command in doubt or about a check.
+fn learned(event: &Event, now_us: u64, revision: u64) -> Option<Fact> {
+    let Event::Control {
+        session_id,
+        control_epoch,
+        event,
+    } = event
+    else {
+        return None;
+    };
+    let identity = |sequence| CommandIdentity {
+        session_id: *session_id,
+        control_epoch: *control_epoch,
+        sequence,
+    };
+    match event {
+        ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::Unknown,
+            ..
+        } => Some(Fact::Unknown(identity(*sequence))),
+        ControlEvent::StateRead {
+            result: Ok(reading),
+            ..
+        } if reading.health.device_locked == Some(true) => Some(Fact::FoundLocked),
+        ControlEvent::StateRead {
+            began_us, result, ..
+        } => {
+            let is_good = result.as_ref().is_ok_and(|reading| {
+                let mode = reading.capabilities.coordinate_mode;
+                let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
+                let is_known = metrics.is_some_and(|metrics| metrics.validate().is_ok());
+                let is_complete = !mode.accepts_absolute() || mode.accepts_relative() || is_known;
+                let is_new = reading.capabilities.capability_revision >= revision;
+                is_complete && is_new && is_from_the_check(&reading.health, *began_us, now_us)
+            });
+            (!is_good).then_some(Fact::BadCheck(*began_us))
+        }
+        ControlEvent::HealthChecked {
+            began_us,
+            health,
+            capability_revision,
+            ..
+        } => {
+            let is_new = *capability_revision >= revision;
+            let is_good = is_new && is_from_the_check(health, *began_us, now_us);
+            (!is_good).then_some(Fact::BadCheck(*began_us))
+        }
+        // Among lost events, the report is no proof.
+        ControlEvent::Observed(snapshot)
+            if snapshot.operation.new_events > 0 && snapshot.lost_events == 0 =>
+        {
+            match snapshot.operation.latest?.kind {
+                BackendEventKind::OperationEnded { command_sequence } => {
+                    Some(Fact::Reported(identity(command_sequence)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1058,6 +1339,7 @@ fn heard(event: &Event) -> Option<Note> {
             sequence,
             delivery,
             error,
+            ..
         } => {
             let identity = CommandIdentity {
                 session_id: *session_id,
@@ -1092,6 +1374,7 @@ fn failure(stage: &Stage, events: usize, event: &Event, at: u64) -> Option<Failu
                 sequence,
                 delivery,
                 error,
+                ..
             },
     } = event
     else {
@@ -1212,6 +1495,7 @@ impl Rig {
         change(&mut script);
         let clock = VirtualClock::new();
         clock.advance_to(start_us);
+        let is_resumed = state != State::new();
         let (outbox, inbox) = inbox();
         let shared: Shared = Arc::new(Mutex::new(Stage {
             hides_lock: false,
@@ -1223,6 +1507,7 @@ impl Rig {
             orientation: Some(Orientation::Portrait),
             scripts: VecDeque::from([script]),
             outbox: Some(outbox.clone()),
+            is_resumed,
             ..Stage::default()
         }));
         let late_us = Arc::new(Mutex::new(0));
@@ -1480,6 +1765,48 @@ impl Rig {
         )));
     }
 
+    /// The user confirms the target, if there is something to look at.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn confirm_if_connected(&self) {
+        let state = self.state();
+        if state.stream_epoch().is_some() && state.control_epoch().is_some() {
+            self.confirm();
+        }
+    }
+
+    /// What the user is asked now.
+    pub fn question(&self) -> Option<RecoveryQuestion> {
+        self.state().recovery()?.question
+    }
+
+    /// The user answers a question.
+    pub fn answer_recovery(
+        &self,
+        question: RecoveryQuestion,
+        operation: Statements,
+        release: Statements,
+    ) {
+        let answer = RecoveryConfirmation::new(question, operation, release);
+        let is_complete = |own: Statements| own.is_affected_phone && own.has_stopped;
+        let now = self.now();
+        self.stage().fact(
+            now,
+            Fact::Answered {
+                question,
+                operation: question.operation().is_some() && is_complete(operation),
+                release: question.release().is_some() && is_complete(release),
+            },
+        );
+        self.note(Deed::Answered);
+        self.send(Event::RecoveryConfirmed(Box::new(answer)));
+    }
+
+    /// The user looks at the phone and confirms everything that is asked.
+    pub fn confirm_recovery(&self) {
+        let question = self.question().expect("a question");
+        self.answer_recovery(question, YES, YES);
+    }
+
     pub fn fault(&self, fault: Fault) {
         self.phone().inject(fault);
     }
@@ -1487,7 +1814,9 @@ impl Rig {
     // --- Commands -----------------------------------------------------------
 
     pub fn envelope(&self, gesture_id: Option<u64>, command: ControlCommand) -> CommandEnvelope {
-        let state = self.state();
+        let created_us = self.now();
+        let stage = self.stage(); // A copy of the state for each command costs too much.
+        let state = &stage.state;
         CommandEnvelope {
             session_id: self.session,
             control_epoch: state.control_epoch().unwrap_or(1),
@@ -1495,7 +1824,7 @@ impl Rig {
             capability_revision: state.capability_revision().unwrap_or(1),
             sequence: 0,
             gesture_id,
-            created_us: self.now(),
+            created_us,
             deadline_us: u64::MAX,
             command,
         }
@@ -1519,7 +1848,7 @@ impl Rig {
         }
         let envelope = Box::new(self.envelope(gesture_id, command));
         let event = Event::Command {
-            stream_epoch: self.state().stream_epoch().unwrap_or(1),
+            stream_epoch: self.stage().state.stream_epoch().unwrap_or(1),
             input_id: self.input_id,
             envelope,
         };
@@ -1717,6 +2046,11 @@ impl Rig {
             assert!(turn.events <= mirrorbridge_orchestrator::MAX_BATCH_EVENTS);
             assert!(turn.effects <= mirrorbridge_orchestrator::MAX_BATCH_EFFECTS);
         }
+        if !stage.is_resumed && !stage.is_quiet {
+            stage
+                .judge_past()
+                .unwrap_or_else(|broken| panic!("{broken}"));
+        }
     }
 
     /// The same inputs at the same times give the same state, without the actor.
@@ -1736,6 +2070,21 @@ impl Rig {
 }
 
 impl Stage {
+    /// The journal begins here. Nothing is left from before.
+    pub fn forget_journal(&mut self) {
+        self.journal.clear();
+        self.past.retain(|entry| {
+            use Fact::{Backend, Connected, Connecting, Looked};
+            matches!(
+                entry.fact,
+                Backend(_) | Connecting(_) | Connected(_) | Looked(_)
+            )
+        });
+        for entry in &mut self.past {
+            entry.index = 0;
+        }
+    }
+
     pub fn is_calling(&self) -> bool {
         self.active.is_some()
     }

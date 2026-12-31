@@ -1,0 +1,4 @@
+# Seeds of failing cases, run again before the new ones. This one was an error of the books and not
+# of the product: they counted checks that another one had already replaced, and one that answered
+# after the end of the link, and called the doubt overdue. Nobody waited for those answers.
+cc 2b90222779cfafa867f533fdb87fcc1a056da39630de1f90921e32b7e79a4a16 # shrinks to Case { isolation: false, turns: [Lose(None, true), Press, Checks(Hang), End(After(0)), End(After(1000000)), Checks(Good), Press, End(After(1000000)), Lock(true), Press, Press, Press, Look, Press, Press, Press, Look, LoseLink] }

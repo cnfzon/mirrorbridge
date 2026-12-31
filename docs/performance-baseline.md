@@ -1,6 +1,6 @@
 # Performance baseline
 
-CPU time of the orchestrator. The first two sections are the core at step S2, and the others are the actor, [step S3](#actor) and [step S4](#the-actor-before-and-after-step-s4), and both in [step S5](#step-s5-retries-and-reconnects). The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
+CPU time of the orchestrator. The first two sections are the core at step S2, and the others are the actor, [step S3](#actor) and [step S4](#the-actor-before-and-after-step-s4), and both in [step S5](#step-s5-retries-and-reconnects) and [step S6](#step-s6-the-recovery). The core was measured on 2026-12-27 on the branch of P1B-3, step S2, after the fixes of the [external review](phase-1b3-s2-design.md#15-external-review-of-2026-12-27). It is a reference to notice regressions. **It is not the latency of a tap or of the picture**, which needs a phone, a network and the adapters of later phases, and it is no result of the Windows target PC.
 
 | | |
 |---|---|
@@ -418,3 +418,86 @@ Measured again on 2026-12-30 on another CPU, an Intel Xeon at 2.10 GHz, for the 
 | Kinds of effects, candidates for the next deadline, counters, size of the inbox | As above | The same |
 
 The new flag of the schedule and the time of a call fit into bytes that were unused before.
+
+## Step S6: the recovery
+
+Measured on 2026-12-31 on an Intel Xeon at 2.10 GHz with 4 cores (shared cloud VM, Linux, `bench` profile). `main` (`cd7a3fa`) and the branch of step S6 ran alternately, five times each, and nothing else ran. Each value is the median of the five runs, and "Max" the highest value of all. **It is no latency on Windows, none of an iPhone and none of a network.** The other sections come from other CPUs, so compare only inside one section.
+
+### What the recovery costs
+
+`cargo bench -p mirrorbridge-orchestrator --bench recovery`. Before step S6 there was no such code, so there is no older value.
+
+| Transition | Median ns | P95 ns | P99 ns | Max ns | Samples per run |
+|---|---|---|---|---|---|
+| A result is unknown | 708 | 1,069 | 1,426 | 124,743 | 200,000 |
+| Nothing is due in doubt | 625 | 655 | 1,076 | 98,405 | 200,000 |
+| Next deadline in doubt (groups of 100) | 84 | 92 | 190 | 43,216 | 20,000 |
+| What the window shows (groups of 100) | 23 | 23 | 26 | 2,805 | 20,000 |
+| The end of another operation | 690 | 719 | 1,176 | 214,881 | 200,000 |
+| A: the end is reported | 722 | 758 | 1,240 | 172,746 | 200,000 |
+| B: the time is over | 1,002 | 1,042 | 1,655 | 104,198 | 200,000 |
+| C: the user is asked | 1,003 | 1,040 | 1,638 | 536,689 | 200,000 |
+| C: the user answers | 667 | 697 | 993 | 279,958 | 200,000 |
+| An answer that is used up | 228 | 233 | 263 | 121,415 | 200,000 |
+| The check ends the doubt | 729 | 743 | 1,052 | 184,588 | 200,000 |
+
+An hour in which nobody answers has 3,600 effects, one check for each second, and no new question. A replay of it needs 140 to 143 ms together with the world of the tests.
+
+### What everything else costs since then
+
+| Bench | Rows | Median of the ratios S6 / `main` | Lowest and highest ratio |
+|---|---|---|---|
+| `retry` | 18 | 1.05 | 1.02 and 1.09 |
+| `reducer` | 51 | 1.04 | 0.67 and 1.16 |
+| `actor` | 28 | 1.02 | 0.96 and 1.08 |
+
+| Operation | `main`, median ns | S6, median ns | S6, P95 ns | `main`, P99 ns | S6, P99 ns | S6, max ns | Samples per run |
+|---|---|---|---|---|---|---|---|
+| Transition: time only | 591 | 618 | 638 | 999 | 1,073 | 334,790 | 200,000 |
+| Transition: a new frame | 633 | 656 | 696 | 1,086 | 1,193 | 692,970 | 200,000 |
+| Transition: a command is dispatched | 692 | 705 | 740 | 1,169 | 1,330 | 132,754 | 200,000 |
+| Transition: a stale event | 245 | 251 | 260 | 318 | 360 | 261,699 | 200,000 |
+| Cleanup: a release returned | 624 | 660 | 766 | 1,039 | 1,278 | 2,106,339 | 200,000 |
+| Event snapshot with three events | 720 | 747 | 785 | 1,266 | 1,395 | 219,774 | 200,000 |
+| Next deadline (groups of 100) | 97 | 84 | 97 | 206 | 193 | 8,875 | 20,000 |
+| Admission of a command | 59 | 60 | 62 | 92 | 97 | 171,150 | 200,000 |
+| Queue: a command goes straight out | 855 | 888 | 935 | 985 | 1,677 | 590,188 | 200,000 |
+| One hour with probes, for each event | 787 | 839 | 923 | 814 | 957 | 1,131 | 200 |
+| An automatic start | 967 | 998 | 1,034 | 1,618 | 1,731 | 157,352 | 200,000 |
+| A failure plans the next start | 634 | 671 | 700 | 782 | 1,081 | 1,314,531 | 200,000 |
+| Poll without any work | 438 | 432 | 576 | 500 | 665 | 123,699 | 100,000 |
+| Batch with one event | 1,552 | 1,557 | 2,310 | 2,528 | 2,779 | 157,503 | 100,000 |
+| Batch with many closing reasons | 9,353 | 10,114 | 12,729 | 22,353 | 23,885 | 232,773 | 10,000 |
+| Send a command and start it | 3,649 | 3,797 | 4,248 | 5,708 | 9,145 | 40,739 | 10,000 |
+| Send UserStop during a command: start the release | 4,813 | 4,852 | 6,461 | 11,703 | 11,244 | 83,817 | 10,000 |
+| Heartbeat: a whole good one, 3 polls | 7,751 | 8,122 | 10,080 | 20,247 | 22,934 | 339,228 | 10,000 |
+| Full inbox and full queue: one poll | 26,440 | 26,893 | 35,927 | 43,083 | 46,778 | 127,521 | 2,000 |
+
+- **One transition is about 0.02 to 0.04 µs slower.** The highest ratio is 1.16, for a command that waits behind 63 others. The next deadline is a little faster, which nobody planned.
+- **That is close to the noise.** Between the five runs of the same code, the median of a row differs by 3 to 4 percent, and in single rows by more than 30. The machine is shared. But nearly all rows moved in the same direction, so the cost is probably real. The likely reason is the larger state, which each transition copies `[ASSUMPTION]`.
+- **The 99th percentile rose more:** the median of its ratios is 1.08, and the highest is 1.71 (a heartbeat begins its call). Within one version it jumps between two levels, for example 937 and 1,872 ns for a command that goes straight out, so a part of that is noise. A maximum is mostly the scheduler of the machine and says nothing about a real-time limit.
+
+### Memory and bounds of step S6
+
+| Item | `main` | S6 |
+|---|---|---|
+| `State` | 2,656 bytes | 2,912 bytes |
+| `Event` | 144 bytes | 144 bytes |
+| `Effect` | 112 bytes | 128 bytes |
+| Future of the actor with the ports of the bench | 7,216 bytes | 7,760 bytes |
+| `RecoveryStatus`, `RecoveryQuestion` and `RecoveryConfirmation` | None | 144, 128 and 144 bytes |
+
+| Heap allocations | Allocations | Bytes |
+|---|---|---|
+| Nothing is due in doubt, the end of another operation, an answer that is used up, reading the status | 0 | 0 |
+| A transition with an effect: the end is reported, the rebuild, the question, the answer, the last check | 1 | 512 |
+| A result is unknown | 2 | 552 |
+
+The allocations were counted with a throwaway allocator outside the repository, and no test checks them. The one of 512 bytes is the list of the effects, which had 448 bytes before.
+
+| Bound | Limit | Most that was found |
+|---|---|---|
+| Events in the inbox | 82. It was 79, and each of the three sessions has one more place for the answer of the user. | 82, in a test |
+| Events of one batch | 92 | 89 |
+| Doubts, obligations, questions and answers in work | One each | One each |
+| Deadlines of the recovery | 2 | 2 |

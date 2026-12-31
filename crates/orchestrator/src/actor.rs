@@ -37,6 +37,7 @@
 use std::future::poll_fn;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use mirrorbridge_contracts::{
     Capabilities, Clock, CommandAck, CommandEnvelope, CommandIdentity, ControlError, Delivery,
@@ -49,7 +50,7 @@ use crate::effect::{Effect, Report};
 use crate::event::{
     ControlEvent, ControlTarget, Event, Failure, StateReading, UserEvent, MAX_BATCH_EVENTS,
 };
-use crate::executor::{perform, Answer, Link, Places, Purpose, Running};
+use crate::executor::{perform, Answer, Connection, Link, Places, Purpose, Running};
 use crate::geometry::{GeometryReading, OrientationReading, ReadRefusal};
 use crate::inbox::{Inbox, MAX_WAITING};
 use crate::reducer::{next_deadline, reduce_batch, Transition};
@@ -181,6 +182,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 batch: Vec::new(),
                 turns: 0,
                 looks: 0,
+                longest: None,
                 is_closed: false,
             },
         }
@@ -196,7 +198,8 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
         let mut backend: Option<(ControlTarget, Box<dyn ControlBackend>)> = None;
         loop {
             poll_fn(|cx| core.pause(cx)).await;
-            let Some(purpose) = core.next_call() else {
+            let device = backend.as_ref().map(|(_, device)| device.as_ref());
+            let Some(purpose) = core.next_call(device) else {
                 if poll_fn(|cx| core.poll(cx, None)).await == Next::Over {
                     return core.state;
                 }
@@ -240,6 +243,12 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
     }
 }
 
+/// Rounded up, because a limit must never become shorter. `None` if the number is too large, so
+/// that nobody takes another one for it.
+fn in_microseconds(longest: Duration) -> Option<u64> {
+    u64::try_from(longest.as_nanos().div_ceil(1_000)).ok()
+}
+
 /// Why [`Core::poll`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Next {
@@ -259,6 +268,9 @@ struct Current {
     /// at this time at the latest, and every other call at the earliest.
     began_us: u64,
     until_us: u64,
+    /// How long the command can still act after its result became unknown, if the backend
+    /// declared it.
+    longest_us: Option<u64>,
     /// The state gave up on the command.
     is_dropped: bool,
     /// The backend did not even close its link in time. It is not used again.
@@ -300,6 +312,8 @@ struct Core<C, T, P> {
     turns: u32,
     /// How often the actor looked for news since it decided to send the command.
     looks: u8,
+    /// The last command about which the backend was asked, and how long it can act.
+    longest: Option<(CommandIdentity, Option<u64>)>,
     /// Nobody can send any more.
     is_closed: bool,
 }
@@ -479,7 +493,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn withhold(&mut self, identity: CommandIdentity, refusal: Refusal) {
         self.places.take_command(identity);
         self.ports.withheld(identity, refusal);
-        self.finished(identity, Delivery::NotSent);
+        self.never_called(identity);
     }
 
     fn read_channel(&mut self, batch: &mut Vec<Event>) {
@@ -557,7 +571,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     }
                     _ => {
                         self.ports.perform(Effect::Report(Report::InternalDefect));
-                        self.finished(identity, Delivery::NotSent);
+                        self.never_called(identity);
                     }
                 }
             }
@@ -578,6 +592,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             | Effect::RebuildRenderer { .. }
             | Effect::SendProbe { .. }
             | Effect::PresentGeometry(_)
+            | Effect::WithdrawRecovery { .. }
+            | Effect::AskRecovery(_)
             | Effect::Report(_) => self.ports.perform(effect),
         }
     }
@@ -601,7 +617,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     fn drop_command(&mut self, identity: CommandIdentity) {
         if self.places.take_command(identity).is_some() {
-            return self.finished(identity, Delivery::NotSent);
+            return self.never_called(identity);
         }
         match &mut self.current {
             Some(current) if current.purpose == Purpose::Execute(identity) => {
@@ -615,7 +631,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     /// The call to make now. `None` if the state has to hear something first, or if there is
     /// nothing to do.
-    fn next_call(&mut self) -> Option<Purpose> {
+    fn next_call(&mut self, backend: Option<&dyn ControlBackend>) -> Option<Purpose> {
         if !self.answers.is_empty() {
             return None;
         }
@@ -659,13 +675,43 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.disconnected(purpose);
                 None
             }
-            Purpose::Execute(identity) => self.may_start(identity).then_some(purpose),
+            Purpose::Execute(identity) => {
+                // The backend is asked only about a command that can start right now. Nothing
+                // else waits for its answer: no stop, no lock, and no release after a command
+                // that came too late.
+                if !self.has_asked(identity) {
+                    if !self.may_start(identity) {
+                        return None;
+                    }
+                    self.ask_limit(identity, backend);
+                }
+                self.may_start(identity).then_some(purpose)
+            }
             _ => Some(purpose),
         }
     }
 
-    /// The last look before `execute`. After it, a command can no longer be `NotSent` without
-    /// the word of the backend.
+    /// Asks the backend how long the command can act after its result became unknown. The answer
+    /// belongs to this command and this moment, so nobody asks twice, later or somebody else
+    /// (ADR-0013).
+    ///
+    /// This runs code of the backend, and nobody knows how long that takes. So it comes before
+    /// the last look, which then sees everything that happened in the meantime (CR-55). It is no
+    /// call of `execute`: a command that goes no further is `NotSent`.
+    fn ask_limit(&mut self, identity: CommandIdentity, backend: Option<&dyn ControlBackend>) {
+        if let (Some(command), Some(backend)) = (self.places.command(), backend) {
+            let longest = backend.longest_operation(&command.command);
+            self.longest = Some((identity, longest.and_then(in_microseconds)));
+        }
+    }
+
+    fn has_asked(&self, identity: CommandIdentity) -> bool {
+        self.longest.is_some_and(|(asked, _)| asked == identity)
+    }
+
+    /// Looks whether the command may start at this moment, and takes it back if it may not. The
+    /// last look before `execute` is the one that counts. After it, a command can no longer be
+    /// `NotSent` without the word of the backend.
     fn may_start(&mut self, identity: CommandIdentity) -> bool {
         // A lock or a stop that is already here comes first.
         let has_news = self.has_news();
@@ -673,9 +719,9 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             self.looks += 1;
             return false;
         }
-        // Nothing reads the clock between this look and the call, so this is also the last
-        // proof that the evidence is recent. What the scheduler does in between is beyond
-        // any check of this process.
+        // Between this look and the call, nothing reads the clock, and no code of a port or of
+        // the backend runs. So this is also the last proof that the evidence is recent. What the
+        // scheduler does in between is beyond any check of this process (KI-43).
         let now_us = self.clock.now_us();
         let lost = Refusal::Rejected(ErrorKind::TransportLost);
         let checked = match self.places.command() {
@@ -756,11 +802,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             // even another look at the clock.
             None => (0, u64::MAX),
         };
+        let longest = self.longest;
+        let longest = longest.filter(|(asked, _)| Purpose::Execute(*asked) == purpose);
         self.current = Some(Current {
             purpose,
             is_started: false,
             began_us,
             until_us,
+            longest_us: longest.and_then(|(_, longest_us)| longest_us),
             is_dropped: false,
             is_broken: false,
         });
@@ -780,7 +829,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 } else {
                     Delivery::NotSent
                 };
-                self.finished(identity, delivery);
+                self.ended(identity, delivery, None, current.longest_us);
             }
             return current.is_dropped;
         }
@@ -853,7 +902,12 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.released(purpose, began_us, result);
             }
             (Purpose::Disconnect { .. }, Answer::Disconnected) => self.disconnected(purpose),
-            (Purpose::Connect { link, .. }, Answer::Connected(Ok((capabilities, events)))) => {
+            (Purpose::Connect { link, .. }, Answer::Connected(Ok(connection))) => {
+                let Connection {
+                    capabilities,
+                    events,
+                    isolation,
+                } = connection;
                 self.link = Some(link);
                 self.seen_sequence = 0;
                 let reports_events = events.is_some();
@@ -863,6 +917,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                     ControlEvent::Connected {
                         capabilities,
                         reports_events,
+                        isolation,
                         called_us: began_us,
                     },
                 ));
@@ -871,7 +926,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 self.connect_failed(purpose, began_us, failure);
             }
             (Purpose::Execute(identity), Answer::Executed(result)) => {
-                self.executed(identity, result);
+                self.executed(identity, result, call.longest_us);
             }
             (Purpose::ReadState { link, request_id }, Answer::Health(Ok(found))) => {
                 let (health, capability_revision) = (found.0, found.1.capability_revision);
@@ -933,8 +988,13 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
         }
     }
 
-    fn executed(&mut self, identity: CommandIdentity, result: Result<CommandAck, ControlError>) {
-        let delivery = match result {
+    fn executed(
+        &mut self,
+        identity: CommandIdentity,
+        result: Result<CommandAck, ControlError>,
+        longest_us: Option<u64>,
+    ) {
+        let (delivery, error) = match result {
             Ok(ack)
                 if (ack.control_epoch, ack.sequence)
                     == (identity.control_epoch, identity.sequence) =>
@@ -942,20 +1002,18 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 if let Some(text) = ack.clipboard_text {
                     self.ports.clipboard(identity, text);
                 }
-                ack.delivery
+                (ack.delivery, None)
             }
             // Something ended, but nobody knows whether it was this command.
             Ok(_) => {
                 self.ports.perform(Effect::Report(Report::InternalDefect));
-                Delivery::Unknown
+                (Delivery::Unknown, None)
             }
             // The state decides what the kind means for the connection, in the same turn and
             // before the next command (CR-16).
-            Err(error) => {
-                return self.ended(identity, error.delivery, Some(Failure::from(&error)));
-            }
+            Err(error) => (error.delivery, Some(Failure::from(&error))),
         };
-        self.finished(identity, delivery);
+        self.ended(identity, delivery, error, longest_us);
     }
 
     fn answer_without_backend(&mut self, purpose: Purpose) {
@@ -974,7 +1032,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             Purpose::Execute(identity) => {
                 self.places.take_command(identity);
-                self.finished(identity, Delivery::NotSent);
+                self.never_called(identity);
             }
             Purpose::ReadState { .. }
             | Purpose::ReadMetrics { .. }
@@ -987,16 +1045,24 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     // --- What the state hears -----------------------------------------------
 
-    fn finished(&mut self, identity: CommandIdentity, delivery: Delivery) {
-        self.ended(identity, delivery, None);
+    /// Nobody has called the backend for this command.
+    fn never_called(&mut self, identity: CommandIdentity) {
+        self.ended(identity, Delivery::NotSent, None, None);
     }
 
-    fn ended(&mut self, identity: CommandIdentity, delivery: Delivery, error: Option<Failure>) {
+    fn ended(
+        &mut self,
+        identity: CommandIdentity,
+        delivery: Delivery,
+        error: Option<Failure>,
+        longest_us: Option<u64>,
+    ) {
         let link = (identity.session_id, identity.control_epoch);
         let event = ControlEvent::CommandFinished {
             sequence: identity.sequence,
             delivery,
             error,
+            longest_us,
         };
         self.answers.push(control(link, event));
     }
@@ -1232,6 +1298,7 @@ mod tests {
                 sequence,
                 delivery: Delivery::NotSent,
                 error: None,
+                longest_us: None,
             },
         )
     }
@@ -1242,7 +1309,7 @@ mod tests {
         let (_sender, mut core) = core();
         core.may_hold_link = true;
         core.places.put(Purpose::Disconnect { link: (7, 3) });
-        let purpose = core.next_call().expect("the disconnect");
+        let purpose = core.next_call(None).expect("the disconnect");
         core.answer_without_backend(purpose);
         assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
         assert!(core.places.is_empty(), "nobody answers it twice");
@@ -1253,7 +1320,7 @@ mod tests {
     fn a_link_that_never_was_is_not_closed() {
         let (_sender, mut core) = core();
         core.places.put(Purpose::Disconnect { link: (7, 3) });
-        assert!(core.next_call().is_none());
+        assert!(core.next_call(None).is_none());
         assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
         assert!(core.places.is_empty());
     }
@@ -1265,7 +1332,7 @@ mod tests {
         let (_events, receiver) = mirrorbridge_control::backend_events(7, 2);
         core.events = Some(((7, 2), receiver));
         core.perform(attempt(), &mut None);
-        let purpose = core.next_call().expect("the attempt");
+        let purpose = core.next_call(None).expect("the attempt");
         core.begin(purpose, None);
         assert!(core.events.is_none());
     }
@@ -1462,7 +1529,7 @@ mod tests {
         let batch = core.collect();
         core.turn(batch);
         assert_eq!(core.ports.1, [MOST_EVENTS]);
-        assert_eq!(MOST_EVENTS, 86);
+        assert_eq!(MOST_EVENTS, 89);
         assert!(core.state.live_session().is_some(), "the new one waits");
     }
 
@@ -1484,6 +1551,7 @@ mod tests {
                 sequence,
                 delivery,
                 error: None,
+                longest_us: None,
             };
             assert_eq!(core.answers, [control((7, 3), expected)]);
         }
@@ -1496,5 +1564,18 @@ mod tests {
         core.perform(Effect::DropCommand(command(4).identity()), &mut None);
         assert_eq!(core.ports.0, [DEFECT]);
         assert!(core.answers.is_empty());
+    }
+
+    /// UC-03: a limit that the state could not hold is none, and not the largest number.
+    #[test]
+    fn a_limit_is_rounded_up_and_never_cut() {
+        let largest = Duration::from_micros(u64::MAX);
+        let nanosecond = Duration::from_nanos(1);
+        assert_eq!(in_microseconds(Duration::ZERO), Some(0));
+        assert_eq!(in_microseconds(nanosecond), Some(1));
+        assert_eq!(in_microseconds(Duration::from_micros(7)), Some(7));
+        assert_eq!(in_microseconds(largest), Some(u64::MAX));
+        assert_eq!(in_microseconds(largest + nanosecond), None);
+        assert_eq!(in_microseconds(Duration::MAX), None);
     }
 }

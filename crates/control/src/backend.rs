@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, CommandAck, CommandEnvelope, ConnectContext, ControlError,
-    DeviceMetrics, HealthReport, OperationIsolation,
+    BackendKind, Capabilities, CommandAck, CommandEnvelope, ConnectContext, ControlCommand,
+    ControlError, DeviceMetrics, HealthReport, OperationIsolation,
 };
 
 use crate::BackendEventReceiver;
@@ -72,5 +74,20 @@ pub trait ControlBackend: Send + Sync {
     /// Whether an operation of an old connection can affect a new one.
     fn operation_isolation(&self) -> OperationIsolation {
         OperationIsolation::NotGuaranteed
+    }
+
+    /// Upper limit for the time that an operation can still act on the phone after its result
+    /// became unknown (ADR-0013). `None`: not known.
+    ///
+    /// The caller asks once for each command, right before it checks for the last time whether
+    /// the command may still start, and keeps the answer with the command. No later answer and
+    /// no other backend replaces it. The call must return at once: the time that it takes counts
+    /// against the command, and [`execute`](Self::execute) does not always follow.
+    ///
+    /// Only device evidence for this backend and its versions allows a value. The length of the
+    /// gesture, a timeout and the longest time that anybody has measured are no such limit.
+    /// Without a value, the user cannot confirm that the operation has stopped.
+    fn longest_operation(&self, _command: &ControlCommand) -> Option<Duration> {
+        None
     }
 }

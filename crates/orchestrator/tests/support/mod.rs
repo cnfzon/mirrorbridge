@@ -4,29 +4,42 @@
 //! real device. Every transition is checked against the invariants of the state.
 #![allow(dead_code)] // Each test binary uses only a part.
 
+pub mod ledger;
+
 use std::collections::VecDeque;
 
 use mirrorbridge_contracts::{
-    BackendKind, Capabilities, CommandEnvelope, Contact, ControlCommand, ControlState,
-    CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate, NormalizedPoint,
-    Orientation, PointerButton, RelativeMotion, Reliability, Rotation, SessionLifecycle,
-    SessionSnapshot, SessionState, StreamEligibility, StreamState,
+    BackendEventKind, BackendKind, Capabilities, CommandEnvelope, Contact, ControlCommand,
+    ControlState, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, HealthReport, InputGate,
+    NormalizedPoint, OperationIsolation, Orientation, PointerButton, RelativeMotion, Reliability,
+    Rotation, SessionLifecycle, SessionSnapshot, SessionState, StreamEligibility, StreamState,
 };
 use mirrorbridge_control::mock::MockScript;
-use mirrorbridge_control::{EventSnapshot, SlotReading};
+use mirrorbridge_control::{backend_events, EventSnapshot, SlotReading};
 use mirrorbridge_coord::{Dpi, PhysicalRect, PixelSize};
 use mirrorbridge_orchestrator::{
     admit, next_deadline, reduce, reduce_batch, ClosingCause, ClosingCauses, CommandOutcome,
     CommandResult, ControlEvent, ControlTarget, Crop, DeviceHandle, Effect, Event, EvidenceSupport,
     Failure, Frame, GeometryReading, InputIdentity, OrientationReading, OrientationRecords,
-    OrientationSource, PipelineHealth, PresentationRequest, Refusal, Report, SameDeviceProof,
-    SenderAppearance, State, StateReading, StreamEvent, Subsystem, TargetConfirmation,
-    TransformValidity, Transition, UiEvent, UserEvent, Versions, MAX_EFFECTS, MAX_QUEUED,
-    MAX_QUEUED_BYTES,
+    OrientationSource, PipelineHealth, PresentationRequest, RecoveryConfirmation, RecoveryQuestion,
+    Refusal, Report, SameDeviceProof, SenderAppearance, State, StateReading, Statements,
+    StreamEvent, Subsystem, TargetConfirmation, TransformValidity, Transition, UiEvent, UserEvent,
+    Versions, Way, MAX_EFFECTS, MAX_QUEUED, MAX_QUEUED_BYTES,
 };
+
+use ledger::Ledger;
 
 pub const SESSION: u128 = 0xA11CE;
 pub const MS: u64 = 1_000;
+/// Both statements about one part of a question.
+pub const YES: Statements = Statements {
+    is_affected_phone: true,
+    has_stopped: true,
+};
+pub const NO: Statements = Statements {
+    is_affected_phone: false,
+    has_stopped: false,
+};
 pub const CENTER: NormalizedPoint = NormalizedPoint { x: 0.5, y: 0.5 };
 
 pub const E1: EvidenceSupport = EvidenceSupport {
@@ -123,6 +136,13 @@ pub fn capabilities(mode: CoordinateMode) -> Capabilities {
         coordinate_mode: mode,
         ..MockScript::full_capabilities()
     }
+}
+
+/// For the judges: the backend made this report for the check that began then, and within its limit
+/// (ADR-0021).
+pub fn is_from_the_check(health: &HealthReport, began_us: u64, now_us: u64) -> bool {
+    let until_us = now_us.min(began_us.saturating_add(1_500 * MS));
+    (began_us..=until_us).contains(&health.observed_us)
 }
 
 pub fn metrics(width_pt: f64, height_pt: f64) -> DeviceMetrics {
@@ -350,6 +370,9 @@ pub struct Sim {
     // The phone and the backend.
     pub capabilities: Capabilities,
     pub reports_events: bool,
+    pub isolation: OperationIsolation,
+    /// What the backend declares for every command.
+    pub longest_us: Option<u64>,
     pub metrics: Option<DeviceMetrics>,
     pub orientation: Option<Orientation>,
     pub device_orientation: Option<Orientation>,
@@ -378,6 +401,10 @@ pub struct Sim {
     pub answers_at: Option<(u64, u64, u64)>,
     /// Every transition, if somebody takes them.
     pub tape: Option<Vec<Moment>>,
+    /// The independent books about whatever is left of the past.
+    pub ledger: Ledger,
+    /// How many ends of operations the channel has shown.
+    pub ends_reported: u64,
 }
 
 /// `connect` failed. The backend was called as soon as the state asked for it.
@@ -402,6 +429,8 @@ impl Sim {
             most_effects: 0,
             capabilities: capabilities(mode),
             reports_events: true,
+            isolation: OperationIsolation::NotGuaranteed,
+            longest_us: None,
             metrics: mode.accepts_absolute().then(portrait),
             orientation: mode.accepts_absolute().then_some(Orientation::Portrait),
             device_orientation: None,
@@ -424,12 +453,20 @@ impl Sim {
             backend_us: None,
             answers_at: None,
             tape: None,
+            ledger: Ledger::default(),
+            ends_reported: 0,
         }
     }
 
     /// A session in which everything works and input is open.
     pub fn active(mode: CoordinateMode) -> Self {
+        Self::active_with(mode, |_| {})
+    }
+
+    /// The same with another phone or backend.
+    pub fn active_with(mode: CoordinateMode, change: impl FnOnce(&mut Self)) -> Self {
         let mut sim = Self::new(mode);
+        change(&mut sim);
         sim.verify(ALL_VERIFIED);
         sim.start(Some(target()));
         sim.go_live();
@@ -459,7 +496,11 @@ impl Sim {
 
     /// Connects the sender, and waits until the stream allows input.
     pub fn go_live(&mut self) {
-        self.connect_sender(None);
+        self.go_live_with(None);
+    }
+
+    pub fn go_live_with(&mut self, same_device: Option<SameDeviceProof>) {
+        self.connect_sender(same_device);
         self.pipeline(PipelineHealth::Healthy);
         self.frame();
         self.prove(2);
@@ -543,6 +584,28 @@ impl Sim {
         let confirmation =
             TargetConfirmation::for_test(self.session, self.stream_epoch(), self.control_epoch());
         self.send(Event::TargetConfirmed(confirmation));
+    }
+
+    /// What the user is asked now.
+    pub fn question(&self) -> Option<RecoveryQuestion> {
+        self.state.recovery()?.question
+    }
+
+    /// The user answers a question.
+    pub fn answer_recovery(
+        &mut self,
+        question: RecoveryQuestion,
+        operation: Statements,
+        release: Statements,
+    ) -> Vec<Effect> {
+        let answer = RecoveryConfirmation::new(question, operation, release);
+        self.send(Event::RecoveryConfirmed(Box::new(answer)))
+    }
+
+    /// The user looks at the phone and confirms everything that is asked.
+    pub fn confirm_recovery(&mut self) {
+        let question = self.question().expect("a question");
+        self.answer_recovery(question, YES, YES);
     }
 
     // --- Time ---------------------------------------------------------------
@@ -693,9 +756,9 @@ impl Sim {
         );
         let routine =
             submitted.is_some() || finished.is_some() || probes || matches!(event, Event::Tick);
-        let before = self.state.clone();
-        let Transition { next, effects } = reduce(&self.state, event, self.now);
-        self.state = next;
+        let Transition { next, effects } = reduce(&self.state, event.clone(), self.now);
+        let before = std::mem::replace(&mut self.state, next);
+        self.check_past(&before, std::slice::from_ref(&event), &effects);
         if let Some(tape) = &mut self.tape {
             let open = |state: &State| {
                 let view = state.snapshot();
@@ -743,13 +806,21 @@ impl Sim {
         effects
     }
 
+    fn check_past(&mut self, before: &State, events: &[Event], effects: &[Effect]) {
+        let states = (before, &self.state);
+        if let Err(broken) = self.ledger.step(states, events, effects, self.now) {
+            panic!("the books say something else: {broken}");
+        }
+    }
+
     /// Everything arrives in one turn of the actor. The effects get their automatic answers.
     pub fn send_batch(&mut self, events: Vec<Event>) {
-        let transition = reduce_batch(&self.state, events, self.now);
+        let transition = reduce_batch(&self.state, events.clone(), self.now);
         assert_invariants(&transition.next);
         assert_transition(&self.state, &transition.next, &transition.effects);
-        self.state = transition.next;
+        let before = std::mem::replace(&mut self.state, transition.next);
         let effects = transition.effects;
+        self.check_past(&before, &events, &effects);
         self.log
             .extend(effects.iter().map(|effect| (self.now, *effect)));
         for effect in &effects {
@@ -827,6 +898,7 @@ impl Sim {
             capabilities,
             reports_events,
             called_us: 0,
+            isolation: self.isolation,
         });
     }
 
@@ -886,6 +958,53 @@ impl Sim {
             refusal: None,
             is_late: false,
         }
+    }
+
+    /// The backend says that an operation is over, on the connection of this epoch.
+    pub fn report_end(&mut self, epoch: u64, sequence: u64) -> Vec<Effect> {
+        let snapshot = self.end_of(self.session, epoch, sequence);
+        self.send(Event::Control {
+            session_id: self.session,
+            control_epoch: epoch,
+            event: ControlEvent::Observed(Box::new(snapshot)),
+        })
+    }
+
+    /// What a channel shows that has just heard of this end, and before that only of others.
+    pub fn end_of(&mut self, session_id: u128, epoch: u64, command_sequence: u64) -> EventSnapshot {
+        let (sender, mut receiver) = backend_events(session_id, epoch);
+        sender.send(
+            BackendEventKind::OperationEnded { command_sequence },
+            self.now,
+        );
+        let mut snapshot = receiver.read();
+        self.ends_reported += 1;
+        snapshot.operation.counter = self.ends_reported;
+        snapshot.last_sequence = self.ends_reported;
+        snapshot
+    }
+
+    /// Answers the last request for a release.
+    pub fn answer_release(&mut self, result: Result<(), ErrorKind>) {
+        let (epoch, id, attempt) = self.release();
+        self.finish_cleanup(epoch, id, attempt, result);
+    }
+
+    /// Answers the last request for the state.
+    pub fn answer_state(&mut self, result: Result<(), ErrorKind>) {
+        let (began_us, request_id) = self.last_state_request();
+        let reading = result.map(|()| Box::new(self.state_reading()));
+        self.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result: reading.map_err(Into::into),
+        });
+    }
+
+    /// The way out of the doubt and of the pending release.
+    pub fn ways(&self) -> (Option<Way>, Option<Way>) {
+        let status = self.state.recovery();
+        status.map_or((None, None), |status| (status.doubt, status.release))
     }
 
     /// Delivers one read of the event channel.
@@ -955,6 +1074,7 @@ impl Sim {
                     sequence,
                     delivery,
                     error: None,
+                    longest_us: None,
                 },
             );
         }
@@ -1013,6 +1133,7 @@ impl Sim {
             sequence,
             delivery,
             error: None,
+            longest_us: self.longest_us,
         });
     }
 
@@ -1142,7 +1263,7 @@ impl Sim {
         self.last_state_request().0
     }
 
-    fn last_state_request(&self) -> (u64, u64) {
+    pub fn last_state_request(&self) -> (u64, u64) {
         self.log
             .iter()
             .rev()
@@ -1375,6 +1496,84 @@ fn assert_revision(before: &State, after: &State, now: u64) {
     );
 }
 
+/// What S6 promises about every single transition: nothing ends without its report, and a
+/// question is open exactly while the state shows it.
+fn check_recovery(before: &State, after: &State, effects: &[Effect]) -> Result<(), &'static str> {
+    let ensure = |holds: bool, name: &'static str| if holds { Ok(()) } else { Err(name) };
+    let reports = |find: fn(&Report) -> bool| {
+        let own = |effect: &&Effect| matches!(effect, Effect::Report(report) if find(report));
+        effects.iter().filter(own).count()
+    };
+    let doubt = |state: &State| state.doubt().map(|doubt| doubt.command());
+    let has_ended = doubt(before).is_some() && doubt(after) != doubt(before);
+    ensure(
+        usize::from(has_ended) == reports(|report| matches!(report, Report::DoubtEnded(_))),
+        "a doubt ends once and with its report",
+    )?;
+    let control = |state: &State| state.snapshot().map(|view| view.control.state);
+    // After the last number, control fails for good in the same transition.
+    let is_exhausted = || format!("{after:?}").contains("exhausted: true");
+    ensure(
+        !has_ended || control(after) == Some(ControlState::Ready) || is_exhausted(),
+        "a doubt ends only with a proven connection",
+    )?;
+    let has_released = before.release_owner().is_some() && after.release_owner().is_none();
+    ensure(
+        has_released || reports(|report| *report == Report::ReleaseConfirmed) == 0,
+        "only something that was pending is confirmed",
+    )?;
+    let question = |state: &State| {
+        let status = state.recovery();
+        status.and_then(|status| status.question)
+    };
+    let asked: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::AskRecovery(question) => Some(*question),
+            _ => None,
+        })
+        .collect();
+    let withdrawn: Vec<u64> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::WithdrawRecovery { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    let (old, new) = (question(before), question(after));
+    let news: Vec<_> = new.into_iter().filter(|_| new != old).collect();
+    ensure(asked == news, "a new question is asked once")?;
+    let gone = old
+        .filter(|_| new != old)
+        .map(|question| question.request_id());
+    ensure(
+        withdrawn.iter().all(|id| Some(*id) == gone) && withdrawn.len() <= 1,
+        "only the open question is withdrawn",
+    )?;
+    let status = after.recovery();
+    let is_right = status.as_ref().is_none_or(|status| {
+        let offers = |way| way == Some(Way::Offered);
+        let question = status.question.as_ref();
+        offers(status.doubt) == question.is_some_and(|it| it.operation().is_some())
+            && offers(status.release) == question.is_some_and(|it| it.release().is_some())
+    });
+    ensure(
+        is_right,
+        "the question has exactly the parts that are offered",
+    )?;
+    let session = after.snapshot().map(|view| view.session_id);
+    ensure(
+        after.recovery().is_some() || (after.doubt(), after.release_owner()) == (None, None),
+        "whatever is left shows its way out",
+    )?;
+    let is_closed = after.doubt().is_none() && after.release_owner().is_none();
+    let is_open = after.closing_causes().is_some_and(|it| it.is_empty());
+    ensure(
+        is_closed || !is_open || session.is_none(),
+        "whatever is left keeps input closed",
+    )
+}
+
 pub fn check_transition(
     before: &State,
     after: &State,
@@ -1411,11 +1610,7 @@ pub fn check_transition(
     )?;
     check_results(before, after)?;
     check_memory(after)?;
-    ensure(
-        after.doubt().map(|d| d.command()) == before.doubt().map(|d| d.command())
-            || before.doubt().is_none(),
-        "a doubt never ends in P1B-2",
-    )?;
+    check_recovery(before, after, effects)?;
     let releases = effects
         .iter()
         .filter(|e| matches!(e, Effect::Release { .. }));

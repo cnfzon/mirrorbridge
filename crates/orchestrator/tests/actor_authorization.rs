@@ -1086,12 +1086,13 @@ fn cr_55_new_evidence_during_the_question_counts_too() {
 /// News that never stop end the command after the same number of looks as without a question.
 #[test]
 fn cr_55_a_question_is_no_way_around_the_limit_of_looks() {
-    let turns = [false, true].map(|during| {
+    // The turn after which only the question brings news. Without one, nobody is ever asked.
+    let turns = [None, Some(0), Some(3)].map(|quiet_turn| {
         let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
         // It has this number already, so nothing closes.
         let mut again = by_the_window(UiEvent::DpiChanged(dpi(96)));
         let mut more = by_the_window(UiEvent::DpiChanged(dpi(96)));
-        if during {
+        if quiet_turn.is_some() {
             during_the_question(&rig, move |shared| again(shared));
         }
         rig.run_until(sent + 20 * MS);
@@ -1103,9 +1104,8 @@ fn cr_55_a_question_is_no_way_around_the_limit_of_looks() {
             {
                 return;
             }
-            // The first turn decides. The first news come after it, or during the question.
             let before = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if before < 100 && (before > 0 || !during) {
+            if before < 100 && Some(before) != quiet_turn {
                 more(shared);
             }
         }));
@@ -1114,13 +1114,13 @@ fn cr_55_a_question_is_no_way_around_the_limit_of_looks() {
         rig.run(100 * MS);
         assert_eq!(rig.withheld(1), Some(Refusal::Unsettled));
         assert_eq!(rig.executions(), 0);
-        assert_eq!(rig.stage().questions, usize::from(during));
+        assert_eq!(rig.stage().questions, usize::from(quiet_turn.is_some()));
         assert_eq!(rig.delivery(1), Some(Delivery::NotSent));
         rig.check();
         rig.check_replay();
         turns.load(std::sync::atomic::Ordering::Relaxed)
     });
-    assert_eq!(turns[0], turns[1]);
+    assert_eq!(turns, [turns[0]; 3]);
 }
 
 /// After the last look, the next code outside the actor is the call itself.

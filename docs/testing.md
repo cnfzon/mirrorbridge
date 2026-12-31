@@ -22,8 +22,8 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,429 test functions. |
-| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 91 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 10 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54), 7 of [S6](#properties-of-the-recovery) for 9 rules), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,453 test functions. |
+| L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 93 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 11 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54), 8 of [S6](#properties-of-the-recovery) for 10 rules), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
 | L5 | Windows integration | Windows PC | From P2 |
@@ -183,7 +183,7 @@ Tests of Master Task 007.3.1. Each confirmed defect has tests that failed on the
 
 | Topic | Test functions | Where |
 |---|---|---|
-| CR-15: evidence at the moment of the call | 10 | `actor_authorization.rs`. 77 cases around the limit of 250 ms: 50 of them started something with old evidence before the fix. |
+| CR-15: evidence at the moment of the call | 10 | `actor_authorization.rs`, which also has the 10 tests of CR-55 since. 77 cases around the limit of 250 ms: 50 of them started something with old evidence before the fix. |
 | CR-16: errors of a command | 16 | `actor_errors.rs`. All 16 kinds with all 4 deliveries, with and without events, also in one batch with other causes. |
 | CR-17: deferrals | 10 | `actor_looks.rs`, with 9 kinds of news |
 | Bound of a poll | 5 | `actor_poll.rs`. 1,003 turns in one poll before the fix. |
@@ -207,6 +207,7 @@ Tests of Master Task 007.3.1. Each confirmed defect has tests that failed on the
 | H8, every poll ends within 8 turns | 20,000 long polls |
 | H9, an error never asks for a second cleanup | 1,000 second attempts, 10,000 failures while input is closed |
 | H10, the end of a command with an error is never lost in a batch | 30,000 failures, 5,000 next to other causes |
+| H11, what happens while the backend is asked for a limit comes before the start (CR-55, added in S6) | 40,000 questions in which something happened, 15,000 commands started, 15,000 refused, 200 of them for old evidence |
 
 They also pass with the seeds 1001 and 20261227. To run them again:
 
@@ -494,9 +495,11 @@ The clock is virtual, the phone is a model, and the backend is the mock. **Nothi
 |---|---|---|
 | Regression contracts | 8 PASS: RT-04-04 to -06 and -17 to -21. Also P1B2-D4-04, D4-06 and P08-04. | [Matrix](testing-matrix.md#contracts-of-p1b-3-step-s6) |
 | KI-18 and KI-38, before and after | 6 | `ki_18_ki_38.rs` |
-| The rules with the reducer | 82 | `recovery.rs` |
-| The same with the actor, the executor and the mock | 45 | `actor_recovery.rs` |
-| Random runs with the reducer, R1 to R6 | 4 test functions | `recovery_properties.rs` |
+| The rules with the reducer | 90 | `recovery.rs` |
+| The same with the actor, the executor and the mock | 49 | `actor_recovery.rs` |
+| CR-55: whatever happens while the backend is asked how long a command can act | 10, 1 | `actor_authorization.rs`, `actor_recovery.rs`. Up to 48 cases in one test. |
+| Random runs with news and times during that question, H11 | 1 test function | `hardening_properties.rs` |
+| Random runs with the reducer, R1 to R7 | 5 test functions | `recovery_properties.rs` |
 | Random runs with the actor, A1 to A3 | 3 test functions | `actor_recovery_properties.rs` |
 | The default of `longest_operation`, and what the mock declares | 2 | `crates/control/tests` |
 | The place of the answer in the inbox (added to the older tests), and the limit in microseconds | 1 new unit test | `src/inbox.rs`, `src/actor.rs` |
@@ -518,6 +521,7 @@ The clock is virtual, the phone is a model, and the backend is the mock. **Nothi
 | R4 | One release at a time, one end for each doubt, one rebuild for each doubt with isolation and none without. The question comes exactly at its time. |
 | R5 | From everywhere there is a way back as soon as everything works. If not, the state says why. |
 | R6 | The user is asked only when ADR-0013 allows it |
+| R7 | A release or a check that fails after the answer of the user uses it up, also a check that another one has replaced |
 | A1 | Whatever happens and in which order, the judge agrees. No command is sent twice, and no call overlaps another one. |
 | A2 | A model of a few lines foretells the path of every doubt, and how many connections it costs, from the times of the evidence alone |
 | A3 | A report that counts is never ignored, whenever it comes and however late the thread hears it |
@@ -526,24 +530,27 @@ What must occur at least in 100,000 cases, and what the seed of CI showed:
 
 | Property | Situation | At least | Seen |
 |---|---|---|---|
-| R1, R2, R6 | Turns in which something was left | 800,000 | 1,097,190 |
-| R1, R2, R6 | Turns in which input was open | 100,000 | 202,998 |
-| R1, R2, R6 | Ends by path A, B and C | 5,000, 7,000 and 4,000 | 15,101, 9,929 and 5,329 |
-| R1, R2, R6 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 83,648 and 3,584 |
-| R1, R2, R6 | Commands offered in doubt, and sent after it | 14,000 and 1,500 | 18,284 and 2,500 |
-| R1, R2, R6 | Questions about an operation, a release, and both | 30,000, 40,000 and 3,000 | 38,169, 76,746 and 5,393 |
-| R3 | Wrong events, and wrong reports of an end | 50,000 each | 108,189 and 194,020 |
-| R3 | Wrong answers, answers to an old question, half answers | 5,000, 2,500 and 2,000 | 7,351, 4,845 and 3,456 |
+| R1, R2, R6 | Turns in which something was left | 800,000 | 1,112,052 |
+| R1, R2, R6 | Turns in which input was open | 100,000 | 209,683 |
+| R1, R2, R6 | Ends by path A, B and C | 5,000, 7,000 and 4,000 | 14,750, 9,690 and 5,129 |
+| R1, R2, R6 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 83,661 and 3,522 |
+| R1, R2, R6 | Commands offered in doubt, and sent after it | 14,000 and 1,500 | 18,850 and 2,513 |
+| R1, R2, R6 | Questions about an operation, a release, and both | 30,000, 40,000 and 3,000 | 34,570, 75,686 and 4,975 |
+| R3 | Wrong events, and wrong reports of an end | 50,000 each | 107,226 and 194,344 |
+| R3 | Wrong answers, answers to an old question, half answers | 5,000, 2,500 and 2,000 | 6,480, 4,774 and 3,252 |
 | R4 | Rebuilds, and cases that never rebuild | 20,000 and 30,000 | 30,340 and 47,489 |
 | R4 | Several doubts in one case | 10,000 | 31,572 |
-| R5 | Ways out of a doubt, and of a pending release | 30,000 and 5,000 | 43,338 and 34,343 |
-| R5 | Ways out through a report that had come before | 4,000 | 7,333 |
-| R5 | No way out, and the state says why | 1,000 | 4,493 |
-| A1 | Ends by path A, B and C | 8,500, 12,000 and 9,500 | 16,209, 22,698 and 17,876 |
-| A1 | Doubts and releases that are left at the end | 7,000 and 900 | 18,357 and 3,046 |
-| A1 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 102,419 and 4,815 |
+| R5 | Ways out of a doubt, and of a pending release | 30,000 and 5,000 | 44,339 and 35,142 |
+| R5 | Ways out through a report that had come before | 4,000 | 7,544 |
+| R5 | No way out, and the state says why | 1,000 | 4,497 |
+| R7 | Answers, and bad reports that came without the rest of their check | 50,000 and 10,000 | 111,379 and 13,472 |
+| R7 | Checks that another one has replaced: they failed, or their answer was no good one | 10,000 each | 25,003 and 24,799 |
+| R7 | Doubts and releases that the user ended | 20,000 and 6,000 | 45,512 and 13,101 |
+| A1 | Ends by path A, B and C | 8,500, 12,000 and 9,500 | 16,209, 22,698 and 17,798 |
+| A1 | Doubts and releases that are left at the end | 7,000 and 900 | 18,435 and 3,055 |
+| A1 | Releases ended by their origin, and by the user | 50,000 and 2,000 | 102,264 and 4,815 |
 | A1 | Reports before the result, and wrong reports | 750 and 12,000 | 1,510 and 25,842 |
-| A1 | Commands offered in doubt, and sent after it | 13,000 and 6,500 | 23,459 and 13,065 |
+| A1 | Commands offered in doubt, and sent after it | 13,000 and 6,500 | 23,556 and 12,989 |
 | A2 | Path A, B, C, and no way out | 28,000, 14,000, 2,700 and 4,300 | 57,727, 27,937, 5,569 and 8,771 |
 | A2 | An end within 1 µs of a limit | 7,500 | 15,856 |
 | A2 | The end and an answer at the same time | 1,600 | 3,297 |
@@ -554,9 +561,9 @@ What must occur at least in 100,000 cases, and what the seed of CI showed:
 | A3 | Reports that nobody read for 1 s, and reports among lost events | 3,300 and 4,000 | 6,856 and 8,332 |
 | A3 | The thread sleeps through the 2,000 ms | 6,000 | 13,175 |
 
-- **Seeds:** CI uses `0x4D420B35`. The final code also passed with the seeds `1`, `20261230`, `3735928559` and `1592590965`, each with 100,000 cases for every property of both files.
+- **Seeds:** CI uses `0x4D420B35`. The final code also passed with the seeds `1`, `20261230`, `3735928559` and `1592590965`, each with 100,000 cases for every property of both files and for H11.
 - **Not counted:** A2 leaves out 407 cases in which two results are possible, because the evidence and the limit are too close for a model that does not know the order of the turns. A3 leaves the times out in 18,777 cases in which the thread slept in the middle of a step, and still checks the result. Nothing is filtered before a case runs.
-- **Shrinking:** no failing case is left. The two lines that S6 added to `properties.regressions` are errors of the books and not of the product: a good report that the books forgot after a report about something else, and a check on a locked phone that they took for a good one. The line in `actor_recovery_properties.regressions` comes from seed `1592590965` and is an error of A3: its model did not know that a sleep in the first check of a new connection costs that connection too. The line in `actor_start_properties.regressions` comes from seed `20261230` and is an error of a test of S5, which fails on `main` with the same case. The five minutes of a locked phone begin when the phone refuses. The test counted them from the end of the call to connect, but the first release was refused 1 ms later.
+- **Shrinking:** no failing case is left. The line in `recovery_properties.regressions` comes from seed `20261230` under Master Task 007.6.1 and is an error of the books: they counted checks that nobody waited for any more ([L1](phase-1b3-s6-design.md#what-the-reviews-of-the-correction-found)).  The two lines that S6 added to `properties.regressions` are errors of the books and not of the product: a good report that the books forgot after a report about something else, and a check on a locked phone that they took for a good one. The line in `actor_recovery_properties.regressions` comes from seed `1592590965` and is an error of A3: its model did not know that a sleep in the first check of a new connection costs that connection too. The line in `actor_start_properties.regressions` comes from seed `20261230` and is an error of a test of S5, which fails on `main` with the same case. The five minutes of a locked phone begin when the phone refuses. The test counted them from the end of the call to connect, but the first release was refused 1 ms later.
 - **To run one again:** `RETRY_SEED=1 RETRY_CASES=100000 cargo test -p mirrorbridge-orchestrator --test actor_recovery_properties a1 -- --nocapture`.
 
 **What S6 added to the older properties.** The long replays go on after a doubt, because it can end now. H4, P3 and P8 of the older files accept the end of a doubt only with a proof that a judge has found. The world of S5 with an hour of mixed faults, and the worlds of the actor, answer the questions of the state.
@@ -581,6 +588,16 @@ The 1,286 tests of `main` are all still there, one with a new name. No limit bec
 | Many lines | — | `longest_us: None`, `isolation: NotGuaranteed` | New fields of two events of the actor |
 | `actor_start_properties.rs`: `the_limits_hold_whatever_happens` | Five minutes from the end of the call to connect | From the refusal, if the first release was refused | An error of the test, see "Shrinking" above. The limit is the same. |
 | `support/rig.rs`, `support/mod.rs` | Each turn looked through all ends that were ever submitted, and the state was copied more often than needed | A count for each gesture, and no needless copy | [Time of CI](#with-step-s6). The assertions are the same. |
+
+**Under Master Task 007.6.1** (CR-55 and the reviews after it). No case, seed, limit or test was removed.
+
+| Test | Before | Now | Reason |
+|---|---|---|---|
+| `actor_races.rs`: `rt_04_03_every_event_at_every_point_of_the_actor` | 7 kinds of places | 8 | The question about the limit is a place of its own, and it was the one with the defect |
+| `scenarios.rs`: `a_recorded_trace_…` | Old hash | New hash | The text of the state shows two epochs for the confirmed target, and no longer `true`. With the old text for this field the hash is the old one. |
+| `actor_properties.rs`: `an_hour_of_faults_replays_to_the_same_trace` | Old hash | New hash | The first look reads the clock once more for each command, and the test counts these reads as places. The old code with one unused read has the new hash too. |
+| `recovery.rs`, one test about both parts | A closure that built its situation | A function for several tests | The new tests need the same situation |
+| The books, the past and the world (`support/`) | Accepted more than ADR-0013 allows | Stricter | [Findings](phase-1b3-s6-design.md#what-the-reviews-of-the-correction-found) B1 to B5, G3, J2, K1, K2, L1 |
 
 ## Mutation tests of the orchestrator
 
@@ -991,11 +1008,12 @@ Minutes of each job. The three commits after the split have the same workflow, a
 
 ### With step S6
 
-The first run of the step, [run 52856504688](https://github.com/cnfzon/mirrorbridge/actions/runs/52856504688) of `fca172b`. Same workflow, same limits.
+The first run of the step that reached the tests, [run 52856504688](https://github.com/cnfzon/mirrorbridge/actions/runs/52856504688) of `fca172b`. Same workflow, same limits. Two runs before it, of `09115eb` and `551f071`, had failed in "Format and Clippy": a program of the isolation script that must not compile failed for a wrong reason, because it used an old name. `fca172b` corrected the script.
 
 | Run of | Default | No default features | `test-fixtures` | Windows |
 |---|---|---|---|---|
 | `fca172b` | 25.0 | 22.5 | 34.5 | **Stopped at 110, `BLOCKED`** |
+| `67d9c5c`, with the three changes below | 18.3 | 24.5 | 24.6 | 62.1 |
 
 - **Windows did not finish.** Two of the three test runs passed in 45.1 and 37.3 minutes, and the third was still running at the limit. No test failed. The runner needed 1.4 to 1.6 times as long for the older programs as the slowest one of S5. The new files of S6 took about 2 minutes of each run, and the older files about 7% longer than before.
 - **The limit stays, and so does the single Windows job.** The maintainer keeps both. So the tests became faster, with the same cases, seeds and assertions:

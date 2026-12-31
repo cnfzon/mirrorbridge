@@ -189,7 +189,7 @@ File names are in `crates/orchestrator/tests/`. The [record of the step](phase-1
 | RT-04-04 | PASS | `rt_04_04_…` | `rt_04_04_…` |
 | RT-04-05 | PASS | `rt_04_05_…` | `rt_04_05_…` |
 | RT-04-06 | PASS, was PARTIAL | `rt_04_06_…`, and `grace.rs` for the first steps | `rt_04_06_…`, and `actor_grace.rs` |
-| RT-04-17 | PASS, was PARTIAL | `rt_04_17_…` (25); `ki_18_ki_38.rs`: `ki_38_…` (2) | `rt_04_17_…` (11) |
+| RT-04-17 | PASS, was PARTIAL | `rt_04_17_…` (26); `ki_18_ki_38.rs`: `ki_38_…` (2) | `rt_04_17_…` (11) |
 | RT-04-18 | PASS, was PARTIAL | `rt_04_18_…` (2) | `rt_04_18_…` |
 | RT-04-19 | PASS | `rt_04_19_…` | `rt_04_19_uc_10_…` |
 | RT-04-20 | PASS | `rt_04_20_…` | `rt_04_20_uc_12_…` |

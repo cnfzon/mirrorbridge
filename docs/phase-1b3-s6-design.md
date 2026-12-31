@@ -1,6 +1,6 @@
 # Phase 1B-3, step S6: recovery from an unknown command, and who owes a release
 
-Implemented under Master Task 007.6 on 2026-12-30. This page describes the code as it is. The plan it replaces is in the history of this file. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`, and everything here was shown with a mock and a virtual clock, so nothing is evidence about a real phone.
+Implemented under Master Task 007.6 on 2026-12-30 and corrected under Master Task 007.6.1 on 2026-12-31 ([CR-55 and condition 5](#cr-55-the-question-about-the-limit)). This page describes the code as it is. The plan it replaces is in the history of this file. All times are `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`, and everything here was shown with a mock and a virtual clock, so nothing is evidence about a real phone.
 
 **Result.** A command with an unknown result and a release that nobody has confirmed now have a way to end, and each has its own. Until then input stays closed. Nothing on this page opens the gate: a way that worked to its end takes one entry away, and the gate still asks every closing cause. The trait got one method with a default, the actor no port and no timer, and no dependency is new.
 
@@ -34,7 +34,7 @@ Ruling D4: the rebuild of path B is an automatic start of [S5](phase-1b3-s5-desi
 |---|---|---|---|
 | 1 | Place of the doubt and the obligation | In the core, outside the session, so a stop, a new session or another target does not end them | D1, ADR-0012, point 3 |
 | 2 | What a command brings along | Its identity, origin and isolation when it was dispatched, and later the limit of its backend. Nothing of it is replaced. The text and the coordinates of the command are not kept. | D3, ADR-0013, ruling 2 |
-| 3 | The limit | The actor asks `longest_operation` at dispatch and reports it with the result. It counts from the unknown result. `None`, a value that does not fit or a sum that overflows: no path C. A value is rounded up to the next microsecond, never down. | D3 |
+| 3 | The limit | The actor asks `longest_operation` once for each command, right before the last look at whether it may start, and reports the answer with the result. It counts from the unknown result. `None`, a value that does not fit or a sum that overflows: no path C. A value is rounded up to the next microsecond, never down. | D3 |
 | 4 | An abandoned command | Has no limit. The state gave it up before its backend answered, so nobody has reported one. | ADR-0013, ruling 2 |
 | 5 | Same origin | The same selection, or the same backend kind with the same identified device. Two phones that nobody identified are never the same one. | D5 |
 | 6 | `ReleasePending` | While a request or an obligation exists, but only in a session that controls something | ADR-0012, point 1 |
@@ -98,8 +98,8 @@ With `NotGuaranteed` the time ends no connection (ADR-0028). Waiting has no dead
 | # | Condition for the question | Doubt | Obligation |
 |---|---|---|---|
 | 1 | A running session with a control target that is connected and needs nothing else from the user | Yes | Yes |
-| 2 | No lock, no release and no check that has not ended | Yes | Yes |
-| 3 | A picture, and a target that the user has confirmed | Yes | Yes |
+| 2 | No lock, no release that has not ended, and no check that still has to prove something. A heartbeat may run. | Yes | Yes |
+| 3 | A picture, and a target that the user has confirmed for the stream epoch and the control epoch of now | Yes | Yes |
 | 4 | The first 2,000 ms are over, or this is not the original connection | Yes | — |
 | 5 | Path B cannot follow | Yes | — |
 | 6 | The declared limit is over | Yes | — |
@@ -109,13 +109,27 @@ With `NotGuaranteed` the time ends no connection (ADR-0028). Waiting has no dead
 
 After the answer: a new release, then a check. Then what was confirmed ends, and nothing else. If either fails, or the connection, the picture or the confirmed target changes, the answer is used up, and a new question with a new ID can follow.
 
-### Three questions that the records leave open, and the reading that was used
+**What counts as a failure.** The path asks for a check that began after the release and is a good one. While the answer waits for that, every check of this connection that began after the release is looked at. It has to pass the same conditions, whether the state still waits for it or news have already started another one:
 
-| Question | Reading | Why |
+- It did not end with an error. A check that takes too long is one.
+- Its report was made during the check and within its limit. When the application hears it does not matter ([ADR-0021](adr/0021-evidence-after-the-limit.md)). If the check has two parts, the first one counts as soon as it is there.
+- The abilities are not older than the newest ones that are known when the answer arrives. So the user is asked once more if the abilities change while a check runs that still brings the old ones. That is the safe side.
+- The metrics are there, valid and in time, if the backend cannot work without them.
+- No lock, and the link and its authorization are there.
+
+Two things are no failure of a check: the actor drops the read of the metrics because nobody waits for it any more, and the barrier of the geometry reads the phone on its own account. A check that began before the release says nothing about the time after it. Whatever the backend has proved (paths A and B) stays.
+
+### Three questions about the records, and their answers
+
+The first version of this step had to choose a reading. The maintainer answered all three on 2026-12-31 ([ADR-0013, points 7 to 9](adr/0013-user-confirmed-recovery.md#clarifications-of-2026-12-31)).
+
+| Question | Answer | In the code |
 |---|---|---|
-| Does "confirmed for the current control epoch" (ADR-0013, condition 5) mean that the user has to confirm the target again after a reconnect? | No. The confirmation of the target ends with another target, or with a new sender that does not prove to be the same phone, as before S6. | The question has a statement of its own about the phone, bound to the epoch. A second dialog in front of it would ask the same thing. |
-| When does a confirmed obligation end: with the release, or with the check after it? (ADR-0012, ruling 3 names only the release) | With the check | ADR-0013, point 4, has one order for both parts. It is the stricter one. |
-| After a failed release, does the reported end count for a later release of the same connection? | Yes | ADR-0004, point 5, asks for the end, a later release that works and a check, in one epoch. All of that is there. |
+| Does "confirmed for the current control epoch" (condition 5) mean that the user has to confirm the target again after a reconnect? | **Yes, before the question can appear.** The gate keeps its own rule (ADR-0002, D2): there, a confirmation ends only with another target, or with a new sender that does not prove to be the same phone. | **Changed.** The state keeps the two epochs of the last confirmation. Path C needs the ones of now, and names `TargetUnconfirmed` as the obstacle otherwise. |
+| When does a confirmed obligation end: with the release, or with the check after it? | With the good check after the release | As before, with a [test of its own](#6-tests) |
+| After a failed release, does the reported end count for a later release? | Yes, for the same session, control epoch and command sequence. It needs a later release that works and a good check. | As before, with a test of its own |
+
+A look at the phone counts from the moment when a sender is connected, also if no picture was shown yet. That is older than this step, see [KI-44](known-issues.md).
 
 ## 4. How they meet
 
@@ -149,8 +163,8 @@ After the answer: a new release, then a check. Then what was confirmed ends, and
 
 The full list with counts, seeds and mutation tests is in [testing.md](testing.md#tests-of-p1b-3-step-s6). Three levels, as in S5, and none replaces another:
 
-1. **Reducer** (`recovery.rs`, 82 tests): events that the test writes itself. It shows that the rules hold, also for orders that no actor can produce, and nothing about the actor.
-2. **Actor and mock** (`actor_recovery.rs`, 45 tests): the real actor, the real executor and a phone that acts. It counts the calls that the backend got.
+1. **Reducer** (`recovery.rs`, 90 tests): events that the test writes itself. It shows that the rules hold, also for orders that no actor can produce, and nothing about the actor.
+2. **Actor and mock** (`actor_recovery.rs`, 49 tests): the real actor, the real executor and a phone that acts. It counts the calls that the backend got.
 3. **An independent judge.** On the reducer: the books of `support/ledger.rs`, which watch every transition of every test of the crate. With the actor: `support/past.rs`, which knows the calls, the words of the user and what the phone really did. Neither asks the state whether something may end.
 
 `ki_18_ki_38.rs` has the six tests that were written first. All six failed on `cd7a3fa`.
@@ -164,7 +178,7 @@ The full list with counts, seeds and mutation tests is in [testing.md](testing.m
 | RT-04-04 | `rt_04_04_no_tap_in_doubt_ever_reaches_the_phone` | `rt_04_04_no_command_in_doubt_reaches_a_backend` | R2, A1 |
 | RT-04-05 | `rt_04_05_nothing_of_this_ends_a_doubt` | The same name | R1, A1 |
 | RT-04-06 | `rt_04_06_the_recovery_is_the_last_step` | `rt_04_06_close_discard_record_release_recover` | R1 |
-| RT-04-17 | `rt_04_17_…` (25) | `rt_04_17_…` (11) | R3, A1, A3 |
+| RT-04-17 | `rt_04_17_…` (26) | `rt_04_17_…` (11) | R3, A1, A3 |
 | RT-04-18 | `rt_04_18_…` (2) | `rt_04_18_only_isolation_rebuilds` | R4, A2 |
 | RT-04-19 | `rt_04_19_a_confirmation_alone_opens_nothing` | `rt_04_19_uc_10_…` | R1, A1 |
 | RT-04-20 | `rt_04_20_the_question_waits_for_an_hour` | `rt_04_20_uc_12_…` | — |
@@ -183,7 +197,7 @@ Counted apart from the 122 contracts.
 | RO-03, RO-06, RO-07, RO-10, RO-11 | One each | One each | Own |
 | RO-08, RO-09 | One each | `ro_08_ro_09_…` | Own |
 | RO-12, UC-17 | `ro_12_uc_17_…` | — | Own. Pure `Debug` output. |
-| UC-01 | `uc_01_…` (2) | R6 only without the actor | Own |
+| UC-01 | `uc_01_…` (4) | `uc_01_a_new_connection_needs_a_new_look_at_the_phone` | Own. Both judges know condition 5. |
 | UC-02 | `uc_02_…` | `uc_02_…` (2) | Own |
 | UC-03 | `uc_03_…` (2) | `uc_03_…` (2) | Own. The default and the mock in `crates/control/tests`. |
 | UC-04 | `uc_04_…` | `uc_04_…` | Own |
@@ -191,7 +205,7 @@ Counted apart from the 122 contracts.
 | UC-07 | `uc_07_…` (4) | `uc_07_the_answer_races_a_change` | Own |
 | UC-08 | `uc_08_…` | `uc_08_…` | Own |
 | UC-09 | `uc_09_a_later_session` | `p1b2_d4_06_…` | Own |
-| UC-10 | `uc_10_…` | `rt_04_19_uc_10_…`, `uc_10_…` | Own, and a parameter of RT-04-19 |
+| UC-10 | `uc_10_…` (6) | `rt_04_19_uc_10_…`, `uc_10_…` (3) | R7, and a parameter of RT-04-19 |
 | UC-11 | `uc_11_…` (2) | — | Own |
 | UC-12 | `rt_04_20_…` | `rt_04_20_uc_12_…` | Parameter of RT-04-20 |
 | UC-13 | R1 | A1 | Property |
@@ -245,7 +259,7 @@ Two runs of the real actor on `cd7a3fa`, from the failing tests. Times in ms of 
 |---|---|
 | Every command of the task in a fresh clone of the last commit | Named in the pull request, because a commit cannot contain its own number |
 | The six tests of `ki_18_ki_38.rs` | FAIL on `cd7a3fa`, PASS here |
-| Contracts, entries of the ADRs, properties R1 to R6 and A1 to A3 with 100,000 cases and five seeds | PASS, [tests](testing.md#tests-of-p1b-3-step-s6) |
+| Contracts, entries of the ADRs, properties R1 to R7 and A1 to A3 with 100,000 cases and five seeds | PASS, [tests](testing.md#tests-of-p1b-3-step-s6) |
 | Every older test | PASS. What changed in them and why is in [a table of its own](testing.md#older-tests-that-changed-in-step-s6). |
 | Mutation tests | 134 mutants, no unexplained survivor. [Result](testing.md#mutation-tests-of-step-s6) |
 | Outside events | The inbox refuses every `Event::Control`, as before, so nobody outside the actor can report an end, a limit, isolation or a release (`only_the_actor_creates_some_events`). New there is only the answer of the user. Outside the crate, no production build can make a question (`scripts/check-production-isolation.sh`). |
@@ -274,7 +288,7 @@ Four rounds with five independent AI contexts, each with a scope of its own and 
 | A2, B3 | 1 | P2 | A report that came before the unknown result was forgotten | Fixed. The command keeps it until its result is there. |
 | A3 | 1 | P2, tests | The books gave the owed release to the new target if a loss and a choice of the user came in one batch | Fixed |
 | B4, B5 | 1 | P2, tests | Nothing showed that the limit belongs to this command. The judge accepted ends without evidence and did not notice evidence that was ignored. | Tests and stricter rules |
-| A4 | 1 | P3 | The question comes after a reconnect without a new confirmation of the target | Stays, [the reading](#three-questions-that-the-records-leave-open-and-the-reading-that-was-used) |
+| A4 | 1 | P3 | The question comes after a reconnect without a new confirmation of the target | Stayed at first. **Changed** after the external review: [condition 5](#three-questions-about-the-records-and-their-answers) |
 | A5 | 1 | P3 | A counter that ends in the middle of a step closes an open gate without a release | Stays. It needs 2^64 steps, and input never opens again in that process. |
 | B6 | 1 | P3 | The older of two answers in one turn is dropped. The rounding of the limit had no test. | Stays, with tests |
 | C1 | 2 | P2, new with the fix of A2 | After an early report, the release that followed did not count, and another one was asked for. If that one failed, the doubt stayed. | Fixed, [which release counts](#path-a-the-backend-reports-the-end) |
@@ -285,8 +299,87 @@ Four rounds with five independent AI contexts, each with a scope of its own and 
 | D1 | 3 | P2 | The report and the result in one turn, and the release asked for before: a third order with the effect of C1 | Fixed |
 | D2 | 3 | P2 | A report between the decision to send a command and the call counted for that command. **Input opened while the operation was still to come.** It needs a backend that names a number that it never got. | Fixed. The command is not called, and its result is `NotSent`. |
 | D3 | 3 | P3, tests | The books called a check good on a locked phone and without the metrics | Fixed |
-| D4 | 3 | P3 | After a failed release, books and state disagreed about whether the report still counts | Fixed, [the third reading](#three-questions-that-the-records-leave-open-and-the-reading-that-was-used) |
+| D4 | 3 | P3 | After a failed release, books and state disagreed about whether the report still counts | Fixed, [the third answer](#three-questions-about-the-records-and-their-answers) |
 | E1 | 4 | P2, tests | No test noticed if a release from before the report ended an obligation on a dying link | A direct test, and the books ask for it now |
 | E2 | 4 | P3, tests | The books missed three signs of a lock | Fixed |
 
-The fourth round read the correction of the third one and found no defect in the product. After it, only tests changed.
+The fourth round read the correction of the third one and found no defect in the product. None of the four rounds saw CR-55.
+
+## 10. After the external review of pull request 14
+
+Master Task 007.6.1, 2026-12-31. The review held back the merge at `67d9c5c`.
+
+### CR-55: the question about the limit
+
+**Severity:** P1. No version of it was on `main`, and no real backend exists.
+
+The actor asked the backend for `longest_operation` **after** the last look and before `execute`. The answer comes from code of the backend, so time can pass and news can arrive. Neither was checked again. The contract says that the call has to return at once, but nothing enforces that, and D4 is a limit of one microsecond.
+
+The example of the review, with the real actor and the virtual clock: the probe goes out at 0 and is answered at 10 ms, the tap is created at 240 ms and decided at 249 ms, and the last look is at 249,999 µs.
+
+| The answer takes | Age of the evidence at `execute` | At `67d9c5c` | Now |
+|---|---|---|---|
+| 0 µs | 249,999 µs | Sent | Sent |
+| 1 µs | 250,000 µs | **Sent** | `NotSent`, `NoRecentEvidence` |
+| 2 µs | 250,001 µs | **Sent** | `NotSent`, `NoRecentEvidence` |
+| 1,000 µs | 250,999 µs | **Sent** | `NotSent`, `NoRecentEvidence` |
+
+**The same gap let through everything else that ends an authorization.** All of these were tried while the backend was asked, with commands with and without a position:
+
+| What changes during the question | At `67d9c5c` | Now |
+|---|---|---|
+| The deadline of the command (TTL), 1 µs and more | Sent | `NotSent`, `Timeout` |
+| A stop, a lock, a lock with an unlock, a lost authorization, one that comes back, a lost link, another backend, other abilities, geometry of the phone, of the picture and of the window (2), a lost stream, a broken pipeline, a lost input, lost events: 16 causes with 3 commands each | All 48 sent | All 48 `NotSent` |
+| The epochs of the session, the stream, control and geometry, as a consequence of these causes | The command of the old epoch was sent | Never sent |
+| New evidence, for example a frame | Not used | Counts, and the command starts |
+
+**The order now:**
+
+1. The first look: the news, the clock, the state. A command that cannot start is taken back here, or waits for the next turn. Nobody asks the backend about it, so a stop, a lock and the release after a late command do not wait for an answer.
+2. The backend is asked, once for each command. The answer is kept with the identity of the command: session, control epoch and sequence.
+3. The last look: the same three steps again, with the same limits as in S3. Only this one lets the command start.
+4. `execute`. No code of the backend, of a port or of the clock runs between 3 and 4.
+
+A command that is held back after the question is `NotSent`. It has no doubt, no second question and no second start, and its answer is worth nothing for another command. What stays is a pause of the operating system, [KI-43](known-issues.md).
+
+### Condition 5 and the two other questions
+
+See [the answers of the maintainer](#three-questions-about-the-records-and-their-answers). Condition 5 changed the code, the other two only got tests. Before the change, a new control connection alone left the question open to an old confirmation: the user had looked at the phone before the link broke, and was asked about "this phone" after it.
+
+### Tests, and what they show without the fix
+
+| Test | Without the fix |
+|---|---|
+| `cr_55_…` in `actor_authorization.rs` (10) and in `actor_recovery.rs` (1) | Nine fail. The other two are about news before the question, which was right before. They fail on the first version of the fix. |
+| `rt_04_03_every_event_at_every_point_of_the_actor`, with the question as a new place | Fails |
+| H11 in `hardening_properties.rs`: random news and times during the question | Fails in the first cases |
+| `uc_01_the_target_is_confirmed_for_this_connection_and_this_picture`, `uc_01_a_new_connection_needs_a_new_look_at_the_phone` | Fail |
+| The properties of the recovery, since both judges know condition 5 | 5 of 7 fail |
+| `uc_10_a_confirmed_release_ends_only_after_a_good_check`, `rt_04_17_the_end_that_waits_for_a_release_belongs_to_one_command_of_one_connection` | Pass. The code already followed these rules. |
+
+### What the reviews of the correction found
+
+Independent AI contexts, each without the opinion of the author. **That is no human review.** No defect of this list was ever on `main`.
+
+| # | Round | Severity | Found | Result |
+|---|---|---|---|---|
+| F1 | 1 | P2, new with the first version of the fix | The backend was asked although there was news, so a waiting stop had to wait for its answer | Fixed, step 1 above |
+| F2 | 1 | P3 | News can arrive between the look into the channels and the reading of the clock | Stays, [KI-43](known-issues.md). Another look would only move the gap. |
+| F3 | 1 | P3, tests | Nothing showed that no other function of the backend is called after the last look | The rig counts every call |
+| B1 | 1 | P2, tests | H11 counted the time of the command from the call and that of the state from the decision | Both from the decision |
+| B2 to B5 | 1 | P3, tests | The books accepted an answer that was used up, a stream of another phone, and a look that the state had refused. They took a missing picture for an obstacle of a release by its own backend. | Stricter books |
+| B6 | 1 | P3 | The target can be confirmed before a picture was shown | [KI-44](known-issues.md), a decision before P5 |
+| G1 | 2 | P1, older than the correction | News during the check after the answer start another check. **If the first one failed, that was ignored, and the answer still ended the doubt or the release.** ADR-0013, point 4, says that any failure uses the answer up. | Fixed. `uc_10_…` for the reducer and for the actor, and R7 |
+| G2 | 2 | P2, new with the fix of F1 | A command that was already too late was still announced to the backend, so the release after it waited for the answer | Fixed, step 1 above |
+| G3 | 2 | P3, tests | The books did not use an answer up when a check ended with an error | Fixed in both judges |
+| J1 | 3 | P1, the rest of G1 | A replaced check that **did** answer, but without the metrics, with an old report or with old abilities, was thrown away as stale. The same for the first part of a check that nobody ended. | Fixed, [what counts as a failure](#path-c-the-user) |
+| J2 | 3 | P3, tests | Neither judge knew these failures, and R7 did not make them | Both know them, and R7 makes them |
+| J3 | 3 | P3, tests | Nothing protected the other side: a check from before the release, and the evidence of paths A and B | Two new tests |
+| J4 | 3 | P3, tests | A test promised the same number of looks with and without a question, and did not compare the numbers | It does now, also for a question after the third look |
+| K1 | 4 | P3, tests | A helper of the judges overflowed at the end of the clock, and seven older tests failed | Fixed before any push |
+| K2 | 4 | P3, tests | The judge of the actor tests called a check without metrics bad, also for a backend without positions, and did not know old abilities | Fixed. The test goes through all four modes. |
+| K3 | 4 | P3 | If a check names newer abilities, and the next one older ones, the second one is good | Stays. The revision increases with every change, that is a rule for backends (`Capabilities`). The state remembers a new one when a connection, an event or a good check that counts has brought it. |
+| K4 | 4 | P3, docs | Two sentences of this page were not exact | Corrected |
+| L1 | Own run with the seed `20261230` | P3, tests | The books counted checks that the next one had replaced, and one that answered after the end of the link. So they called a doubt overdue that the product rightly kept. | Fixed. A replaced or a bad check proves nothing in the books, in either direction. The case is in `recovery_properties.regressions`. |
+
+The fourth round found nothing in the product code of the correction. After it, only tests and documents changed.

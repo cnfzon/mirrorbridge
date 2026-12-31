@@ -156,3 +156,12 @@ The maintainer decided on 2026-12-30:
 4. **The statements** are "This is the affected phone" and "The earlier operation has stopped, and no key or touch is still held". Each part needs both.
 5. **An answer counts only for a question that was shown before.** A question that is created in the same batch as the answer cannot be the one that the user saw.
 6. **If a valid `OperationEnded` arrives while the question is open,** the question is withdrawn and path A goes on. There is one cleanup for it and no second one for the question.
+
+### Clarifications of 2026-12-31
+
+From Master Task 007.6.1, after the external review of pull request 14:
+
+7. **Condition 5 is meant word by word,** for a doubt and for an obligation. The user has to confirm the target for the stream epoch **and** the control epoch of the moment when the question appears. After a reconnect of either side, an older confirmation is not enough, also if the gate still accepts it under [ADR-0002](0002-static-screen-liveness.md). The first version of step S6 differed from that and is corrected.
+8. **An obligation that the user confirmed ends with the good check that follows the new release,** like a doubt. The answer alone ends nothing, and neither does the release alone. This completes point 3 of the [ruling on ADR-0012](0012-release-ownership.md#ruling).
+9. **A valid `OperationEnded` may outlast a release that failed,** but only for the same session, the same control epoch and the same command sequence. It still needs a later release that works and a good check.
+10. **The backend is asked for the limit before the last check of the command,** not after it (CR-55). The time that the answer takes counts against the command. "Asked" does not mean that `execute` follows.

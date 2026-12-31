@@ -550,6 +550,90 @@ fn rt_04_17_a_later_release_completes_the_reported_end() {
     assert_eq!(ended(&sim), [Path::ReportedEnd]);
 }
 
+/// The end was reported, and the release after it failed. The report waits for a later release that
+/// works and for a good check after that, and only as long as the session, the connection and the
+/// command are the same. Whatever is new begins without it.
+#[test]
+fn rt_04_17_the_end_that_waits_for_a_release_belongs_to_one_command_of_one_connection() {
+    let waiting = || {
+        let (mut sim, command, _) = doubtful(|_| {});
+        sim.auto.release = false;
+        sim.report_end(command.control_epoch, command.sequence);
+        sim.answer_release(Err(ErrorKind::Transient));
+        sim.auto.release = true;
+        sim.run(LIMIT);
+        assert!(is_closed(&sim, command), "nobody releases again by itself");
+        sim.clear();
+        (sim, command)
+    };
+    // Everything is the same. The user asks for the next release, and then takes the answer back.
+    // So only the report is left, and it still needs the release and the check.
+    let release_again = |checks: &[Result<(), ErrorKind>]| {
+        let (mut sim, command) = waiting();
+        sim.auto.read_state = false;
+        sim.auto.release = false;
+        sim.confirm_recovery();
+        sim.confirm();
+        assert_eq!((sim.releases(), ended(&sim)), (1, vec![]));
+        sim.answer_release(Ok(()));
+        assert!(is_closed(&sim, command), "no check yet");
+        for check in checks {
+            assert!(is_closed(&sim, command), "no good check yet");
+            sim.answer_state(*check);
+        }
+        (sim, command)
+    };
+    let (sim, command) = release_again(&[Err(ErrorKind::Transient)]);
+    assert!(is_closed(&sim, command), "the check failed");
+    let (mut sim, _) = release_again(&[Ok(())]);
+    assert_eq!(ended(&sim), [Path::ReportedEnd], "and not the user");
+    assert!(sim.is_open(), "{:?}", sim.causes());
+
+    // The next command of the same connection has nothing of it.
+    sim.auto = Auto::ALL;
+    sim.clear();
+    let next = sim.lose_a_command();
+    assert_eq!(next, command.sequence + 1);
+    sim.run(PATH_A_US);
+    assert_eq!((sim.releases(), ended(&sim)), (1, vec![]));
+    assert_eq!(sim.state.doubt().expect("a doubt").command().sequence, next);
+
+    // Another connection of the same session. Its release and its check are good.
+    let (mut sim, command) = waiting();
+    lose_the_link(&mut sim);
+    sim.run(5_000 * MS);
+    assert_eq!(sim.control_epoch(), command.control_epoch + 1);
+    assert_eq!((sim.releases(), ended(&sim)), (1, vec![]));
+    assert!(is_closed(&sim, command));
+    look(&mut sim);
+    sim.confirm_recovery();
+    assert_eq!(
+        ended(&sim),
+        [Path::User],
+        "the user, and not the old report"
+    );
+
+    // Another session. No number of a connection comes twice, so its first one has a new one.
+    let (mut sim, command) = waiting();
+    sim.user(UserEvent::Stop);
+    sim.run(3_000 * MS);
+    sim.session += 1;
+    sim.clear();
+    sim.start(Some(target()));
+    sim.go_live();
+    sim.run(5_000 * MS);
+    assert!(sim.control_epoch() > command.control_epoch);
+    assert_eq!((sim.releases(), ended(&sim)), (1, vec![]));
+    assert!(is_closed(&sim, command));
+    look(&mut sim);
+    sim.confirm_recovery();
+    assert_eq!(
+        ended(&sim),
+        [Path::User],
+        "the user, and not the old report"
+    );
+}
+
 /// Locked, and this backend cannot tell in a check whether the phone is. Nothing ends before the
 /// unlock.
 #[test]
@@ -2232,6 +2316,99 @@ fn uc_10_a_step_after_the_answer_fails() {
         assert_eq!(ended(&sim), [], "{name}");
         sim.answer_recovery(new, YES, NO);
         assert_eq!(ended(&sim), [Path::User], "{name}");
+    }
+}
+
+/// The user said that nothing is pressed on the phone of the old backend. That ends the pending
+/// release only after a new release and a good check, and any failure before that uses the answer
+/// up. The words of the user alone, and a release alone, end nothing.
+#[test]
+fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
+    type Fail = fn(&mut Sim);
+    let steps: [(&str, Fail); 9] = [
+        ("the release", |sim| {
+            sim.answer_release(Err(ErrorKind::Transient));
+        }),
+        ("the release takes too long", |sim| {
+            sim.answer_release(Err(ErrorKind::Timeout));
+        }),
+        ("the link before the release", lose_the_link),
+        ("the check", |sim| {
+            sim.answer_release(Ok(()));
+            sim.answer_state(Err(ErrorKind::Transient));
+        }),
+        ("the abilities", |sim| {
+            sim.answer_release(Ok(()));
+            sim.answer_state(Err(ErrorKind::CapabilityChanged));
+        }),
+        ("the phone is locked", |sim| {
+            sim.answer_release(Ok(()));
+            sim.locked = Some(true);
+            sim.answer_state(Ok(()));
+        }),
+        ("the link before the check", |sim| {
+            sim.answer_release(Ok(()));
+            lose_the_link(sim);
+        }),
+        ("the picture before the check", |sim| {
+            sim.answer_release(Ok(()));
+            sim.stream(StreamEvent::TransportClosed);
+            sim.answer_state(Ok(()));
+        }),
+        ("another look at the phone before the check", |sim| {
+            sim.answer_release(Ok(()));
+            sim.confirm();
+            sim.answer_state(Ok(()));
+        }),
+    ];
+    for with_doubt in [false, true] {
+        for (name, fail) in steps {
+            let name = format!("{name}, {with_doubt}");
+            let (mut sim, question) = if with_doubt {
+                in_doubt_and_owing()
+            } else {
+                let (sim, _) = owing(other_target());
+                let question = sim.question().expect("a question");
+                (sim, question)
+            };
+            let owner = sim.state.release_owner().expect("something is owed");
+            let assert_left = |sim: &Sim, when: &str| {
+                assert_eq!(sim.state.release_owner(), Some(owner), "{name}, {when}");
+                assert_eq!(sim.reports(Report::ReleaseConfirmed), 0, "{name}, {when}");
+                assert_eq!(sim.state.doubt().is_some(), with_doubt, "{name}, {when}");
+                assert!(!sim.is_open(), "{name}, {when}");
+            };
+            sim.auto.release = false;
+            sim.auto.read_state = false;
+            sim.clear();
+            sim.send(confirmation(question));
+            assert_eq!(sim.releases(), 1, "{name}");
+            assert_left(&sim, "after the answer");
+            fail(&mut sim);
+            assert_left(&sim, "after the failure");
+            // Everything works again. That alone is not enough, and the old answer is used up.
+            sim.auto = Auto::ALL;
+            if sim.locked == Some(true) {
+                sim.locked = Some(false);
+                sim.send(news(&sim, BackendEventKind::DeviceUnlocked));
+            }
+            if sim.view().presentation.stream != StreamState::Live {
+                sim.reconnect_stream(None);
+            }
+            sim.run(10_000 * MS);
+            sim.send(confirmation(question));
+            assert_left(&sim, "after everything works");
+            if sim.question().is_none() {
+                look(&mut sim);
+            }
+            let new = sim.question();
+            let new = new.unwrap_or_else(|| panic!("{name}: {:?}", sim.ways()));
+            assert!(new.request_id() > question.request_id(), "{name}");
+            sim.send(confirmation(new));
+            assert_eq!(sim.state.release_owner(), None, "{name}");
+            assert_eq!(sim.reports(Report::ReleaseConfirmed), 1, "{name}");
+            assert!(sim.is_open(), "{name}: {:?}", sim.causes());
+        }
     }
 }
 

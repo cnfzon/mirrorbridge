@@ -11,8 +11,8 @@ use super::{Moment, Step};
 use crate::control::{EndReport, RunningCommand};
 use crate::effect::{Effect, Report};
 use crate::recovery::{
-    is_original, is_rebuilt, must_rebuild, proof, wanted, Clearing, Obligation, Path,
-    RecoveryConfirmation, RecoveryQuestion,
+    is_original, is_rebuilt, is_target_confirmed_now, must_rebuild, proof, wanted, Clearing,
+    Obligation, Path, RecoveryConfirmation, RecoveryQuestion,
 };
 use crate::state::Doubt;
 
@@ -162,7 +162,7 @@ impl Step<'_> {
 
     /// The user confirmed the target again, so an older answer was perhaps about another phone.
     pub(super) fn target_confirmed(&mut self) {
-        self.s.control.target_confirmed = true;
+        self.s.control.target_confirmed = Some((self.s.stream.epoch, self.s.control.epoch));
         self.withdraw_question();
         self.forget_answer();
     }
@@ -258,7 +258,7 @@ impl Step<'_> {
             self.s.recovery.clearing = None;
         } else if self.core.exhausted
             || control.locked
-            || !control.target_confirmed
+            || !is_target_confirmed_now(&self.s)
             || self.s.stream.liveness().is_none()
         {
             self.forget_answer();

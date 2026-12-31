@@ -104,7 +104,9 @@ pub enum Obstacle {
     ReleaseFailed,
     /// No iPhone sends a picture.
     NoPicture,
-    /// The user has not confirmed that the phone in the picture is the controlled one.
+    /// The user has not confirmed that the phone in the picture is the controlled one, for this
+    /// connection and this picture. An older confirmation can be enough for the gate, but not
+    /// for a question about the past.
     TargetUnconfirmed,
     /// The operation could still act, by the limit that its backend declared.
     TooEarly,
@@ -401,6 +403,16 @@ pub(crate) fn must_rebuild(core: &Core, s: &Session) -> bool {
     is_original(core, s) && is_isolated(core, control) && !waits && !is_ending && is_possible
 }
 
+/// The user confirmed the target for the picture and the connection of now (ADR-0013,
+/// condition 5).
+///
+/// Whoever answers a question speaks about the phone at the other end at this moment. A
+/// confirmation from before a reconnect says nothing about that: the user has not looked since,
+/// and the affected phone and the controlled one can be two.
+pub(crate) fn is_target_confirmed_now(s: &Session) -> bool {
+    s.control.target_confirmed == Some((s.stream.epoch, s.control.epoch))
+}
+
 /// What stands in the way of everything that needs the current connection and the user.
 fn obstacle(core: &Core, s: &Session) -> Option<Obstacle> {
     let control = &s.control;
@@ -414,7 +426,7 @@ fn obstacle(core: &Core, s: &Session) -> Option<Obstacle> {
         Some(Obstacle::Checking)
     } else if s.stream.liveness().is_none() {
         Some(Obstacle::NoPicture)
-    } else if !control.target_confirmed {
+    } else if !is_target_confirmed_now(s) {
         Some(Obstacle::TargetUnconfirmed)
     } else {
         None
@@ -480,6 +492,8 @@ pub(crate) fn way_of_release(core: &Core, session: Option<&Session>) -> Option<W
         if s.cleanup.is_calling() {
             return Some(Way::InProgress(Path::Release));
         }
+        // Nobody asks the user about it, so a look at the phone would not help.
+        let obstacle = obstacle.filter(|it| *it != Obstacle::TargetUnconfirmed);
         return Some(Way::Unavailable(
             obstacle.unwrap_or(Obstacle::ReleaseFailed),
         ));

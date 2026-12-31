@@ -920,7 +920,7 @@ impl Step<'_> {
     /// replaces it after that.
     fn select_control(&mut self, target: ControlTarget) {
         let control = &mut self.s.control;
-        control.target_confirmed = false;
+        control.target_confirmed = None;
         control.retry.renew();
         control.validation = Validation::NotNeeded;
         if control.epoch == 0 {
@@ -979,7 +979,7 @@ impl Step<'_> {
                 self.s.stream.show_until_us = Some(now_us.saturating_add(FIRST_FRAME_US));
                 self.s.stream.retry.end_span();
                 if same_device.is_none() {
-                    self.s.control.target_confirmed = false;
+                    self.s.control.target_confirmed = None;
                 }
                 return;
             }
@@ -2603,7 +2603,10 @@ impl Step<'_> {
                 has_control && s.geometry.is_pending(control.mode()),
             ),
             (ClosingCause::ControlUnavailable, !control.is_ready()),
-            (ClosingCause::TargetUnconfirmed, !control.target_confirmed),
+            (
+                ClosingCause::TargetUnconfirmed,
+                control.target_confirmed.is_none(),
+            ),
         ] {
             s.causes.assign(cause, present);
         }

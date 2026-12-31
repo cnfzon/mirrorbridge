@@ -194,7 +194,12 @@ pub(crate) struct Control {
     /// The user left a locked phone, so every later target of this session has to prove that
     /// its phone is not locked.
     left_locked: bool,
-    pub target_confirmed: bool,
+    /// The stream epoch and the control epoch for which the user confirmed the target last.
+    ///
+    /// The gate asks only whether there is one: it ends with another target or a new sender
+    /// without a proof (ADR-0002, D2). A question about the past needs one for the epochs of
+    /// now, see [`is_target_confirmed_now`](crate::recovery::is_target_confirmed_now).
+    pub target_confirmed: Option<(u64, u64)>,
 
     pub last_sequence: u64,
     pub running: Option<RunningCommand>,
@@ -253,7 +258,7 @@ impl Control {
             unlock_from_us: None,
             unlocked_us: None,
             left_locked: false,
-            target_confirmed: false,
+            target_confirmed: None,
             last_sequence: 0,
             running: None,
             has_released: false,
@@ -277,7 +282,7 @@ impl Control {
         self.target = Some(next);
         self.selection = selection;
         self.replacement = None;
-        self.target_confirmed = false;
+        self.target_confirmed = None;
     }
 
     /// Where everything comes from that this connection presses. `None` without control.

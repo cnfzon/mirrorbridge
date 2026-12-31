@@ -114,6 +114,8 @@ pub struct Ledger {
     was_locked: bool,
     /// The newest abilities that this connection has mentioned, on connecting or as news.
     revision: u64,
+    /// The last check that was asked for, and the last one that has ended. A check ends once.
+    check: (u64, u64),
     /// Every confirmation of the target that the user gave, once.
     looks: Vec<TargetConfirmation>,
     /// How often each path ended a doubt, and how often each way ended an obligation.
@@ -294,6 +296,16 @@ impl Ledger {
 
     fn hear_control(&mut self, event: &ControlEvent, link: Link, now: u64) {
         self.hear_lock(event);
+        if let ControlEvent::StateRead { request_id, .. }
+        | ControlEvent::HealthChecked { request_id, .. } = event
+        {
+            if *request_id <= self.check.1 || *request_id > self.check.0 {
+                return;
+            }
+            if matches!(event, ControlEvent::StateRead { .. }) {
+                self.check.1 = *request_id;
+            }
+        }
         if let ControlEvent::Observed(snapshot) = event {
             let latest = snapshot.capabilities.latest.as_ref();
             let own = latest.filter(|event| event.belongs_to(link.session, link.epoch));
@@ -478,6 +490,7 @@ impl Ledger {
 
     fn see(&mut self, effect: &Effect) {
         match *effect {
+            Effect::ReadState { request_id, .. } => self.check.0 = request_id,
             Effect::Dispatch(command) => {
                 self.sent = Some((command, false));
                 self.was_locked = false;

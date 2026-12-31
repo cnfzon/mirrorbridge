@@ -141,8 +141,8 @@ pub fn capabilities(mode: CoordinateMode) -> Capabilities {
 /// For the judges: the backend made this report for the check that began then, and within its limit
 /// (ADR-0021).
 pub fn is_from_the_check(health: &HealthReport, began_us: u64, now_us: u64) -> bool {
-    let is_in_time = health.observed_us <= began_us + 1_500 * MS && health.observed_us <= now_us;
-    health.observed_us >= began_us && is_in_time
+    let until_us = now_us.min(began_us.saturating_add(1_500 * MS));
+    (began_us..=until_us).contains(&health.observed_us)
 }
 
 pub fn metrics(width_pt: f64, height_pt: f64) -> DeviceMetrics {

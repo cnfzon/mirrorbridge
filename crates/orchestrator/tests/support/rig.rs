@@ -277,6 +277,8 @@ pub struct Stage {
     pub overlaps: u32,
     /// The time of the last turn.
     turned_us: u64,
+    /// The newest abilities that the connection has mentioned, on connecting or as news.
+    revision: u64,
     /// When the last health check and the last release began: not before the last turn, and not
     /// after the mock was called. The test may move the clock in between.
     began_us: [(u64, u64); 2],
@@ -1132,7 +1134,21 @@ impl Ports for Desk {
                 if let Event::TargetConfirmed(confirmation) = event {
                     stage.fact(now_us, Fact::Looked(*confirmation));
                 }
-                if let Some(fact) = learned(event, now_us) {
+                if let Some(revision) = mentioned(event) {
+                    let is_new = matches!(
+                        event,
+                        Event::Control {
+                            event: ControlEvent::Connected { .. },
+                            ..
+                        }
+                    );
+                    stage.revision = if is_new {
+                        revision
+                    } else {
+                        stage.revision.max(revision)
+                    };
+                }
+                if let Some(fact) = learned(event, now_us, stage.revision) {
                     let has = |stage: &Stage, own| stage.past.iter().any(|e| e.fact == own);
                     if let Fact::Reported(command) = fact {
                         // Path A begins, so the connection has to prove itself again.
@@ -1226,8 +1242,25 @@ impl Ports for Desk {
     }
 }
 
+/// The abilities that a new connection has, or that its backend reports as news.
+fn mentioned(event: &Event) -> Option<u64> {
+    let Event::Control { event, .. } = event else {
+        return None;
+    };
+    match event {
+        ControlEvent::Connected { capabilities, .. } => Some(capabilities.capability_revision),
+        ControlEvent::Observed(snapshot) => match snapshot.capabilities.latest.as_ref()?.kind {
+            BackendEventKind::CapabilitiesChanged {
+                capability_revision,
+            } => Some(capability_revision),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// What an event says about a command in doubt or about a check.
-fn learned(event: &Event, now_us: u64) -> Option<Fact> {
+fn learned(event: &Event, now_us: u64, revision: u64) -> Option<Fact> {
     let Event::Control {
         session_id,
         control_epoch,
@@ -1258,15 +1291,20 @@ fn learned(event: &Event, now_us: u64) -> Option<Fact> {
                 let mode = reading.capabilities.coordinate_mode;
                 let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
                 let is_known = metrics.is_some_and(|metrics| metrics.validate().is_ok());
-                let is_complete = mode.accepts_relative() || is_known;
-                is_complete && is_from_the_check(&reading.health, *began_us, now_us)
+                let is_complete = !mode.accepts_absolute() || mode.accepts_relative() || is_known;
+                let is_new = reading.capabilities.capability_revision >= revision;
+                is_complete && is_new && is_from_the_check(&reading.health, *began_us, now_us)
             });
             (!is_good).then_some(Fact::BadCheck(*began_us))
         }
         ControlEvent::HealthChecked {
-            began_us, health, ..
+            began_us,
+            health,
+            capability_revision,
+            ..
         } => {
-            let is_good = is_from_the_check(health, *began_us, now_us);
+            let is_new = *capability_revision >= revision;
+            let is_good = is_new && is_from_the_check(health, *began_us, now_us);
             (!is_good).then_some(Fact::BadCheck(*began_us))
         }
         // Among lost events, the report is no proof.

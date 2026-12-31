@@ -2552,28 +2552,43 @@ const SPOILS: [(&str, bool, Spoil); 7] = [
 /// good check after it ends nothing (ADR-0013, point 4). If it is good, the answer still counts.
 #[test]
 fn uc_10_a_check_that_was_replaced_uses_the_answer_up_too() {
+    type Case = (
+        String,
+        CoordinateMode,
+        Option<ErrorKind>,
+        Option<Spoil>,
+        bool,
+    );
     let errors = [
         ErrorKind::Transient,
         ErrorKind::Timeout,
         ErrorKind::Internal,
     ];
-    let mut cases: Vec<(String, Option<ErrorKind>, Option<Spoil>, bool)> = Vec::new();
-    cases.push(("good".into(), None, None, false));
-    cases.push(("good, with positions".into(), None, None, true));
-    cases.extend(errors.map(|kind| (format!("{kind:?}"), Some(kind), None, false)));
-    for (name, needs_positions, spoil) in SPOILS {
-        cases.push((name.into(), None, Some(spoil), needs_positions));
+    let mut cases: Vec<Case> = Vec::new();
+    for mode in [
+        CoordinateMode::None,
+        CoordinateMode::Relative,
+        CoordinateMode::Absolute,
+        CoordinateMode::Both,
+    ] {
+        cases.push((format!("good, {mode:?}"), mode, None, None, true));
+        for (name, needs_positions, spoil) in SPOILS {
+            // Only a backend that knows nothing but positions cannot work without the metrics.
+            let counts = needs_positions && mode != CoordinateMode::Absolute;
+            if mode.accepts_absolute() || !needs_positions {
+                cases.push((format!("{name}, {mode:?}"), mode, None, Some(spoil), counts));
+            }
+        }
+    }
+    for kind in errors {
+        let mode = CoordinateMode::Relative;
+        cases.push((format!("{kind:?}"), mode, Some(kind), None, false));
     }
     for by_abilities in [false, true] {
         for with_doubt in [false, true] {
-            for (case, error, spoil, is_absolute) in &cases {
+            for (case, mode, error, spoil, still_counts) in &cases {
                 let name = format!("{case}, {by_abilities}, {with_doubt}");
-                let mode = if *is_absolute {
-                    CoordinateMode::Absolute
-                } else {
-                    CoordinateMode::Relative
-                };
-                let (mut sim, question) = checking(with_doubt, mode);
+                let (mut sim, question) = checking(with_doubt, *mode);
                 let (began_us, request_id) = sim.last_state_request();
                 show(&mut sim, 4, 500 * MS);
                 replace_the_check(&mut sim, by_abilities);
@@ -2582,13 +2597,23 @@ fn uc_10_a_check_that_was_replaced_uses_the_answer_up_too() {
                 if let Some(spoil) = spoil {
                     spoil(&mut reading, began_us);
                 }
-                sim.control(ControlEvent::StateRead {
+                let answer = |result| ControlEvent::StateRead {
                     request_id,
                     began_us,
-                    result: error.map_or(Ok(Box::new(reading)), |kind| Err(kind.into())),
-                });
-                let still_counts = error.is_none() && spoil.is_none();
-                next_check_is_good(&mut sim, question, still_counts, &name);
+                    result,
+                };
+                sim.control(answer(
+                    error.map_or(Ok(Box::new(reading)), |kind| Err(kind.into())),
+                ));
+                if *still_counts {
+                    // A check has one answer. Whatever comes after it is about nothing.
+                    let stale = sim.state.counters().stale;
+                    let mut late = sim.state_reading();
+                    late.health.observed_us = 0;
+                    sim.control(answer(Ok(Box::new(late))));
+                    assert_eq!(sim.state.counters().stale, stale + 1, "{name}");
+                }
+                next_check_is_good(&mut sim, question, *still_counts, &name);
             }
         }
     }

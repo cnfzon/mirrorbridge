@@ -690,8 +690,11 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     /// This runs code of the backend, and nobody knows how long that takes. So it comes before
     /// the last look, which then sees everything that happened in the meantime (CR-55). It is no
     /// call of `execute`: a command that goes no further is `NotSent`.
+    ///
+    /// Nobody asks while there is news: a stop or a lock must not wait for the answer. The last
+    /// look finds the same news, so the command does not start without the question either.
     fn ask_limit(&mut self, identity: CommandIdentity, backend: Option<&dyn ControlBackend>) {
-        if self.longest.is_some_and(|(asked, _)| asked == identity) {
+        if self.longest.is_some_and(|(asked, _)| asked == identity) || self.has_news() {
             return;
         }
         if let (Some(command), Some(backend)) = (self.places.command(), backend) {

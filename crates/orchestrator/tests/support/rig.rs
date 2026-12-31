@@ -336,6 +336,8 @@ pub struct Stage {
     pub on_question: Option<Hook>,
     /// How often the actor asked for that time.
     pub questions: usize,
+    /// How often the actor asked the backend or a port for anything else that has no `Point`.
+    pub getters: usize,
     /// The last question that no call has followed: how many commands were dispatched until then,
     /// and what it was about.
     question: Option<(usize, ControlCommand)>,
@@ -633,10 +635,12 @@ macro_rules! visit {
 #[async_trait]
 impl ControlBackend for Watched {
     fn kind(&self) -> BackendKind {
+        enter(&self.shared).getters += 1;
         self.inner.kind()
     }
 
     fn capabilities(&self) -> Capabilities {
+        enter(&self.shared).getters += 1;
         self.inner.capabilities()
     }
 
@@ -742,7 +746,10 @@ impl ControlBackend for Watched {
     }
 
     fn operation_isolation(&self) -> OperationIsolation {
-        let other = enter(&self.shared).isolation_is;
+        let mut stage = enter(&self.shared);
+        stage.getters += 1;
+        let other = stage.isolation_is;
+        drop(stage);
         other.unwrap_or_else(|| self.inner.operation_isolation())
     }
 
@@ -991,7 +998,10 @@ impl Ports for Desk {
     }
 
     fn orientations(&mut self) -> [Option<OrientationReading>; 2] {
-        let orientation = enter(&self.shared).orientation;
+        let mut stage = enter(&self.shared);
+        stage.getters += 1;
+        let orientation = stage.orientation;
+        drop(stage);
         let observed_us = self.clock.now_us();
         let reading = orientation.map(|orientation| OrientationReading {
             source: OrientationSource::Interface,

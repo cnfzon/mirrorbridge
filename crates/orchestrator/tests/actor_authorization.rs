@@ -18,7 +18,7 @@ use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, Effect, Event, EvidenceSupport, OrientationRecords,
     PipelineHealth, Refusal, StreamEvent, UiEvent, UserEvent, MOVE_TTL_US, TAP_TTL_US, TEXT_TTL_US,
 };
-use rig::{Method, Point, Rig, Shared};
+use rig::{Mark, Method, Point, Rig, Shared};
 use support::{
     area, button, capabilities, dpi, key, motion, other_target, scroll, tap, ALL_VERIFIED, BOTH,
     CENTER, E1, E1_ON_REQUEST, E2, MS, NO_EVIDENCE, SESSION, VERSIONS,
@@ -823,83 +823,87 @@ fn cr_55_an_end_that_expires_during_the_question_is_released() {
     }
 }
 
-/// Everything that ends the authorization of a command, and which epoch it changes in the end.
+/// Which epoch is another one in the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    Nothing,
+    Session,
+    Stream,
+    Control,
+    Geometry,
+}
+
+type Make = fn() -> During;
+
+/// Everything that ends the authorization of a command.
+const CAUSES: [(&str, Moves, Make); 16] = [
+    ("a stop", Moves::Session, || by_the_user(UserEvent::Stop)),
+    ("a lock", Moves::Nothing, || {
+        by_the_phone(Fault::DeviceLocked)
+    }),
+    ("a lock and an unlock", Moves::Nothing, || {
+        Box::new(|shared| {
+            breaks(shared, Fault::DeviceLocked);
+            breaks(shared, Fault::DeviceUnlocked);
+        })
+    }),
+    ("no authorization", Moves::Control, || {
+        by_the_phone(Fault::AuthenticationExpired)
+    }),
+    ("an authorization that comes back", Moves::Control, || {
+        Box::new(|shared| {
+            breaks(shared, Fault::AuthenticationExpired);
+            breaks(shared, Fault::Reauthorized);
+        })
+    }),
+    ("no link", Moves::Control, || {
+        by_the_phone(Fault::Disconnect)
+    }),
+    ("another backend", Moves::Control, || {
+        by_the_user(UserEvent::SelectControl(other_target()))
+    }),
+    ("other abilities", Moves::Nothing, || {
+        let new = Box::new(capabilities(CoordinateMode::Both));
+        by_the_phone(Fault::CapabilitiesChanged(new))
+    }),
+    ("another geometry of the phone", Moves::Geometry, || {
+        by_the_phone(Fault::GeometryChanged(None))
+    }),
+    ("another geometry of the picture", Moves::Geometry, || {
+        by_the_stream(StreamEvent::GeometryRevised { revision: 2 })
+    }),
+    ("another scale of the window", Moves::Geometry, || {
+        by_the_window(UiEvent::DpiChanged(dpi(144)))
+    }),
+    ("another size of the window", Moves::Geometry, || {
+        by_the_window(UiEvent::AreaChanged(Some(area(700.0, 900.0))))
+    }),
+    ("no stream", Moves::Stream, || {
+        by_the_stream(StreamEvent::TransportClosed)
+    }),
+    ("no picture", Moves::Nothing, || {
+        by_the_stream(StreamEvent::PipelineChanged(PipelineHealth::Impaired))
+    }),
+    ("a lost input", Moves::Nothing, || {
+        Box::new(|shared| {
+            let session_id = SESSION;
+            tell(shared, Event::InputLost { session_id });
+        })
+    }),
+    ("lost reports of the phone", Moves::Nothing, || {
+        by_the_phone(Fault::EventsLost(1))
+    }),
+];
+
 #[test]
 fn cr_55_news_during_the_question_come_first() {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Moves {
-        Nothing,
-        Session,
-        Stream,
-        Control,
-        Geometry,
-    }
-    type Make = fn() -> During;
-    let causes: [(&str, Moves, Make); 16] = [
-        ("a stop", Moves::Session, || by_the_user(UserEvent::Stop)),
-        ("a lock", Moves::Nothing, || {
-            by_the_phone(Fault::DeviceLocked)
-        }),
-        ("a lock and an unlock", Moves::Nothing, || {
-            Box::new(|shared| {
-                breaks(shared, Fault::DeviceLocked);
-                breaks(shared, Fault::DeviceUnlocked);
-            })
-        }),
-        ("no authorization", Moves::Control, || {
-            by_the_phone(Fault::AuthenticationExpired)
-        }),
-        ("an authorization that comes back", Moves::Control, || {
-            Box::new(|shared| {
-                breaks(shared, Fault::AuthenticationExpired);
-                breaks(shared, Fault::Reauthorized);
-            })
-        }),
-        ("no link", Moves::Control, || {
-            by_the_phone(Fault::Disconnect)
-        }),
-        ("another backend", Moves::Control, || {
-            by_the_user(UserEvent::SelectControl(other_target()))
-        }),
-        ("other abilities", Moves::Nothing, || {
-            let new = Box::new(capabilities(CoordinateMode::Both));
-            by_the_phone(Fault::CapabilitiesChanged(new))
-        }),
-        ("another geometry of the phone", Moves::Geometry, || {
-            by_the_phone(Fault::GeometryChanged(None))
-        }),
-        ("another geometry of the picture", Moves::Geometry, || {
-            by_the_stream(StreamEvent::GeometryRevised { revision: 2 })
-        }),
-        ("another scale of the window", Moves::Geometry, || {
-            by_the_window(UiEvent::DpiChanged(dpi(144)))
-        }),
-        ("another size of the window", Moves::Geometry, || {
-            by_the_window(UiEvent::AreaChanged(Some(area(700.0, 900.0))))
-        }),
-        ("no stream", Moves::Stream, || {
-            by_the_stream(StreamEvent::TransportClosed)
-        }),
-        ("no picture", Moves::Nothing, || {
-            by_the_stream(StreamEvent::PipelineChanged(PipelineHealth::Impaired))
-        }),
-        ("a lost input", Moves::Nothing, || {
-            Box::new(|shared| {
-                let session_id = SESSION;
-                tell(shared, Event::InputLost { session_id });
-            })
-        }),
-        ("lost reports of the phone", Moves::Nothing, || {
-            by_the_phone(Fault::EventsLost(1))
-        }),
-    ];
     let epochs = |rig: &Rig| {
         let state = rig.state();
         let own = [state.stream_epoch(), state.control_epoch()];
         own.map(|epoch| epoch.expect("a session"))
     };
     let mut wrong = Vec::new();
-    for (cause, moves, make) in causes {
+    for (cause, moves, make) in CAUSES {
         // With and without a position, and nothing that stays pressed.
         for command in [tap(), scroll(Some(CENTER)), key(true)] {
             let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
@@ -931,6 +935,66 @@ fn cr_55_news_during_the_question_come_first() {
         }
     }
     assert!(wrong.is_empty(), "{} of 48: {wrong:#?}", wrong.len());
+}
+
+/// Whatever was there before the question comes before it, too. Nobody asks about a command that
+/// cannot start, and no release waits for an answer that nobody needs.
+#[test]
+fn cr_55_nobody_asks_while_there_is_news() {
+    const LONG: u64 = 700 * MS;
+    for (cause, _, make) in CAUSES {
+        for command in [tap(), scroll(Some(CENTER)), key(true)] {
+            let name = format!("{cause}, {}", command.name());
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            rig.run_until(sent + 20 * MS);
+            rig.submit(None, command).expect("room");
+            takes(&rig, LONG);
+            let (mut happens, mut is_over) = (make(), false);
+            rig.stage().hook = Some(Box::new(move |point, shared| {
+                // The turn that decides to send it.
+                if point == Point::Transitioned && !std::mem::replace(&mut is_over, true) {
+                    let is_sent = shared.lock().expect("no panic").dispatches.len() == 1;
+                    assert!(is_sent, "the first turn sends it");
+                    happens(shared);
+                }
+            }));
+            rig.settle();
+            rig.stage().hook = None;
+            assert_eq!(rig.stage().questions, 0, "{name}");
+            assert_eq!(rig.now(), sent + 20 * MS, "{name}: no time was lost");
+            assert_never_sent(&mut rig, 1, &name);
+        }
+    }
+}
+
+/// A key is down, and the next command is about to start. The stop does not wait for the answer
+/// about that command, so the key comes up at once.
+#[test]
+fn cr_55_a_stop_releases_before_anybody_is_asked() {
+    let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+    rig.begin(None, key(true));
+    rig.run_until(sent + 30 * MS);
+    assert_eq!((rig.phone().pressed(), rig.stage().questions), (1, 1));
+    rig.submit(None, tap()).expect("room");
+    takes(&rig, 700 * MS);
+    let mut stop = Some(by_the_user(UserEvent::Stop));
+    rig.stage().hook = Some(Box::new(move |point, shared| {
+        if point == Point::Transitioned {
+            if let Some(mut stop) = stop.take() {
+                stop(shared);
+            }
+        }
+    }));
+    rig.settle();
+    rig.stage().hook = None;
+    rig.run(3_000 * MS);
+    assert_eq!((rig.executions(), rig.stage().questions), (1, 1));
+    let releases = rig.times(|method| matches!(method, Method::Release), Mark::Called);
+    assert_eq!(releases, [sent + 30 * MS]);
+    assert_eq!(rig.phone().pressed(), 0);
+    assert_eq!(rig.delivery(2), Some(Delivery::NotSent));
+    rig.check();
+    rig.check_replay();
 }
 
 /// Whatever is new is not only bad news. The command starts with the evidence that came while
@@ -998,17 +1062,20 @@ fn cr_55_nothing_runs_between_the_last_look_and_the_call() {
         let points = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = std::sync::Arc::clone(&points);
         rig.run_until(sent + 20 * MS);
-        rig.stage().hook = Some(Box::new(move |point, _| {
-            log.lock().expect("no panic").push(point);
+        rig.stage().hook = Some(Box::new(move |point, shared| {
+            let getters = shared.lock().expect("no panic").getters;
+            log.lock().expect("no panic").push((point, getters));
         }));
         let name = command.name();
         rig.submit(gesture_id, command).expect("room");
         rig.run(50 * MS);
         rig.stage().hook = None;
         let points = points.lock().expect("no panic");
+        let (points, getters): (Vec<_>, Vec<_>) = points.iter().copied().unzip();
         let is_start = |point: &Point| matches!(point, Point::Called(Method::Execute(_)));
         let start = points.iter().position(is_start).expect("a start");
         assert_eq!(points[start - 1], Point::Clock, "{name}: {points:?}");
+        assert_eq!(getters[start - 1], getters[start], "{name}: asked for more");
         let asked = points.iter().filter(|point| **point == Point::Asked);
         assert_eq!(asked.count(), 1, "{name}: {points:?}");
         let question = points.iter().position(|point| *point == Point::Asked);

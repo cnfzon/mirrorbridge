@@ -937,8 +937,8 @@ fn cr_55_news_during_the_question_come_first() {
     assert!(wrong.is_empty(), "{} of 48: {wrong:#?}", wrong.len());
 }
 
-/// Whatever was there before the question comes before it, too. Nobody asks about a command that
-/// cannot start, and no release waits for an answer that nobody needs.
+/// Whatever was there before the question comes before it, too: nobody asks, and no release waits
+/// for an answer that nobody needs.
 #[test]
 fn cr_55_nobody_asks_while_there_is_news() {
     const LONG: u64 = 700 * MS;
@@ -995,6 +995,65 @@ fn cr_55_a_stop_releases_before_anybody_is_asked() {
     assert_eq!(rig.delivery(2), Some(Delivery::NotSent));
     rig.check();
     rig.check_replay();
+}
+
+/// The thread sleeps after the decision, and the command comes too late. Nobody asks about it, and
+/// what is pressed is released at once.
+#[test]
+fn cr_55_nobody_asks_about_a_command_that_comes_too_late() {
+    const LONG: u64 = 100 * MS;
+    // The deadline of the end of a press, and the evidence for something new.
+    let cases = [
+        (key(false), 100 * MS, Refusal::Rejected(ErrorKind::Timeout)),
+        (key(true), 240 * MS, Refusal::NoRecentEvidence),
+    ];
+    for (command, decided, reason) in cases {
+        for late in [0, 1, 1_000] {
+            let name = format!("{}, {late}", command.name());
+            let is_end = !command.is_press();
+            let limit = if is_end {
+                decided + TAP_TTL_US
+            } else {
+                250 * MS
+            };
+            let (mut rig, sent) = quiet(E1_ON_REQUEST, 10 * MS);
+            if is_end {
+                rig.begin(None, key(true));
+            }
+            let (id, before) = (1 + u64::from(is_end), usize::from(is_end));
+            rig.run_until(sent + decided);
+            let clock = rig.clock.clone();
+            let until = sent + limit + late - 1;
+            rig.submit(None, command.clone()).expect("room");
+            takes(&rig, LONG);
+            let mut sleeps = Some(until);
+            rig.stage().hook = Some(Box::new(move |point, _| {
+                if point == Point::Transitioned {
+                    if let Some(until) = sleeps.take() {
+                        clock.advance_to(until);
+                    }
+                }
+            }));
+            rig.settle();
+            rig.stage().hook = None;
+            assert_eq!(
+                rig.executions(),
+                before,
+                "{name}: the question took too long"
+            );
+            let asked = usize::from(late == 0);
+            assert_eq!(rig.stage().questions, before + asked, "{name}");
+            assert_eq!(rig.delivery(id), Some(Delivery::NotSent), "{name}");
+            assert_eq!(rig.withheld(id), Some(reason), "{name}");
+            rig.run(100 * MS);
+            let releases = rig.times(|method| matches!(method, Method::Release), Mark::Called);
+            let wait = if late == 0 { LONG } else { 0 };
+            assert_eq!(releases, [until + wait], "{name}");
+            assert_eq!(rig.phone().pressed(), 0, "{name}");
+            rig.check();
+            rig.check_replay();
+        }
+    }
 }
 
 /// Whatever is new is not only bad news. The command starts with the evidence that came while

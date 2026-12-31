@@ -437,6 +437,12 @@ impl Stage {
         assert!(is_new, "asked twice about one command");
     }
 
+    /// The backend was asked about the command that waits for its start.
+    pub fn has_asked(&self) -> bool {
+        let last = self.question.as_ref();
+        last.is_some_and(|(dispatched, _)| *dispatched == self.dispatches.len())
+    }
+
     /// The backend was asked about this command, and about no other one since.
     fn was_asked(&mut self, command: &ControlCommand) {
         if self.is_quiet {

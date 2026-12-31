@@ -353,8 +353,11 @@ impl World {
                     Some(0) => {
                         left = None;
                         let now = mirrorbridge_contracts::Clock::now_us(&clock);
+                        // Before the backend was asked, another look follows.
+                        let is_asked = shared.lock().expect("no panic").has_asked();
                         let when = match point {
-                            Point::Clock | Point::Called(Method::Execute(_)) => When::InTheGap,
+                            Point::Clock if is_asked => When::InTheGap,
+                            Point::Called(Method::Execute(_)) => When::InTheGap,
                             _ => When::Within,
                         };
                         happen(shared, news, &is_large, now, when);

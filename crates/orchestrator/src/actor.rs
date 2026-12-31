@@ -676,7 +676,15 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
                 None
             }
             Purpose::Execute(identity) => {
-                self.ask_limit(identity, backend);
+                // The backend is asked only about a command that can start right now. Nothing
+                // else waits for its answer: no stop, no lock, and no release after a command
+                // that came too late.
+                if !self.has_asked(identity) {
+                    if !self.may_start(identity) {
+                        return None;
+                    }
+                    self.ask_limit(identity, backend);
+                }
                 self.may_start(identity).then_some(purpose)
             }
             _ => Some(purpose),
@@ -690,21 +698,20 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     /// This runs code of the backend, and nobody knows how long that takes. So it comes before
     /// the last look, which then sees everything that happened in the meantime (CR-55). It is no
     /// call of `execute`: a command that goes no further is `NotSent`.
-    ///
-    /// Nobody asks while there is news: a stop or a lock must not wait for the answer. The last
-    /// look finds the same news, so the command does not start without the question either.
     fn ask_limit(&mut self, identity: CommandIdentity, backend: Option<&dyn ControlBackend>) {
-        if self.longest.is_some_and(|(asked, _)| asked == identity) || self.has_news() {
-            return;
-        }
         if let (Some(command), Some(backend)) = (self.places.command(), backend) {
             let longest = backend.longest_operation(&command.command);
             self.longest = Some((identity, longest.and_then(in_microseconds)));
         }
     }
 
-    /// The last look before `execute`. After it, a command can no longer be `NotSent` without
-    /// the word of the backend.
+    fn has_asked(&self, identity: CommandIdentity) -> bool {
+        self.longest.is_some_and(|(asked, _)| asked == identity)
+    }
+
+    /// Looks whether the command may start at this moment, and takes it back if it may not. The
+    /// last look before `execute` is the one that counts. After it, a command can no longer be
+    /// `NotSent` without the word of the backend.
     fn may_start(&mut self, identity: CommandIdentity) -> bool {
         // A lock or a stop that is already here comes first.
         let has_news = self.has_news();

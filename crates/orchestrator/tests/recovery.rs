@@ -2704,6 +2704,37 @@ fn uc_10_a_bad_report_uses_the_answer_up_before_the_check_ends() {
     }
 }
 
+/// The abilities change while the check runs. If it still brings the old ones, it is no good check,
+/// and neither is its first part. The user is asked once more.
+#[test]
+fn uc_10_abilities_from_before_the_change_use_the_answer_up() {
+    for is_first_part in [false, true] {
+        for with_doubt in [false, true] {
+            let name = format!("{is_first_part}, {with_doubt}");
+            let (mut sim, question) = checking(with_doubt, CoordinateMode::Relative);
+            let (began_us, request_id) = sim.last_state_request();
+            let reading = sim.state_reading();
+            assert_eq!(reading.health.observed_us, began_us);
+            replace_the_check(&mut sim, true);
+            sim.control(if is_first_part {
+                ControlEvent::HealthChecked {
+                    request_id,
+                    began_us,
+                    health: reading.health,
+                    capability_revision: reading.capabilities.capability_revision,
+                }
+            } else {
+                ControlEvent::StateRead {
+                    request_id,
+                    began_us,
+                    result: Ok(Box::new(reading)),
+                }
+            });
+            next_check_is_good(&mut sim, question, false, &name);
+        }
+    }
+}
+
 /// Without an answer of the user, a good check that another one has replaced is about nothing.
 #[test]
 fn uc_10_without_an_answer_a_replaced_check_is_stale() {
@@ -2844,11 +2875,15 @@ fn uc_10_a_check_that_was_replaced_takes_no_proof_away() {
             replace_the_check(&mut sim, path == Path::ReportedEnd);
             let mut reading = sim.state_reading();
             reading.health.observed_us = began_us - 1;
+            let stale = sim.state.counters().stale;
             sim.control(ControlEvent::StateRead {
                 request_id,
                 began_us,
                 result: error.map_or(Ok(Box::new(reading)), |kind| Err(kind.into())),
             });
+            // An error is always news. Without an answer of the user, nothing else is.
+            let expected = stale + u64::from(error.is_none());
+            assert_eq!(sim.state.counters().stale, expected, "{path:?}, {error:?}");
             assert!(is_closed(&sim, command), "{path:?}: too early");
             sim.wait(MS);
             sim.answer_state(Ok(()));

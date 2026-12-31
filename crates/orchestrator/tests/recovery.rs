@@ -2704,6 +2704,29 @@ fn uc_10_a_bad_report_uses_the_answer_up_before_the_check_ends() {
     }
 }
 
+/// Without an answer of the user, a good check that another one has replaced is about nothing.
+#[test]
+fn uc_10_without_an_answer_a_replaced_check_is_stale() {
+    for by_abilities in [false, true] {
+        let mut sim = ready(|_| {});
+        sim.auto.read_state = false;
+        sim.run(1_000 * MS);
+        let (began_us, request_id) = sim.last_state_request();
+        replace_the_check(&mut sim, by_abilities);
+        assert!(sim.last_state_request().1 > request_id);
+        let before = sim.state.clone();
+        let mut reading = sim.state_reading();
+        reading.health.observed_us = began_us;
+        sim.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result: Ok(Box::new(reading)),
+        });
+        assert_eq!(sim.state.counters().stale, before.counters().stale + 1);
+        assert!(sim.state.same_core(&before), "{by_abilities}");
+    }
+}
+
 /// A heartbeat runs when the user answers, and the release waits for the test. Returns when the
 /// heartbeat began, and its number.
 fn answered_during_a_heartbeat(with_doubt: bool) -> (Sim, RecoveryQuestion, u64, u64) {
@@ -2762,33 +2785,36 @@ fn uc_10_a_good_check_from_before_the_release_ends_nothing() {
     }
 }
 
-/// A check that began before the release says nothing about the time after it.
+/// A check that began before the release says nothing about the time after it, whether its answer
+/// comes while the release runs or after that.
 #[test]
 fn uc_10_a_check_from_before_the_release_uses_nothing_up() {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
     for with_doubt in [false, true] {
-        for is_error in [false, true] {
-            let name = format!("{with_doubt}, {is_error}");
+        for (is_error, has_worked) in cases {
+            let name = format!("{with_doubt}, {is_error}, {has_worked}");
             let (mut sim, question, began_us, request_id) = answered_during_a_heartbeat(with_doubt);
             sim.wait(MS);
-            sim.answer_release(Ok(()));
-            sim.auto.release = true;
-            assert_ne!(
-                sim.last_state_request().1,
-                request_id,
-                "{name}: a new check"
-            );
             let mut reading = sim.state_reading();
             reading.health.observed_us = began_us - 1;
-            let result = if is_error {
-                Err(ErrorKind::Transient.into())
-            } else {
-                Ok(Box::new(reading))
-            };
-            sim.control(ControlEvent::StateRead {
+            let bad = ControlEvent::StateRead {
                 request_id,
                 began_us,
-                result,
-            });
+                result: if is_error {
+                    Err(ErrorKind::Transient.into())
+                } else {
+                    Ok(Box::new(reading))
+                },
+            };
+            if has_worked {
+                sim.answer_release(Ok(()));
+                assert_ne!(sim.last_state_request().1, request_id, "{name}: a new one");
+                sim.control(bad);
+            } else {
+                sim.control(bad);
+                sim.answer_release(Ok(()));
+            }
+            sim.auto.release = true;
             next_check_is_good(&mut sim, question, true, &name);
         }
     }

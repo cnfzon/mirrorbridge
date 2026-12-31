@@ -2083,6 +2083,9 @@ fn uc_10_a_step_after_the_answer_fails() {
         sim.clear();
         sim.answer_recovery(question, YES, NO);
         fail(&mut sim);
+        // Only the metrics leave a link where everything else is in order.
+        let is_asked = sim.question().is_some();
+        assert_eq!(is_asked, name == "the metrics", "{:?}", sim.ways());
         assert!(is_closed(&sim, command), "{name}");
         assert_eq!(ended(&sim), [], "{name}");
         // Everything works again. That alone is not enough.

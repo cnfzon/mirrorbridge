@@ -1,0 +1,3 @@
+# Seeds of failing cases, run again before the new ones. This one was an error of the test and not
+# of the product: the process slept in the middle of the first check of a new connection.
+cc e8449b0526524af34f7760895aa2b34189fea6409c9560a5668c2de30f35ce14 # shrinks to Report { is_isolated: true, at_us: -2, is_among_losses: true, second_fails: false, sleep: Some((2517498, 1500001)) }

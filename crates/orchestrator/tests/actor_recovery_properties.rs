@@ -765,12 +765,17 @@ fn a3_a_report_is_never_ignored() {
                 let status = stage.state.recovery().expect("a doubt");
                 prop_assert!(!status.hears_end, "nothing else will come");
             }
+            drop(stage);
+            let is_connect = |method| method == Method::Connect;
+            let connected = rig.times(is_connect, Mark::Called);
             // A sleep in the middle of a step can use up the limit of its call. The connection
-            // is lost then, and nobody can foretell what is left. The judge has agreed.
+            // is lost then, and nobody can foretell what is left. The judge has agreed. The first
+            // check of a new connection is such a step too, and it begins after a random delay.
             let is_interrupted = sleep.is_some_and(|(from_us, _)| {
                 let steps = [since_us, at_us, seen(at_us), rebuild_us];
                 steps
                     .iter()
+                    .chain(&connected)
                     .any(|at_us| (*at_us..=at_us + 10 * MS).contains(&from_us))
             });
             counts.count("a sleep in the middle of a step", is_interrupted);
@@ -785,12 +790,10 @@ fn a3_a_report_is_never_ignored() {
             } else {
                 0
             };
-            let is_connect = |method| method == Method::Connect;
-            drop(stage);
             // If one release was enough, the next one belongs to something else, such as a
             // picture that had stopped, and then its failure costs a connection.
             let is_kept = report.second_fails && is_early && is_heard;
-            let called = rig.times(is_connect, Mark::Called).len();
+            let called = connected.len();
             prop_assert!(is_kept || called == connects, "{called}, not {connects}");
             let causes = rig.state().closing_causes();
             prop_assert!(rig.is_open() == path.is_some(), "{causes:?}");

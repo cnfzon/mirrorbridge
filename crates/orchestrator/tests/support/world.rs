@@ -863,6 +863,8 @@ impl World {
         let mut lost_end = None;
         // The backend was done with this command before the actor looked again.
         let mut done = None;
+        // The last command that the state sent, and when.
+        let mut decided = None;
         let mut has_operation_ended = false;
         for (index, (at, note)) in stage.journal.iter().enumerate() {
             let at = *at;
@@ -922,7 +924,10 @@ impl World {
                     }
                 }
                 Note::Began(identity, own_us, may_hold) => {
-                    let mut limit_us = at + own_us;
+                    // Its time runs since the decision, and not since the call.
+                    let own = decided.filter(|(own, _)| own == identity);
+                    let (_, decided_us) = own.ok_or("P6: nobody decided to send it")?;
+                    let mut limit_us: u64 = decided_us + own_us;
                     if is_blocked || !is_open {
                         // It started in the gap, so its reason is already here.
                         limit_us = limit_us.min(if is_useless { at } else { at + GRACE });
@@ -1017,6 +1022,7 @@ impl World {
                     rule!(waiting.remove(input), "P12: a second result for {input:?}");
                     if let Some(identity) = sent {
                         rule!(dispatched.insert(*identity), "P2: {identity:?} twice");
+                        decided = Some((*identity, at));
                         rule!(!past.is_in_doubt(index), "P3: a dispatch in doubt");
                     }
                 }

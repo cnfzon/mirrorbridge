@@ -1846,6 +1846,10 @@ fn uc_01_a_look_at_the_phone_is_no_reason_for_its_own_release() {
     assert_eq!(sim.ways(), (Some(needs_a_look), Some(has_failed)));
     sim.confirm();
     assert_eq!(sim.ways(), (Some(Way::Offered), Some(has_failed)));
+    // The same for a picture.
+    sim.stream(StreamEvent::TransportClosed);
+    let needs_a_picture = Way::Unavailable(Obstacle::NoPicture);
+    assert_eq!(sim.ways(), (Some(needs_a_picture), Some(has_failed)));
 }
 
 /// Exactly at the limit is late enough. One microsecond before is not.
@@ -2361,9 +2365,11 @@ fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
             sim.answer_state(Ok(()));
         }),
     ];
+    let epochs = |sim: &Sim| (sim.stream_epoch(), sim.control_epoch());
+    let mut on_the_same_link = Vec::new();
     for with_doubt in [false, true] {
-        for (name, fail) in steps {
-            let name = format!("{name}, {with_doubt}");
+        for (step, fail) in steps {
+            let name = format!("{step}, {with_doubt}");
             let (mut sim, question) = if with_doubt {
                 in_doubt_and_owing()
             } else {
@@ -2378,6 +2384,7 @@ fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
                 assert_eq!(sim.state.doubt().is_some(), with_doubt, "{name}, {when}");
                 assert!(!sim.is_open(), "{name}, {when}");
             };
+            let before = epochs(&sim);
             sim.auto.release = false;
             sim.auto.read_state = false;
             sim.clear();
@@ -2398,7 +2405,13 @@ fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
             sim.run(10_000 * MS);
             sim.send(confirmation(question));
             assert_left(&sim, "after everything works");
-            if sim.question().is_none() {
+            // The same connection and the same picture: a new question comes by itself. If a new
+            // look brought it, that would also hide an old answer that still counts.
+            let is_same = epochs(&sim) == before;
+            assert_eq!(sim.question().is_some(), is_same, "{name}");
+            if is_same {
+                on_the_same_link.push(name.clone());
+            } else {
                 look(&mut sim);
             }
             let new = sim.question();
@@ -2410,6 +2423,8 @@ fn uc_10_a_confirmed_release_ends_only_after_a_good_check() {
             assert!(sim.is_open(), "{name}: {:?}", sim.causes());
         }
     }
+    // Without a doubt, a release that fails costs the connection. So does a loss.
+    assert_eq!(on_the_same_link.len(), 8, "{on_the_same_link:?}");
 }
 
 /// The path is complete, and any other cause still keeps input closed.

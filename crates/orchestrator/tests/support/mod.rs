@@ -489,7 +489,11 @@ impl Sim {
 
     /// Connects the sender, and waits until the stream allows input.
     pub fn go_live(&mut self) {
-        self.connect_sender(None);
+        self.go_live_with(None);
+    }
+
+    pub fn go_live_with(&mut self, same_device: Option<SameDeviceProof>) {
+        self.connect_sender(same_device);
         self.pipeline(PipelineHealth::Healthy);
         self.frame();
         self.prove(2);

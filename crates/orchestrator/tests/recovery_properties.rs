@@ -27,7 +27,7 @@ use mirrorbridge_control::backend_events;
 use mirrorbridge_orchestrator::{
     AskedOperation, ClosingCause, CommandOutcome, ControlEvent, ControlTarget, DeviceHandle,
     Effect, Event, InputIdentity, Obstacle, Path, RecoveryConfirmation, RecoveryQuestion, Report,
-    Statements, StreamEvent, Subsystem, UserEvent, Way, PATH_A_US,
+    SameDeviceProof, Statements, StreamEvent, Subsystem, UserEvent, Way, PATH_A_US,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -531,8 +531,11 @@ impl World {
             Turn::NewStream => {
                 self.sim.stream(StreamEvent::TransportClosed);
                 self.sim.wait(2 * S);
-                if self.sim.state.stream_epoch().is_some() {
-                    self.sim.go_live();
+                if let Some(epoch) = self.sim.state.stream_epoch() {
+                    // Every second one proves that it is the same phone, so the gate keeps the
+                    // old confirmation. The question does not (ADR-0013, condition 5).
+                    let proof = (epoch % 2 == 0).then(SameDeviceProof::for_test);
+                    self.sim.go_live_with(proof);
                 }
             }
             Turn::Isolation(isolation) => self.sim.isolation = isolation_of(isolation),

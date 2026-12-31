@@ -492,8 +492,10 @@ pub(crate) fn way_of_release(core: &Core, session: Option<&Session>) -> Option<W
         if s.cleanup.is_calling() {
             return Some(Way::InProgress(Path::Release));
         }
-        // Nobody asks the user about it, so a look at the phone would not help.
-        let obstacle = obstacle.filter(|it| *it != Obstacle::TargetUnconfirmed);
+        // Nobody asks the user about it, so neither a picture nor a look at it would help.
+        let helps =
+            |it: &Obstacle| !matches!(it, Obstacle::NoPicture | Obstacle::TargetUnconfirmed);
+        let obstacle = obstacle.filter(helps);
         return Some(Way::Unavailable(
             obstacle.unwrap_or(Obstacle::ReleaseFailed),
         ));

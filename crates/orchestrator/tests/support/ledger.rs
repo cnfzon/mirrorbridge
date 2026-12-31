@@ -73,6 +73,13 @@ impl Evidence {
     }
 }
 
+/// The confirmation of the target that belongs to this moment.
+fn look_at(state: &State) -> Option<TargetConfirmation> {
+    let session = state.snapshot()?.session_id;
+    let (stream, control) = state.stream_epoch().zip(state.control_epoch())?;
+    Some(TargetConfirmation::for_test(session, stream, control))
+}
+
 /// After so many good checks, a complete path must have ended the doubt.
 const MANY_CHECKS: u32 = 3;
 
@@ -184,11 +191,7 @@ impl Ledger {
             return Ok(());
         }
         if effects.iter().any(|e| matches!(e, Effect::AskRecovery(_))) {
-            let epochs = after.stream_epoch().zip(after.control_epoch());
-            let session = after.snapshot().map(|view| view.session_id).zip(epochs);
-            let needed = session.map(|(session, (stream, control))| {
-                TargetConfirmation::for_test(session, stream, control)
-            });
+            let needed = look_at(after);
             // Condition 5 of ADR-0013.
             rule!(
                 needed.is_some_and(|needed| self.looks.contains(&needed)),
@@ -212,7 +215,8 @@ impl Ledger {
                 self.choice += 1;
                 self.target = Some(*target);
             }
-            Event::TargetConfirmed(look) if !self.looks.contains(look) => {
+            // Only what the window showed when this step began.
+            Event::TargetConfirmed(look) if look_at(before) == Some(*look) => {
                 self.looks.push(*look);
             }
             Event::RecoveryConfirmed(answer) => {
@@ -365,6 +369,15 @@ impl Ledger {
                 let own = (link.epoch, *cleanup_id, *attempt);
                 self.release.take_if(|release| *release == own);
                 let was_asked = self.asked.contains(&own);
+                if result.is_err() {
+                    // The answer of the user was for this release. The next one needs another.
+                    let own = Some((*cleanup_id, *attempt));
+                    let is_left = |evidence: &Evidence| {
+                        evidence.path != Path::User || evidence.release != own
+                    };
+                    self.proofs.retain(is_left);
+                    self.words.retain(is_left);
+                }
                 if result.is_err() || !was_asked {
                     return;
                 }
@@ -502,6 +515,10 @@ impl Ledger {
         if before.1.is_none() {
             self.words.clear();
         }
+        // One check after the release decides about the answer of the user (ADR-0013, point 4).
+        let is_left = |own: &Evidence| own.path != Path::User || own.checks == 0;
+        self.proofs.retain(is_left);
+        self.words.retain(is_left);
         Ok(())
     }
 

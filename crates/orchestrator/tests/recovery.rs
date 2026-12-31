@@ -1828,10 +1828,8 @@ fn uc_01_the_target_is_confirmed_for_this_connection_and_this_picture() {
     }
 }
 
-/// The release of the same backend needs no word of the user. So the state does not ask for a look
-/// at the phone that would not help, also after a reconnect.
-#[test]
-fn uc_01_a_look_at_the_phone_is_no_reason_for_its_own_release() {
+/// The backend that pressed is connected again, and its release has failed twice.
+fn own_release_failed() -> Sim {
     let mut sim = ready(|_| {});
     sim.auto.release = false;
     let sequence = sim.dispatch(None, key(true));
@@ -1842,6 +1840,14 @@ fn uc_01_a_look_at_the_phone_is_no_reason_for_its_own_release() {
     sim.answer_release(Err(ErrorKind::Transient));
     sim.run(LIMIT);
     assert_eq!(sim.control_epoch(), 2);
+    sim
+}
+
+/// The release of the same backend needs no word of the user. So the state does not ask for a look
+/// at the phone that would not help, also after a reconnect.
+#[test]
+fn uc_01_a_look_at_the_phone_is_no_reason_for_its_own_release() {
+    let mut sim = own_release_failed();
     let needs_a_look = Way::Unavailable(Obstacle::TargetUnconfirmed);
     let has_failed = Way::Unavailable(Obstacle::ReleaseFailed);
     assert_eq!(sim.ways(), (Some(needs_a_look), Some(has_failed)));
@@ -1851,6 +1857,46 @@ fn uc_01_a_look_at_the_phone_is_no_reason_for_its_own_release() {
     sim.stream(StreamEvent::TransportClosed);
     let needs_a_picture = Way::Unavailable(Obstacle::NoPicture);
     assert_eq!(sim.ways(), (Some(needs_a_picture), Some(has_failed)));
+}
+
+/// If something else stands in the way of its own release, the state says what it is.
+#[test]
+fn uc_01_its_own_release_names_what_stands_in_the_way() {
+    type Change = fn(&mut Sim);
+    let cases: [(&str, Change, Obstacle); 3] = [
+        (
+            "the link is gone",
+            |sim| {
+                sim.auto.connect = false;
+                lose_the_link(sim);
+            },
+            Obstacle::NotConnected,
+        ),
+        (
+            "locked",
+            |sim| {
+                sim.locked = Some(true);
+                sim.run(2_000 * MS);
+            },
+            Obstacle::Locked,
+        ),
+        (
+            "no authorization",
+            |sim| {
+                sim.auto.read_state = false;
+                sim.run(1_000 * MS);
+                sim.answer_state(Err(ErrorKind::AuthExpired));
+            },
+            Obstacle::NeedsUser,
+        ),
+    ];
+    for (name, change, obstacle) in cases {
+        let mut sim = own_release_failed();
+        change(&mut sim);
+        let expected = Some(Way::Unavailable(obstacle));
+        assert_eq!(sim.ways(), (expected, expected), "{name}");
+        assert!(sim.state.release_owner().is_some(), "{name}");
+    }
 }
 
 /// Exactly at the limit is late enough. One microsecond before is not.
@@ -2658,28 +2704,71 @@ fn uc_10_a_bad_report_uses_the_answer_up_before_the_check_ends() {
     }
 }
 
+/// A heartbeat runs when the user answers, and the release waits for the test. Returns when the
+/// heartbeat began, and its number.
+fn answered_during_a_heartbeat(with_doubt: bool) -> (Sim, RecoveryQuestion, u64, u64) {
+    let (mut sim, question) = if with_doubt {
+        in_doubt_and_owing()
+    } else {
+        let (sim, _) = owing(other_target());
+        let question = sim.question().expect("a question");
+        (sim, question)
+    };
+    sim.auto.read_state = false;
+    let before = sim.last_state_request().1;
+    sim.run(1_000 * MS);
+    let (began_us, request_id) = sim.last_state_request();
+    assert_ne!(request_id, before, "a heartbeat");
+    sim.wait(MS);
+    sim.auto.release = false;
+    sim.send(confirmation(question));
+    (sim, question, began_us, request_id)
+}
+
+/// A good check that began before the release ends nothing, whether the release still runs or has
+/// already worked.
+#[test]
+fn uc_10_a_good_check_from_before_the_release_ends_nothing() {
+    for with_doubt in [false, true] {
+        for has_worked in [false, true] {
+            let name = format!("{with_doubt}, {has_worked}");
+            let (mut sim, question, began_us, request_id) = answered_during_a_heartbeat(with_doubt);
+            let owner = sim.state.release_owner();
+            assert!(owner.is_some(), "{name}");
+            let mut reading = sim.state_reading();
+            reading.health.observed_us = began_us;
+            let good = ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result: Ok(Box::new(reading)),
+            };
+            sim.wait(MS);
+            if has_worked {
+                sim.answer_release(Ok(()));
+                sim.control(good);
+            } else {
+                sim.control(good);
+                assert_eq!(sim.state.release_owner(), owner, "{name}");
+                sim.answer_release(Ok(()));
+            }
+            sim.auto.release = true;
+            assert_eq!(sim.state.release_owner(), owner, "{name}");
+            assert_eq!(sim.state.doubt().is_some(), with_doubt, "{name}");
+            assert!(!sim.is_open(), "{name}");
+            let is_new = sim.last_state_request().1 > request_id;
+            assert!(is_new, "{name}: a check after the release");
+            next_check_is_good(&mut sim, question, true, &name);
+        }
+    }
+}
+
 /// A check that began before the release says nothing about the time after it.
 #[test]
 fn uc_10_a_check_from_before_the_release_uses_nothing_up() {
     for with_doubt in [false, true] {
         for is_error in [false, true] {
             let name = format!("{with_doubt}, {is_error}");
-            let (mut sim, question) = if with_doubt {
-                in_doubt_and_owing()
-            } else {
-                let (sim, _) = owing(other_target());
-                let question = sim.question().expect("a question");
-                (sim, question)
-            };
-            // A heartbeat runs when the user answers.
-            sim.auto.read_state = false;
-            let before = sim.last_state_request().1;
-            sim.run(1_000 * MS);
-            let (began_us, request_id) = sim.last_state_request();
-            assert_ne!(request_id, before, "{name}: a heartbeat");
-            sim.wait(MS);
-            sim.auto.release = false;
-            sim.send(confirmation(question));
+            let (mut sim, question, began_us, request_id) = answered_during_a_heartbeat(with_doubt);
             sim.wait(MS);
             sim.answer_release(Ok(()));
             sim.auto.release = true;

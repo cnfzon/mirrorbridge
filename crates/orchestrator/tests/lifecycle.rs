@@ -252,7 +252,6 @@ fn another_target_needs_a_confirmation_of_its_own() {
     let mut sim = Sim::active(CoordinateMode::Relative);
     sim.auto.release = false;
     sim.user(UserEvent::SelectControl(other_target()));
-
     assert!(sim.has(ClosingCause::TargetUnconfirmed), "at once");
     sim.confirm();
     assert!(

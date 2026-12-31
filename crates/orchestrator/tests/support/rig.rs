@@ -332,6 +332,13 @@ pub struct Stage {
     pub isolation_is: Option<OperationIsolation>,
     /// The same for the longest time of each command.
     pub limit_of: Option<fn(&ControlCommand) -> Option<Duration>>,
+    /// Happens while the backend is asked for that time, also beside a `hook`.
+    pub on_question: Option<Hook>,
+    /// How often the actor asked for that time.
+    pub questions: usize,
+    /// The last question that no call has followed: how many commands were dispatched until then,
+    /// and what it was about.
+    question: Option<(usize, ControlCommand)>,
     /// The receiver confirms its end.
     pub receiver_stops: bool,
     pub shows_geometry: bool,
@@ -381,6 +388,8 @@ pub enum Point {
     Preparing,
     /// The actor has looked at the clock and is about to call `connect`.
     Calling,
+    /// The backend is asked how long a command can act. Its own code runs, and that takes time.
+    Asked,
     /// A call of the backend is about to begin.
     Called(Method),
     /// The future of a command was polled and is still pending. No waker of the inbox or the
@@ -411,6 +420,32 @@ impl Stage {
     /// When the last health check began.
     pub fn check_began_us(&self) -> u64 {
         self.began_us[0].1
+    }
+
+    /// Only one command waits at a time, so the question is about the newest one. Nobody asks
+    /// twice about the same command.
+    fn asked(&mut self, command: &ControlCommand) {
+        if self.is_quiet {
+            return;
+        }
+        self.questions += 1;
+        let dispatched = self.dispatches.len();
+        let last = self.question.replace((dispatched, command.clone()));
+        let is_new = last.is_none_or(|(before, _)| before < dispatched);
+        assert!(is_new, "asked twice about one command");
+    }
+
+    /// The backend was asked about this command, and about no other one since.
+    fn was_asked(&mut self, command: &ControlCommand) {
+        if self.is_quiet {
+            return;
+        }
+        let expected = (self.dispatches.len(), command);
+        let last = self.question.take();
+        let last = last
+            .as_ref()
+            .map(|(dispatched, about)| (*dispatched, about));
+        assert!(last == Some(expected), "started without its own question");
     }
 }
 
@@ -712,7 +747,16 @@ impl ControlBackend for Watched {
     }
 
     fn longest_operation(&self, command: &ControlCommand) -> Option<Duration> {
-        let other = enter(&self.shared).limit_of;
+        let (other, on_question) = {
+            let mut stage = enter(&self.shared);
+            stage.asked(command);
+            (stage.limit_of, stage.on_question.take())
+        };
+        reach(&self.shared, Point::Asked);
+        if let Some(mut on_question) = on_question {
+            on_question(Point::Asked, &self.shared);
+            enter(&self.shared).on_question.get_or_insert(on_question);
+        }
         other.map_or_else(
             || self.inner.longest_operation(command),
             |limit_of| limit_of(command),
@@ -818,6 +862,7 @@ impl Watched {
             };
             stage.starts.push(start);
             stage.finish_waker = None;
+            stage.was_asked(&command.command);
         }
         let visit = Visit::begin(self, Method::Execute(identity));
         if is_aimed(&command.command) {

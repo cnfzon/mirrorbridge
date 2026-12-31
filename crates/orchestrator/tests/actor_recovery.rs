@@ -987,6 +987,47 @@ fn uc_02_the_limit_of_this_command_at_its_dispatch() {
     done(&rig);
 }
 
+/// The backend is asked about the first key, and then its time is over. What the
+/// backend said about it does not count for the next key, also if there is no answer for that.
+#[test]
+fn cr_55_the_limit_of_a_command_that_was_not_sent_belongs_to_nobody() {
+    const OWN: [Option<Duration>; 3] = [None, Some(Duration::from_secs(9)), Some(Duration::MAX)];
+    for own in OWN {
+        let mut rig = open(CommandScript::default(), |script| {
+            // The number of the first key is used up.
+            let second = CommandIdentity {
+                sequence: 2,
+                ..FIRST
+            };
+            script.commands.insert(second, LOST);
+        });
+        rig.stage().limit_of = Some(|_| Some(Duration::from_secs(3)));
+        let clock = rig.clock.clone();
+        rig.stage().on_question = Some(Box::new(move |_, _| clock.advance_by(200 * MS)));
+        let first = rig.begin(None, key(true));
+        rig.stage().on_question = None;
+        assert_eq!(rig.delivery(first), Some(Delivery::NotSent));
+        assert_eq!((rig.executions(), in_doubt(&rig)), (0, None));
+        rig.frame();
+        rig.run(300 * MS);
+        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+        rig.stage().limit_of = Some(match own {
+            None => |_| None,
+            Some(Duration::MAX) => |_| Some(Duration::MAX),
+            Some(_) => |_| Some(Duration::from_secs(9)),
+        });
+        let second = rig.begin(None, key(true));
+        rig.run(TIMEOUT + 10 * MS);
+        assert_eq!(rig.delivery(second), Some(Delivery::Unknown));
+        let doubt = *rig.state().doubt().expect("a doubt");
+        let is_nine = own == Some(Duration::from_secs(9));
+        let expected = is_nine.then(|| doubt.since_us() + 9 * S);
+        assert_eq!(doubt.limit_us(), expected, "{own:?}");
+        assert_eq!(rig.stage().questions, 2);
+        done(&rig);
+    }
+}
+
 /// A part of a microsecond is a whole one, so nobody is asked too early.
 #[test]
 fn uc_03_a_limit_is_rounded_up() {

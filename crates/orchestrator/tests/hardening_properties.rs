@@ -35,7 +35,7 @@ use proptest::sample::select;
 use random::any_step;
 use rig::{Deed, Failure, Mark, Method, Note, Point, Stage};
 use support::{other_target, target, Sim, ERROR_KINDS, MS};
-use world::{step, Focus, News, Step, What, World};
+use world::{news, step, During, Focus, News, Step, What, World};
 
 const CASES: u32 = 100_000;
 const SEED: u64 = 0x4D42_0B35;
@@ -643,11 +643,14 @@ fn judge_failure(stage: &Stage, failure: &Failure, tally: &mut Tally) -> Result<
     Ok(())
 }
 
-fn play(acts: &[Act]) -> Result<(World, Tally), TestCaseError> {
+fn play(acts: impl IntoIterator<Item = (Act, During)>) -> Result<(World, Tally), TestCaseError> {
     let mut world = World::new();
     let mut user = User::default();
-    for act in acts {
-        apply(&mut world, &mut user, *act);
+    for (act, during) in acts {
+        if during != During::Nothing {
+            world.during_the_question(during);
+        }
+        apply(&mut world, &mut user, act);
     }
     world.drain();
     let fail = |error, world: &World| {
@@ -673,15 +676,24 @@ fn check(
     weights: Weights,
     more: impl Fn(&World) -> Result<u64, String>,
 ) -> (Tally, u64) {
+    let calm = act(weights).prop_map(|act| (act, During::Nothing));
+    check_all(name, calm, more)
+}
+
+fn check_all(
+    name: &str,
+    acts: impl Strategy<Value = (Act, During)>,
+    more: impl Fn(&World) -> Result<u64, String>,
+) -> (Tally, u64) {
     let sum = Cell::new((Tally::default(), 0));
     runner::check(
         file!(),
         setting("HARDENING_SEED", SEED),
         name,
         setting("HARDENING_CASES", CASES),
-        vec(act(weights), ACTS),
+        vec(acts, ACTS),
         |acts| {
-            let (world, tally) = play(&acts)?;
+            let (world, tally) = play(acts)?;
             let met = more(&world).map_err(TestCaseError::fail)?;
             let (all, count) = sum.get();
             sum.set((all.add(tally), count + met));
@@ -1121,4 +1133,62 @@ fn h5_the_end_of_the_grace_time_only_ever_comes_earlier() {
     println!("  {} shorter, {} the same", shorter.get(), same.get());
     often(shorter.get(), 500);
     often(same.get(), 20_000);
+}
+
+/// CR-55: before a command starts, code of the backend runs once more, and it takes its time.
+/// Whatever happens then counts as if it had happened before the last look. The rules are the
+/// ones of every other world: recent evidence (H1), a deadline that is not over, no start after
+/// something closed input (P11), and one start or one refusal for each command (H7).
+#[test]
+fn h11_what_happens_during_the_question_comes_before_the_start() {
+    let weights = Weights {
+        world: Focus {
+            commands: 16,
+            time: 8,
+            ..Focus::ALL
+        },
+        answers: 4,
+        fail: 1,
+        ..Weights::ALL
+    };
+    let times = || {
+        select(vec![
+            1,
+            MS,
+            30 * MS,
+            100 * MS,
+            199 * MS,
+            200 * MS,
+            249 * MS,
+            2_000 * MS,
+        ])
+    };
+    let during = prop_oneof![
+        1 => Just(During::Nothing),
+        2 => times().prop_map(During::Time),
+        2 => news(true).prop_map(During::News),
+        1 => (news(true), times()).prop_map(|(news, time)| During::Both(news, time)),
+    ];
+    let refused = Cell::new(0);
+    let started = Cell::new(0);
+    let acts = (act(weights), during);
+    let (tally, disturbed) = check_all("H11", acts, |world| {
+        let stage = world.rig.stage();
+        refused.set(refused.get() + stage.refusals.len() as u64);
+        started.set(started.get() + stage.starts.len() as u64);
+        // Nobody asks twice, and nobody starts without having asked (`Stage::was_asked`).
+        rule!(
+            stage.questions <= stage.dispatches.len(),
+            "H11: {} questions about {} commands",
+            stage.questions,
+            stage.dispatches.len()
+        );
+        Ok(world.disturbed.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    println!("  {} started, {} refused", started.get(), refused.get());
+    often(disturbed, 40_000);
+    often(refused.get(), 15_000);
+    often(started.get(), 15_000);
+    often(tally.refused_as_old, 200);
+    often(tally.late_starts, 500);
 }

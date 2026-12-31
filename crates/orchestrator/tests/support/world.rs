@@ -7,7 +7,7 @@
 #![allow(dead_code)] // Each test binary uses only a part.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -280,6 +280,19 @@ pub struct World {
     late_us: u64,
     /// `Stale` does nothing with it, for comparisons that need the same steps.
     pub ignores_stale: bool,
+    /// How often something happened while the backend was asked about a command.
+    pub disturbed: Arc<AtomicU64>,
+}
+
+/// What happens while the backend is asked how long a command can act (CR-55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum During {
+    Nothing,
+    /// The answer takes this long.
+    Time(u64),
+    News(News),
+    /// First the news, and then the answer still takes so long.
+    Both(News, u64),
 }
 
 /// The key of the pointer button in `held`. No keyboard has it.
@@ -305,6 +318,7 @@ impl World {
             stalls: Arc::default(),
             late_us: 0,
             ignores_stale: false,
+            disturbed: Arc::default(),
         };
         world.rig.is_strict = true;
         world.rig.run(1);
@@ -334,8 +348,8 @@ impl World {
                 let (mut left, clock) = (Some(places), self.rig.clock.clone());
                 let is_large = Arc::clone(&self.is_large);
                 self.rig.stage().hook = Some(Box::new(move |point, shared| match left {
-                    // It came later than the steps that the regressions name.
-                    _ if point == Point::Preparing => {}
+                    // They came later than the steps that the regressions name.
+                    _ if matches!(point, Point::Preparing | Point::Asked) => {}
                     Some(0) => {
                         left = None;
                         let now = mirrorbridge_contracts::Clock::now_us(&clock);
@@ -397,7 +411,7 @@ impl World {
         let (mut left, clock) = (Some(places), self.rig.clock.clone());
         let stalls = Arc::clone(&self.stalls);
         self.rig.stage().hook = Some(Box::new(move |point, _| match left {
-            _ if point == Point::Preparing => {}
+            _ if matches!(point, Point::Preparing | Point::Asked) => {}
             Some(0) if !matches!(point, Point::Called(_)) => {
                 left = None;
                 let now = mirrorbridge_contracts::Clock::now_us(&clock);
@@ -406,6 +420,32 @@ impl World {
             }
             Some(places) => left = Some(places.saturating_sub(1)),
             None => {}
+        }));
+    }
+
+    /// This happens while the backend is asked about the next command. It replaces what was
+    /// planned before.
+    pub fn during_the_question(&mut self, during: During) {
+        let (clock, stalls) = (self.rig.clock.clone(), Arc::clone(&self.stalls));
+        let is_large = Arc::clone(&self.is_large);
+        let disturbed = Arc::clone(&self.disturbed);
+        let mut left = Some(during);
+        self.rig.stage().on_question = Some(Box::new(move |_, shared| {
+            let (news, time) = match left.take() {
+                None | Some(During::Nothing) => return,
+                Some(During::Time(time)) => (None, time),
+                Some(During::News(news)) => (Some(news), 0),
+                Some(During::Both(news, time)) => (Some(news), time),
+            };
+            disturbed.fetch_add(1, Ordering::Relaxed);
+            let now = mirrorbridge_contracts::Clock::now_us(&clock);
+            if let Some(news) = news {
+                happen(shared, news, &is_large, now, When::Within);
+            }
+            if time > 0 {
+                stalls.lock().expect("no panic").push((now, time));
+                clock.advance_by(time);
+            }
         }));
     }
 

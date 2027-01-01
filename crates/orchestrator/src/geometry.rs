@@ -598,9 +598,10 @@ impl Geometry {
     ///
     /// Without a snapshot, a barrier runs. It reads the phone itself, twice, and knows which
     /// change the picture already shows. A restart from here would only ask for one more new
-    /// frame, and a static screen does not send one.
+    /// frame, and a static screen does not send one. Without positions, nothing depends on it.
     pub fn compare(
         &mut self,
+        has_positions: bool,
         metrics: Option<DeviceMetrics>,
         orientations: &[Option<OrientationReading>; 2],
         asked_us: u64,
@@ -613,8 +614,8 @@ impl Geometry {
             metrics,
             orientation,
         };
-        let Some(snapshot) = &self.snapshot else {
-            self.hear_while_waiting(fresh, asked_us);
+        self.hear_while_waiting(fresh, asked_us);
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| has_positions) else {
             return Comparison::Same;
         };
         // An orientation without metrics gives no transform, so it is no reason to close input.

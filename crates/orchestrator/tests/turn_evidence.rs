@@ -1057,6 +1057,27 @@ impl Story {
         self.sim.auto.read_geometry = true;
     }
 
+    /// The backend had relative input only, and can do positions from now on.
+    fn gains_positions(&mut self, mode: CoordinateMode, reconnects: bool) {
+        let revision = self.sim.capabilities.capability_revision + 1;
+        self.sim.capabilities = capabilities(mode);
+        self.sim.capabilities.capability_revision = revision;
+        self.sim.metrics = Some(landscape());
+        self.mode = mode;
+        if reconnects {
+            let end = self.is_disconnected();
+            self.sim.send(end);
+            self.sim.attempt(Subsystem::Control);
+        } else {
+            let changed = BackendEventKind::CapabilitiesChanged {
+                capability_revision: revision,
+            };
+            self.sender.send(changed, self.sim.now);
+            let changed = self.report();
+            self.sim.send(changed);
+        }
+    }
+
     /// The link is gone. The event says so.
     fn is_disconnected(&mut self) -> Event {
         let now_us = self.sim.now;
@@ -1190,22 +1211,7 @@ fn positions_that_come_later_need_the_next_picture() {
             story.turns_upside_down();
             story.sim.run(5 * S);
 
-            let revision = story.sim.capabilities.capability_revision + 1;
-            story.sim.capabilities = capabilities(next);
-            story.sim.capabilities.capability_revision = revision;
-            story.mode = next;
-            if reconnects {
-                let end = story.is_disconnected();
-                story.sim.send(end);
-                story.sim.attempt(Subsystem::Control);
-            } else {
-                let changed = BackendEventKind::CapabilitiesChanged {
-                    capability_revision: revision,
-                };
-                story.sender.send(changed, story.sim.now);
-                let changed = story.report();
-                story.sim.send(changed);
-            }
+            story.gains_positions(next, reconnects);
             story.sim.run(3 * S);
             story.is_closed_until_the_next_picture(&context);
         }
@@ -1216,10 +1222,12 @@ fn positions_that_come_later_need_the_next_picture() {
 /// they saw a second turn, the picture of the first one gives no positions.
 #[test]
 fn checks_with_a_minimized_window_notice_a_second_turn() {
-    for mode in WITH_POSITIONS {
+    let starts = WITH_POSITIONS.map(|mode| (mode, mode));
+    let later = WITH_POSITIONS.map(|mode| (CoordinateMode::Relative, mode));
+    for (first, mode) in starts.into_iter().chain(later) {
         for turns_again in [None, Some(false), Some(true)] {
-            let context = format!("second turn, seen by a check: {turns_again:?}");
-            let mut story = Story::new(mode);
+            let context = format!("{first:?} first, second turn, seen by a check: {turns_again:?}");
+            let mut story = Story::new(first);
             story.sim.ui(UiEvent::AreaChanged(None));
             let events = story.turn(LATER);
             story.sim.send_batch(events);
@@ -1229,6 +1237,9 @@ fn checks_with_a_minimized_window_notice_a_second_turn() {
                 if is_seen {
                     story.sim.run(10 * S);
                 }
+            }
+            if first != mode {
+                story.gains_positions(mode, false);
             }
             let window = Some(area(800.0, 1_200.0));
             story.sim.ui(UiEvent::AreaChanged(window));

@@ -2141,12 +2141,9 @@ impl Step<'_> {
         old_mode: Option<CoordinateMode>,
     ) {
         let now_us = self.core.now_us;
-        let comparison = if mode.accepts_absolute() {
-            let geometry = &mut self.s.geometry;
-            geometry.compare(metrics, orientations, began_us, now_us)
-        } else {
-            Comparison::Same
-        };
+        let has_positions = mode.accepts_absolute();
+        let geometry = &mut self.s.geometry;
+        let comparison = geometry.compare(has_positions, metrics, orientations, began_us, now_us);
         if comparison == Comparison::Same && old_mode != Some(mode) {
             return self.restart_geometry();
         }

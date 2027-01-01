@@ -5,7 +5,11 @@
 //! picture arrived, and when it was presented. A picture from between the first two opens relative
 //! input. It never gives positions, because a second turn can hide behind it (CR-67A). So every case
 //! in which it proves the first turn ends with [`Story::shows_the_turn`], which says what follows.
-//! Mock data and virtual time only.
+//!
+//! Some tests tell the same story with and without a second turn that an answer of the phone gives
+//! away. With positions, both end alike since ADR-0035: closed until the next picture. These tests hold
+//! that result. They do not show any more that the second turn was noticed, because nothing depends on
+//! it. Mock data and virtual time only.
 
 #[path = "support/rig.rs"]
 mod rig;
@@ -1129,17 +1133,30 @@ impl Story {
         });
     }
 
-    /// The same for the newest reading of the barrier.
-    fn barrier_hears(&mut self, observed_us: u64) {
+    /// The same for the last question of a barrier, which has its answer already.
+    #[track_caller]
+    fn answers_an_old_question(&mut self, observed_us: u64) {
         let mut reading = self.sim.geometry_reading();
         for orientation in reading.orientations.iter_mut().flatten() {
             orientation.observed_us = observed_us;
         }
-        let request_id = self.last_request();
-        self.sim.control(ControlEvent::GeometryRead {
-            request_id,
+        let event = ControlEvent::GeometryRead {
+            request_id: self.last_request(),
             reading,
+        };
+        self.nobody_hears(Event::Control {
+            session_id: self.sim.session,
+            control_epoch: self.sim.control_epoch(),
+            event,
         });
+    }
+
+    /// The state waits for no such answer any more, so it drops it.
+    #[track_caller]
+    fn nobody_hears(&mut self, answer: Event) {
+        let stale = self.sim.state.counters().stale;
+        self.sim.send(answer);
+        assert_eq!(self.sim.state.counters().stale, stale + 1, "it was heard");
     }
 
     /// The newest question to the phone. It can be one that has its answer already.
@@ -1209,8 +1226,8 @@ impl Story {
     }
 }
 
-/// The link ends together with the second of two answers that nobody had asked for. Nobody may take
-/// the picture for the direction that the next connection reads.
+/// The link ends together with the second of two answers that nobody waits for. Nobody may take the
+/// picture for the direction that the next connection reads.
 #[test]
 fn a_link_that_ends_with_the_second_answer_leaves_no_picture_for_the_next() {
     for mode in WITH_POSITIONS {
@@ -1219,14 +1236,14 @@ fn a_link_that_ends_with_the_second_answer_leaves_no_picture_for_the_next() {
                 let context = format!("{first:?}, {second:?}, link first: {is_link_first}");
                 let mut story = Story::hears_of_a_turn(mode);
                 let answer = story.answer(first);
-                story.sim.send(answer);
+                story.nobody_hears(answer);
                 story.sim.wait(MS);
                 assert_eq!(story.readings(), 0, "{context}");
                 let answer = story.answer(second);
                 let end = story.is_disconnected();
                 if is_link_first {
                     story.sim.send(end);
-                    story.sim.send(answer);
+                    story.nobody_hears(answer);
                 } else {
                     story.sim.send_batch(vec![answer, end]);
                 }
@@ -1275,17 +1292,17 @@ fn a_barrier_that_begins_again_needs_the_next_picture() {
     for (what, restart) in restarts {
         for mode in WITH_POSITIONS {
             for answer in ANSWERS {
-                for is_heard in [false, true] {
-                    let context = format!("{what}, {answer:?}, heard before: {is_heard}");
+                for is_before in [false, true] {
+                    let context = format!("{what}, {answer:?}, answered before: {is_before}");
                     let mut story = Story::hears_of_a_turn(mode);
                     story.sim.auto.present = false;
                     let answer = story.answer(answer);
-                    if is_heard {
-                        story.sim.send(answer.clone());
+                    if is_before {
+                        story.nobody_hears(answer.clone());
                     }
                     restart(&mut story);
-                    if !is_heard {
-                        story.sim.send(answer);
+                    if !is_before {
+                        story.nobody_hears(answer);
                     }
                     story.sim.auto.present = true;
                     story.turns_upside_down();
@@ -1374,9 +1391,9 @@ fn checks_with_a_minimized_window_notice_a_second_turn() {
     }
 }
 
-/// Something has said "landscape left" after the turn, but nobody could use that answer. Then the
-/// phone makes a half turn that nobody reports. The answer is remembered, so the picture gives no
-/// positions.
+/// Something has said "landscape left" after the turn, but nobody could use that answer, or nobody
+/// waited for it. Then the phone makes a half turn that nobody reports, or it does not. The picture
+/// gives no positions either way.
 #[test]
 fn an_answer_that_nobody_can_use_still_tells_the_direction() {
     type Answers = fn(&mut Story, Vec<Event>);
@@ -1414,21 +1431,21 @@ fn an_answer_that_nobody_can_use_still_tells_the_direction() {
             story.check_says(began_us, request_id, story.sim.now);
         }),
         (
-            "a value from the future for the barrier",
+            "an old question, and a value from the future",
             |story, events| {
                 story.sim.send_batch(events);
                 story.sim.wait(55 * MS);
                 assert_eq!(story.readings(), 0);
                 let observed_us = story.sim.now + 1;
-                story.barrier_hears(observed_us);
+                story.answers_an_old_question(observed_us);
             },
         ),
-        ("an old value for the barrier", |story, events| {
+        ("an old question, and an old value", |story, events| {
             story.sim.send_batch(events);
             story.sim.wait(55 * MS);
             assert_eq!(story.readings(), 0);
             let observed_us = story.sim.now - 10 * MS;
-            story.barrier_hears(observed_us);
+            story.answers_an_old_question(observed_us);
         }),
         ("old values for the checks", |story, events| {
             story.sim.ui(UiEvent::AreaChanged(None));
@@ -1660,7 +1677,7 @@ fn a_picture_from_the_time_of_the_report_is_not_newer() {
             for later_us in [0, 1] {
                 let mut story = Story::hears_of_a_turn(mode);
                 let answered_us = story.sim.now;
-                story.barrier_hears(answered_us);
+                story.answers_an_old_question(answered_us);
                 story.sim.wait(5 * MS);
                 let from_us = if from_answer {
                     answered_us

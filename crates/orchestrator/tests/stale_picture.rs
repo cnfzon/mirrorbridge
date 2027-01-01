@@ -623,6 +623,29 @@ fn a_stream_without_evidence_needs_three_pictures_from_after_the_report() {
     }
 }
 
+/// Relative input has no exception there. Such a stream sends pictures anyway, so nothing is gained by
+/// one that has to be trusted for its turn.
+#[test]
+fn relative_input_without_evidence_needs_the_same_three_pictures() {
+    for before in 1..=5 {
+        let mut scene = Scene::with(CoordinateMode::Relative, NO_EVIDENCE);
+        scene.turns_and_reports(LandscapeLeft);
+        for _ in 0..before {
+            scene.rig.clock.advance_by(30 * MS);
+            let frame = scene.draw();
+            scene.rig.stream(StreamEvent::FramePresented(frame));
+        }
+        scene.rig.stall(5 * MS);
+        for after in 0..=3 {
+            scene.rig.run(80 * MS);
+            let context = format!("{before} pictures before, {after} after");
+            assert_eq!(scene.rig.is_open(), after == 3, "{context}");
+            scene.shows_a_picture();
+        }
+        scene.rig.begin(None, motion());
+    }
+}
+
 /// What a closed gate still owes. The turn ends a drag and releases what is pressed, once, and the
 /// user can end the session. The picture has no say in any of it.
 #[test]

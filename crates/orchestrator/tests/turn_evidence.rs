@@ -27,8 +27,8 @@ use mirrorbridge_orchestrator::{
 };
 use rig::Rig;
 use support::{
-    area, capabilities, dpi, landscape, metrics, motion, portrait, scroll, second_target, size,
-    tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
+    area, button, capabilities, dpi, landscape, metrics, motion, portrait, scroll, second_target,
+    size, tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
 };
 
 const S: u64 = 1_000 * MS;
@@ -1331,6 +1331,77 @@ fn relative_input_may_use_the_picture_of_a_turn_again() {
     story.sim.auto.present = true;
     story.sim.run(300 * MS);
     story.is_right("resized");
+}
+
+/// The picture of the turn is enough for now, and the barrier waits for a current one (ADR-0035). That
+/// one changes nothing that the user could notice: the geometry keeps its number, a button stays down,
+/// and nothing is released. The window is asked to show the layout once more, and only once.
+#[test]
+fn a_current_picture_does_not_interrupt_relative_input() {
+    let mut story = Story::new(CoordinateMode::Relative);
+    let events = story.turn(LATER);
+    story.sim.send_batch(events);
+    story.sim.run(300 * MS);
+    let snapshot = *story.sim.state.geometry().expect("relative input is open");
+    let down = story.sim.submit(Some(7), button(true));
+    assert!(story.sim.was_dispatched(down));
+    story.sim.answer_command();
+    story.sim.clear();
+    for _ in 0..5 {
+        story.sim.frame();
+        story.sim.run(300 * MS);
+        assert_eq!(story.sim.state.geometry(), Some(&snapshot));
+    }
+    let asked = |effect: &Effect| matches!(effect, Effect::PresentGeometry(_));
+    assert_eq!(story.sim.count(asked), 1);
+    let released = |effect: &Effect| matches!(effect, Effect::Release { .. });
+    assert_eq!(story.sim.count(released), 0);
+    let up = story.sim.submit(Some(7), button(false));
+    assert!(story.sim.was_dispatched(up), "the button was still down");
+}
+
+/// What is enough for now stays enough when the window changes, and not when control connects again.
+/// Then relative input waits for a current picture too, as before ADR-0034.
+#[test]
+fn what_is_enough_for_now_ends_with_its_connection() {
+    for (reconnects, is_open) in [(false, true), (true, false)] {
+        let mut story = Story::new(CoordinateMode::Relative);
+        let events = story.turn(LATER);
+        story.sim.send_batch(events);
+        story.sim.run(300 * MS);
+        story.is_right("the picture of the turn");
+        if reconnects {
+            let end = story.is_disconnected();
+            story.sim.send(end);
+            story.sim.attempt(Subsystem::Control);
+        } else {
+            let window = Some(area(800.0, 1_100.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+            let window = Some(area(800.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+        }
+        story.rests();
+        if is_open {
+            story.is_right("resized");
+        } else {
+            story.is_closed_until_the_next_picture("another connection");
+        }
+    }
+}
+
+/// The same report again, and the picture has not turned for it. So it is not even enough for now.
+#[test]
+fn one_turn_is_enough_for_now_only_once() {
+    let mut story = Story::new(CoordinateMode::Relative);
+    let events = story.turn(LATER);
+    story.sim.send_batch(events);
+    story.sim.run(300 * MS);
+    story.is_right("the picture of the turn");
+    story.sees_change(story.sim.now);
+    let report = story.report();
+    story.sim.send(report);
+    story.rests();
+    story.is_closed_until_the_next_picture("the second report");
 }
 
 /// Relative input opened with the picture of a turn, and nobody has read the phone. Then the

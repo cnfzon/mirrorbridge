@@ -30,6 +30,7 @@
 | [0026](0026-retry-hint-of-a-backend.md) | How long a backend may ask to wait | **Accepted** 2026-12-29, option D | P1B-3, step S5 |
 | [0027](0027-stream-attempt-without-a-picture.md) | A stream attempt that brings no sender or no picture | **Accepted** 2026-12-29 | P1B-3, step S5 |
 | [0028](0028-no-rebuild-without-isolation.md) | No rebuild after 2,000 ms without isolation | **Accepted** 2026-12-30 | P1B-3, step S6 |
+| [0029](0029-confirmation-needs-a-presented-picture.md) | A target confirmation needs a picture of this sender | Proposed. Option C recommended. The maintainer chose the strict direction on 2026-12-31. | P1B-4, and at the latest P5 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

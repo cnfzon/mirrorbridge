@@ -145,6 +145,7 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
 | PP-17 | 3.6 | [0022](adr/0022-gesture-that-never-ends.md) | A held gesture that moves holds a check back without a bound (ADR-0020) | Four options, decided with measurements | ADR-0020 |
 | PP-18 | 3.6 | [0023](adr/0023-evidence-heard-late.md) | A report from within the limit counts however late it is heard (ADR-0021) | Three options | ADR-0021 |
+| PP-22 | 3.3, 3.10 | [0029](adr/0029-confirmation-needs-a-presented-picture.md) | The target can be confirmed as soon as a sender is connected, also without a picture (ADR-0002, point 5) | A confirmation needs a valid picture of the connected sender that was presented, and names it | ADR-0002 |
 
 ## Decisions on open points of P1B-1
 
@@ -187,8 +188,8 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2, the first-frame timeout in P1B-3 S5 | RT-06-03 to -05 PASS, simulated |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Done in P1B-3 S5 | PASS, simulated. Real times need M4 and M5. |
 | AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2, reconnects in S5 | RT-02-01 to -04 and -06 to -23 PASS, simulated. RT-X-09 is UNVERIFIED. The times also need M4. |
-| AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2 | RT-02-05 PASS, simulated. The rest is UNVERIFIED, also needs M3 and M4. |
-| AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor is done in P1B-3 S3 and the heartbeat in S4. The recovery is not started. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
+| AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2, with one open defect | RT-02-05 is partly done: it fails if the turn is heard together with its picture ([CR-67](phase-1b3-integration-review.md#cr-67-a-turn-heard-together-with-its-picture)). The rest is UNVERIFIED, also needs M3 and M4. |
+| AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor is done in P1B-3 S3, the heartbeat in S4 and the recovery in S6. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
 | AM-11 | CT-05 | RT-04-15, -16 | Done | PASS with the mock |
 | AM-12 | UT-C09, UT-C12, CT-08, IT-07 | RT-05-01 to -10, -13 to -32, -34, RT-X-08 | Snapshot, barrier and validity done in P1B-2. The validation mode is open, P4B. | The [contracts of P1B-2](testing-matrix.md#implemented-contracts-of-p1b-2) PASS, simulated. The rest is UNVERIFIED, also needs W4. |
@@ -215,6 +216,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-17 | — | Listed in ADR-0022 | Waits for the maintainer | UNVERIFIED |
 | PP-18 | — | Listed in ADR-0023 | Waits for the maintainer | UNVERIFIED |
+| PP-22 | — | A29-01 to A29-24 of ADR-0029 | Waits for the maintainer | UNVERIFIED. Three tests that fail today are in `open_findings.rs`. |
 
 ## Traceability of findings
 

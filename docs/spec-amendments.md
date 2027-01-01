@@ -91,7 +91,7 @@ Each situation has exactly one result.
 |---|---|---|
 | RT-X-01 | Geometry changes while `execute` is busy | `GeometryPending` is added and `geometry_epoch` increases at once. The command gets at most 500 ms. If it finishes, its real result is recorded, and one cleanup and the barrier follow. If it is dropped, it is `Unknown`, and the gate also waits for the doubt to end. |
 | RT-X-02 | Stream fails while control is in doubt | `StreamStale` is added and the session is `Reconnecting`. Each side recovers with its own budget. Neither recovery clears the other cause. |
-| RT-X-03 | Device locks while a release is pending | `DeviceLocked` is added and the running cleanup request is kept. If it fails, `ReleasePending` stays. The rebuild waits for the unlock, and waiting uses no retry. |
+| RT-X-03 | Device locks while a release is pending | `DeviceLocked` is added and the running cleanup request is kept. If it fails, `ReleasePending` stays. The rebuild waits for the unlock, and waiting uses no retry. If the connection works, it waits itself, and no rebuild is needed ([ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md)). |
 | RT-X-04 | Stream recovers while geometry is pending | `StreamStale` is removed by its own rule. The new `stream_epoch` restarts the barrier. The session is `Degraded` until the geometry is committed. |
 | RT-X-05 | Backend is replaced while old callbacks arrive | Old callbacks are discarded as `REC-002`. The snapshot and metrics are discarded. `TargetUnconfirmed` is set. An existing doubt stays. |
 | RT-X-06 | Mirror-only session receives control events | Discarded. No cause, no cleanup, no retry. The session stays `Active` with input closed. |

@@ -120,7 +120,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 
 | Error of `release_all()` | Control state | Reconnect |
 |---|---|---|
-| `Timeout`, `Transient`, `TransportLost`, `Cancelled`, `Internal` | `Recovering` | Needed |
+| `Timeout`, `Transient`, `TransportLost`, `Cancelled`, `Internal` | `Recovering` | Needed. Exception since 2027-01-01: if the phone is locked for certain and the connection will report the unlock, `Timeout`, `Transient` and `Cancelled` wait for it on the same connection ([ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md)). |
 | Kinds that `release_all()` cannot cause, such as `InvalidArgument` | `Recovering`, reported as an internal defect | Needed |
 | `DeviceLocked` | `Recovering`, reason "waiting for unlock" | Needed after the unlock. Waiting uses no attempt. |
 | `AuthExpired` | `Unauthorized` | None. The user authorizes again. |
@@ -134,6 +134,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 | 1 | `Ready`, gate open | Invalidation | `Ready` | Added | Same | P1B-2 |
 | 2 | Cleanup pending | Success of the newest attempt | `Ready` | Removed | Same | P1B-2 |
 | 3 | Cleanup pending | Failure, reconnect allowed | `Recovering`, one reconnect needed | Stays | **Same** | P1B-2 |
+| 3a | Cleanup pending, the phone is locked for certain | `Timeout`, `Transient` or `Cancelled` | `Recovering`, waits for the unlock on the same connection. After it: the same request, its next attempt, then a check. At most two repetitions for each connection. | Stays | Same | P1B-3, ADR-0031 |
 | 4 | Cleanup pending | Failure, reconnect not allowed | As in the table above | Stays | Same | P1B-2 |
 | 5 | Reconnect needed | Another failure signal of the same connection | No change, still one reconnect | Stays | Same | P1B-2 |
 | 6 | Reconnect needed | Delay, window and cooldown have passed | `Recovering`, new control epoch | Stays | **+1** | P1B-3 |

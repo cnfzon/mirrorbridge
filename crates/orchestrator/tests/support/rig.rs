@@ -33,6 +33,8 @@ use mirrorbridge_orchestrator::{
     UserEvent,
 };
 
+#[path = "again.rs"]
+pub mod again;
 #[path = "past.rs"]
 pub mod past;
 
@@ -266,6 +268,8 @@ pub struct Stage {
     pub calls: Vec<(u64, Method, Mark)>,
     /// What the judge of the past needs beside the journal.
     pub past: Vec<past::Entry>,
+    /// The books about releases that are repeated on their own connection.
+    pub again: again::Book,
     turn_count: usize,
     /// The rig began with a state that already had a past.
     pub is_resumed: bool,
@@ -549,8 +553,14 @@ impl Visit {
             let began_us = (stage.turned_us, now);
             match method {
                 Method::Health => stage.began_us[0] = began_us,
-                Method::Release => stage.began_us[1] = began_us,
-                Method::Connect => stage.connected_us = (now, stage.hook.is_none()),
+                Method::Release => {
+                    stage.began_us[1] = began_us;
+                    stage.again.releasing(now);
+                }
+                Method::Connect => {
+                    stage.connected_us = (now, stage.hook.is_none());
+                    stage.again.connecting();
+                }
                 _ => {}
             }
         }
@@ -1124,6 +1134,7 @@ impl Ports for Desk {
             }
             stage.turned_us = now_us;
             for event in events {
+                stage.again.hear(event, now_us);
                 if let Some((call, began_us)) = answers_a_call(event) {
                     let (first, last) = stage.began_us[call];
                     let is_right = first <= began_us && began_us <= last;

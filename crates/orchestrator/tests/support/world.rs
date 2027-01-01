@@ -221,6 +221,8 @@ pub struct Tally {
     pub not_sent: u64,
     pub cleanups: u64,
     pub repeats: u64,
+    /// Releases that were repeated on their connection after the unlock (ADR-0031).
+    pub unlocked: u64,
     pub releases: u64,
     pub grace_ends: u64,
     pub shortened: u64,
@@ -248,6 +250,7 @@ impl Tally {
             not_sent: self.not_sent + b.not_sent,
             cleanups: self.cleanups + b.cleanups,
             repeats: self.repeats + b.repeats,
+            unlocked: self.unlocked + b.unlocked,
             releases: self.releases + b.releases,
             grace_ends: self.grace_ends + b.grace_ends,
             shortened: self.shortened + b.shortened,
@@ -1007,8 +1010,13 @@ impl World {
                         Some((last, tries)) if last == *id => {
                             rule!(*attempt == tries + 1, "P8: attempt {attempt} after {tries}");
                             let is_needed = std::mem::take(&mut has_operation_ended);
-                            rule!(is_needed, "P8: request {id} is repeated without a reason");
-                            tally.repeats += 1;
+                            let is_unlocked = stage.again.reasons.contains(&(*id, *attempt));
+                            rule!(
+                                is_needed || is_unlocked,
+                                "P8: request {id} is repeated without a reason"
+                            );
+                            tally.repeats += u64::from(is_needed);
+                            tally.unlocked += u64::from(is_unlocked);
                         }
                         Some((last, _)) => {
                             rule!(*id > last, "P8: request {id} after {last}");
@@ -1068,6 +1076,9 @@ impl World {
                     open_stops.entry(*session).or_insert(at);
                 }
             }
+        }
+        if let Some(broken) = &stage.again.broken {
+            return Err(format!("P8: {broken}"));
         }
         rule!(open_stops.is_empty(), "P15: a stop never ended");
         rule!(

@@ -577,6 +577,49 @@ fn lost_events_are_followed_by_a_question() {
     }
 }
 
+/// The check that follows a loss begins in the same microsecond here. It is the newer one, because
+/// it was asked for only then. So its "locked" is new evidence, and the wait goes on.
+#[test]
+fn a_check_right_after_the_loss_is_newer() {
+    let (mut sim, mut channel) = waiting(CoordinateMode::Relative);
+    sim.auto = Auto::NONE;
+    sim.run(3 * S);
+    channel.sender.report_lost(1);
+    let lost = channel.receiver.read();
+    let now = sim.now;
+    sim.observe(lost);
+    assert_eq!(sim.state_request_us(), now);
+    sim.answer_state(Ok(()));
+    sim.run(HOUR);
+    still_waits(&sim, "it is locked");
+}
+
+/// A check has shown that the phone is not locked, and the next release fails all the same. That
+/// failure has nothing to do with the lock, so the next start does not wait for the 30 s.
+#[test]
+fn after_an_unlock_the_pace_of_the_lock_is_over() {
+    for is_report in [true, false] {
+        let (mut sim, mut channel) = waiting(CoordinateMode::Relative);
+        sim.auto.connect = false;
+        sim.run(3 * S);
+        sim.locked = Some(false);
+        if is_report {
+            let report = unlocked(&sim, &mut channel);
+            sim.send(report);
+        } else {
+            channel.sender.report_lost(1);
+            let lost = channel.receiver.read();
+            sim.observe(lost);
+            sim.run(1_100 * MS);
+        }
+        assert_eq!(sim.releases(), 2, "report: {is_report}");
+        sim.answer_release(Err(ErrorKind::Timeout));
+        assert!(sim.reconnects(Subsystem::Control), "report: {is_report}");
+        sim.run(600 * MS);
+        assert_eq!(starts(&sim), 1, "report: {is_report}");
+    }
+}
+
 // --- What goes first ----------------------------------------------------------------------------------
 
 /// A stop, another target, a lost authorization and a retry end the wait, before the unlock and in

@@ -198,7 +198,6 @@ fn cr_57_a_refusal_at_its_place_still_owes_the_release() {
 /// RT-X-03: the phone locks while a release is pending, and the release fails. "The rebuild waits
 /// for the unlock, and waiting uses no retry." Here the release times out instead of being refused.
 #[test]
-#[ignore = "CR-58, waits for a decision of the maintainer"]
 fn cr_58_a_release_that_times_out_on_a_locked_phone_uses_no_retry() {
     let mut rig = Rig::active(CoordinateMode::Both, |script| {
         script.cleanups = [vec![Outcome::Succeed], vec![Outcome::Hang; 20]]
@@ -217,8 +216,13 @@ fn cr_58_a_release_that_times_out_on_a_locked_phone_uses_no_retry() {
 }
 
 /// The same, and what the user sees: control has given up, and the unlock changes nothing.
+///
+/// This one mixes two faults. Most of its planned hangs are left after the unlock, so its fault is a
+/// lasting one, and ADR-0031 settles that by the normal limit. `lock_wait.rs` has a test for each
+/// of the two, and `the_planned_hangs_of_cr_58_outlive_the_lock` shows where the hangs go. Nothing
+/// is changed here until the maintainer has decided.
 #[test]
-#[ignore = "CR-58, waits for a decision of the maintainer"]
+#[ignore = "CR-58, its fault outlives the lock, which contradicts ADR-0031: the maintainer decides"]
 fn cr_58_the_unlock_brings_control_back() {
     let mut rig = Rig::active(CoordinateMode::Both, |script| {
         script.cleanups = [vec![Outcome::Succeed], vec![Outcome::Hang; 20]]

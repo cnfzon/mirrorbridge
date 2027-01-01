@@ -11,6 +11,7 @@ use crate::heartbeat::Heartbeat;
 use crate::pace::Pace;
 use crate::queue::{GestureMove, Keys};
 use crate::recovery::Origin;
+use crate::repeat::Repeats;
 use crate::retry::Retry;
 
 /// An event that nobody read for so long counts as lost (ADR-0004, point 7).
@@ -213,6 +214,11 @@ pub(crate) struct Control {
     pub refused_us: u64,
     /// When the state last heard that events are missing.
     pub lost_us: Option<u64>,
+    /// This connection said that the phone is locked, and since then no event is missing. An
+    /// event counts from its own time, and an answer from the start of its call.
+    pub lock_seen_us: Option<u64>,
+    /// The release of this connection that failed and waits for another attempt here.
+    pub repeats: Repeats,
     /// When it tries again.
     pub retry: Retry,
 }
@@ -267,6 +273,8 @@ impl Control {
             has_released: false,
             refused_us: 0,
             lost_us: None,
+            lock_seen_us: None,
+            repeats: Repeats::NONE,
             retry: Retry::of_control(retry_seed),
         }
     }
@@ -425,6 +433,27 @@ impl Control {
         self.unlocked_us.is_some_and(|at_us| at_us >= began_us)
     }
 
+    /// The phone is locked, and this connection will report the unlock. It said so itself, and
+    /// since then no event is missing and no unlock was seen. Only then it makes sense to wait
+    /// for the report.
+    pub fn is_surely_locked(&self) -> bool {
+        let is_newer = |seen_us| self.unlocked_us.is_none_or(|at_us| at_us < seen_us);
+        self.locked && self.reports_events && self.lock_seen_us.is_some_and(is_newer)
+    }
+
+    /// Events are missing, and the unlock may be one of them.
+    pub fn events_lost(&mut self, now_us: u64) {
+        self.lost_us = Some(now_us);
+        self.lock_seen_us = None;
+    }
+
+    /// The time of a call, if no event was lost since then. Otherwise its answer may be older than
+    /// what is missing.
+    pub fn since_loss(&self, began_us: u64) -> Option<u64> {
+        let is_later = self.lost_us.is_none_or(|lost_us| lost_us < began_us);
+        is_later.then_some(began_us)
+    }
+
     /// The phone was unlocked at this time.
     pub fn unlocked_at(&mut self, at_us: u64) {
         self.unlocked_us = self.unlocked_us.max(Some(at_us));
@@ -455,6 +484,8 @@ impl Control {
         self.owes_proof = false;
         self.heartbeat = Heartbeat::NONE;
         self.has_released = false;
+        self.lock_seen_us = None;
+        self.repeats = Repeats::NONE;
         self.retry.end_span();
     }
 

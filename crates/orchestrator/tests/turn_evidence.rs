@@ -1,0 +1,768 @@
+//! CR-67, RT-02-05 and ADR-0034: when the picture on a static screen shows a turn of the phone.
+//!
+//! Four times belong to one turn: when the backend saw it, when the state heard of that, when the
+//! picture arrived, and when it was presented. Mock data and virtual time only.
+
+#[path = "support/rig.rs"]
+mod rig;
+mod support;
+
+use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Orientation};
+use mirrorbridge_control::mock::Fault;
+use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
+use mirrorbridge_coord::{aspect_fit, PhysicalPoint, PixelSize};
+use mirrorbridge_orchestrator::{
+    ClosingCause, CommandOutcome, ControlEvent, Crop, Event, Frame, PipelineHealth, StreamEvent,
+    Subsystem, TransformValidity,
+};
+use rig::Rig;
+use support::{
+    area, landscape, portrait, scroll, size, tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
+};
+
+const S: u64 = 1_000 * MS;
+/// From the change that the backend saw to its picture.
+const LATER: u64 = 20 * MS;
+const MODES: [CoordinateMode; 3] = [
+    CoordinateMode::Relative,
+    CoordinateMode::Absolute,
+    CoordinateMode::Both,
+];
+const WITH_POSITIONS: [CoordinateMode; 2] = [CoordinateMode::Absolute, CoordinateMode::Both];
+
+/// A session with open input, and the event channel of its connection.
+struct Story {
+    sim: Sim,
+    mode: CoordinateMode,
+    sender: BackendEventSender,
+    receiver: BackendEventReceiver,
+}
+
+impl Story {
+    fn new(mode: CoordinateMode) -> Self {
+        let mut sim = Sim::active(mode);
+        sim.wait(MS);
+        let (sender, receiver) = backend_events(sim.session, sim.control_epoch());
+        Self {
+            sim,
+            mode,
+            sender,
+            receiver,
+        }
+    }
+
+    /// The backend sees a change at this time.
+    fn sees_change(&self, at_us: u64) {
+        self.sender.send(BackendEventKind::GeometryChanged, at_us);
+    }
+
+    /// The window of the phone is landscape now, for everybody who reads it.
+    fn turn_window(&mut self, orientation: Orientation) {
+        let is_landscape = matches!(
+            orientation,
+            Orientation::LandscapeLeft | Orientation::LandscapeRight
+        );
+        let window = if is_landscape {
+            landscape()
+        } else {
+            portrait()
+        };
+        self.sim.metrics = self.sim.metrics.map(|_| window);
+        self.sim.orientation = Some(orientation);
+    }
+
+    /// Everything that the channel has now, in one read.
+    fn report(&mut self) -> Event {
+        Event::Control {
+            session_id: self.sim.session,
+            control_epoch: self.sim.control_epoch(),
+            event: ControlEvent::Observed(Box::new(self.receiver.read())),
+        }
+    }
+
+    fn stream(&self, event: StreamEvent) -> Event {
+        Event::Stream {
+            session_id: self.sim.session,
+            stream_epoch: self.sim.stream_epoch(),
+            event,
+        }
+    }
+
+    /// A picture of this size that arrived then. The first event announces it, and the second one
+    /// says that it was presented.
+    fn picture(&mut self, picture: PixelSize, received_us: u64) -> [Event; 2] {
+        let sim = &mut self.sim;
+        sim.revision += 1;
+        sim.frame_size = picture;
+        sim.crop = Crop {
+            left_px: 0,
+            top_px: 0,
+            size: picture,
+        };
+        let frame = Frame {
+            received_us,
+            ..sim.next_frame()
+        };
+        sim.last_frame = Some(frame);
+        let revision = frame.geometry_revision;
+        [
+            self.stream(StreamEvent::GeometryRevised { revision }),
+            self.stream(StreamEvent::FramePresented(frame)),
+        ]
+    }
+
+    /// One turn to landscape: the window turns, the backend sees it, and the picture arrives so
+    /// much later. Nothing is heard yet.
+    fn turn(&mut self, after_us: u64) -> Vec<Event> {
+        let seen_us = self.sim.now;
+        self.sees_change(seen_us);
+        self.turn_window(Orientation::LandscapeLeft);
+        self.sim.wait(after_us);
+        let [revised, presented] = self.picture(LANDSCAPE_FRAME, seen_us + after_us);
+        self.sim.wait(5 * MS);
+        vec![self.report(), revised, presented]
+    }
+
+    /// The screen is static from here on. Every probe of the connection is answered.
+    fn rests(&mut self) {
+        self.sim.run(60 * S);
+    }
+
+    /// Input is open with the geometry of the picture on the screen, and it arrives where the
+    /// user points.
+    #[track_caller]
+    fn is_right(&mut self, context: &str) {
+        let mode = self.mode;
+        let sim = &mut self.sim;
+        assert!(sim.is_open(), "{mode:?}, {context}: {:?}", sim.causes());
+        let snapshot = *sim.state.geometry().expect("a snapshot");
+        let frame = sim.last_frame.expect("a picture");
+        assert_eq!(snapshot.frame_size(), frame.size, "{mode:?}, {context}");
+        let window = area(800.0, 1_200.0);
+        let content = aspect_fit(&window, frame.crop.size).expect("it fits");
+        assert_eq!(snapshot.content(), content, "{mode:?}, {context}");
+        if mode == CoordinateMode::Relative {
+            assert_eq!(snapshot.transform(), None);
+            assert!(sim.accepts(None, tap()).is_err(), "no positions");
+            let input = sim.submit(None, scroll(None));
+            assert!(sim.was_dispatched(input), "{context}");
+            sim.answer_command();
+            return;
+        }
+        assert_eq!(snapshot.validity(), TransformValidity::Valid, "{context}");
+        assert_eq!(snapshot.orientation(), sim.orientation, "{context}");
+        assert_eq!(snapshot.metrics(), sim.metrics, "{context}");
+        let transform = snapshot.transform().expect("positions");
+        for (x, y) in [(0.25, 0.25), (0.5, 0.5), (0.9, 0.1)] {
+            let point = PhysicalPoint {
+                x_px: content.left() + x * content.width(),
+                y_px: content.top() + y * content.height(),
+            };
+            let device = transform.physical_to_device(point).expect("inside");
+            let is_close = (device.x - x).abs() < 1e-9 && (device.y - y).abs() < 1e-9;
+            assert!(is_close, "{mode:?}, {context}: {device:?}");
+        }
+        let input = sim.submit(None, tap());
+        assert!(sim.was_dispatched(input), "{context}");
+        sim.answer_command();
+        let (_, sent) = sim.sent.last().expect("a command");
+        assert_eq!(sent.geometry_epoch, snapshot.geometry_epoch());
+    }
+
+    /// Nothing proves that the picture shows the turn. So input stays closed, and the next
+    /// picture opens it.
+    #[track_caller]
+    fn is_closed_until_the_next_picture(&mut self, context: &str) {
+        let mode = self.mode;
+        assert!(!self.sim.is_open(), "{mode:?}, {context}");
+        let has_cause = self.sim.has(ClosingCause::GeometryPending);
+        assert!(has_cause, "{mode:?}, {context}: {:?}", self.sim.causes());
+        self.sim.frame();
+        self.sim.run(300 * MS);
+        self.is_right(context);
+    }
+}
+
+fn permutations(events: &[Event]) -> Vec<Vec<Event>> {
+    if events.len() < 2 {
+        return vec![events.to_vec()];
+    }
+    let mut result = Vec::new();
+    for first in 0..events.len() {
+        let mut rest = events.to_vec();
+        let event = rest.remove(first);
+        for mut order in permutations(&rest) {
+            order.insert(0, event.clone());
+            result.push(order);
+        }
+    }
+    result
+}
+
+// --- The turn and its only picture ---------------------------------------------------------------
+
+/// The state hears everything in one turn, in every order.
+#[test]
+fn rt_02_05_every_order_in_one_batch() {
+    for mode in MODES {
+        let orders = permutations(&Story::new(mode).turn(LATER)).len();
+        assert_eq!(orders, 6);
+        for order in 0..orders {
+            let mut story = Story::new(mode);
+            let old = story.sim.envelope(None, tap());
+            let events = story.turn(LATER);
+            story.sim.send_batch(permutations(&events).remove(order));
+            assert!(!story.sim.is_open(), "the barrier runs");
+            story.rests();
+            story.is_right(&format!("order {order}"));
+            assert!(story.sim.admit(&old).is_err(), "from before the turn");
+        }
+    }
+}
+
+/// The same events, one after another, in every order and with every pause. The report is heard
+/// less than a second after the change.
+#[test]
+fn rt_02_05_every_order_one_after_another() {
+    for mode in MODES {
+        for order in 0..6 {
+            for pause_us in [0, 1, 10 * MS, 49 * MS, 51 * MS, 200 * MS, 480 * MS] {
+                let mut story = Story::new(mode);
+                let events = story.turn(LATER);
+                for event in permutations(&events).remove(order) {
+                    story.sim.send(event);
+                    story.sim.run(pause_us);
+                }
+                story.rests();
+                story.is_right(&format!("order {order}, {pause_us} us"));
+            }
+        }
+    }
+}
+
+/// The picture has to be later than the change that the backend saw. One microsecond decides, and
+/// the same moment is not later.
+#[test]
+fn the_picture_has_to_come_after_the_change() {
+    for mode in MODES {
+        for is_first in [true, false] {
+            for by in [-1_i64, 0, 1] {
+                let mut story = Story::new(mode);
+                let arrived_us = story.sim.now;
+                story.sees_change(arrived_us.strict_sub_signed(by));
+                story.turn_window(Orientation::LandscapeLeft);
+                story.sim.wait(LATER);
+                let [revised, presented] = story.picture(LANDSCAPE_FRAME, arrived_us);
+                let report = story.report();
+                let mut events = vec![revised, presented];
+                events.insert(if is_first { 0 } else { 2 }, report);
+                story.sim.send_batch(events);
+                story.rests();
+                let context = format!("{by} us, the report first: {is_first}");
+                if by > 0 {
+                    story.is_right(&context);
+                } else {
+                    story.is_closed_until_the_next_picture(&context);
+                }
+            }
+        }
+    }
+}
+
+/// The report can also come when the picture was already in use. It closes input, and the same
+/// picture opens it again. A report that nobody read for a second counts as lost (ADR-0004).
+#[test]
+fn a_report_that_comes_late() {
+    for mode in MODES {
+        for (age_us, is_known) in [
+            (100 * MS, true),
+            (400 * MS, true),
+            (S - 1, true),
+            (S, false),
+            (S + 1, false),
+        ] {
+            let mut story = Story::new(mode);
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.turn_window(Orientation::LandscapeLeft);
+            story.sim.wait(LATER);
+            let events = story.picture(LANDSCAPE_FRAME, seen_us + LATER);
+            story.sim.send_batch(events.into());
+            story.sim.run(seen_us + age_us - story.sim.now);
+            let epoch = story.sim.state.geometry_epoch();
+            let report = story.report();
+            story.sim.send(report);
+            assert!(!story.sim.is_open(), "a change always closes input");
+            assert!(story.sim.state.geometry_epoch() > epoch);
+            story.rests();
+            let context = format!("{age_us} us");
+            if is_known {
+                story.is_right(&context);
+            } else {
+                story.is_closed_until_the_next_picture(&context);
+            }
+        }
+    }
+}
+
+// --- What is missing keeps input closed ----------------------------------------------------------
+
+/// Each case takes one piece of the evidence away.
+#[test]
+fn without_the_evidence_input_stays_closed() {
+    type Change = fn(&mut Story) -> Vec<Event>;
+    let cases: [(&str, Change); 9] = [
+        ("events are lost in the same read", |story| {
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.sender.report_lost(1);
+            story.sim.wait(LATER);
+            let mut events = story.picture(LANDSCAPE_FRAME, seen_us + LATER).to_vec();
+            events.push(story.report());
+            events
+        }),
+        ("two changes in one read", |story| {
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.sees_change(seen_us + 1);
+            story.sim.wait(LATER);
+            let mut events = story.picture(LANDSCAPE_FRAME, seen_us + LATER).to_vec();
+            events.push(story.report());
+            events
+        }),
+        ("another change is heard before the barrier ends", |story| {
+            let events = story.turn(LATER);
+            story.sim.send_batch(events);
+            story.sim.wait(10 * MS);
+            story.sees_change(story.sim.now - 30 * MS);
+            vec![story.report()]
+        }),
+        ("the time of the change is in the future", |story| {
+            let now = story.sim.now;
+            story.sees_change(now + LATER + 1);
+            story.sim.wait(LATER);
+            let mut events = story.picture(LANDSCAPE_FRAME, now + LATER).to_vec();
+            events.push(story.report());
+            events
+        }),
+        ("the picture was never presented", |story| {
+            let mut events = story.turn(LATER);
+            events.pop();
+            events
+        }),
+        ("the stream has a newer revision", |story| {
+            let mut events = story.turn(LATER);
+            story.sim.revision += 1;
+            let revision = story.sim.revision;
+            events.push(story.stream(StreamEvent::GeometryRevised { revision }));
+            events
+        }),
+        ("the picture is square", |story| {
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.sim.wait(LATER);
+            let mut events = story.picture(size(1_000, 1_000), seen_us + LATER).to_vec();
+            events.push(story.report());
+            events
+        }),
+        ("the picture has the same shape", |story| {
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.sim.wait(LATER);
+            let mut events = story.picture(PORTRAIT_FRAME, seen_us + LATER).to_vec();
+            events.push(story.report());
+            events
+        }),
+        ("the picture only became smaller", |story| {
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.sim.wait(LATER);
+            let mut events = story.picture(size(585, 1_266), seen_us + LATER).to_vec();
+            events.push(story.report());
+            events
+        }),
+    ];
+    for mode in MODES {
+        for (what, change) in cases {
+            let mut story = Story::new(mode);
+            let events = change(&mut story);
+            story.sim.send_batch(events);
+            story.rests();
+            assert!(!story.sim.is_open(), "{mode:?}: {what}");
+            assert!(story.sim.has(ClosingCause::GeometryPending), "{what}");
+            // The next picture is enough, as always.
+            story.turn_window(Orientation::LandscapeLeft);
+            let now = story.sim.now;
+            let events = story.picture(LANDSCAPE_FRAME, now);
+            story.sim.send_batch(events.into());
+            story.sim.run(300 * MS);
+            // Without a report, the window of the phone is found with the next heartbeat.
+            story.sim.run(2 * S);
+            story.sim.frame();
+            story.sim.run(300 * MS);
+            story.is_right(what);
+        }
+    }
+}
+
+/// A half turn, or from one landscape direction to the other, looks the same in every size. Nobody
+/// can tell whether the picture is from before it (KI-31, RT-05-27).
+#[test]
+fn a_half_turn_needs_a_picture_from_after_the_report() {
+    for mode in MODES {
+        for (from, to) in [
+            (Orientation::LandscapeLeft, Orientation::LandscapeRight),
+            (Orientation::LandscapeRight, Orientation::LandscapeLeft),
+            (Orientation::Portrait, Orientation::PortraitUpsideDown),
+        ] {
+            let mut story = Story::new(mode);
+            if from != Orientation::Portrait {
+                // The turn before this one was seen and heard in good order.
+                let events = story.turn(LATER);
+                story.turn_window(from);
+                story.sim.send_batch(events);
+                story.sim.run(S);
+                story.sim.frame();
+                story.sim.run(S);
+                story.is_right("the turn before");
+            }
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.turn_window(to);
+            story.sim.wait(LATER);
+            let frame = Frame {
+                received_us: seen_us + LATER,
+                ..story.sim.next_frame()
+            };
+            story.sim.last_frame = Some(frame);
+            let presented = story.stream(StreamEvent::FramePresented(frame));
+            story.sim.wait(5 * MS);
+            let report = story.report();
+            story.sim.send_batch(vec![presented, report]);
+            story.rests();
+            story.is_closed_until_the_next_picture(&format!("{from:?} to {to:?}"));
+        }
+    }
+}
+
+/// An implausible crop is no picture of the phone, whatever size it has.
+#[test]
+fn a_picture_with_an_impossible_crop_shows_nothing() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        let mut events = story.turn(LATER);
+        let Some(Event::Stream {
+            event: StreamEvent::FramePresented(frame),
+            ..
+        }) = events.last_mut()
+        else {
+            panic!("the picture is the last event");
+        };
+        frame.crop.left_px = 1;
+        story.sim.send_batch(events);
+        story.sim.run(S);
+        assert!(story.sim.has(ClosingCause::GeometryPending), "{mode:?}");
+        assert!(!story.sim.is_open(), "{mode:?}");
+        // A whole picture of the same size comes later. Its arrival counts, not its shape.
+        story.sim.frame();
+        story.sim.run(300 * MS);
+        story.is_right("the next picture");
+    }
+}
+
+/// The picture is the right one, but the stream is not live. Input opens only with the stream.
+#[test]
+fn an_expired_picture_opens_nothing() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        let events = story.turn(LATER);
+        story.sim.pipeline(PipelineHealth::Impaired);
+        story.sim.send_batch(events);
+        story.sim.run(300 * MS);
+        assert!(!story.sim.is_open(), "{mode:?}: the pipeline");
+        story.sim.pipeline(PipelineHealth::Healthy);
+        // Nobody answers a probe.
+        story.sim.wait(3 * S);
+        assert!(!story.sim.is_open(), "{mode:?}: no evidence");
+    }
+}
+
+/// The report belongs to a connection, and the picture to a stream. Neither counts for the next
+/// one.
+#[test]
+fn another_connection_or_stream_has_no_such_evidence() {
+    for mode in MODES {
+        // The control connection ends between the report and the barrier.
+        let mut story = Story::new(mode);
+        let events = story.turn(LATER);
+        story.sim.send_batch(events);
+        story
+            .sender
+            .send(BackendEventKind::Disconnected, story.sim.now);
+        let end = story.report();
+        story.sim.send(end);
+        story.sim.attempt(Subsystem::Control);
+        story.rests();
+        story.is_closed_until_the_next_picture("another control epoch");
+
+        // A report of the old connection is no news for the new one.
+        let mut story = Story::new(mode);
+        let old_epoch = story.sim.control_epoch();
+        story
+            .sender
+            .send(BackendEventKind::Disconnected, story.sim.now);
+        let end = story.report();
+        story.sim.send(end);
+        story.sim.attempt(Subsystem::Control);
+        story.sim.run(S);
+        story.is_right("connected again");
+        let (sender, mut receiver) = backend_events(story.sim.session, old_epoch);
+        sender.send(BackendEventKind::GeometryChanged, story.sim.now);
+        let session_id = story.sim.session;
+        for control_epoch in [old_epoch, story.sim.control_epoch()] {
+            let event = ControlEvent::Observed(Box::new(receiver.read()));
+            story.sim.send(Event::Control {
+                session_id,
+                control_epoch,
+                event,
+            });
+        }
+        assert!(story.sim.is_open(), "{mode:?}: an old epoch says nothing");
+
+        // The first picture of a new stream turned nowhere.
+        let mut story = Story::new(mode);
+        story.sim.stream(StreamEvent::TransportClosed);
+        story.sim.attempt(Subsystem::Stream);
+        story.sim.connect_sender(None);
+        story.sim.confirm();
+        story.sim.pipeline(PipelineHealth::Healthy);
+        story.sim.revision = 0;
+        story.sim.frame_id = 0;
+        let events = story.turn(LATER);
+        story.sim.send_batch(events);
+        story.sim.prove(2);
+        story.rests();
+        story.is_closed_until_the_next_picture("the first picture of a stream");
+    }
+}
+
+// --- One turn of the picture explains one report -------------------------------------------------
+
+/// The next report is about something else, whatever its time is.
+#[test]
+fn the_same_turn_explains_no_second_report() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        let seen_us = story.sim.now;
+        let events = story.turn(LATER);
+        story.sim.send_batch(events);
+        story.sim.run(300 * MS);
+        story.is_right("the first report");
+        story.sees_change(seen_us + 1);
+        let report = story.report();
+        story.sim.send(report);
+        story.rests();
+        story.is_closed_until_the_next_picture("the second report");
+    }
+}
+
+/// Every turn of the picture counts anew, in both directions.
+#[test]
+fn every_turn_has_its_own_picture() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        for round in 0..6 {
+            let is_landscape = round % 2 == 0;
+            let (orientation, picture) = if is_landscape {
+                (Orientation::LandscapeRight, LANDSCAPE_FRAME)
+            } else {
+                (Orientation::Portrait, PORTRAIT_FRAME)
+            };
+            let seen_us = story.sim.now;
+            story.sees_change(seen_us);
+            story.turn_window(orientation);
+            story.sim.wait(LATER);
+            let mut events = story.picture(picture, seen_us + LATER).to_vec();
+            events.push(story.report());
+            story.sim.send_batch(events);
+            story.sim.run(2 * S);
+            story.is_right(&format!("turn {round}"));
+        }
+    }
+}
+
+// --- The window of the phone follows its picture -------------------------------------------------
+
+/// Nobody reports the turn, and the window turns later than the picture. The heartbeat finds it,
+/// and the picture that had turned before is enough. That holds for a second. After that, nobody
+/// knows whether the two belong together.
+#[test]
+fn a_window_that_turns_after_the_picture() {
+    for mode in WITH_POSITIONS {
+        for (later_us, is_same_turn) in [
+            (30 * MS, true),
+            (60 * MS, true),
+            (300 * MS, true),
+            (700 * MS, true),
+            (2_500 * MS, false),
+            (60 * S, false),
+        ] {
+            let mut story = Story::new(mode);
+            let now = story.sim.now;
+            let events = story.picture(LANDSCAPE_FRAME, now);
+            story.sim.send_batch(events.into());
+            story.sim.run(later_us);
+            story.turn_window(Orientation::LandscapeLeft);
+            story.rests();
+            let context = format!("{later_us} us later");
+            if is_same_turn {
+                story.is_right(&context);
+            } else {
+                story.is_closed_until_the_next_picture(&context);
+            }
+        }
+    }
+}
+
+/// The report is known, and the first reading of the barrier is still the old one. The orientation
+/// can even be one reading later than the size.
+#[test]
+fn a_first_reading_that_is_still_the_old_one() {
+    for mode in WITH_POSITIONS {
+        for is_reported in [true, false] {
+            for orientation_later in [false, true] {
+                let mut story = Story::new(mode);
+                let mut events = story.turn(LATER);
+                story.turn_window(Orientation::Portrait);
+                if !is_reported {
+                    events.remove(0);
+                }
+                story.sim.auto.present = false;
+                story.sim.clear();
+                story.sim.send_batch(events);
+                story.sim.wait(60 * MS);
+                let request = story.sim.presentation();
+                story.turn_window(Orientation::LandscapeLeft);
+                if orientation_later {
+                    story.sim.orientation = Some(Orientation::Portrait);
+                }
+                story.sim.acknowledge(&request);
+                assert!(!story.sim.is_open(), "the two readings disagree");
+                story.turn_window(Orientation::LandscapeLeft);
+                story.sim.auto.present = true;
+                story.rests();
+                story.is_right(&format!("{is_reported}, {orientation_later}"));
+            }
+        }
+    }
+}
+
+/// The window turned with the picture, and then it went back. The picture does not show that, also
+/// if the window comes again.
+#[test]
+fn a_window_that_goes_back_needs_a_new_picture() {
+    for mode in WITH_POSITIONS {
+        for goes_back in [false, true] {
+            let mut story = Story::new(mode);
+            let events = story.turn(LATER);
+            story.sim.auto.present = false;
+            story.sim.clear();
+            story.turn_window(Orientation::Portrait);
+            story.sim.send_batch(events);
+            story.sim.wait(60 * MS);
+            let request = story.sim.presentation();
+            story.turn_window(Orientation::LandscapeLeft);
+            story.sim.acknowledge(&request);
+            assert!(!story.sim.is_open());
+            if goes_back {
+                story.turn_window(Orientation::Portrait);
+                story.sim.wait(60 * MS);
+                story.turn_window(Orientation::LandscapeLeft);
+            }
+            story.sim.auto.present = true;
+            story.rests();
+            if goes_back {
+                story.is_closed_until_the_next_picture("back and again");
+            } else {
+                story.is_right("once");
+            }
+        }
+    }
+}
+
+/// Between the two readings of a barrier, the phone turned from one landscape direction to the
+/// other. The picture cannot show which one it is.
+#[test]
+fn two_directions_in_one_barrier_need_a_new_picture() {
+    for mode in WITH_POSITIONS {
+        let mut story = Story::new(mode);
+        let events = story.turn(LATER);
+        story.sim.auto.present = false;
+        story.sim.clear();
+        story.sim.send_batch(events);
+        story.sim.wait(60 * MS);
+        let request = story.sim.presentation();
+        story.turn_window(Orientation::LandscapeRight);
+        story.sim.acknowledge(&request);
+        story.sim.auto.present = true;
+        story.rests();
+        story.is_closed_until_the_next_picture("left and then right");
+    }
+}
+
+// --- The actor and the mock ----------------------------------------------------------------------
+
+/// The actor hears the report of the mock and the picture in one turn of its loop.
+#[test]
+fn rt_02_05_the_actor_hears_both_at_once() {
+    for mode in MODES {
+        for (stall_us, is_enough) in [(LATER, true), (0, false)] {
+            let mut rig = Rig::active(mode, |_| {});
+            rig.is_strict = true;
+            rig.run(MS);
+            rig.fault(Fault::GeometryChanged(Some(landscape())));
+            rig.stage().orientation = Some(Orientation::LandscapeLeft);
+            rig.stall(stall_us);
+            let crop = Crop {
+                left_px: 0,
+                top_px: 0,
+                size: LANDSCAPE_FRAME,
+            };
+            let turned = |frame: Frame| Frame {
+                geometry_revision: 2,
+                size: LANDSCAPE_FRAME,
+                crop,
+                ..frame
+            };
+            let frame = turned(rig.next_frame());
+            rig.stream(StreamEvent::FramePresented(frame));
+            rig.stall(5 * MS);
+            rig.run(60 * S);
+            let causes = rig.state().closing_causes();
+            assert_eq!(rig.is_open(), is_enough, "{mode:?}: {causes:?}");
+            if !is_enough {
+                let frame = turned(rig.next_frame());
+                rig.stream(StreamEvent::FramePresented(frame));
+                rig.run(300 * MS);
+                assert!(rig.is_open(), "{mode:?}");
+            }
+            let snapshot = *rig.state().geometry().expect("a snapshot");
+            assert_eq!(snapshot.frame_size(), LANDSCAPE_FRAME);
+            let command = if mode == CoordinateMode::Relative {
+                scroll(None)
+            } else {
+                assert_eq!(snapshot.orientation(), Some(Orientation::LandscapeLeft));
+                tap()
+            };
+            let input = rig.give(None, command);
+            rig.run(50 * MS);
+            let outcome = rig.outcome(input);
+            assert!(
+                matches!(outcome, Some(CommandOutcome::Dispatched(_))),
+                "{mode:?}: {outcome:?}"
+            );
+            rig.check();
+            rig.check_replay();
+        }
+    }
+}

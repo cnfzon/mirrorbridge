@@ -977,6 +977,9 @@ fn bad_news_count_before_a_retry_of_the_same_batch() {
             }
             sim.send_batch(events);
             assert_eq!(sim.view().control.state, state, "{kind:?} {is_first}");
+            assert_eq!(sim.connects(), 0, "the old link closes first");
+            sim.control(ControlEvent::Disconnected);
+            assert_eq!(sim.view().control.state, state, "{kind:?} {is_first}");
             assert_eq!(sim.connects(), connects, "{kind:?} {is_first}");
         }
     }

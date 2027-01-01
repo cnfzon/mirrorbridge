@@ -67,10 +67,11 @@ const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
 /// Results that can wait for one turn. After a turn, a receiver was started late, a command in
-/// its place can go back without a start, and the running call can be given up. Nothing new
-/// begins before the next turn has taken all three. Otherwise there is only one: a call that
-/// ended, or one that nobody can make any more.
-const MAX_ANSWERS: usize = 3;
+/// its place can go back without a start, and the running call can be given up. If that closes the
+/// link, the last report of its channel is a fourth one. Nothing new begins before the next turn
+/// has taken all of them. Otherwise there are at most two: a call that ended, or one that nobody
+/// can make any more, and that report.
+const MAX_ANSWERS: usize = 4;
 /// The most that one turn can collect: the inbox, one command, one read of the channel, the
 /// results, the stop that follows the last sender, and the time. The rest up to the limit
 /// of a batch is a reserve.
@@ -1102,7 +1103,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn disconnected(&mut self, purpose: Purpose) {
         self.link = None;
         self.may_hold_link = false;
-        self.events = None;
+        // Nobody has read what the backend reported in the last moment of the call. The next
+        // connection sees the same phone, so a turn counts for it too.
+        if let Some((link, mut events)) = self.events.take() {
+            let snapshot = events.read();
+            if snapshot.last_sequence != self.seen_sequence {
+                self.answers.push(observed(link, snapshot));
+            }
+        }
         if let Purpose::Disconnect { link } = purpose {
             self.answers.push(control(link, ControlEvent::Disconnected));
         }
@@ -1222,7 +1230,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use mirrorbridge_contracts::{BackendKind, ControlCommand};
+    use mirrorbridge_contracts::{BackendEventKind, BackendKind, ControlCommand};
 
     use super::*;
     use crate::event::{SenderAppearance, StreamEvent};
@@ -1327,6 +1335,35 @@ mod tests {
         assert!(core.next_call(None).is_none());
         assert_eq!(core.answers, [control((7, 3), ControlEvent::Disconnected)]);
         assert!(core.places.is_empty());
+    }
+
+    /// The state hears what the backend reported in the last moment of a link, and once (CR-70).
+    #[test]
+    fn a_link_that_is_closed_has_a_last_word() {
+        for was_read in [false, true] {
+            let (_sender, mut core) = core();
+            let (events, receiver) = mirrorbridge_control::backend_events(7, 3);
+            core.events = Some(((7, 3), receiver));
+            events.send(BackendEventKind::GeometryChanged, 5);
+            if was_read {
+                core.read_channel(&mut Vec::new());
+            }
+            core.disconnected(Purpose::Disconnect { link: (7, 3) });
+            let closed = control((7, 3), ControlEvent::Disconnected);
+            assert_eq!(core.answers.last(), Some(&closed));
+            let news = core.answers.iter().filter_map(|answer| match answer {
+                Event::Control {
+                    event: ControlEvent::Observed(snapshot),
+                    ..
+                } => Some(snapshot.geometry.new_events),
+                _ => None,
+            });
+            assert_eq!(
+                news.collect::<Vec<_>>(),
+                if was_read { vec![] } else { vec![1] }
+            );
+            assert!(core.events.is_none());
+        }
     }
 
     /// Whatever the old connection still reports is of no use (ADR-0004, point 6).
@@ -1491,7 +1528,7 @@ mod tests {
     }
 
     /// The largest batch, built and not only calculated: the full inbox, one command, one read
-    /// of the channel, three results, the stop after the last sender, and a deadline that passed.
+    /// of the channel, four results, the stop after the last sender, and a deadline that passed.
     #[test]
     fn the_largest_batch_is_smaller_than_the_limit() {
         let (sender, inbox) = crate::inbox::tests::crowded();
@@ -1527,13 +1564,13 @@ mod tests {
         events.report_lost(1);
         core.events = Some(((1, 1), receiver));
         core.answers
-            .extend([receiver_started(1), not_sent(1), not_sent(2)]);
+            .extend([receiver_started(1), not_sent(1), not_sent(2), not_sent(3)]);
         drop(sender);
         assert!(core.is_ready(&mut Context::from_waker(Waker::noop())));
         let batch = core.collect();
         core.turn(batch);
         assert_eq!(core.ports.1, [MOST_EVENTS]);
-        assert_eq!(MOST_EVENTS, 89);
+        assert_eq!(MOST_EVENTS, 90);
         assert!(core.state.live_session().is_some(), "the new one waits");
     }
 

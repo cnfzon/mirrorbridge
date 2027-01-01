@@ -210,8 +210,8 @@ fn ki_39_the_user_acts_in_the_turn_of_the_timeout() {
             }
             sim.send_batch(batch);
             assert_eq!(disconnects(&sim).len(), 1, "{action:?}");
-            let is_other = matches!(action, UserEvent::SelectControl(_));
-            assert_eq!(sim.connects(), 1 + usize::from(is_other), "{action:?}");
+            // The next one waits for the end of the old link, whoever wants it (CR-70).
+            assert_eq!(sim.connects(), 1, "{action:?}");
             sim.send_control(1, ControlEvent::Disconnected);
             sim.wait(S);
             let starts = usize::from(action != UserEvent::Stop);

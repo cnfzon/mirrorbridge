@@ -1458,7 +1458,7 @@ impl Step<'_> {
         }
     }
 
-    /// Replaces the connection, if there is one, by a new one to the target.
+    /// Opens a new connection to the target. The link of the old one is closed by then.
     fn connect(&mut self) {
         let Some(target) = self.s.control.target else {
             return;
@@ -1468,12 +1468,6 @@ impl Step<'_> {
             return;
         };
         self.abandon_command();
-        if self.s.control.link == Link::Open {
-            self.effects.push(Effect::Disconnect {
-                session_id: self.s.id,
-                control_epoch: self.s.control.epoch,
-            });
-        }
         self.s.cleanup.connection_lost();
         self.s.control.begin_connection(epoch);
         self.restart_geometry();
@@ -2597,12 +2591,29 @@ impl Step<'_> {
             && !control.connecting
             && control.recovery != Some(RecoveryReason::WaitingForUnlock);
         if control.link == Link::Open && is_useless {
-            control.link = Link::Closing;
-            self.effects.push(Effect::Disconnect {
-                session_id: self.s.id,
-                control_epoch: self.s.control.epoch,
-            });
+            self.close_link();
         }
+    }
+
+    fn close_link(&mut self) {
+        self.s.control.link = Link::Closing;
+        self.effects.push(Effect::Disconnect {
+            session_id: self.s.id,
+            control_epoch: self.s.control.epoch,
+        });
+    }
+
+    /// Before a connection that the user wants. The old link is closed first, and until that is
+    /// done the state keeps the epoch of it. What the backend still reports about the phone would
+    /// be an event of an old epoch otherwise, and a turn of the phone would be lost (CR-70).
+    fn leaves_old_link(&mut self) -> bool {
+        if self.s.control.link != Link::Open {
+            return false;
+        }
+        self.s.control.end_connection();
+        self.s.cleanup.connection_lost();
+        self.close_link();
+        true
     }
 
     /// Connects, replaces the backend or checks the connection, if it is time.
@@ -2621,11 +2632,12 @@ impl Step<'_> {
         if let Some(next) = control.replacement {
             // Whatever else is in the batch is about the old connection, and it can still show
             // something that the next one has to know: a locked phone, or one that turned.
-            if may_connect {
+            if may_connect && !self.leaves_old_link() {
                 let Some(selection) = self.core.identifiers.selection.advance() else {
                     self.core.exhausted = true;
                     return;
                 };
+                let control = &mut self.s.control;
                 control.change_target(next, selection, now_us);
                 control.retry.begin_first(now_us);
                 self.connect();
@@ -2653,10 +2665,14 @@ impl Step<'_> {
         }
         if let Some(request) = control.retry.request() {
             let by_user = request.by_user;
-            // The user need not wait: the actor closes the old link first. An automatic start
-            // counts from its connection on, so it begins only then.
-            let may_connect = may_connect && (by_user || control.link == Link::Closed);
-            if may_connect && control.retry.is_due(now_us) {
+            // A start counts from its connection on, so it begins only when the old link is closed.
+            // The user need not wait for anything else.
+            let may_connect = may_connect && control.retry.is_due(now_us);
+            if may_connect && by_user && self.leaves_old_link() {
+                return;
+            }
+            let control = &mut self.s.control;
+            if may_connect && control.link == Link::Closed {
                 self.core.exhausted |= !control.retry.start(now_us);
                 if !by_user {
                     let reason = self.recovery_reason();

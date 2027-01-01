@@ -185,6 +185,8 @@ fn only_the_last_choice_of_a_batch_connects() {
                 let (epoch, cleanup_id, attempt) = sim.release();
                 sim.finish_cleanup(epoch, cleanup_id, attempt, Ok(()));
             }
+            assert_eq!(sim.connects(), 0, "{others}: the old link closes first");
+            sim.control(ControlEvent::Disconnected);
             let connects = sim.log.iter().filter_map(|(_, effect)| match effect {
                 Effect::Connect { target, .. } => Some(*target),
                 _ => None,

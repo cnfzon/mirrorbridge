@@ -788,6 +788,7 @@ fn a_failed_call_can_show_a_lock_too() {
         sim.auto = Auto::NONE;
         sim.auto.release = true;
         sim.user(UserEvent::SelectControl(other_target()));
+        sim.control(ControlEvent::Disconnected); // The old link is closed.
         connect_failed(kind)
     };
     type Fail<'a> = &'a dyn Fn(&mut Sim, ErrorKind) -> ControlEvent;
@@ -989,6 +990,7 @@ fn a_locked_connection_counts_before_the_end_of_its_channel() {
     sim.auto = Auto::NONE;
     sim.auto.release = true;
     sim.user(UserEvent::SelectControl(other_target()));
+    sim.control(ControlEvent::Disconnected); // The old link is closed.
     let now = sim.now;
     let ended = Channel::of(&sim).read(&sim, &[(BackendEventKind::Disconnected, now)]);
     let failed = connect_failed(ErrorKind::DeviceLocked);

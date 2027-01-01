@@ -107,7 +107,7 @@ Added on 2027-01-01 under Master Task 007.6.3, C1. `Proposed`, not implemented.
 
 ### What is proposed instead
 
-**A. The receiver numbers its senders.** `SenderConnected`, every frame, every probe report and every periodic message carry a **source generation**. It begins with 1 in each stream epoch and goes up by one with each sender that connects, whether the old one was closed or not. The receiver takes it from the connection that the bytes came through, never from an address, a name or a size. A receiver that cannot do that has to report `TransportClosed` between two senders, which ends the epoch. If it does neither, it does not fulfil the port contract of P2. Within one generation, frame IDs increase. Across generations they say nothing.
+**A. The receiver numbers its senders.** `SenderConnected`, every frame, every probe report and every periodic message carry a **source generation**. It begins with 1 in each stream epoch and goes up by one with each sender that connects, whether the old one was closed or not. The receiver takes it from the connection that the bytes came through, never from an address, a name or a size. A receiver that cannot do that has to report `TransportClosed` between two senders, which ends the epoch. It then has one sender in each epoch and always sends generation 1. If it does neither, it does not fulfil the port contract of P2. Within one generation, frame IDs increase. Across generations they say nothing.
 
 **B. The renderer gives a receipt.** When a frame was really presented, the renderer creates a `PresentationReceipt`: session, stream epoch, source generation, frame ID and time. It has no public constructor, like `TargetConfirmation` today, and only the code that presents can make one. So no receipt for frame 11 exists, and nobody can compute one. `FramePresented` carries the same receipt to the state.
 
@@ -130,15 +130,18 @@ The ID in the receipt is not compared with other IDs. It is there for the diagno
 
 | Case | Rule |
 |---|---|
-| A late picture of an old generation | Ignored and counted. It is no evidence for the liveness, the geometry or a confirmation of the new sender. |
-| Three senders in one turn | The inbox keeps the newest generation. It also keeps whether **every** sender since the last turn came with a proof that it is the phone before it. One without a proof is enough to end the confirmation. So the place for a second sender is replaced by one flag, and nothing can be dropped unseen. |
+| A late picture of an old generation, received but not presented | Ignored and counted. It is no evidence for the liveness, the geometry or a confirmation of the new sender. |
+| A late picture of an old generation that **was presented** | The same, and the eligibility is `None` from then on, because the user sees another phone than the one that would be operated. So input closes with `StreamStale`, and one cleanup follows. It ends with the next presented picture of the current generation. |
+| Three senders in one turn | The inbox keeps the newest generation, how many senders connected since the last turn, and whether **every** one of them came with a proof that it is the phone before it. One without a proof is enough to end the confirmation. So the place for a second sender is replaced by a count and a flag, and nothing can be dropped unseen. |
+| A number that jumps | It goes up by more than the senders that were reported. So one of them was never reported, and the newest counts as a sender without a proof. Three reported senders that all have a proof are no jump. |
 | A confirmation and a new sender in one turn | Refused in either order, because it has to fit the state after the turn |
 | The window has no visible area | Refused. Minimized or empty at the moment of the click counts, not when it is heard: the window makes no confirmation then. The state also refuses if the area is gone when it hears of it. |
-| A new sender with a proof | The confirmation stays for the gate. A click that is on its way names the old generation and is refused. It costs one more click and keeps one rule. |
-| Probes and messages of the sender before | A new generation begins without evidence, as a new epoch does. Requested probes end, their answers are ignored by ID, and periodic messages need the generation, because they have no ID. |
+| A new sender with a proof | The **confirmation** stays. The evidence does not: the new generation begins without a picture and without a probe, like a new epoch. So input closes until its first valid picture was presented, and for an absolute position until the barrier has ended. A click that is on its way names the old generation and is refused. It costs one more click and keeps one rule. |
+| Probes and messages of the sender before | Requested probes end, their answers are ignored by ID, and periodic messages need the generation, because they have no ID. |
+| The IDs of the frames and the geometry | The rule that an ID has to increase begins again with each generation. The first sender's snapshot ends, the geometry epoch goes up, and the barrier needs a presented picture of the new generation. |
 | The question of path C is on the screen | A new generation without a proof ends the confirmation, and with it the question. An answer to it is stale. |
 | The question was answered, and the release or the check still runs | The check after the answer already needs the confirmation of now (ADR-0013, point 7). Without it the answer is used up, and the doubt stays. |
-| No generation, for example from an adapter of today | No confirmation is possible. Nothing may guess from an ID, a size or a picture which phone it is. |
+| No generation at all, for example from an adapter of today | No confirmation is possible. Nothing may guess from an ID, a size or a picture which phone it is. |
 
 ### Alternatives for the proof
 
@@ -164,17 +167,17 @@ The generation removes the mistakes about the phone, and only the receipt also r
 
 ### What the receipt leaves open
 
-An independent review (AI, no human review) looked for gaps in this supplement. These points need an answer before an implementation:
+Two independent reviews (AI, no human review) looked for gaps in this supplement. The second one found ten places in which the first answers contradicted each other or left something out, and they are corrected here. These points need an answer before an implementation:
 
 | # | Gap | Proposed answer |
 |---|---|---|
-| 1 | **Somebody clicks for the picture that was there a moment ago.** The receipt names the picture at the click, and the user reacts some tenths of a second later. | The button becomes active only after pictures of this generation have been on the screen for a minimum time. Its value is `[ASSUMPTION]` and a question for the maintainer. |
-| 2 | **A late picture of the old phone is really presented** after the new one has connected. Ignoring it as evidence is not enough: the user now sees the old phone and would operate the new one. | The renderer does not present a picture of an older generation. If it reports one, input closes until a picture of the current generation has been presented. |
-| 3 | **The control epoch in a confirmation is the word of the window.** A window that reads it only at the time of sending confirms a phone that the user never saw beside the picture. | The window takes picture and control epoch together from one snapshot, and the confirmation names the revision of that snapshot |
-| 4 | **The private constructor.** Rust hides a constructor within one crate. The renderer, the contracts and the state are different crates, so somebody has to be able to make a receipt. | One owned capability to present, created once at the start and given to the renderer. Other code has none. It is a protection against mistakes and not against an attack. |
+| 1 | **Somebody clicks for the picture that was there a moment ago.** The receipt names the picture at the click, and the user reacts some tenths of a second later. | The button becomes active only after pictures of this generation have been on the screen for a minimum time. The window alone is not enough for that: the confirmation carries the time of the click, and the state checks it against the time at which the first picture of this generation was presented. The value is `[ASSUMPTION]` and a question for the maintainer. |
+| 2 | **A late picture of the old phone is really presented** after the new one has connected. Ignoring it as evidence is not enough: the user now sees the old phone and would operate the new one. | The renderer does not present a picture of an older generation. If it reports one, input closes, see the special cases. **Without this rule, the supplement must not be built.** |
+| 3 | **The control epoch in a confirmation is the word of the window.** A window that reads it only at the time of sending confirms a phone that the user never saw beside the picture. | The window takes picture and control epoch together from one snapshot, and the confirmation names the revision of that snapshot. The state remembers one number: the revision of the first snapshot that showed the current stream epoch, generation and control epoch together. An older revision is refused. |
+| 4 | **The private constructor.** Rust hides a constructor within one crate. The renderer, the contracts and the state are different crates, so somebody has to be able to make a receipt. | One owned capability to present, created once at the start and given to the renderer. Other code has none. If the renderer is built again, the old one gives it back when it has ended, and the new one gets it. Two renderers never have it at once. It is a protection against mistakes and not against an attack. |
 | 5 | The generation of a receipt | Copied from the frame that was presented, never from what the state thinks is current |
 | 6 | An old receipt of the same generation, or from before the renderer was rebuilt | Valid, because the phone is the same. The liveness conditions decide about the rest. |
-| 7 | **Other events without a generation:** `GeometryRevised`, `FramesMissing`, `PipelineReported`, `TransportClosed` and `Fatal` of the old sender | They need it too. Otherwise a late `TransportClosed` of the old sender ends the new one, and a late revision asks the barrier for a picture that never comes. |
+| 7 | **Other events without a generation:** `GeometryRevised`, `FramesMissing` and `TransportClosed` of the old sender | They are about a sender, so they need it too. Otherwise a late `TransportClosed` of the old sender ends the new one, and a late revision asks the barrier for a picture that never comes. `Fatal`, `PipelineChanged` and `PipelineReported` are about the receiver, the decoder or the renderer. They have no generation and count whichever sender is there. |
 | 8 | Receivers that number their probes themselves | The answer needs the generation, as a periodic message does |
 | 9 | What the state remembers about the picture: its shape, its last turn ([ADR-0034](0034-evidence-of-a-turn.md)) and its newest revision | Forgotten with each new generation |
 
@@ -186,38 +189,41 @@ An independent review (AI, no human review) looked for gaps in this supplement. 
 
 ### More regression tests
 
-A29-01 to A29-24 stay as they are. Where they say "frame ID", a receipt with that ID is meant. A29-18 then tests that no receipt can be made for an ID that was not presented.
+A29-01 to A29-24 stay as they are. Where they say "frame ID", a receipt with that ID is meant. "Nothing changes" in A29-15 is about the confirmation. A29-18 then tests that no receipt can be made for an ID that was not presented.
 
 | ID | Situation | Expected |
 |---|---|---|
 | A29-25 | Second sender in the same epoch, and its frame IDs begin again with 1. Click with a receipt of the first sender whose ID also exists for the second. | Refused. With the receipt of the second: accepted. |
 | A29-26 | The same with IDs that count on | The same |
-| A29-27 | A late picture of the first sender is presented after the second one has connected, before and after the first picture of the second | No evidence, no geometry, no confirmation. Its receipt is refused. |
-| A29-28 | Three senders between two turns: no proof at the first, the second or the third, and proofs at all | The confirmation ends, except in the last case |
+| A29-27 | A late picture of the first sender arrives after the second one has connected, and is not presented; before and after the first picture of the second | No evidence, no geometry, no confirmation. No receipt exists. |
+| A29-28 | Three senders between two turns: no proof at the first, the second or the third, and proofs at all | The confirmation ends, except in the last case, which is no jump of the number |
 | A29-29 | The same with open input, and with a command that runs | Input closes in this turn, one cleanup |
 | A29-30 | Confirmation and new sender in one turn, both orders, with and without a proof | Refused in all four |
 | A29-31 | Minimized, covered, area of zero, monitor removed, at the click and at the hearing | Refused if the window has no area at one of the two. Covered: documented limit. |
-| A29-32 | New sender with a proof, click on its way with the old generation, then a new click | Input stays as it was, the first click is refused, the second accepted |
+| A29-32 | New sender with a proof, click on its way with the old generation, its first picture, then a new click | The confirmation stays, input closes until the first picture, the first click is refused, the second accepted |
 | A29-33 | Probe of the first sender, requested, sent and answered before and after the second one connects | Never evidence for the second |
 | A29-34 | Periodic message of the first sender after the second one connected | The same |
 | A29-35 | The question of path C is shown, and then a second sender comes; the answer in the same turn and later | Question withdrawn, answer stale, the doubt stays |
 | A29-36 | The question was answered; the second sender comes before the release, during it, after it, and during the check | The answer is used up, the doubt stays |
-| A29-37 | The same with a proof of the same phone | Path C goes on |
+| A29-37 | The same with a proof of the same phone | The confirmation stays. The check of path C waits for the first picture of the new generation and then goes on. |
 | A29-38 | Frames 10 and 12 presented, 11 received and dropped; click while 10 is on the screen and the state has heard of 12 only | Accepted with the receipt of 10. No receipt for 11 exists. |
-| A29-39 | A receiver without generations | No confirmation is possible, the reason is in the snapshot |
-| A29-40 | Generation that goes back, stays or jumps | Back: ignored. The same number twice: a defect of the adapter, treated as a new sender without a proof. Jump: a new sender without a proof. |
-| A29-41 | A picture of the old generation is presented while input is open for the new one | Input closes, one cleanup, and it opens only with a picture of the current generation |
-| A29-42 | `GeometryRevised`, `FramesMissing`, `PipelineReported`, `TransportClosed` and `Fatal` of the old generation after the new sender | Ignored and counted |
+| A29-39 | A receiver without generations, and one that always sends 1 and ends the epoch between two senders | No confirmation is possible, with the reason in the snapshot; works as today |
+| A29-40 | Generation that goes back, stays or jumps | Back: ignored. The same number twice: a defect of the adapter, treated as a new sender without a proof. Up by more than the senders that were reported: the same. |
+| A29-41 | A picture of the old generation is presented while input is open for the new one, before its first picture, and while path C asks | `StreamStale` at once, one cleanup, no question. It opens only with a presented picture of the current generation. A receipt of the old one is refused. |
+| A29-42 | `GeometryRevised`, `FramesMissing` and `TransportClosed` of the old generation after the new sender; `Fatal`, `PipelineChanged` and `PipelineReported` at the same time | The first three are ignored and counted. The others count as today. |
 | A29-43 | The first picture of the new sender has the other direction, and a turn is reported right before or after it | The change of the sender is no turn of the phone |
-| A29-44 | A click within the minimum time, at its end and after it | Refused, accepted, accepted |
-| A29-45 | The control connection changes between the snapshot that the window shows and the click | Refused |
+| A29-44 | A click within the minimum time, at its end and after it, also from a window that does not check it | Refused, accepted, accepted |
+| A29-45 | The control connection changes between the snapshot that the window shows and the click, and the window names the new epoch with the old revision | Refused |
+| A29-46 | The renderer is built again: a receipt from before, a picture from after, and the old renderer reports late | Valid; valid; its picture counts by its generation |
+| A29-47 | The second sender has the same size and direction, and its frame IDs begin again or go on | New geometry epoch, a barrier of its own, no command with the old epoch is sent |
 
 ## Effect on other records
 
 | Record | Effect |
 |---|---|
-| ADR-0002 | Point 5 gets the definition of point 1 and the rule of point 3. The table and the gate do not change. |
-| ADR-0005 | None. A confirmation needs no mapping, so it is possible while `GeometryPending` is set. `Absolute` still waits for its transform afterwards. The three modes behave alike. |
+| ADR-0002 | Point 5 gets the definition of point 1 and the rule of point 3. With the supplement, the table gets one more row: a presented picture of an older generation gives `None`. |
+| ADR-0005 | A confirmation needs no mapping, so it is possible while `GeometryPending` is set. `Absolute` still waits for its transform afterwards. With the supplement, a new generation ends the snapshot and begins a barrier, like a new stream epoch. |
+| [ADR-0034](0034-evidence-of-a-turn.md) | With the supplement, the turn of a picture is only compared within one generation |
 | ADR-0012, ADR-0013 | The text stays. Condition 5 becomes stronger by itself, also for a pending release that the user confirms. |
 | ADR-0015 | Its row for a new sender also covers a second one |
 | ADR-0027 | None. The 5,000 ms do not move. |

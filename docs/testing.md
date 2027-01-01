@@ -22,7 +22,7 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,470 test functions that pass. 17 more are [ignored](#tests-of-the-integration-review), because they fail until a finding is corrected. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,648 test functions that pass. A run shows 1,963, because 7 tests of a judge in `tests/support/again.rs` are part of 46 programs. 9 more are [ignored](#tests-of-the-integration-review), because they fail until a finding is corrected or decided. |
 | L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 93 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 11 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54), 8 of [S6](#properties-of-the-recovery) for 10 rules), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
@@ -48,15 +48,15 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 23 | 23 | 23 | 0 |
 | RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 11 | 11 | 11 | 0 |
 | RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 29 (1 partly) | 29 | 29 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 24 | 24 | 24 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 15 | 15 | 15 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **101** (2 partly) | **101** | **101** | **0** |
+| **Total** | | | | **122** | **102** (1 partly) | **102** | **102** | **0** |
 
-The [test matrix](testing-matrix.md) has the owner, phase and state of each contract, and the [audit](testing-matrix-audit.md) the events, the result and the judge of each test. 102 was claimed before the audit. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
+The [test matrix](testing-matrix.md) has the owner, phase and state of each contract, and the [audit](testing-matrix-audit.md) the events, the result and the judge of each test. 102 was claimed before the audit, 101 were right after it, and RT-02-05 followed with the [corrections](phase-1b3-corrections.md). A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
 The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. The 38 that belong to P1B-2 pass, P08-02 since step S5 of P1B-3. Of the four of P1B-3, D3-13 passes since step S2, P08-03 since step S5, and D4-06 and P08-04 since step S6. So does D4-04, a case of RT-04-04.
 
@@ -608,7 +608,7 @@ Master Task 007.6.2 added tests and changed no product code. They are counted ap
 | `contract_gaps.rs` | 10, PASS | Parts of a contract that no test, or no direct test, covered: RT-02-15, RT-03-02, RT-05-01, RT-05-05 (2), RT-05-07, RT-05-30, RT-05-34, RT-06-06 and RT-06-09 |
 | `events.rs` | 1 new, 2 extended, PASS | The lists of old and foreign events were not complete (RT-06-08, RT-06-10). A new kind of event does not compile now until it has an entry. |
 | `cleanup.rs`, `redaction.rs` | 2 extended, PASS | The release of an older session (RT-03-07), and the length of a text (RT-04-14). In `actor_grace.rs`, only an outdated comment and message changed. |
-| `open_findings.rs` | 17, **FAIL today, as intended** | One or two for each open finding: CR-56 to CR-62, CR-64 to CR-67, KI-42 and KI-44. They assert the contract or, where two rules disagree, the recommendation of the [review](phase-1b3-integration-review.md#findings). |
+| `open_findings.rs` | 17, all of them failed. 8 `PASS` since the corrections, **9 FAIL today, as intended**. | One or two for each finding: CR-56 to CR-62, CR-64 to CR-67, KI-42 and KI-44. They assert the contract or, where two rules disagree, the recommendation of the [review](phase-1b3-integration-review.md#findings). |
 
 The tests of open findings carry `#[ignore]`, so the three test runs list them as ignored and never as passed. A correction removes that line. To run them:
 
@@ -617,6 +617,24 @@ cargo test -p mirrorbridge-orchestrator --test open_findings --locked -- --ignor
 ```
 
 No test, case, seed, limit or assertion was removed or made weaker. Each new test of a contract fails with the change to the product that it is for, see the [audit](testing-matrix-audit.md#changes-that-the-tests-let-through).
+
+## Tests of the corrections after the review
+
+Master Task 007.6.3. They are counted apart from the 122 contracts, except that RT-02-05 is complete with them. The [record](phase-1b3-corrections.md) has the older tests that changed, the mutants and the reviews.
+
+| File | Tests | What they are |
+|---|---|---|
+| `release_owner.rs` | 9, PASS | CR-57: whoever pressed something stays responsible for it, on every way on which input closes |
+| `old_link.rs` | 11, PASS | CR-61: an old link is really closed, and a backend object that could not close it is never used again |
+| `lock_wait.rs` | 37, PASS | CR-58: a release that fails while the phone is locked waits for the unlock and costs nothing. A fault during the lock and a fault that lasts after it are kept apart. |
+| `path_a_checks.rs` | 17, PASS | CR-56: the check that completes path A may fail twice in a row, and every other proof still may not |
+| `release_retries.rs` | 29, PASS | KI-42, CR-63: at most two repetitions after a reported end, each after new evidence |
+| `turn_evidence.rs` | 43, PASS | CR-67, RT-02-05: which picture shows a turn of the phone, and everything that looks like one |
+| `turn_properties.rs` | 1, PASS | 100,000 random stories with turns, against the truth about the phone and its pictures |
+| `turn_once_properties.rs` | 1, PASS | 25,000 random stories with a half turn that nobody reports, behind lost links, missing and old values, and windows that change |
+| `corrections_together.rs` | 7, PASS | Two or three corrections in one story |
+| `retry_properties.rs` | 1 new, PASS | P21: a release that waits for the unlock keeps the budget of the retries |
+| `open_findings.rs` | 8 run with all tests now | The findings that were corrected. Nothing but the `#[ignore]` changed in them. |
 
 ## Mutation tests of the orchestrator
 
@@ -1139,7 +1157,7 @@ The jobs of that run:
 
 - **Nothing was left out:** each of the six test jobs reports 93 programs, 1,459 passed and 0 failed.
 - **80 minutes** are 1.7 times the slowest single test run that was ever seen, with its compiling. A job that reaches them is `cancelled`, and the summary fails.
-- One run after the change shows no usual value. Later runs are in the checks of each pull request.
+- One run shows no usual value. The [run of `main`](https://github.com/cnfzon/mirrorbridge/actions/runs/53124747470) at `36eee6d`, with 1,470 tests, needed 41.5 min, and its longest Windows job 41.4 min of 80. The last run with the single job, [on `main`](https://github.com/cnfzon/mirrorbridge/actions/runs/53053498637) at `5429b51`, had needed 109.7 min of 110.
 
 ### Next steps, not done
 

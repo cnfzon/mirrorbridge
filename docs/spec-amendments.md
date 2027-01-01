@@ -24,6 +24,7 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 | Amended by | [ADR-0014](adr/0014-first-reconnect-after-a-close.md), accepted 2026-12-29, option B with twelve limits. It settles a contradiction between ADR-0002 and ADR-0006. The baseline keeps its number. |
 | Amended by | [ADR-0024](adr/0024-retries-while-the-phone-is-locked.md), [ADR-0025](adr/0025-healthy-for-thirty-seconds.md), [ADR-0026](adr/0026-retry-hint-of-a-backend.md) and [ADR-0027](adr/0027-stream-attempt-without-a-picture.md), accepted 2026-12-29 with step S5. They fill gaps of ADR-0006 and settle one conflict in it. No frozen interface and none of its numbers changes, so the baseline keeps its number. |
 | Amended by | [ADR-0012](adr/0012-release-ownership.md), [ADR-0013](adr/0013-user-confirmed-recovery.md) and [ADR-0028](adr/0028-no-rebuild-without-isolation.md), accepted 2026-12-30 with step S6. The first two amend each other: ADR-0012 says what is owed and to whom, ADR-0013 how the user answers. ADR-0013 adds one method with a default to the `ControlBackend` trait, so no backend has to change, and the baseline keeps its number. |
+| Amended by | [ADR-0030](adr/0030-close-the-old-control-link.md) to [ADR-0034](adr/0034-evidence-of-a-turn.md), accepted 2027-01-01 under Master Task 007.6.3. They fill gaps between accepted records, for a link that ends without being closed, a release on a locked phone, the check that completes path A, a release after a reported end, and the picture of a turn. No frozen interface changes, so the baseline keeps its number. |
 | Deferred, not in force | [ADR-0007](adr/0007-receiver-process-boundary.md), until before P2 |
 | Implemented | CB-3 is a contract and no statement about code. The state is [below](#tests-and-status-of-each-amendment). |
 
@@ -33,12 +34,12 @@ This page says which contract is in force. The original [WIN-IOS-MIRROR-SPEC-001
 |---|---|
 | Stream safety | One table computes the stream input eligibility from transport, pipeline and frame. A static picture with proven transport keeps input open. Unknown transport never gives `Full`. |
 | Dispatch | A new effect needs evidence less than 250 ms old, or periodic evidence where a probe on request is not possible. Waiting never extends a deadline. |
-| Input gate | A set of closing causes, open only when it is empty. One cleanup request for each invalidation. A release that is owed stays owed until its origin or the user ends it, also after a switch and in the next session (ADR-0012). |
+| Input gate | A set of closing causes, open only when it is empty. One cleanup request for each invalidation. A release that is owed stays owed until its origin or the user ends it, also after a switch and in the next session (ADR-0012). One connection repeats a release that failed at most twice, and only after new evidence: after the unlock (ADR-0031), or after a reported end (ADR-0033). |
 | Session state | Always computed by the table in ADR-0006 |
 | Retries | 5 attempts for the stream, two cycles of 5 for control, at most 5 starts in any 60 s for each. The first automatic attempt of the stream after a reported close has no delay (ADR-0014). A locked phone costs no attempt and has a pace of its own (ADR-0024). 30 s of proven health renew the budget (ADR-0025). A backend may ask for a wait of up to 5 minutes (ADR-0026). |
 | Control contract | Events with identity and fixed memory. A deterministic order for simultaneous events. Redacted `Debug`. |
-| Unknown operations | Never sent again. Input reopens only after a confirmed end, a rebuild with verified isolation, or the user's confirmation, each followed by cleanup and validation. Without isolation, time alone ends no connection (ADR-0028). The user can confirm in a later session too, but only after a limit that the backend has declared (ADR-0013). |
-| Geometry | One writer of the epoch. Absolute input needs a `Valid` transform. An orientation counts only if W4 tested it. |
+| Unknown operations | Never sent again. Input reopens only after a confirmed end, a rebuild with verified isolation, or the user's confirmation, each followed by cleanup and validation. The check that completes the first way may fail twice in a row, like a heartbeat (ADR-0032). Without isolation, time alone ends no connection (ADR-0028). The user can confirm in a later session too, but only after a limit that the backend has declared (ADR-0013). |
+| Geometry | One writer of the epoch. A picture counts for a turn if it arrived after the state heard of it, or if the turn of the picture itself proves that it came after the one reported change (ADR-0034). Absolute input needs a `Valid` transform. An orientation counts only if W4 tested it. |
 | Validation | A separate mode with nine predefined taps. It never opens normal input. |
 | Target | `TargetUnconfirmed` keeps input closed until the user confirms the device |
 | Relative-only backends | Work without metrics |
@@ -81,7 +82,7 @@ Accepted records are not rewritten. Some sentences in them are therefore out of 
 |---|---|---|
 | CB-1 | 2026-12-26 | Specification v1.0 with ADR-0001, which adds nothing to it |
 | CB-2 | 2026-12-26 | CB-1 with ADR-0003 and ADR-0006. ADR-0002, ADR-0004 and ADR-0005 were conditionally accepted and not in force. |
-| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0021, on 2026-12-29 by ADR-0014 and ADR-0024 to ADR-0027, and on 2026-12-30 by ADR-0012, ADR-0013 and ADR-0028. |
+| **CB-3** | 2026-12-26 | CB-2 with ADR-0002, ADR-0004 and ADR-0005. Clarified later that day by ADR-0009, and amended by ADR-0010. Clarified on 2026-12-27 by ADR-0011. Amended on 2026-12-28 by ADR-0015 to ADR-0021, on 2026-12-29 by ADR-0014 and ADR-0024 to ADR-0027, on 2026-12-30 by ADR-0012, ADR-0013 and ADR-0028, and on 2027-01-01 by ADR-0030 to ADR-0034. |
 
 ## Rules across several records
 
@@ -134,8 +135,13 @@ Each situation has exactly one result.
 | AM-29 | 3.5, ADR-0003, G2 | KI-18 | 0012 | Any cleanup of a newer control epoch ends a pending release | Only its origin or the user ends it. It outlives the session and closes input for every phone. |
 | AM-30 | 2.6, 3.10, ADR-0004, point 5 | KI-19 | 0013 | Path C within the original connection, after a "longest possible duration" without a source | Also in a later session of the process. Bound question, two statements, a limit that the backend declares. |
 | AM-31 | 3.10, ADR-0004, point 5 | — | 0028 | After 2,000 ms without a proof, the session is rebuilt | Only with verified isolation. Otherwise the connection stays and can still report the end. |
+| AM-32 | 2.6, ADR-0004, ADR-0006 | CR-61 | 0030 | The link counts as closed when its event channel closes or `disconnect()` fails, and nobody closes it | Every link that ended is closed once more, by the one `disconnect()` that the session has for it. A failed `disconnect()` is not repeated. |
+| AM-33 | 3.5, P-08 of P1B-2 | CR-58 | 0031 | A release that fails without `DeviceLocked` needs a reconnect, also on a locked phone | If this connection itself has said that the phone is locked, the release waits for the unlock and costs nothing. At most two repetitions. |
+| AM-34 | ADR-0016, point 4 | CR-56 | 0032 | The first check after lost evidence may not fail, also the one that completes path A | That one check may fail like a heartbeat, up to twice in a row |
+| AM-35 | 3.10, ADR-0004, point 5, ADR-0028 | KI-42, CR-63 | 0033 | Nothing repeats a release that fails after a reported end | The same connection repeats it after new evidence, at most twice, counted together with AM-33. The state says that the release is still missing. |
+| AM-36 | 3.10, ADR-0005, points 3, 4 and 7 | CR-67 | 0034 | A picture counts only if it arrived after the state heard of the turn | It also counts if its own turn proves that it came after the one change that the backend saw |
 
-AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, AM-17 was PP-16, AM-24 was PP-15, and AM-25 to AM-27 were PP-19 to PP-21. AM-28 was question 5 of the S5 design. AM-29 and AM-30 were PP-13 and PP-14, and AM-31 was ruling D2 of Master Task 007.6. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
+AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15 was PP-11, AM-16 was PP-12, AM-17 was PP-16, AM-24 was PP-15, and AM-25 to AM-27 were PP-19 to PP-21. AM-28 was question 5 of the S5 design. AM-29 and AM-30 were PP-13 and PP-14, and AM-31 was ruling D2 of Master Task 007.6. AM-32 to AM-36 were authorized by rulings B2 to B6 of Master Task 007.6.3. AM-18 to AM-23 were never proposals: the maintainer decided the questions of the [S4 review](phase-1b3-s4-design.md) and of Master Task 007.4.1 directly.
 
 ## Pending proposals
 
@@ -145,7 +151,8 @@ AM-07 to AM-13 were the proposals PP-01 to PP-07 in CB-2. AM-14 was PP-10, AM-15
 | PP-09 | 3.10 | [0008](adr/0008-unknown-operation-persistence.md) | The doubt after an `Unknown` command exists only in memory | Local marker that survives a restart | The doubt survives a session, but not the process |
 | PP-17 | 3.6 | [0022](adr/0022-gesture-that-never-ends.md) | A held gesture that moves holds a check back without a bound (ADR-0020) | Four options, decided with measurements | ADR-0020 |
 | PP-18 | 3.6 | [0023](adr/0023-evidence-heard-late.md) | A report from within the limit counts however late it is heard (ADR-0021) | Three options | ADR-0021 |
-| PP-22 | 3.3, 3.10 | [0029](adr/0029-confirmation-needs-a-presented-picture.md) | The target can be confirmed as soon as a sender is connected, also without a picture (ADR-0002, point 5) | A confirmation needs a valid picture of the connected sender that was presented, and names it | ADR-0002 |
+| PP-22 | 3.3, 3.10 | [0029](adr/0029-confirmation-needs-a-presented-picture.md) | The target can be confirmed as soon as a sender is connected, also without a picture (ADR-0002, point 5) | A confirmation needs a valid picture of the connected sender that was presented, and names it by the receipt of the renderer. The supplement of 2027-01-01 adds a number for each sender. The maintainer supports option C in principle, and the record stays proposed. | ADR-0002 |
+| PP-23 | 2.2, 2.4 | None yet | A backend may change its abilities only with a new `capability_revision`. Nobody says what follows if it breaks that rule. | A contradiction within one revision ends the connection, as a defect of the adapter | The command that depends on it is refused, input closes, and the release stays with its origin (CR-57). The connection goes on. |
 
 ## Decisions on open points of P1B-1
 
@@ -188,7 +195,7 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-05 | UT-S04, UT-S12 | RT-06-03 to -05 | States done in P1B-2, the first-frame timeout in P1B-3 S5 | RT-06-03 to -05 PASS, simulated |
 | AM-06 | UT-S05 to UT-S07, IT-10 | RT-06-06, -07, -13 to -15 | Done in P1B-3 S5 | PASS, simulated. Real times need M4 and M5. |
 | AM-07 | UT-I12, IT-03, IT-06 | RT-02-01 to -04, -06 to -23, RT-X-09 | Eligibility table and reopening done in P1B-2, probes and deadlines in P1B-3 S1, the dispatch policy in P1B-3 S2, reconnects in S5 | RT-02-01 to -04 and -06 to -23 PASS, simulated. RT-X-09 is UNVERIFIED. The times also need M4. |
-| AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2, with one open defect | RT-02-05 is partly done: it fails if the turn is heard together with its picture ([CR-67](phase-1b3-integration-review.md#cr-67-a-turn-heard-together-with-its-picture)). The rest is UNVERIFIED, also needs M3 and M4. |
+| AM-08 | IT-07 | RT-02-05, RT-X-04 | Done in P1B-2, completed by ADR-0034 (CR-67) | RT-02-05 PASS, simulated. RT-X-04 is UNVERIFIED and belongs to P1B-4. Also needs M3 and M4. |
 | AM-09 | CT-06, CT-07, IT-05, IT-11, IT-12, IT-15 | RT-04-01 to -13, -17 to -29, RT-X-01, -05, -07 | Types, trait, event channel, mock, and the reducer's part of P1B-2. The actor is done in P1B-3 S3, the heartbeat in S4 and the recovery in S6. | PASS with the mock for the [implemented contracts](testing-matrix.md). The rest is UNVERIFIED, and path A and B also need P4B. |
 | AM-10 | — | RT-04-14, -30 | Shared types, trait, mock and orchestrator. Adapters and diagnostics are open. | PASS for these types, the rest is UNVERIFIED |
 | AM-11 | CT-05 | RT-04-15, -16 | Done | PASS with the mock |
@@ -212,11 +219,17 @@ P1B-1 implemented the control part of AM-09 to AM-11, and AM-14. P1B-2 implement
 | AM-29 | IT-15 | RO-01 to RO-12 of ADR-0012 | Step S6 of P1B-3 | PASS with the mock and virtual time |
 | AM-30 | IT-11, IT-12 | RT-04-19 to -21, UC-01 to UC-17 of ADR-0013 | Step S6 of P1B-3 | PASS with the mock and virtual time |
 | AM-31 | — | RT-04-18, A28-01 to A28-08 of ADR-0028 | Step S6 of P1B-3 | PASS with the mock and virtual time |
+| AM-32 | — | Listed in ADR-0030: `old_link.rs`, `cleanup.rs`, `heartbeat.rs`, `cr_61_…` | Corrections of P1B-3 (007.6.3) | PASS with the mock and virtual time |
+| AM-33 | IT-15 | Listed in ADR-0031: `lock_wait.rs`, `retry_properties.rs` P21 | Corrections of P1B-3 (007.6.3) | PASS with the mock and virtual time. RT-X-03 itself belongs to P1B-4. |
+| AM-34 | IT-05 | Listed in ADR-0032: `path_a_checks.rs`, `cr_56_…` | Corrections of P1B-3 (007.6.3) | PASS with the mock and virtual time |
+| AM-35 | IT-05, IT-15 | Listed in ADR-0033: `release_retries.rs`, `ki_42_…` | Corrections of P1B-3 (007.6.3) | PASS with the mock and virtual time |
+| AM-36 | IT-07 | Listed in ADR-0034: `turn_evidence.rs`, `turn_properties.rs`, `turn_once_properties.rs`, `cr_67_…` | Corrections of P1B-3 (007.6.3) | PASS with the mock and virtual time |
 | PP-08 | IT-01, IT-02 | Listed in ADR-0007 | Deferred to P2 | UNVERIFIED, needs M1 to M4 |
 | PP-09 | — | Listed in ADR-0008 | Waits for the maintainer | UNVERIFIED |
 | PP-17 | — | Listed in ADR-0022 | Waits for the maintainer | UNVERIFIED |
 | PP-18 | — | Listed in ADR-0023 | Waits for the maintainer | UNVERIFIED |
-| PP-22 | — | A29-01 to A29-24 of ADR-0029 | Waits for the maintainer | UNVERIFIED. Three tests that fail today are in `open_findings.rs`. |
+| PP-22 | — | A29-01 to A29-47 of ADR-0029 | Waits for the maintainer | UNVERIFIED. Three tests that fail today are in `open_findings.rs`. |
+| PP-23 | — | None yet. The behavior now: `release_owner.rs` | Waits for the maintainer | UNVERIFIED |
 
 ## Traceability of findings
 

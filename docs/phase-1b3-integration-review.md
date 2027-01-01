@@ -1,5 +1,7 @@
 # Integration review of P1B-3
 
+> **This page is the record of a moment.** It describes `main` at `5429b51` and the tests of [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15), merged as `36eee6d`. The maintainer answered its questions with Master Task 007.6.3. CR-56, CR-57, CR-58, CR-61, CR-63, CR-67 and KI-42 are corrected since then, see the [corrections](phase-1b3-corrections.md). Nothing below was rewritten, and links to the state of today are in the [known issues](known-issues.md).
+
 Master Task 007.6.2, 2026-12-31 to 2027-01-01. It covers steps S1 to S6 as they are on `main` after [pull request 14](https://github.com/cnfzon/mirrorbridge/pull/14) (`5429b51`).
 
 **No product code changed.** Every finding waits for a decision of the maintainer. Everything here is simulated, with the mock and virtual time, or read in the code. Nothing is evidence about an iPhone, a receiver, Windows or a real backend.

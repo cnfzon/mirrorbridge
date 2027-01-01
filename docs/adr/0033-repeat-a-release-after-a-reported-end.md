@@ -76,10 +76,11 @@ A statement of the user is no reported end, so a release that follows it and fai
 
 ## What is not decided
 
-These two go beyond the authorization. They are **proposed only**:
+These three go beyond the authorization. They are **proposed only**:
 
 - **A lost connection.** The report belongs to the connection that brought it. If that one is lost before the release has worked, its end still does not count for the next one.
 - **The first check after a failed release** has to prove something, because the report asked for it. So its first failure still ends the original connection (ADR-0016, and ADR-0032 by its own limits). The same holds for a check after lost events or an unlock. The next connection releases what is pressed, but the doubt stays. See [KI-58](../known-issues.md).
+- **An unlock that crossed the refusal, and health reports that never say whether the phone is locked.** Nobody can tell which of the two was newer, and by ADR-0018 only a proof ends a lock. So the release waits until an unlock is reported that is certainly newer. That holds for every refused call and was so before. See [KI-61](../known-issues.md).
 
 ## Compatibility impact
 
@@ -94,4 +95,4 @@ These two go beyond the authorization. They are **proposed only**:
 
 ## Required regression tests
 
-`release_retries.rs`: a key that is pressed late, with each of the three errors; a lock of a minute and of an hour; a release that always fails or hangs, and then an hour without another call; the same ID and the next attempt in all three modes; half an answer, a bad one, an old one and one from before the failure; the same unlock three times in one turn and during the attempt; an unlock that crossed the refusal or was lost; hints of 300,000 ms and 1 ms more; every error that is not repeated; health reports that say "not locked" without a report; an unlock that ended no lock; lost events and a check that cannot tell; a user who is faster than the hint; no report, the report of another command, and a report beside lost events; everything that ends the repetitions, before the unlock and in the same turn; path B; a second operation; the flag and the ways in each state; an answer of the user without a report. `ki_42_…` in `open_findings.rs` run with all tests now.
+`release_retries.rs`: a key that is pressed late, with each of the three errors; a lock of a minute and of an hour; a release that always fails or hangs, and then an hour without another call; the same ID and the next attempt in all three modes; half an answer, a bad one, an old one and one from before the failure; the same unlock three times in one turn and during the attempt; an unlock that crossed the refusal or was lost, and the same without a health report that could tell; a heartbeat that fails after the refusal; hints of 300,000 ms and 1 ms more; every error that is not repeated; health reports that say "not locked" without a report; an unlock that ended no lock; lost events and a check that cannot tell; a user who is faster than the hint; no report, the report of another command, and a report beside lost events; everything that ends the repetitions, before the unlock and in the same turn; path B; a second operation; the flag and the ways in each state; an answer of the user without a report. `ki_42_…` in `open_findings.rs` run with all tests now.

@@ -23,12 +23,12 @@ The external list named 11 contracts: RT-04-30, RT-05-13, RT-05-14, RT-X-01 to -
 | Not in the list | The crate `diag` with codes, reports and redaction, a deliverable of P1 in the roadmap. The fault injection of specification 5.4, as far as the core can show it. |
 | Not in scope | RT-05-19 to -26 and RT-X-08 (validation mode, P4B), SR-13 (P3), everything with a device, a network, a window or a file |
 
-Expected matrix at the end, if CR-67 is fixed before:
+Expected matrix at the end. CR-67 is [corrected](phase-1b3-corrections.md):
 
 | | Today | After P1B-4 |
 |---|---|---|
-| `PASS` | 101 | **111** |
-| Partly | 2 (RT-02-05, RT-04-30) | 2 (RT-04-30, RT-X-07) |
+| `PASS` | 102 | **111** |
+| Partly | 1 (RT-04-30) | 2 (RT-04-30, RT-X-07) |
 | Not implemented | 19 | 9 (RT-05-19 to -26, RT-X-08) |
 | Together | 122 | 122 |
 
@@ -186,7 +186,8 @@ All times of the records stay `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 | | Connection with P1B-4 | Proposal |
 |---|---|---|
 | KI-41 | The runs with lost events also lose reports of an end. The judge has to know the three cases, or each run stops there. | Keep it open. Test today's behavior, and decide before a backend that reports ends. |
-| KI-42 | **Blocks the exit.** The pairs "release waits" with "unlock" and "doubt" with "failed release" reach it, and the key stays down for good. A judge that allows this also hides new defects of the same kind. | Decide before step 3 |
+| KI-42 | Corrected in Master Task 007.6.3 for a connection that still works. The pairs "release waits" with "unlock" and "doubt" with "failed release" reach it, so the judge has to know the two repetitions of [ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md) and [ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md). | Done. KI-58 and KI-60 stay open and do not block. |
+| KI-62 | A turn storm with resizes and reconnects can reach CR-68 if the mock turns without a report | Correct it in 007.6.4, before step 3 |
 | KI-43 | None for the contracts. The recorder must not add work to that gap. | Keep it open. Add the histogram. |
 | KI-44 | RT-X-02, -04 and -05 need a new confirmation after a reconnect or a switch. With [ADR-0029](adr/0029-confirmation-needs-a-presented-picture.md) it names a picture, so tests written before would change. | Decide before step 3 |
 | KI-17, KI-40 | No effect | As planned before |
@@ -197,12 +198,12 @@ All times of the records stay `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 |---|---|---|
 | 1 | P1B-3 is merged and CI is green | Met |
 | 2 | Windows CI has room for more tests | Met with the [split](testing.md#structure-of-ci) of pull request 15 |
-| 3 | CR-56, CR-57 and CR-67 are fixed in a task of their own | **Open** |
-| 4 | Ruling on CR-58 | **Open** |
-| 5 | Ruling on ADR-0029 (KI-44, CR-59) and on KI-42 | **Open** |
+| 3 | CR-56, CR-57 and CR-67 are fixed in a task of their own | Done in Master Task 007.6.3, as soon as its pull request is merged |
+| 4 | Ruling on CR-58 | Given: option A with conditions, [ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md). RT-X-03 can be written. |
+| 5 | Ruling on ADR-0029 (KI-44, CR-59) and on KI-42 | KI-42: given and corrected ([ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md)). **ADR-0029: open**, it stays proposed. |
 | 6 | The maintainer authorizes P1B-4 | **Open** |
 
-CR-60 to CR-66 do not block the start. CR-60 and CR-61 should be decided before step 3, because its faults reach them.
+CR-60, CR-62 and CR-64 to CR-66 do not block the start. CR-60 and CR-68 should be decided before step 3, because its faults reach them. Proposed for [Master Task 007.6.4](phase-1b3-corrections.md#9-proposal-for-master-task-00764).
 
 ## Steps
 

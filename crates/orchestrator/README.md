@@ -25,6 +25,7 @@ fn admit(state: &State, envelope: &CommandEnvelope, now_us: u64) -> Result<(), R
 | `gate` | The set of closing causes and the displayed gate |
 | `cleanup` | Release requests and attempts |
 | `recovery`, `reducer/recovery` | What is left of the past on a phone: the doubt, the release that is owed, the question to the user, and the three ways out (S6) |
+| `repeat`, `reducer/repeat` | A release that failed and is repeated on its own connection, at most twice, after an unlock (ADR-0031) or a reported end (ADR-0033) |
 | `retry` | Budget and schedule of the reconnects of one side (S5) |
 | `geometry` | Barrier, snapshot, validity of the transform |
 | `control` | The connection, and what one read of the event channel newly shows |
@@ -169,7 +170,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 | Batch | Everything that is ready goes into one `reduce_batch()`. The end of the running command comes first, then everything that closes input, then what can open it. At most one command is sent, after all of it. |
 | Inbox | A fixed number of places for each kind of event, 82 in all, and 64 commands with 64 KiB of contents. It has one mutex, so it is not lock-free. |
 | Lost events | An event that is replaced never hides a change that closes input. A refused end of a press becomes `InputLost`, which closes input and releases everything. A refused command has its result at once. |
-| Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. After a connect timeout, the state closes what may be left of the link. |
+| Calls of the backend | One at a time: release, disconnect, connect, command, reads. Each has a limit. After a connect timeout, or if the event channel closes without a report, the state closes what may be left of the link. An object whose `disconnect()` failed is never used again. |
 | Cancellation | Dropping a call ends only the waiting. `NotSent` needs a proof: `execute` was never called, or the backend says so. Everything else is `Unknown`, and is never sent again. |
 | Cleanup | One request for each obligation. It waits until the command ended or was dropped. |
 | Grace time | 0 for a stop, a lost link, a lost authorization, a lock, and everything that can hide something worse. At most 500 ms for a change of the abilities, of the geometry or of the stream, and for lost input while nothing can be pressed. A later cause can only shorten it. |
@@ -192,7 +193,7 @@ The `SessionState` is computed and not stored. Its table is in [ADR-0006](../../
 
 | Item | Limit |
 |---|---|
-| `State` | 2,656 bytes on x86-64 Linux |
+| `State` | 3,136 bytes on x86-64 Linux |
 | Heap in the state | The pressed buttons, fingers and keys, and the waiting commands with their results |
 | Waiting commands | 64, with 64 KiB of text and contacts, and 32 pressed keys. Spare capacity of a submitted command is given up. |
 | Results of one transition | 65 |
@@ -256,6 +257,11 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/retry_properties.rs` | P1 to P20 and long replays. The judge is `support/judge.rs`, the random world `support/line.rs`. |
 | `tests/recovery.rs`, `tests/actor_recovery.rs` | The contracts of S6, and the entries of ADR-0012, ADR-0013 and ADR-0028, without and with the actor |
 | `tests/ki_18_ki_38.rs` | KI-18 and KI-38. All six tests failed before S6. |
+| `tests/release_owner.rs`, `tests/old_link.rs` | Who owes a release after every way to close input (CR-57), and links that end without being closed (ADR-0030) |
+| `tests/lock_wait.rs`, `tests/release_retries.rs`, `tests/path_a_checks.rs` | A release that waits for the unlock (ADR-0031), one that is repeated after a reported end (ADR-0033), and the check after it (ADR-0032) |
+| `tests/turn_evidence.rs`, `tests/turn_properties.rs`, `tests/turn_once_properties.rs` | Which picture shows a turn of the phone (ADR-0034), and the same against two models of the phone |
+| `tests/corrections_together.rs` | The corrections of Master Task 007.6.3 against each other |
+| `tests/contract_gaps.rs`, `tests/open_findings.rs` | Parts of contracts that the audit missed, and one test for each finding. Open ones are `#[ignore]`d and fail. |
 | `tests/recovery_properties.rs`, `tests/actor_recovery_properties.rs` | Random runs for S6. The judge is `support/past.rs`. The books of `support/ledger.rs` watch every test of the crate. |
 | `benches/reducer.rs`, `benches/actor.rs`, `benches/retry.rs`, `benches/recovery.rs` | CPU time |
 

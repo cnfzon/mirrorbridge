@@ -30,6 +30,10 @@ pub const BARRIER_REPORT_US: u64 = 500_000;
 /// Reads that one barrier may repeat because the answer was older than the
 /// change. `[ASSUMPTION]`
 const MAX_REPEATED_READS: u8 = 3;
+/// A value that is read can be from before a turn that the picture shows already. It may follow in
+/// the answer to a call that begins within this time after the picture: twice the interval at which a
+/// backend without events is read (ADR-0005, point 4, and ADR-0034). `[ASSUMPTION]`
+const FOLLOW_US: u64 = 2_000_000;
 /// New frames that a barrier needs while the eligibility is `Limited`.
 const LIMITED_FRAMES: u8 = 3;
 
@@ -197,6 +201,11 @@ fn class(width: f64, height: f64) -> Option<bool> {
     (width != height).then_some(width > height)
 }
 
+/// The same for a picture.
+fn direction_of(size: PixelSize) -> Option<bool> {
+    class(f64::from(size.width_px), f64::from(size.height_px))
+}
+
 const fn is_landscape(orientation: Orientation) -> bool {
     matches!(
         orientation,
@@ -298,6 +307,9 @@ pub(crate) enum Comparison {
     Same,
     /// The phone is not the same any more, and the picture may be older than that.
     Changed,
+    /// The phone only followed its picture, which had turned before (ADR-0034). Everything is read
+    /// again, and the picture stays.
+    Followed,
     /// The metrics cannot be read any more. The old ones are never used again.
     Lost,
     /// Something that the snapshot does not have can be read again.
@@ -364,6 +376,44 @@ enum Step {
     Committed,
 }
 
+/// The picture turned between portrait and landscape (ADR-0034). It explains one report, and
+/// readings that turn in the same way a little later. It explains nothing that keeps its shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Turn {
+    /// When the first picture with the new shape arrived.
+    arrived_us: u64,
+    is_landscape: bool,
+    /// A snapshot was committed after the backend had reported a change, so this turn belongs to
+    /// that one.
+    has_report: bool,
+}
+
+impl Turn {
+    /// Every value that changed went from the shape before the turn to the one after it. An answer
+    /// without metrics explains nothing.
+    fn explains(&self, before: &PhoneGeometry, after: &PhoneGeometry) -> bool {
+        let Some(metrics) = after.metrics else {
+            return false;
+        };
+        let follows = |before: Option<bool>, after: Option<bool>| {
+            before == Some(!self.is_landscape) && after == Some(self.is_landscape)
+        };
+        let has_same_window = before.metrics.is_none_or(|old| old == metrics);
+        let orientation = before.orientation.zip(after.orientation);
+        let has_same_orientation = orientation.is_none_or(|(a, b)| a == b);
+        let direction = |phone: &PhoneGeometry| phone.orientation.map(is_landscape);
+        (has_same_window || follows(before.is_landscape(), after.is_landscape()))
+            && (has_same_orientation || follows(direction(before), direction(after)))
+    }
+}
+
+/// The backend reported one change, and it said when it saw it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Change {
+    seen_us: u64,
+    heard_us: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
     content: PhysicalRect,
@@ -380,9 +430,16 @@ pub(crate) struct Geometry {
     revision: u64,
     /// Size and crop of the newest frame of this stream epoch.
     shape: Option<(PixelSize, Crop)>,
+    /// The last turn of the picture in this stream epoch.
+    turn: Option<Turn>,
     /// A frame must have arrived after this time, because the picture of the phone
     /// may have changed. Stays until a snapshot is committed.
     frame_after_us: Option<u64>,
+    /// The only change since the last snapshot whose time is known. Every other reason to doubt
+    /// the picture is in `frame_after_us`.
+    change: Option<Change>,
+    /// The backend reported something since the last snapshot, with or without a time.
+    has_report: bool,
     /// The control side reported a change since the last snapshot, so a different
     /// reading is no surprise.
     phone_reported: bool,
@@ -419,7 +476,10 @@ impl Geometry {
             dpi: None,
             revision: 0,
             shape: None,
+            turn: None,
             frame_after_us: None,
+            change: None,
+            has_report: false,
             phone_reported: false,
             known: PhoneGeometry {
                 metrics: None,
@@ -489,18 +549,43 @@ impl Geometry {
     /// this moment shows it.
     pub fn require_new_frame(&mut self, now_us: u64) {
         self.frame_after_us = Some(now_us);
+        self.change = None;
     }
 
-    /// The control side reported that the size or the orientation changed.
-    pub fn phone_changed(&mut self, now_us: u64) {
+    /// The control side reported that the size or the orientation changed. If the backend saw one
+    /// change, at `seen_us`, a picture that turned after that time shows it as well (ADR-0034).
+    pub fn phone_changed(&mut self, now_us: u64, seen_us: Option<u64>) {
+        self.phone_reported = true;
+        self.has_report = true;
+        match seen_us.filter(|_| self.change.is_none()) {
+            Some(seen_us) => {
+                self.change = Some(Change {
+                    seen_us,
+                    heard_us: now_us,
+                });
+            }
+            None => self.require_new_frame(now_us),
+        }
+    }
+
+    /// Nobody reported it, but what was read is not the same any more.
+    pub fn reading_changed(&mut self, now_us: u64) {
         self.phone_reported = true;
         self.require_new_frame(now_us);
+    }
+
+    /// The time of a report counts only on the connection that brought it.
+    pub fn forget_report(&mut self) {
+        if let Some(change) = self.change {
+            self.require_new_frame(change.heard_us);
+        }
     }
 
     /// A new stream epoch has its own frames and revisions.
     pub fn forget_stream(&mut self) {
         self.revision = 0;
         self.shape = None;
+        self.turn = None;
     }
 
     /// A heartbeat or a proof read the phone. Says what follows (ADR-0017).
@@ -535,10 +620,25 @@ impl Geometry {
         } else if snapshot.metrics.is_some() && metrics.is_none() {
             Comparison::Lost
         } else if fresh.differs_from(&self.known) {
-            self.known = fresh.or(self.known);
-            Comparison::Changed
+            let before = self.known;
+            self.known = fresh.or(before);
+            self.follow(&before, &fresh, asked_us)
         } else {
             Comparison::Same
+        }
+    }
+
+    /// A value changed in the answer to a call from this time. The picture on the screen may have
+    /// turned in the same way a little before.
+    fn follow(&self, before: &PhoneGeometry, after: &PhoneGeometry, asked_us: u64) -> Comparison {
+        let is_explained = self.turn.is_some_and(|turn| {
+            let until_us = turn.arrived_us.saturating_add(FOLLOW_US);
+            (turn.arrived_us..until_us).contains(&asked_us) && turn.explains(before, after)
+        });
+        if is_explained {
+            Comparison::Followed
+        } else {
+            Comparison::Changed
         }
     }
 
@@ -587,8 +687,28 @@ impl Geometry {
             return self.snapshot.is_some();
         }
         let shape = Some((frame.size, frame.crop));
-        let reshaped = std::mem::replace(&mut self.shape, shape) != shape;
-        self.revise(frame.geometry_revision) || reshaped
+        let before = std::mem::replace(&mut self.shape, shape);
+        self.see_turn(before, frame);
+        self.revise(frame.geometry_revision) || before != shape
+    }
+
+    /// Remembers that the picture turned between portrait and landscape. Anything between the two,
+    /// such as a square, leaves nothing that a report could be compared with.
+    fn see_turn(&mut self, before: Option<(PixelSize, Crop)>, frame: &Frame) {
+        let before = before.and_then(|(_, crop)| direction_of(crop.size));
+        let after = direction_of(frame.crop.size);
+        if let (Some(before), Some(is_landscape)) = (before, after) {
+            if before == is_landscape {
+                return;
+            }
+            self.turn = Some(Turn {
+                arrived_us: frame.received_us,
+                is_landscape,
+                has_report: false,
+            });
+        } else {
+            self.turn = None;
+        }
     }
 
     /// Counts frames for the rule of `Limited`. Call it after a restart that the
@@ -605,10 +725,31 @@ impl Geometry {
 
     /// The frame shows the current geometry (conditions 2 and 3 of D3).
     fn is_current(&self, frame: &Frame) -> bool {
+        let is_after = |at_us: u64| frame.received_us > at_us;
         frame.geometry_revision == self.revision
-            && self
-                .frame_after_us
-                .is_none_or(|changed_us| frame.received_us > changed_us)
+            && self.frame_after_us.is_none_or(is_after)
+            && self.change.is_none_or(|change| {
+                is_after(change.heard_us) || self.shows_the_change(frame, change.seen_us)
+            })
+    }
+
+    /// It arrived after the state had heard of every change.
+    fn is_newer_than_all(&self, frame: &Frame) -> bool {
+        let is_after = |at_us: u64| frame.received_us > at_us;
+        self.frame_after_us.is_none_or(is_after)
+            && self.change.is_none_or(|change| is_after(change.heard_us))
+    }
+
+    /// After the backend had seen the change, the picture turned between portrait and landscape,
+    /// and no other report belongs to that turn. So the picture shows this change, also if the
+    /// state heard of it only later (ADR-0034).
+    fn shows_the_change(&self, frame: &Frame, seen_us: u64) -> bool {
+        self.turn.is_some_and(|turn| {
+            !turn.has_report
+                && turn.arrived_us > seen_us
+                && frame.received_us >= turn.arrived_us
+                && direction_of(frame.crop.size) == Some(turn.is_landscape)
+        })
     }
 
     /// The frame, if the stream and the picture allow the barrier to go on.
@@ -739,32 +880,32 @@ impl Geometry {
             if request_id == id)
     }
 
-    /// The answer to the running read. Returns `false` if the phone differs from
-    /// what the current frame shows.
+    /// The answer to the running read. `Same` if the phone is what the current frame shows.
     pub fn read_finished(
         &mut self,
         reading: &GeometryReading,
         around: &Surroundings,
         now_us: u64,
-    ) -> bool {
+    ) -> Comparison {
         let second = matches!(self.step, Step::SecondRead { .. });
         let interface = interface(&reading.orientations);
         if interface.is_some_and(|r| r.observed_us < self.read_since_us || r.observed_us > now_us) {
             // An old value says nothing about the last change or presentation.
             if self.repeated_reads == MAX_REPEATED_READS {
                 self.step = Step::GivenUp;
-                return true;
+                return Comparison::Same;
             }
             self.repeated_reads += 1;
             self.step = Step::ReadDue { second };
-            return true;
+            return Comparison::Same;
         }
         let fresh = PhoneGeometry {
             metrics: reading.metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: interface.and_then(usable),
         };
+        let before = self.heard.or(self.known);
         if self.hear(fresh, around) {
-            return false;
+            return self.follow(&before, &fresh, self.read_since_us);
         }
         if second {
             // Both readings must know a value. One alone proves nothing.
@@ -777,7 +918,7 @@ impl Geometry {
             self.reading = fresh;
             self.step = Step::PresentDue;
         }
-        true
+        Comparison::Same
     }
 
     /// Remembers an answer. Returns whether it shows a change that the picture may not show.
@@ -797,10 +938,7 @@ impl Geometry {
     /// reveals: the control side reported a change, so the frame had to be newer, or
     /// the picture turned between portrait and landscape together with the phone.
     fn is_explained(&self, fresh: &PhoneGeometry, around: &Surroundings) -> bool {
-        let picture = around.frame.and_then(|frame| {
-            let size = frame.crop.size;
-            class(f64::from(size.width_px), f64::from(size.height_px))
-        });
+        let picture = around.frame.and_then(|frame| direction_of(frame.crop.size));
         let turned_to_picture = |before: Option<bool>, after: Option<bool>| {
             after.is_some() && picture == after && before.is_some() && before != after
         };
@@ -808,7 +946,8 @@ impl Geometry {
         // with its next answer is the same turn then.
         let follows = self.heard.is_landscape() == picture;
         let direction = |phone: &PhoneGeometry| phone.orientation.map(is_landscape);
-        self.phone_reported
+        let is_newer = |frame: &Frame| self.is_newer_than_all(frame);
+        (self.phone_reported && around.frame.is_some_and(is_newer))
             || turned_to_picture(self.known.is_landscape(), fresh.is_landscape())
             || (follows && turned_to_picture(direction(&self.known), direction(fresh)))
     }
@@ -846,7 +985,12 @@ impl Geometry {
                 .rotation
                 .map(|rotation| CoordinateTransform::new(layout.dpi, layout.content, rotation)),
         });
+        if let Some(turn) = self.turn.as_mut().filter(|_| self.has_report) {
+            turn.has_report = true;
+        }
         self.frame_after_us = None;
+        self.change = None;
+        self.has_report = false;
         self.phone_reported = false;
         self.step = Step::Committed;
         Some(verdict.mismatch)

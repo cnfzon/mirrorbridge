@@ -1380,7 +1380,7 @@ impl Step<'_> {
             }
             // Nobody knows when it changed, so the picture may be older than that, even if
             // the next reading looks the same.
-            ErrorKind::StaleGeometry => self.phone_changed(),
+            ErrorKind::StaleGeometry => self.phone_changed(None),
             // The abilities are not the ones that the command was made for.
             ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
             ErrorKind::Internal => {
@@ -1472,6 +1472,7 @@ impl Step<'_> {
         }
         self.s.cleanup.connection_lost();
         self.s.control.begin_connection(epoch);
+        self.s.geometry.forget_report();
         self.restart_geometry();
         self.effects.push(Effect::Connect {
             session_id: self.s.id,
@@ -1718,7 +1719,7 @@ impl Step<'_> {
         }
         // The next connection sees the same phone, so this counts also if the link ended.
         if news.geometry || news.events_lost {
-            self.phone_changed();
+            self.phone_changed(news.geometry_us);
         }
         if news.ended {
             // A repeated read of the same end changes nothing.
@@ -1751,10 +1752,11 @@ impl Step<'_> {
     }
 
     /// The size or the orientation of the phone is not the known one any more. That is a fact
-    /// about the phone, so it does not end with the connection that reported it.
-    fn phone_changed(&mut self) {
+    /// about the phone, so it does not end with the connection that reported it. `seen_us` is when
+    /// the backend saw it, if it said so.
+    fn phone_changed(&mut self, seen_us: Option<u64>) {
         if self.is_running() {
-            self.s.geometry.phone_changed(self.core.now_us);
+            self.s.geometry.phone_changed(self.core.now_us, seen_us);
             self.restart_geometry();
         }
     }
@@ -1855,11 +1857,12 @@ impl Step<'_> {
         if reading.is_late {
             is_changed = geometry.read_too_late(reading.metrics.take(), &around);
         }
-        if is_changed || !geometry.read_finished(&reading, &around, self.core.now_us) {
-            // The picture may be older than the change.
-            geometry.phone_changed(self.core.now_us);
-            self.restart_geometry();
-        }
+        let comparison = if is_changed {
+            Comparison::Changed
+        } else {
+            geometry.read_finished(&reading, &around, self.core.now_us)
+        };
+        self.geometry_compared(comparison);
     }
 
     /// The health part of the check that the state waits for. Whatever closes input counts at
@@ -2045,7 +2048,7 @@ impl Step<'_> {
             let geometry = &mut self.s.geometry;
             let is_used = mode.accepts_absolute() && geometry.snapshot().is_some();
             if is_used && geometry.read_too_late(late, &around) {
-                self.phone_changed();
+                self.geometry_compared(Comparison::Changed);
             }
         }
         if !is_good || capabilities.capability_revision < known {
@@ -2138,14 +2141,24 @@ impl Step<'_> {
         } else {
             Comparison::Same
         };
+        if comparison == Comparison::Same && old_mode != Some(mode) {
+            return self.restart_geometry();
+        }
+        self.geometry_compared(comparison);
+    }
+
+    /// A reading of the phone was compared with the known geometry.
+    fn geometry_compared(&mut self, comparison: Comparison) {
         match comparison {
+            Comparison::Same => {}
             Comparison::Changed => {
-                self.s.geometry.phone_changed(now_us);
+                // The picture may be older than the change.
+                self.s.geometry.reading_changed(self.core.now_us);
                 self.restart_geometry();
             }
-            Comparison::Lost | Comparison::Returned => self.restart_geometry(),
-            Comparison::Same if old_mode != Some(mode) => self.restart_geometry(),
-            Comparison::Same => {}
+            Comparison::Followed | Comparison::Lost | Comparison::Returned => {
+                self.restart_geometry();
+            }
         }
     }
 

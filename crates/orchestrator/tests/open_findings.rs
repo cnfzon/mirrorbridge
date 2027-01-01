@@ -426,7 +426,6 @@ fn cr_66_a_late_loop_does_not_blame_a_probe_that_was_never_sent() {
 /// picture came, and the backend says so, but the state hears both in the same moment. ADR-0005
 /// asks for a picture from after the change. It compares with the time of hearing instead.
 #[test]
-#[ignore = "CR-67, waits for a decision of the maintainer"]
 fn cr_67_the_picture_of_a_turn_counts_when_the_report_is_heard_with_it() {
     for mode in [CoordinateMode::Relative, CoordinateMode::Both] {
         let mut sim = Sim::active(mode);

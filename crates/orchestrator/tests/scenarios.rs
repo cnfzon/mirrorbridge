@@ -421,20 +421,25 @@ fn many_changes_in_one_second() {
     assert_eq!(Some(snapshot.geometry_epoch()), sim.state.geometry_epoch());
 }
 
-/// Linux and Windows compute the same effects at the same times. A change of the
-/// reducer may change this number on purpose.
+/// Linux and Windows compute the same effects at the same times. A change of the reducer may
+/// change these numbers on purpose. The second one also changes with every new field of the state,
+/// and the first one only if the reducer does something else.
 #[test]
 fn a_recorded_trace_is_the_same_on_every_platform() {
     let sim = many_changes();
-    let trace = format!("{:?}{:?}", sim.log, sim.state);
     // FNV-1a, because the hasher of the standard library may change.
-    let hash = trace.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
-    });
+    let hash = |trace: &str| {
+        trace.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+        })
+    };
+    let effects = format!("{:?}", sim.log);
+    let state = format!("{:?}", sim.state);
+    let found = (hash(&effects), hash(&(effects + &state)));
     assert_eq!(
-        hash,
-        0x5093_A03F_2D7F_6327,
-        "{hash:#x}, {} effects",
+        found,
+        (0x4EAF_999A_373C_D3CE, 0x7098_9B4D_E233_205B),
+        "{found:#x?}, {} effects",
         sim.log.len()
     );
 }

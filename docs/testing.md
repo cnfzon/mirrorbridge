@@ -11,9 +11,9 @@ cargo build --workspace --release --locked
 ./scripts/check-production-isolation.sh
 ```
 
-CI runs all six on Linux, in [several jobs](#structure-of-ci). The scripts need `bash` and `jq`. On Windows it runs Clippy, the tests, the release build, the isolation check and a smoke test of the probe script.
+CI runs all six on Linux and most of them on Windows, in [several jobs](#structure-of-ci). The scripts need `bash` and `jq`. On Windows it runs Clippy, the tests, the release build, the isolation check and a smoke test of the probe script.
 
-**Time limits of CI.** 50 minutes for each test job on Linux, 110 for Windows, 15 for the lints and 5 for the summary. Reasons and measurements are [below](#structure-of-ci). A run that reaches a limit is `BLOCKED` and never `PASS`.
+**Time limits of CI.** 50 minutes for each test job on Linux, 80 for each on Windows, 15 for the checks of each system and 5 for the summaries. Reasons and measurements are [below](#structure-of-ci). A run that reaches a limit is `BLOCKED` and never `PASS`.
 
 The specification also lists test runs with `--no-default-features` and `--features test-fixtures`. CI runs both on Linux and Windows. The feature `test-fixtures` contains the mock backend in `mirrorbridge-control`, and the constructors of test evidence in `mirrorbridge-orchestrator`. The tests of each crate turn it on by themselves, so the three runs [use the same programs](#what-the-three-configurations-prove). A further Clippy run checks the libraries without it, as a product uses them.
 
@@ -22,7 +22,7 @@ The specification also lists test runs with `--no-default-features` and `--featu
 | Level | Type | Where | Status |
 |---|---|---|---|
 | L0 | Format, lint, build | CI | PASS |
-| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,459 test functions. |
+| L1 | Unit tests | CI | PASS for `contracts`, `control`, `coord` and `orchestrator`. All levels together: 1,470 test functions that pass. 17 more are [ignored](#tests-of-the-integration-review), because they fail until a finding is corrected. |
 | L2 | Property-based tests | CI | PASS: 5 properties for `coord`, 11 for `control` and 93 for `orchestrator` (13 of P1B-2, 11 of P1B-3 S1, 15 of S2, 16 of S3, 11 of its hardening, 5 of S4 for 16 rules, 4 of its hardening, 6 of S5 for 20 rules and for three failures at once, 3 of its first correction, 1 of its [second one](#the-end-of-the-five-minutes-cr-54), 8 of [S6](#properties-of-the-recovery) for 10 rules), 100,000 cases each, only [one of the first correction](#from-the-calls-and-not-from-the-effects-cr-52) has 25,000. One fixed grid of 163,216 cases, and four groups of 16 traces with 20,000 steps. |
 | L3 | Backend contract tests | CI, mock backend | PASS for CT-01 to CT-10 with the mock. No real backend exists. |
 | L4 | Fault injection | CI, virtual clock | PASS for the faults of the mock and [combined failures](../crates/orchestrator/tests/scenarios.rs) of the reducer. Complete in P3. |
@@ -48,15 +48,15 @@ The ADRs define additional tests with the prefix `RT`, followed by the ADR numbe
 
 | Tests | Record | Subject | Phase | Defined | Implemented | Executed | Passing | Device-verified |
 |---|---|---|---|---|---|---|---|---|
-| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 23 | 23 | 23 | 0 |
+| RT-02-01 to -23 | [ADR-0002](adr/0002-static-screen-liveness.md#required-regression-tests) | Stream liveness and dispatch | P1B, P2, P3 | 23 | 22 (1 partly) | 22 | 22 | 0 |
 | RT-03-01 to -11 | [ADR-0003](adr/0003-input-gate-and-release.md#required-regression-tests) | Input gate and cleanup | P1B, P3 | 11 | 11 | 11 | 11 | 0 |
 | RT-04-01 to -30 | [ADR-0004](adr/0004-control-contract-amendments.md#required-regression-tests) | Control contract | P1B | 30 | 29 (1 partly) | 29 | 29 | 0 |
 | RT-05-01 to -34 | [ADR-0005](adr/0005-geometry-sources.md#required-regression-tests) | Geometry and validation mode | P1B, P4B | 34 | 24 | 24 | 24 | 0 |
 | RT-06-01 to -15 | [ADR-0006](adr/0006-session-derivation.md#required-regression-tests) | Session and retries | P1B, P3 | 15 | 15 | 15 | 15 | 0 |
 | RT-X-01 to -09 | [Rules across records](spec-amendments.md#rules-across-several-records) | Combined situations | P1B, P3 | 9 | 0 | 0 | 0 | 0 |
-| **Total** | | | | **122** | **102** (1 partly) | **102** | **102** | **0** |
+| **Total** | | | | **122** | **101** (2 partly) | **101** | **101** | **0** |
 
-The [test matrix](testing-matrix.md) has the owner, phase and state of each contract. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
+The [test matrix](testing-matrix.md) has the owner, phase and state of each contract, and the [audit](testing-matrix-audit.md) the events, the result and the judge of each test. 102 was claimed before the audit. A partly implemented contract is not counted as implemented, executed or passing. All others are `UNVERIFIED`. ADR-0002 splits IT-06 into three cases and keeps the criterion of IT-03.
 
 The [test mapping](phase-1b2-test-mapping.md) defines 42 further tests with the prefix `P1B2`, and 8 cases that existing contracts already cover. They are counted separately. The 38 that belong to P1B-2 pass, P08-02 since step S5 of P1B-3. Of the four of P1B-3, D3-13 passes since step S2, P08-03 since step S5, and D4-06 and P08-04 since step S6. So does D4-04, a case of RT-04-04.
 
@@ -599,6 +599,25 @@ The 1,286 tests of `main` are all still there, one with a new name. No limit bec
 | `recovery.rs`, one test about both parts | A closure that built its situation | A function for several tests | The new tests need the same situation |
 | The books, the past and the world (`support/`) | Accepted more than ADR-0013 allows | Stricter | [Findings](phase-1b3-s6-design.md#what-the-reviews-of-the-correction-found) B1 to B5, G3, J2, K1, K2, L1 |
 
+## Tests of the integration review
+
+Master Task 007.6.2 added tests and changed no product code. They are counted apart from the 122 contracts.
+
+| File | Tests | What they are |
+|---|---|---|
+| `contract_gaps.rs` | 10, PASS | Parts of a contract that no test, or no direct test, covered: RT-02-15, RT-03-02, RT-05-01, RT-05-05 (2), RT-05-07, RT-05-30, RT-05-34, RT-06-06 and RT-06-09 |
+| `events.rs` | 1 new, 2 extended, PASS | The lists of old and foreign events were not complete (RT-06-08, RT-06-10). A new kind of event does not compile now until it has an entry. |
+| `cleanup.rs`, `redaction.rs` | 2 extended, PASS | The release of an older session (RT-03-07), and the length of a text (RT-04-14). In `actor_grace.rs`, only an outdated comment and message changed. |
+| `open_findings.rs` | 17, **FAIL today, as intended** | One or two for each open finding: CR-56 to CR-62, CR-64 to CR-67, KI-42 and KI-44. They assert the contract or, where two rules disagree, the recommendation of the [review](phase-1b3-integration-review.md#findings). |
+
+The tests of open findings carry `#[ignore]`, so the three test runs list them as ignored and never as passed. A correction removes that line. To run them:
+
+```sh
+cargo test -p mirrorbridge-orchestrator --test open_findings --locked -- --ignored
+```
+
+No test, case, seed, limit or assertion was removed or made weaker. Each new test of a contract fails with the change to the product that it is for, see the [audit](testing-matrix-audit.md#changes-that-the-tests-let-through).
+
 ## Mutation tests of the orchestrator
 
 Run once on 2026-12-26, in copies outside the repository. Each mutant changes one rule of the code by hand, and a mutant is killed if a test fails. The mutants are not in the repository, and CI does not run them.
@@ -962,20 +981,22 @@ The first mutant is the defect of the external review itself: the question after
 
 ## Structure of CI
 
-Changed on 2026-12-29 for Master Task 007.4.2, after a decision of the maintainer (option B). No command, test, case or seed was removed.
+Linux changed on 2026-12-29 (Master Task 007.4.2), and Windows on 2026-12-31 (Master Task 007.6.2, A5), both after a decision of the maintainer. No command, test, case, seed or check was removed.
 
 | Job | Commands | Limit |
 |---|---|---|
 | `Format and Clippy` | Format, dependency rules, isolation script, both Clippy runs, release build | 15 min |
 | `Linux tests (default)`, `(no default features)`, `(test-fixtures)` | One of the three test runs each. A failure of one does not stop the others. | 50 min |
-| `Portable core (Linux)` | Nothing of its own. It passes only if the four jobs above report `success`. | 5 min |
-| `Windows` | All commands in one job, as before | 110 min |
+| `Portable core (Linux)` | Nothing of its own. It passes only if the four Linux jobs above report `success`. | 5 min |
+| `Windows checks` | Clippy, release build, isolation script, smoke test of the probe script | 15 min |
+| `Windows tests (default)`, `(no default features)`, `(test-fixtures)` | One of the three test runs each, as on Linux | 80 min |
+| `Windows` | Nothing of its own. It passes only if the four Windows jobs above report `success`. | 5 min |
 
-- **A result that is missing is a failure.** The summary runs with `if: always()` and compares each result with `success`. All 25 combinations of `success`, `failure`, `cancelled`, `skipped` and an empty value were given to its script: only two times `success` passes. A job that reaches its limit counts as `failure` or `cancelled`.
-- **The name `Portable core (Linux)` stayed,** so a rule that requires it later covers all of Linux. Today `main` has no protection and no ruleset (asked on 2026-12-29), so **no check is required by GitHub.** Someone can merge a red pull request.
-- **No new action.** `actions/checkout` stays pinned by its hash, `contents: read` is the only permission, and the summary has none.
+- **A result that is missing is a failure.** Both summaries run with `if: always()` and compare each result with `success`. All 25 combinations of `success`, `failure`, `cancelled`, `skipped` and an empty value were given to the script of each: only two times `success` passes. A job that reaches its limit counts as `failure` or `cancelled`.
+- **The names `Portable core (Linux)` and `Windows` stayed,** so a rule that requires them later covers everything. Today `main` has no protection and no ruleset (asked on 2026-12-29 and 2026-12-31), so **no check is required by GitHub.** Someone can merge a red pull request.
+- **No new action.** `actions/checkout` stays pinned by its hash, `contents: read` is the only permission, and the summaries have none.
 - `actionlint` finds nothing.
-- **Windows is not part of the summary.** If checks are required one day, both `Portable core (Linux)` and `Windows` are needed.
+- **Each system has its own summary.** If checks are required one day, both `Portable core (Linux)` and `Windows` are needed. The summary of Windows runs on Linux, because it only compares two words.
 - Each push to `main` has its own group, so a later push cannot replace a run that waits. For a pull request, a new push ends the old run.
 
 ### Before and after
@@ -1067,17 +1088,69 @@ The first run of the step that reached the tests, [run 52856504688](https://gith
 - **`885d87e` passed on Windows seven seconds before the limit.** The runner was slow: the test files that had not changed since `67d9c5c` took 1.76 times as long as in the run before. The new random runs of the correction (H11 and R7) account for about 100 s of 101 minutes of tests. So a run on a slow runner can still end as `BLOCKED`. The table below has the ways out that the maintainer can choose.
 - The remark about `an_overflow_without_an_end_stays_bounded` in the section on S5 is history now.
 
+### With the Windows split
+
+Done on 2026-12-31 for Master Task 007.6.2, with the permission of the maintainer (A5). The limit was not the problem: a slow runner needed almost all of it. So the three test runs of Windows got a job each, as on Linux.
+
+**Why.** Minutes of the one Windows job, limit 110. "First run" has the compiling in it.
+
+| Run of | Tests | Windows | First, second, third test run | Compiling | Left of 110 |
+|---|---|---|---|---|---|
+| `1e63cce` (`main`) | 1,031 | 44.9 | 16.5, 13.6, 13.8 | 3.0 | 59% |
+| `7eb4061` | 1,214 | 70.5 | 26.2, 21.4, 21.7 | 4.6 | 36% |
+| `e4c729b` | 1,267 | 84.0 | 31.0, 26.0, 25.6 | 5.5 | 24% |
+| `a93eec6` | 1,286 | 80.6 | 29.4, 25.1, 24.6 | 4.8 | 27% |
+| `cd7a3fa` (`main`) | 1,286 | 58.3 | 21.5, 17.7, 17.9 | 3.6 | 47% |
+| `fca172b` | 1,420 | **Stopped at 110, `BLOCKED`** | 45.1, 37.3, more than 26.8 | 7.8 | 0% |
+| `67d9c5c` | 1,429 | 62.1 | 22.6, 18.9, 19.2 | 3.9 | 44% |
+| `885d87e` | 1,453 | 109.9 | 40.3, 34.2, 33.5 | 6.4 | 0.1% |
+| `590e98b` | 1,459 | 107.1 | 38.6, 33.4, 33.3 | 6.0 | 3% |
+
+- **91 to 93% of the time are tests, and 6 to 7% compiling.** Clippy, the release build, the isolation script and the probe script need less than 1.5 minutes together.
+- **The same programs took 1.8 times as long on a slow runner** (`67d9c5c` against `885d87e`). Nobody can choose the runner.
+- **Six files need two thirds of a test run:** `actor_properties` (190 to 361 s), `retry_properties` (134 to 256 s), `heartbeat_properties` (118 to 230 s), `queue_properties` (121 to 212 s), `hardening_properties` (93 to 185 s) and `properties` (97 to 172 s).
+
+**Before and after, with the same product code and the same 1,459 tests.** Before: [run 52961438018](https://github.com/cnfzon/mirrorbridge/actions/runs/52961438018) of `590e98b`. After: [run 53053898041](https://github.com/cnfzon/mirrorbridge/actions/runs/53053898041) of `c28f7d4`, which changes only the workflow.
+
+| | One job | Four jobs and a summary | |
+|---|---|---|---|
+| From the start to the last result | 107.1 min | 34.7 min | Measured |
+| All runners together | 188.4 min | 160.8 min | Measured. The runners of the second run were faster, so this is no saving. |
+| Windows runners together | 107.1 min | 96.2 min | Measured, the same remark |
+| The same work on equal runners | 1 | About 1.1 | Estimated: compiling twice more, 10 min, and two more set-ups |
+| Longest job on Windows | 107.1 min | 34.3 min | Measured |
+| Limit of it | 110 min | 80 min | |
+| Left of the limit | 0 to 3% on slow runners, 44 to 59% on fast ones | 57% | Measured |
+| Left on a runner like the slowest one seen (45.1 min and the set-up) | None | About 42% | Estimated |
+| Compiling on Windows | 3.9 to 7.8 min | 15.4 min, three times | Measured |
+| Jobs at the same time | 5 | 8, then the summaries | Measured |
+| Price | 0 | 0 | Public repository |
+| Price if it were private, at 0.010 USD a minute | 1.08 USD for `590e98b` | About 0.1 USD more for each run, for compiling twice more | Estimated |
+
+The jobs of that run:
+
+| Job | Minutes | Compiling | Tests |
+|---|---|---|---|
+| `Windows checks` | 1.8 | | |
+| `Windows tests (default)` | 30.1 | 5.0 | 24.6 |
+| `Windows tests (no default features)` | 34.3 | 5.5 | 28.0 |
+| `Windows tests (test-fixtures)` | 29.9 | 5.0 | 24.5 |
+| `Windows` | 0.1 | | |
+
+- **Nothing was left out:** each of the six test jobs reports 93 programs, 1,459 passed and 0 failed.
+- **80 minutes** are 1.7 times the slowest single test run that was ever seen, with its compiling. A job that reaches them is `cancelled`, and the summary fails.
+- One run after the change shows no usual value. Later runs are in the checks of each pull request.
+
 ### Next steps, not done
 
 | Proposal | Effect | Price | Kind |
 |---|---|---|---|
-| Three Windows jobs, as on Linux | 25 to 30 min instead of 45 to 76 | About 10 more runner minutes for compiling and set-up | Estimated |
 | Start the test programs side by side and not one after the other | The programs that use one core no longer hold the others up. Perhaps a third less for each test run. | A tool or a script of our own, and output that is harder to read. No test changes. | Assumption |
 | Long properties in parts, for example `actor_properties` and `queue_properties` in jobs of their own | A few minutes less for each job | More jobs and names. The cases and seeds must stay the same. | Estimated |
 | The second and third run become tests of the libraries without the fixtures | A third of the time, and a proof that is missing today | The specification asks for the three runs, so the maintainer decides | Assumption |
 | A build cache | At most 2.7 min on Linux and 4 on Windows for each job | One more action to trust. Hits and misses `UNVERIFIED`. | Estimated |
 
-**Recommendation:** split Windows the same way with the next change of the workflow. Its slowest run took 76.3 minutes before S5, and the files of S5 need about 9 more (measured once), so a slow runner can now pass the 80 minutes that were named as the time to act. It is not done here, because the maintainer kept it out of this change.
+None of them is needed now. The third row stays the most useful one if the tests grow by half again.
 
 ### What the three configurations prove
 

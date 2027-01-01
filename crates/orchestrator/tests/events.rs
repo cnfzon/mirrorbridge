@@ -4,14 +4,16 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+
 use mirrorbridge_contracts::{
     BackendEvent, BackendEventKind, ControlState, CoordinateMode, Delivery, ErrorKind, InputGate,
     OperationIsolation, RecoveryReason, SessionState,
 };
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
-    reduce_batch, ClosingCause, ControlEvent, Effect, Event, GeometryReading, PipelineHealth,
-    StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
+    reduce_batch, ClosingCause, ControlEvent, Effect, Event, GeometryReading, PartState,
+    PipelineHealth, PipelineReport, StreamEvent, Subsystem, TargetConfirmation, UiEvent, UserEvent,
 };
 use support::{connect_failed, empty_snapshot, key, other_target, target, Sim, MS, SESSION};
 
@@ -240,9 +242,59 @@ fn rt_06_08_mirror_only_ignores_every_control_event() {
     assert!(sim.log.is_empty(), "{:?}", sim.log);
 }
 
+/// A new variant does not compile here until it has an entry in `control_events`.
+fn place_of_control(event: &ControlEvent) -> usize {
+    match event {
+        ControlEvent::Connected { .. } => 0,
+        ControlEvent::ConnectFailed { .. } => 1,
+        ControlEvent::ConnectWithheld => 2,
+        ControlEvent::Observed(_) => 3,
+        ControlEvent::HealthChecked { .. } => 4,
+        ControlEvent::StateRead { .. } => 5,
+        ControlEvent::GeometryRead { .. } => 6,
+        ControlEvent::CleanupFinished { .. } => 7,
+        ControlEvent::CommandDispatched(_) => 8,
+        ControlEvent::CommandFinished { .. } => 9,
+        ControlEvent::Disconnected => 10,
+    }
+}
+
+/// The same for `stream_events`.
+fn place_of_stream(event: &StreamEvent) -> usize {
+    match event {
+        StreamEvent::SenderConnected { .. } => 0,
+        StreamEvent::ProbeSent { .. } => 1,
+        StreamEvent::ProbeAnswered { .. } => 2,
+        StreamEvent::PeriodicMessage { .. } => 3,
+        StreamEvent::FramePresented(_) => 4,
+        StreamEvent::PipelineChanged(_) => 5,
+        StreamEvent::PipelineReported(_) => 6,
+        StreamEvent::FramesMissing => 7,
+        StreamEvent::GeometryRevised { .. } => 8,
+        StreamEvent::Other(_) => 9,
+        StreamEvent::TransportClosed => 10,
+        StreamEvent::Fatal => 11,
+        StreamEvent::Stopped => 12,
+    }
+}
+
+#[test]
+fn the_lists_of_events_are_complete() {
+    let mut sim = Sim::active(CoordinateMode::Relative);
+    let control: BTreeSet<usize> = control_events(&sim).iter().map(place_of_control).collect();
+    assert!(control.into_iter().eq(0..11));
+    let stream: BTreeSet<usize> = stream_events(&mut sim)
+        .iter()
+        .map(place_of_stream)
+        .collect();
+    assert!(stream.into_iter().eq(0..13));
+}
+
 /// One event for every variant of `ControlEvent`, and for `Observed` one for
 /// every kind of backend event.
 fn control_events(sim: &Sim) -> Vec<ControlEvent> {
+    let mut bad_health = sim.state_reading().health;
+    bad_health.connected = false;
     let mut events = vec![
         ControlEvent::Connected {
             capabilities: Box::new(sim.capabilities.clone()),
@@ -251,6 +303,13 @@ fn control_events(sim: &Sim) -> Vec<ControlEvent> {
             isolation: OperationIsolation::NotGuaranteed,
         },
         connect_failed(ErrorKind::Timeout),
+        ControlEvent::ConnectWithheld,
+        ControlEvent::HealthChecked {
+            request_id: 1,
+            began_us: sim.now,
+            health: bad_health,
+            capability_revision: 9,
+        },
         ControlEvent::StateRead {
             request_id: 1,
             began_us: sim.now,
@@ -312,6 +371,11 @@ fn stream_events(sim: &mut Sim) -> Vec<StreamEvent> {
         },
         StreamEvent::FramePresented(frame),
         StreamEvent::PipelineChanged(PipelineHealth::Impaired),
+        StreamEvent::PipelineReported(PipelineReport {
+            decoder: PartState::Failed,
+            renderer: PartState::Failed,
+            ..PipelineReport::default()
+        }),
         StreamEvent::FramesMissing,
         StreamEvent::GeometryRevised { revision: 1_000 },
         StreamEvent::Other(mirrorbridge_orchestrator::OtherTraffic::Audio),

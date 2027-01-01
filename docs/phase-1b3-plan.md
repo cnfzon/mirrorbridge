@@ -1,6 +1,6 @@
 # Phase 1B-3 plan
 
-The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. It authorized **step S4** (Master Task 007.4) on 2026-12-28. It authorized **step S5** (Master Task 007.5) on 2026-12-29. It authorized **step S6** (Master Task 007.6) on 2026-12-30. Status of 2026-12-30: S1 to S5 are merged, and S6 is in review. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
+The maintainer authorized **step S1** (Master Task 007.1), **step S2** (Master Task 007.2) and **step S3** (Master Task 007.3) on 2026-12-27, as the first three of six pull requests. It authorized **step S4** (Master Task 007.4) on 2026-12-28. It authorized **step S5** (Master Task 007.5) on 2026-12-29. It authorized **step S6** (Master Task 007.6) on 2026-12-30. Status of 2027-01-01: all six steps are merged, and the [integration review](phase-1b3-integration-review.md) has findings that wait for the maintainer. The [accepted ADRs](adr/README.md) stay authoritative. The names of types are proposals.
 
 P1B-3 gives the reducer of P1B-2 its surroundings: something that runs the effects, sends probes and health checks, queues commands and starts reconnects. It still uses the mock and virtual time. It contains no real backend, receiver, window or file.
 
@@ -126,7 +126,7 @@ One pull request for each step. Each leaves `main` in a safe state.
 | S6 | Recovery from `Unknown`, paths A to C | RT-04-04, -05, -17 to -21 | 7 |
 | **Total** | | | **44** |
 
-S1 is merged: 9 contracts `PASS`, and RT-02-02, which stayed `PARTIAL` until S5 started reconnects. S2 is merged: 10 contracts `PASS`. S3 is merged: 6 contracts `PASS`, and RT-04-06, which stayed `PARTIAL` until S6 recovered. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. S4 is merged: 3 contracts `PASS`, see its [record](phase-1b3-s4-design.md). S5 is merged: its 7 contracts and RT-02-02 are `PASS`, see its [record](phase-1b3-s5-design.md) and its [contracts](phase-1b3-s5-contracts.md). S6 is implemented and in review: its 7 contracts and RT-04-06 are `PASS`, see its [record](phase-1b3-s6-design.md). Where section 7 above differs from the record, the record wins.
+S1 is merged: 9 contracts `PASS`, and RT-02-02, which stayed `PARTIAL` until S5 started reconnects. S2 is merged: 10 contracts `PASS`. S3 is merged: 6 contracts `PASS`, and RT-04-06, which stayed `PARTIAL` until S6 recovered. It was hardened after an external review (Master Task 007.3.1). The [record of S3](phase-1b3-s3-design.md) wins over [Architecture](#architecture) where the two differ. S4 is merged: 3 contracts `PASS`, see its [record](phase-1b3-s4-design.md). S5 is merged: its 7 contracts and RT-02-02 are `PASS`, see its [record](phase-1b3-s5-design.md) and its [contracts](phase-1b3-s5-contracts.md). S6 is merged: its 7 contracts and RT-04-06 are `PASS`, see its [record](phase-1b3-s6-design.md). Where section 7 above differs from the record, the record wins.
 
 ## Exit criteria
 
@@ -145,17 +145,17 @@ The table at the end says where each one stands.
 6. The mutation tests cover the queue, the schedulers and every path that ends a doubt.
 7. Nothing of the actor uses a real clock or an unseeded random value.
 
-| # | State on 2026-12-30, with the pull request of S6 | Evidence |
+| # | State on 2027-01-01 | Evidence |
 |---|---|---|
 | 1 | Met: 44 of 44 | [Matrix](testing-matrix.md) |
 | 2 | Met with S5 | `three_failures.rs`, `actor_three_failures.rs` |
 | 3 | Met: 5 of 5 | [Mapping](phase-1b2-test-mapping.md) |
 | 4 | Met. The rules about the end of a doubt came with S6. | [Mapping of the properties](testing.md#properties-of-p1b-2-with-the-actor) |
 | 5 | Met | [Bounds of S6](phase-1b3-s6-design.md#5-bounds), and those of S2 to S5 |
-| 6 | Met | [Mutation tests](testing.md#mutation-tests-of-the-orchestrator) |
+| 6 | Met. The audit found 11 more surviving changes, and all are caught now. | [Mutation tests](testing.md#mutation-tests-of-the-orchestrator), [audit](testing-matrix-audit.md#changes-that-the-tests-let-through) |
 | 7 | Met | `scripts/check-production-isolation.sh`, the replays |
 
-Whether P1B-3 is finished is for the maintainer to say.
+The criteria are met, and the [integration review](phase-1b3-integration-review.md#exit-verdict) still advises to correct or decide five findings (CR-56, CR-57, CR-58, CR-61, CR-67) before P1B-4 builds on this code. Whether P1B-3 is finished is for the maintainer to say.
 
 ## Needed from the maintainer
 

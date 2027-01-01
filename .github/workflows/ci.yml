@@ -81,20 +81,16 @@ jobs:
           echo "lint: $LINT, tests: $TESTS"
           [[ "$LINT" == success && "$TESTS" == success ]]
 
-  windows:
-    name: Windows
+  windows-checks:
+    name: Windows checks
     runs-on: windows-latest
-    # It took 50 to 64 minutes. The limit is 1.7 times the slowest run.
-    timeout-minutes: 110
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: cargo test --workspace --no-default-features --locked
-      - run: cargo test --workspace --features test-fixtures --locked
       - run: cargo clippy --workspace --lib --no-default-features --locked -- -D warnings
       - run: cargo build --workspace --release --locked
       - name: No test evidence and no mock in a product build
@@ -105,3 +101,45 @@ jobs:
       - name: Probe script smoke test (not hardware evidence)
         shell: powershell
         run: .\scripts\probe-windows.ps1 -ProbeGatt
+
+  windows-tests:
+    name: Windows tests (${{ matrix.name }})
+    runs-on: windows-latest
+    # One test run with its compilation took 17 to 46 minutes, depending on the hosted runner.
+    # The single job before had 110 minutes for all three. See docs/testing.md.
+    timeout-minutes: 80
+    strategy:
+      # Every configuration reports its own result, also if another one fails.
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            features: ""
+          - name: no default features
+            features: --no-default-features
+          - name: test-fixtures
+            features: --features test-fixtures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo test --workspace ${{ matrix.features }} --locked
+
+  # One result for everything on Windows, under the name that the single job had before.
+  # It works like `portable-core` above.
+  windows:
+    name: Windows
+    needs: [windows-checks, windows-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job above has succeeded
+        env:
+          CHECKS: ${{ needs.windows-checks.result }}
+          TESTS: ${{ needs.windows-tests.result }}
+        run: |
+          echo "checks: $CHECKS, tests: $TESTS"
+          [[ "$CHECKS" == success && "$TESTS" == success ]]

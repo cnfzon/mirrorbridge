@@ -4,15 +4,16 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 102 | The complete contract is tested |
-| Partly implemented | 1 | RT-04-30: one part is tested. The part of a later phase is missing, so the contract counts as **not** implemented. |
+| Implemented | 101 | The complete contract is tested |
+| Partly implemented | 2 | They count as **not** implemented. RT-04-30: the part of a later phase is missing. RT-02-05: the product breaks the contract in one order of events ([CR-67](phase-1b3-integration-review.md#cr-67-a-turn-heard-together-with-its-picture)). |
 | Not implemented | 19 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
 - "Device check" names the [hardware test](hardware-validation.md) that must confirm the assumption behind the contract. All of them are `UNVERIFIED`. "No" means that the contract is pure logic.
 - `PASS` refers to a run in CI on Linux and Windows with the mock and virtual time. It is no evidence about a real device.
 - The three test runs of CI use the [same programs](testing.md#what-the-three-configurations-prove), so a `PASS` is one configuration and not three.
-- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) reached it with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Those of step S5 (7 contracts and the rest of RT-02-02) reached it with [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). Those of step S6 (7 contracts and the rest of RT-04-06) are on the branch `feat/unknown-recovery`.
+- Every row was checked on 2027-01-01 by independent AI contexts, see the [audit](testing-matrix-audit.md). It has the initial state, events, result, invariant and judge of each contract. Six contracts had been `PASS` too early and got the missing tests. They are marked "completed by the audit" below.
+- The tests of P1B-1 (7 contracts) reached `main` with [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Those of P1B-2 (51 contracts) followed with [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Those of P1B-3, step S1 (9 contracts and a part of RT-02-02) reached it with [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). Those of step S2 (10 contracts) reached it with [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). Those of step S3 (6 contracts and a part of RT-04-06) reached it with [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). Those of step S4 (3 contracts) reached it with [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). Those of step S5 (7 contracts and the rest of RT-02-02) reached it with [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). Those of step S6 (7 contracts and the rest of RT-04-06) reached it with [pull request 14](https://github.com/cnfzon/mirrorbridge/pull/14). Those of the audit came with [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15).
 
 ## Implemented contracts of P1B-1
 
@@ -20,7 +21,7 @@ File names without a path are in `crates/control/tests/`.
 
 | Contract | Tests |
 |---|---|
-| RT-04-02 | `mock.rs`: `rt_04_02_…` |
+| RT-04-02 | `mock.rs`: `rt_04_02_…`. The actor: `orchestrator/tests/actor_grace.rs`: `a_backend_that_ends_at_the_limit_…` |
 | RT-04-13 | `events.rs`: `rt_04_13_…` (2), `mock.rs`: `every_connection_has_one_receiver_of_its_own` |
 | RT-04-15 | `validation.rs`: `rt_04_15_…` |
 | RT-04-16 | `contracts/tests/validation.rs` and `validation.rs`: `rt_04_16_…` |
@@ -34,13 +35,13 @@ The step is the one of the [readiness assessment](phase-1b2-readiness.md#order-o
 
 | Contract | Step | Tests |
 |---|---|---|
-| RT-02-05 | S5 | `geometry.rs`: `rt_02_05_one_frame_after_a_rotation_is_enough_with_evidence` |
+| RT-02-05 | S5 | `geometry.rs`: `rt_02_05_one_frame_after_a_rotation_is_enough_with_evidence`. **Partly:** `open_findings.rs`: `cr_67_…` fails. The barrier itself: `p1b2_d3_04_…` |
 | RT-02-09 | S2 | `stream.rs`: `rt_02_09_other_traffic_is_no_evidence` |
 | RT-02-12 | S2 | `stream.rs`: `rt_02_12_every_combination_matches_one_row` |
 | RT-02-13 | S2 | `stream.rs`: `rt_02_13_limited_control_needs_every_condition` |
-| RT-02-15 | S2 | `stream.rs`: `rt_02_15_frames_before_the_first_answer_never_give_limited` |
-| RT-03-01 | S1 | `session.rs`: `rt_03_01_the_gate_opens_only_after_the_last_cause_in_any_order` |
-| RT-03-02 | S4 | `cleanup.rs`: `rt_03_02_no_ordinary_event_removes_a_pending_release` |
+| RT-02-15 | S2 | `stream.rs`: `rt_02_15_frames_before_the_first_answer_never_give_limited`; `contract_gaps.rs`: `rt_02_15_…` |
+| RT-03-01 | S1 | `session.rs`: `rt_03_01_the_gate_opens_only_after_the_last_cause_in_any_order`; in the reducer: `properties.rs`: `p9_…` |
+| RT-03-02 | S4 | `cleanup.rs`: `rt_03_02_no_ordinary_event_removes_a_pending_release`; `contract_gaps.rs`: `rt_03_02_…` |
 | RT-03-03 | S5 | `geometry.rs`: `rt_03_03_a_geometry_change_during_a_drag_causes_one_cleanup` |
 | RT-03-06 | S4 | `cleanup.rs`: `rt_03_06_a_second_cleanup_and_a_cleanup_without_a_press_end_the_same_way`; `mock_backend.rs`: `rt_03_06_a_second_release_changes_nothing_on_the_phone` |
 | RT-03-07 | S4 | `cleanup.rs`: `rt_03_07_a_foreign_cleanup_result_is_ignored` |
@@ -50,16 +51,16 @@ The step is the one of the [readiness assessment](phase-1b2-readiness.md#order-o
 | RT-04-10 | S3 | `events.rs`: `rt_04_10_notices_cannot_hide_a_lock_or_a_disconnect` |
 | RT-04-11 | S4 | `cleanup.rs`: `rt_04_11_a_lock_and_an_unlock_between_two_reads_count_as_a_lock` |
 | RT-04-12 | S3 | `events.rs`: `rt_04_12_events_of_an_old_session_or_epoch_are_discarded_and_counted` |
-| RT-04-14 | S6 | `redaction.rs`: `rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator`, `rt_04_14_a_device_and_its_appearance_stay_hidden` |
+| RT-04-14 | S6 | `redaction.rs`: `rt_04_14_no_command_is_visible_anywhere_in_the_orchestrator`, `rt_04_14_a_device_and_its_appearance_stay_hidden`, `rt_04_14_no_waiting_command_is_visible`. Completed by the audit. |
 | RT-04-24 | S3 | `events.rs`: `rt_04_24_an_empty_receiver_says_nothing` |
 | RT-04-27 | S3 | `events.rs`: `rt_04_27_the_last_events_before_the_end_are_processed` |
-| RT-05-01 | S5 | `geometry.rs`: `rt_05_01_a_portrait_picture_and_a_landscape_window_are_invalid` |
+| RT-05-01 | S5 | `geometry.rs`: `rt_05_01_a_portrait_picture_and_a_landscape_window_are_invalid`; `contract_gaps.rs`: `rt_05_01_…` |
 | RT-05-02 | S5 | `geometry.rs`: `rt_05_02_an_upright_landscape_picture_is_not_rotated_again` |
 | RT-05-03 | S5 | `geometry.rs`: `rt_05_03_left_and_right_without_a_record_are_ambiguous` |
 | RT-05-04 | S5 | `geometry.rs`: `rt_05_04_upside_down_does_not_follow_from_the_other_three` |
-| RT-05-05 | S5 | `geometry.rs`: `rt_05_05_the_control_reading_starts_the_barrier_after_a_direct_turn` |
+| RT-05-05 | S5 | `geometry.rs`: `rt_05_05_the_control_reading_starts_the_barrier_after_a_direct_turn`; `contract_gaps.rs`: `rt_05_05_…` (2). Completed by the audit. |
 | RT-05-06 | S5 | `geometry.rs`: `rt_05_06_a_matching_shape_with_an_unknown_orientation_is_ambiguous` |
-| RT-05-07 | S5 | `geometry.rs`: `rt_05_07_a_square_picture_is_ambiguous` |
+| RT-05-07 | S5 | `geometry.rs`: `rt_05_07_a_square_picture_is_ambiguous`; `contract_gaps.rs`: `rt_05_07_…` |
 | RT-05-08 | S5 | `geometry.rs`: `rt_05_08_the_ratio_may_differ_by_two_percent` |
 | RT-05-09 | S5 | `geometry.rs`: `rt_05_09_two_different_readings_are_not_used`, `rt_05_09_a_reading_from_before_the_change_is_not_used` |
 | RT-05-10 | S5 | `geometry.rs`: `rt_05_10_only_the_interface_orientation_counts` |
@@ -72,17 +73,17 @@ The step is the one of the [readiness assessment](phase-1b2-readiness.md#order-o
 | RT-05-27 | S5 | `geometry.rs`: `rt_05_27_an_equal_frame_size_does_not_hide_a_turn` |
 | RT-05-28 | S5 | `geometry.rs`: `rt_05_28_a_move_between_monitors_during_a_press_mixes_no_values` |
 | RT-05-29 | S5 | `geometry.rs`: `rt_05_29_a_resize_during_a_drag_cancels_it_at_once` |
-| RT-05-30 | S5 | `geometry.rs`: `rt_05_30_another_crop_needs_a_new_snapshot` |
+| RT-05-30 | S5 | `geometry.rs`: `rt_05_30_another_crop_needs_a_new_snapshot`; `contract_gaps.rs`: `rt_05_30_…`. Completed by the audit. |
 | RT-05-32 | S5 | `geometry.rs`: `rt_05_32_a_late_acknowledgement_of_an_older_layout_is_ignored` |
 | RT-05-33 | S5 | `geometry.rs`: `rt_05_33_both_rejects_everything_during_the_barrier` |
-| RT-05-34 | S5 | `geometry.rs`: `rt_05_34_a_backend_switch_discards_the_pending_snapshot` |
+| RT-05-34 | S5 | `geometry.rs`: `rt_05_34_a_backend_switch_discards_the_pending_snapshot`; `contract_gaps.rs`: `rt_05_34_…` |
 | RT-06-01 | S1 | `session.rs`: `rt_06_01_every_input_gives_the_state_of_the_table`, `rt_06_01_with_the_invariants_active_means_that_no_cause_is_left` |
 | RT-06-02 | S6 | `lifecycle.rs`: `rt_06_02_a_recovered_stream_needs_no_second_control_connection` |
 | RT-06-04 | S6 | `lifecycle.rs`: `rt_06_04_the_session_is_active_only_after_both_sides_recovered` |
 | RT-06-05 | S6 | `lifecycle.rs`: `rt_06_05_a_pairing_that_ends_without_a_stream_does_not_open_input` |
-| RT-06-08 | S3 | `events.rs`: `rt_06_08_mirror_only_ignores_every_control_event` |
-| RT-06-09 | S6 | `properties.rs`: `rt_06_09_a_stop_ends_every_session_within_two_seconds` |
-| RT-06-10 | S3 | `events.rs`: `rt_06_10_every_callback_with_an_old_identity_changes_nothing` |
+| RT-06-08 | S3 | `events.rs`: `rt_06_08_mirror_only_ignores_every_control_event`. Completed by the audit. |
+| RT-06-09 | S6 | `properties.rs`: `rt_06_09_a_stop_ends_every_session_within_two_seconds`; `contract_gaps.rs`: `rt_06_09_…` |
+| RT-06-10 | S3 | `events.rs`: `rt_06_10_every_callback_with_an_old_identity_changes_nothing`, `the_lists_of_events_are_complete`. Completed by the audit. |
 | RT-06-11 | S6 | `lifecycle.rs`: `rt_06_11_a_lost_authorization_cancels_the_scheduled_attempt` |
 | RT-06-12 | S3 | `events.rs`: `rt_06_12_a_second_ready_in_one_epoch_has_no_effect` |
 
@@ -116,8 +117,8 @@ File names are in `crates/orchestrator/tests/`. Everything runs in virtual time 
 | RT-02-18 | PASS | `dispatch.rs`: `rt_02_18_…` | The deadline does not move, and the late answer sends nothing |
 | RT-02-19 | PASS | `dispatch.rs`: `rt_02_19_…` | The whole gesture gets `NotSent`, no cleanup |
 | RT-02-20 | PASS | `dispatch.rs`: `rt_02_20_…` | An `Up` and a cleanup pass the waiting command |
-| RT-02-21 | PASS | `dispatch.rs`: `rt_02_21_…` | One probe for ten taps, in order |
-| RT-03-04 | PASS | `dispatch.rs`: `rt_03_04_…` | One cleanup request. The release itself is performed by the scripted backend. |
+| RT-02-21 | PASS | `dispatch.rs`: `rt_02_21_…`; the limit of 64: `queue.rs`: `the_65th_command_does_not_fit` | One probe for ten taps, in order |
+| RT-03-04 | PASS | `dispatch.rs`, `mock_backend.rs`: `rt_03_04_…` | One cleanup request. The release itself is performed by the scripted backend. |
 | RT-03-05 | PASS | `dispatch.rs`: `rt_03_05_…` | One cleanup each |
 
 Tests of the specification that gained the queue's part, counted apart from the 122:
@@ -149,8 +150,8 @@ All tests run the real actor or `reduce_batch()` with the mock, in virtual time.
 | RT-04-03 | PASS | `actor_races.rs`: `rt_04_03_…`; `actor_defects.rs`: `rt_04_03_…` (2); `control/tests/mock.rs`: `rt_04_03_…` | Every event at every point of the actor where something can arrive |
 | RT-04-06 | PASS, was PARTIAL until [S6](#contracts-of-p1b-3-step-s6) | `actor_grace.rs`, `grace.rs`: `rt_04_06_…` | Close, discard, drop, record, release |
 | RT-04-07 | PASS | `actor_grace.rs`: `rt_04_07_…` (3); `grace.rs`: `rt_04_07_…`; `grace_causes.rs` | One cleanup request, `Unknown` without a proof |
-| RT-04-08 | PASS | `actor_stop.rs`: `case_01_…`, `case_03_…`, `case_08_…` | Counts requests. A second attempt of one request is allowed (ADR-0004). |
-| RT-04-22 | PASS | `batch.rs`: `rt_04_22_…` (2); `actor_simultaneous.rs`: `rt_04_22_…` | All 1,957 ordered subsets of the six events, and all of nine. The expected result comes from the test's own table. |
+| RT-04-08 | PASS | `actor_stop.rs`: `case_01_…`, `case_03_…`, `case_08_…`; `scenarios.rs`: `stop_during_a_cleanup` | Counts requests. A second attempt of one request is allowed (ADR-0004). |
+| RT-04-22 | PASS | `batch.rs`: `rt_04_22_…` (4); `actor_simultaneous.rs`: `rt_04_22_…` | All 1,957 ordered subsets of the six events, and all of nine. The expected result comes from the test's own table. |
 | RT-04-23 | PASS | `actor_grace.rs`, `grace.rs`: `rt_04_23_…` (4) | A later cause only shortens the time |
 
 ## Contracts of P1B-3, step S4
@@ -172,9 +173,9 @@ File names are in `crates/orchestrator/tests/`. The [page of these contracts](ph
 | RT-02-02 | PASS, was PARTIAL | `stream_model.rs`: `rt_02_02_…` (2) | `rt_02_02_…` |
 | RT-03-09 | PASS | `retry_second_review.rs`: `rt_03_09_…` | `rt_03_09_…` (2) |
 | RT-06-03 | PASS | `retry.rs`: `rt_06_03_…` (2), `a27_…` (7) | The limit wakes the actor in `rt_02_02_…` |
-| RT-06-06 | PASS | `retry.rs`: `rt_06_06_…` (3) | `rt_06_06_…` |
+| RT-06-06 | PASS, completed by the audit | `retry.rs`: `rt_06_06_…` (3); `contract_gaps.rs`: `rt_06_06_…` | `rt_06_06_…` |
 | RT-06-07 | PASS | `retry.rs`: `rt_06_07_…` (2) | `rt_06_07_…` |
-| RT-06-13 | PASS | `retry.rs`: `rt_06_13_…` (3); `retry_calls.rs`: `cr_52_the_window_…` | `rt_06_13_…`. From the calls of the backend: `actor_starts.rs`: `cr_52a_…`, `cr_52_…`, and `actor_start_properties.rs` (2). It was `PASS` too early before [CR-52](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52). |
+| RT-06-13 | PASS | `retry.rs`: `rt_06_13_…` (3); `retry_calls.rs`: `cr_52_the_window_…` | `rt_06_13_…`. From the calls of the backend: `actor_starts.rs`: `cr_52a_…`, `cr_52_…`, and `actor_start_properties.rs` (4). It was `PASS` too early before [CR-52](phase-1b3-s5-design.md#the-call-and-not-the-decision-cr-52). |
 | RT-06-14 | PASS | `retry.rs`: `rt_06_14_…` (2), `a14_02_rt_06_14_…`, `a25_…` (6) | `rt_06_14_…` |
 | RT-06-15 | PASS | `retry.rs`: `rt_06_15_…`; vectors in `src/retry.rs` | `rt_06_15_…` |
 
@@ -202,6 +203,7 @@ The part of the backend in RT-04-17 and RT-04-18 is in `crates/control/tests/`: 
 | Contract | Tests of the part that exists, in `crates/control/tests/` if no crate is named | Missing |
 |---|---|---|
 | RT-04-30 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | Real adapters, diagnostics and logs |
+| RT-02-05 | `orchestrator/tests/geometry.rs`: `rt_02_05_…` | No test is missing. The product keeps input closed if the report of the turn is heard together with its only picture. |
 
 ## ADR-0002: stream liveness and dispatch
 
@@ -213,7 +215,7 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 | RT-02-02 | orchestrator | P1B-3 | Reducer, stream model, retry policy | Yes | PASS | M4 |
 | RT-02-03 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
-| RT-02-05 | orchestrator | P1B-2 | Rotation barrier | Yes | PASS | No |
+| RT-02-05 | orchestrator | P1B-2, CR-67 is open | Rotation barrier | Partly | FAIL in one order of events | No |
 | RT-02-06 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-07 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
 | RT-02-08 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
@@ -359,10 +361,10 @@ Situations and expected results: [source](spec-amendments.md#rules-across-severa
 |---|---|---|---|---|---|---|
 | RT-X-01 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
 | RT-X-02 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
-| RT-X-03 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
+| RT-X-03 | orchestrator | P1B-4 | A decision on [CR-58](phase-1b3-integration-review.md#cr-58-the-lock-and-the-error-of-the-release) | No | UNVERIFIED | No |
 | RT-X-04 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
 | RT-X-05 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
 | RT-X-06 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
-| RT-X-07 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |
+| RT-X-07 | orchestrator | P4B. All but the stop during validation in P1B-4. | All of P1B-2 and P1B-3, validation mode | No | UNVERIFIED | No |
 | RT-X-08 | orchestrator | P4B | Validation mode | No | UNVERIFIED | W4 |
 | RT-X-09 | orchestrator | P1B-4 | All of P1B-2 and P1B-3 | No | UNVERIFIED | No |

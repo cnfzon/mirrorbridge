@@ -674,8 +674,12 @@ fn releases_and_the_end_of_the_session_need_no_picture() {
             assert_eq!(scene.rig.calls(Method::Release), releases + 1, "{mode:?}");
             if does_stop {
                 scene.rig.user(UserEvent::Stop);
-                scene.rig.run(3 * S);
-                assert!(!scene.rig.is_live(), "{mode:?}");
+                // Far below the 2 s after which a stop ends whatever it still waits for.
+                scene.rig.run(200 * MS);
+                assert!(
+                    !scene.rig.is_live(),
+                    "{mode:?}: the stop waits for a picture"
+                );
                 assert_eq!(scene.rig.calls(Method::Disconnect), 1, "{mode:?}");
             } else {
                 scene.needs_the_next_picture("after a drag");

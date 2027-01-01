@@ -472,6 +472,8 @@ fn another_connection_begins_when_the_old_link_is_closed() {
                 control_epoch: old,
             };
             assert_eq!(closes(&sim), [closing], "{context}");
+            let snapshot = sim.state.geometry();
+            assert!(snapshot.is_none(), "{context}: of a backend given up");
             sim.wait(5 * S);
             let mut expected = if action == retry {
                 target()
@@ -543,16 +545,17 @@ fn what_the_old_link_says_while_it_closes_counts() {
             sim.frame(); // The one that another backend needs anyway.
             sim.wait(MS);
             let is_lock = kind == BackendEventKind::DeviceLocked;
-            let unlocked = reported(&sim, BackendEventKind::DeviceUnlocked, 2);
-            let report = reported(&sim, kind, 1);
-            let mut news = EventSnapshot {
-                lock: unlocked,
+            // First an unlock. With it alone, the check of the next connection ends the lock that
+            // the retry began with, so a lock below that nobody hears would show.
+            sim.control(ControlEvent::Observed(Box::new(EventSnapshot {
+                lock: reported(&sim, BackendEventKind::DeviceUnlocked, 2),
                 ..empty_snapshot()
-            };
+            })));
+            let mut news = empty_snapshot();
             if is_lock {
                 news.lock = reported(&sim, kind, 3);
             } else {
-                news.geometry = report;
+                news.geometry = reported(&sim, kind, 3);
             }
             sim.control(ControlEvent::Observed(Box::new(news)));
             assert_eq!(sim.connects(), 0, "{context}");

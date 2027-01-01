@@ -771,7 +771,7 @@ impl ControlBackend for Watched {
             let (shared, mut closing) = (&self.shared, self.inner.disconnect());
             // The mock answers after its latency, so this poll is the last one.
             let (clock, latency_us) = (&self.clock, MockScript::default().latency_us);
-            let ends_us = clock.now_us() + latency_us;
+            let ends_us = clock.now_us().saturating_add(latency_us);
             poll_fn(|cx| {
                 if clock.now_us() >= ends_us {
                     last_words(shared);

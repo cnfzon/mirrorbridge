@@ -329,6 +329,9 @@ pub struct Stage {
     pub metrics_fail: Option<Result<(), ErrorKind>>,
     /// The metrics that every read finds instead of those of the mock, without any event.
     pub metrics_are: Option<DeviceMetrics>,
+    /// The abilities that the backend has from now on by its own word, without any event. The
+    /// mock counts the revision up with every change, so it cannot contradict itself (CR-57).
+    pub abilities_are: Option<Capabilities>,
     /// What the backend declares from now on instead of the word of its script. One object can
     /// serve several connections.
     pub isolation_is: Option<OperationIsolation>,
@@ -648,8 +651,11 @@ impl ControlBackend for Watched {
     }
 
     fn capabilities(&self) -> Capabilities {
-        enter(&self.shared).getters += 1;
-        self.inner.capabilities()
+        let mut stage = enter(&self.shared);
+        stage.getters += 1;
+        let other = stage.abilities_are.clone();
+        drop(stage);
+        other.unwrap_or_else(|| self.inner.capabilities())
     }
 
     async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {

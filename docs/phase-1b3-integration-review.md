@@ -1,6 +1,6 @@
 # Integration review of P1B-3
 
-> **This page is the record of a moment.** It describes `main` at `5429b51` and the tests of [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15), merged as `36eee6d`. The maintainer answered its questions with Master Task 007.6.3. CR-56, CR-57, CR-58, CR-61, CR-63, CR-67 and KI-42 are corrected since then, see the [corrections](phase-1b3-corrections.md). Nothing below was rewritten, and links to the state of today are in the [known issues](known-issues.md).
+> **This page is the record of a moment.** It describes `main` at `5429b51` and the tests of [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15), merged as `36eee6d`. The maintainer answered its questions with Master Task 007.6.3. CR-56, CR-57, CR-58, CR-61, CR-63 and KI-42 are corrected since then, see the [corrections](phase-1b3-corrections.md). CR-67 was corrected too, and that was withdrawn, because it could send a tap to the wrong end ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). Nothing below was rewritten, and links to the state of today are in the [known issues](known-issues.md).
 
 Master Task 007.6.2, 2026-12-31 to 2027-01-01. It covers steps S1 to S6 as they are on `main` after [pull request 14](https://github.com/cnfzon/mirrorbridge/pull/14) (`5429b51`).
 

@@ -1,6 +1,6 @@
 # ADR-0034: When a picture shows a turn of the phone
 
-- Status: Accepted
+- Status: Superseded by [ADR-0035](0035-no-input-from-a-picture-before-the-report.md) on 2027-01-01, before it reached `main`. Its decision is not in force. The rest of this page is unchanged, and one of its limits understates the risk, see there.
 - Accepted: 2027-01-01, under the maintainer's authorization in Master Task 007.6.3, ruling B6
 - Date: 2027-01-01
 - Clarifies: [ADR-0005](0005-geometry-sources.md), points 3, 4 and 7, [ADR-0002](0002-static-screen-liveness.md), RT-02-05, and condition 3 of D3 in the [design record of P1B-2](../phase-1b2-design.md)

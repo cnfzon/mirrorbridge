@@ -4,8 +4,8 @@ Who has to write each of the 122 regression test contracts of [baseline CB-3](sp
 
 | State | Contracts | Meaning |
 |---|---|---|
-| Implemented | 102 | The complete contract is tested |
-| Partly implemented | 1 | It counts as **not** implemented. RT-04-30: the part of a later phase is missing. |
+| Implemented | 101 | The complete contract is tested |
+| Partly implemented | 2 | They count as **not** implemented. RT-04-30: the part of a later phase is missing. RT-02-05: the product does not open input if it hears of the turn no earlier than of its only picture. That is a decision for safety ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md), CR-67). |
 | Not implemented | 19 | No test exists |
 
 - "Phase" is the phase that completes the contract. The phases are in the [roadmap](roadmap.md#p1-core-contracts-state-machine-and-mock).
@@ -35,7 +35,7 @@ The step is the one of the [readiness assessment](phase-1b2-readiness.md#order-o
 
 | Contract | Step | Tests |
 |---|---|---|
-| RT-02-05 | S5, completed by CR-67 | `geometry.rs`: `rt_02_05_one_frame_after_a_rotation_is_enough_with_evidence`. Every order of report, revision and picture: `turn_evidence.rs`, `turn_properties.rs`, `turn_once_properties.rs`, and `open_findings.rs`: `cr_67_…`. The barrier itself: `p1b2_d3_04_…`. **Limits of the `PASS`** ([ADR-0034](adr/0034-evidence-of-a-turn.md)): the contract counts one change and its picture. A half turn (KI-31) and a window that turns later than the picture (KI-59) are changes that this picture does not show, so they stay closed until the next one. So does input if a reading after the turn has no metrics or no direction, or if two answers contradict each other because the turn was slow. |
+| RT-02-05 | S5 | `geometry.rs`: `rt_02_05_one_frame_after_a_rotation_is_enough_with_evidence`, where the turn is heard before its picture. The barrier itself: `p1b2_d3_04_…`. **Partly:** if the turn is heard together with its only picture or later, input waits for the next picture ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). `open_findings.rs`: `cr_67_…` has the words of the contract and fails, and `should_panic` says so. The safety that took its place: `stale_picture.rs`, `mode_changes.rs`, `turn_evidence.rs`, `turn_properties.rs`, `turn_once_properties.rs`. |
 | RT-02-09 | S2 | `stream.rs`: `rt_02_09_other_traffic_is_no_evidence` |
 | RT-02-12 | S2 | `stream.rs`: `rt_02_12_every_combination_matches_one_row` |
 | RT-02-13 | S2 | `stream.rs`: `rt_02_13_limited_control_needs_every_condition` |
@@ -203,6 +203,7 @@ The part of the backend in RT-04-17 and RT-04-18 is in `crates/control/tests/`: 
 | Contract | Tests of the part that exists, in `crates/control/tests/` if no crate is named | Missing |
 |---|---|---|
 | RT-04-30 | `contracts/tests/redaction.rs`, `mock.rs`: `nothing_of_the_mock_prints_a_secret` | Real adapters, diagnostics and logs |
+| RT-02-05 | `orchestrator/tests/geometry.rs`: `rt_02_05_…` | No test is missing. The product keeps input closed if the report of the turn is heard together with its only picture or later, and that is a decision ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). |
 
 ## ADR-0002: stream liveness and dispatch
 
@@ -214,7 +215,7 @@ Situations and expected results: [source](adr/0002-static-screen-liveness.md#req
 | RT-02-02 | orchestrator | P1B-3 | Reducer, stream model, retry policy | Yes | PASS | M4 |
 | RT-02-03 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
 | RT-02-04 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | M4 |
-| RT-02-05 | orchestrator | P1B-2, completed by CR-67 | Rotation barrier | Yes | PASS | M4 |
+| RT-02-05 | orchestrator | P1B-2, CR-67 is decided and not fixed | Rotation barrier | Partly | FAIL in some orders of events, by decision ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)) | M4 |
 | RT-02-06 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |
 | RT-02-07 | orchestrator | P1B-3 | Dispatch policy | Yes | PASS | No |
 | RT-02-08 | orchestrator | P1B-3 | Reducer, stream model | Yes | PASS | No |

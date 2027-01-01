@@ -156,7 +156,7 @@ A look at the phone counts from the moment when a sender is connected, also if n
 | Rebuilds for one doubt on its original connection | One |
 | Effects of an hour in doubt | One check per second and nothing else |
 | Deadlines | Two at most: the 2,000 ms, and the limit. None of them is in the past, so nothing wakes the actor again and again. |
-| Largest batch of the actor | 89 events of 92. The inbox has one more place for each of its three sessions: the answer of the user. |
+| Largest batch of the actor | 89 events of 92. The inbox has one more place for each of its three sessions: the answer of the user. 90 since [CR-70](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves), with the last report of a link that was closed. |
 | Numbers of questions and selections | From the counters of the process. If one runs out, the state stops asking and says that the user has to act. |
 
 ## 6. Tests

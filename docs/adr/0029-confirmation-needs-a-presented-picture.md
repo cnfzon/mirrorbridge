@@ -9,6 +9,8 @@ The maintainer chose the strict direction on 2026-12-31 (Master Task 007.6.2, A3
 
 On 2027-01-01 the maintainer supported option C in principle and kept the record `Proposed` (Master Task 007.6.3, C1): a range of frame IDs does not prove that a picture was shown. The [supplement](#supplement-the-proof-that-a-picture-was-shown) replaces the frame ID of point 2. Where the two differ, the supplement is the proposal.
 
+Later on the same day the maintainer confirmed the **direction** of that supplement, a generation of the source together with a receipt of the presentation (Master Task 007.6.3.1, C6). The record stays `Proposed`. The meaning of acceptance in the core has to be settled before step 3 of P1B-4, and the real contract of the port together with P2.
+
 ## Original requirement
 
 - ADR-0002, point 5: "`TargetUnconfirmed` […] is set at session start and whenever the control backend, control device or mirrored device changes. How the user confirms the target is designed in P3 (SR-13). Until that exists, only the mock may clear it."
@@ -179,7 +181,7 @@ Two independent reviews (AI, no human review) looked for gaps in this supplement
 | 6 | An old receipt of the same generation, or from before the renderer was rebuilt | Valid, because the phone is the same. The liveness conditions decide about the rest. |
 | 7 | **Other events without a generation:** `GeometryRevised`, `FramesMissing` and `TransportClosed` of the old sender | They are about a sender, so they need it too. Otherwise a late `TransportClosed` of the old sender ends the new one, and a late revision asks the barrier for a picture that never comes. `Fatal`, `PipelineChanged` and `PipelineReported` are about the receiver, the decoder or the renderer. They have no generation and count whichever sender is there. |
 | 8 | Receivers that number their probes themselves | The answer needs the generation, as a periodic message does |
-| 9 | What the state remembers about the picture: its shape, its last turn ([ADR-0034](0034-evidence-of-a-turn.md)) and its newest revision | Forgotten with each new generation |
+| 9 | What the state remembers about the picture: its shape and its newest revision | Forgotten with each new generation |
 
 ### What this needs
 
@@ -223,7 +225,7 @@ A29-01 to A29-24 stay as they are. Where they say "frame ID", a receipt with tha
 |---|---|
 | ADR-0002 | Point 5 gets the definition of point 1 and the rule of point 3. With the supplement, the table gets one more row: a presented picture of an older generation gives `None`. |
 | ADR-0005 | A confirmation needs no mapping, so it is possible while `GeometryPending` is set. `Absolute` still waits for its transform afterwards. With the supplement, a new generation ends the snapshot and begins a barrier, like a new stream epoch. |
-| [ADR-0034](0034-evidence-of-a-turn.md) | With the supplement, the turn of a picture is only compared within one generation |
+| [ADR-0035](0035-no-input-from-a-picture-before-the-report.md) | None. A picture of an old generation is no picture, and one of the new generation has to be newer than every report as well. |
 | ADR-0012, ADR-0013 | The text stays. Condition 5 becomes stronger by itself, also for a pending release that the user confirms. |
 | ADR-0015 | Its row for a new sender also covers a second one |
 | ADR-0027 | None. The 5,000 ms do not move. |

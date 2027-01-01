@@ -233,8 +233,8 @@ Merged with [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15) on
 |---|---|---|
 | Windows CI in parallel jobs (A5) | PASS | [Comparison](testing.md#with-the-windows-split). Every command, test and check is the same. |
 | Review of S1 to S6 by five independent AI contexts | Done | It is no human review. No P0. [12 findings](phase-1b3-integration-review.md#findings), CR-56 to CR-67. |
-| Reproductions | 17 tests FAIL, as intended. 9 of them since the corrections. | `open_findings.rs`, `#[ignore]`d |
-| Audit of the 122 contracts by three more AI contexts | Done | [Audit](testing-matrix-audit.md): 101 PASS, 2 PARTIAL (RT-02-05, RT-04-30) and 19 not implemented. 102 had been claimed, and 102 are right since the corrections. |
+| Reproductions | 17 tests failed, as intended. 8 of them still do. | `open_findings.rs`, `#[ignore]`d |
+| Audit of the 122 contracts by three more AI contexts | Done | [Audit](testing-matrix-audit.md): 101 PASS, 2 PARTIAL (RT-02-05, RT-04-30) and 19 not implemented. 102 had been claimed. |
 | Missing tests | 11 added, PASS | [Tests](testing.md#tests-of-the-integration-review) |
 | KI-44 (A3) | Proposed only | [ADR-0029](adr/0029-confirmation-needs-a-presented-picture.md) |
 | KI-17, KI-40 to KI-43 (A2, A4) | Open | [Known issues](known-issues.md) |
@@ -243,7 +243,7 @@ Merged with [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15) on
 
 ### Corrections after the integration review
 
-**In review.** Authorized by Master Task 007.6.3 on 2027-01-01 with the rulings B1 to B6. All results come from virtual time and the mock. The [record](phase-1b3-corrections.md) has the 17 tests one by one, the older tests that changed, the bounds, the mutants and the reviews.
+**In review.** Authorized by Master Task 007.6.3 on 2027-01-01 with the rulings B1 to B6, and corrected once more before the merge under Master Task 007.6.3.1. P1B-3 is not declared finished. All results come from virtual time and the mock. The [record](phase-1b3-corrections.md) has the 17 tests one by one, the older tests that changed, the bounds, the mutants and the reviews.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -252,15 +252,17 @@ Merged with [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15) on
 | B3: CR-58, a release without an answer waits for the unlock | PASS | [ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md), `lock_wait.rs`, P21 in `retry_properties.rs` |
 | B4: CR-56, the check that completes path A | PASS | [ADR-0032](adr/0032-the-check-that-completes-path-a.md), `path_a_checks.rs` |
 | B5: KI-42 and CR-63, a release after a reported end | PASS | [ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md), `release_retries.rs` |
-| B6: CR-67, the picture of a turn. RT-02-05 is `PASS` again. | PASS | [ADR-0034](adr/0034-evidence-of-a-turn.md), `turn_evidence.rs`, `turn_properties.rs`, `turn_once_properties.rs` |
+| B6: CR-67, the picture of a turn | **Withdrawn.** RT-02-05 is `PARTIAL`. | It sent a tap to the wrong end after a half turn that nobody reports. [ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md) supersedes [ADR-0034](adr/0034-evidence-of-a-turn.md), and the rule of `main` holds again. `stale_picture.rs`, `mode_changes.rs`, `turn_evidence.rs`, `turn_properties.rs`, `turn_once_properties.rs` |
+| CR-70, a turn that the old link reports while the user leaves it | PASS | Found on the way and older, but B3 made it reachable in one more situation. [Record](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves), `stale_picture.rs`, `old_link.rs` |
+| CR-71, a turn that is reported during a `connect()` that fails | **Open**, as on `main` | [KI-65](known-issues.md). Outside of the authorization, a condition for real input at a position |
 | Independent reviews | Done, **AI only** | It is no human review. [Rounds](phase-1b3-corrections.md#7-reviews) |
 | CR-65, CR-60, CR-62, CR-68 and the supplement of ADR-0029 | Design only | [Designs](phase-1b3-corrections.md#8-design-for-the-next-round). Nothing is implemented. |
-| 9 of the 17 reproductions | FAIL, as intended | `#[ignore]`d as before. `cr_58_the_unlock_brings_control_back` needs a decision. |
+| 8 of the 17 reproductions | FAIL, as intended | `#[ignore]`d as before. `cr_58_the_unlock_brings_control_back` was removed with the consent of the maintainer. |
 | Any behavior with a real receiver, backend or iPhone | UNVERIFIED | |
 
 ## Decisions waiting for the maintainer
 
-1. The [questions of the corrections](phase-1b3-corrections.md#9-proposal-for-master-task-00764): the scope of Master Task 007.6.4 (CR-65, CR-68, CR-62), what becomes of `cr_58_the_unlock_brings_control_back`, KI-58, KI-60 and the supplement of [ADR-0029](adr/0029-confirmation-needs-a-presented-picture.md). Then the [questions of P1B-4](phase-1b4-plan.md#decisions-for-the-maintainer), which needs its own authorization. Before a real backend: [KI-41](known-issues.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
+1. The review of the [corrections](phase-1b3-corrections.md#10-corrections-before-the-merge-master-task-007631): whether the whole rule of CR-67 stays withdrawn, and whether the correction of CR-70 stays with it. Then the authorization of Master Task 007.6.4 (CR-65, CR-68, CR-62 in this order, and whether CR-71 joins CR-68), with the [questions that are still open](phase-1b3-corrections.md#9-proposal-for-master-task-00764). Then the [questions of P1B-4](phase-1b4-plan.md#decisions-for-the-maintainer), which needs its own authorization. Before a real backend: [KI-41](known-issues.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
 2. Before E1: approve its implementation.
 3. Before P2: evaluate ADR-0007 again.
 4. Before the first test with a device: [ADR-0022](adr/0022-gesture-that-never-ends.md) (a gesture that never ends), KI-30 and KI-32. Before a real backend: [ADR-0023](adr/0023-evidence-heard-late.md) together with [KI-37](known-issues.md), KI-27 to KI-29 and KI-33. The directions are set, and the [plan](pre-device-safety.md) has the designs.

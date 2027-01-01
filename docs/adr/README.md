@@ -35,7 +35,8 @@
 | [0031](0031-wait-for-the-unlock-with-a-pending-release.md) | A release without an answer waits for the unlock | **Accepted** 2027-01-01 | Corrections of 007.6.3 |
 | [0032](0032-the-check-that-completes-path-a.md) | The check that completes path A may fail twice | **Accepted** 2027-01-01 | Corrections of 007.6.3 |
 | [0033](0033-repeat-a-release-after-a-reported-end.md) | The original connection repeats a release after a reported end | **Accepted** 2027-01-01 | Corrections of 007.6.3 |
-| [0034](0034-evidence-of-a-turn.md) | When a picture shows a turn of the phone | **Accepted** 2027-01-01 | Corrections of 007.6.3 |
+| [0034](0034-evidence-of-a-turn.md) | When a picture shows a turn of the phone | Accepted 2027-01-01 and **superseded** by ADR-0035 on the same day. It never was in `main`. | — |
+| [0035](0035-no-input-from-a-picture-before-the-report.md) | A picture from before the report of a turn opens nothing | **Accepted** 2027-01-01 | Corrections of 007.6.3.1 |
 
 [Specification amendments](../spec-amendments.md) lists what each record changes and which contract is in force.
 

@@ -259,7 +259,8 @@ An `Absolute` backend whose first state reading has no metrics stays not `Ready`
 | `tests/ki_18_ki_38.rs` | KI-18 and KI-38. All six tests failed before S6. |
 | `tests/release_owner.rs`, `tests/old_link.rs` | Who owes a release after every way to close input (CR-57), and links that end without being closed (ADR-0030) |
 | `tests/lock_wait.rs`, `tests/release_retries.rs`, `tests/path_a_checks.rs` | A release that waits for the unlock (ADR-0031), one that is repeated after a reported end (ADR-0033), and the check after it (ADR-0032) |
-| `tests/turn_evidence.rs`, `tests/turn_properties.rs`, `tests/turn_once_properties.rs` | Which picture shows a turn of the phone (ADR-0034), and the same against two models of the phone |
+| `tests/stale_picture.rs`, `tests/mode_changes.rs` | No picture from before the report of a turn opens input (ADR-0035), with the actor and a phone whose true direction the test knows, and around a time with only relative input |
+| `tests/turn_evidence.rs`, `tests/turn_properties.rs`, `tests/turn_once_properties.rs` | The same for every order of report, reading and picture, and against two models of the phone |
 | `tests/corrections_together.rs` | The corrections of Master Task 007.6.3 against each other |
 | `tests/contract_gaps.rs`, `tests/open_findings.rs` | Parts of contracts that the audit missed, and one test for each finding. Open ones are `#[ignore]`d and fail. |
 | `tests/recovery_properties.rs`, `tests/actor_recovery_properties.rs` | Random runs for S6. The judge is `support/past.rs`. The books of `support/ledger.rs` watch every test of the crate. |

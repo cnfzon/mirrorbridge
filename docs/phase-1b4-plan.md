@@ -23,12 +23,12 @@ The external list named 11 contracts: RT-04-30, RT-05-13, RT-05-14, RT-X-01 to -
 | Not in the list | The crate `diag` with codes, reports and redaction, a deliverable of P1 in the roadmap. The fault injection of specification 5.4, as far as the core can show it. |
 | Not in scope | RT-05-19 to -26 and RT-X-08 (validation mode, P4B), SR-13 (P3), everything with a device, a network, a window or a file |
 
-Expected matrix at the end. CR-67 is [corrected](phase-1b3-corrections.md):
+Expected matrix at the end. RT-02-05 stays partly done, because the correction of CR-67 was withdrawn ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)):
 
 | | Today | After P1B-4 |
 |---|---|---|
-| `PASS` | 102 | **111** |
-| Partly | 1 (RT-04-30) | 2 (RT-04-30, RT-X-07) |
+| `PASS` | 101 | **110** |
+| Partly | 2 (RT-02-05, RT-04-30) | 3 (RT-02-05, RT-04-30, RT-X-07) |
 | Not implemented | 19 | 9 (RT-05-19 to -26, RT-X-08) |
 | Together | 122 | 122 |
 
@@ -174,7 +174,7 @@ The last line keeps the margin of the split CI: the slowest run of the tests eve
 | P1B-4 shows | It cannot show |
 |---|---|
 | The rules hold in every tested order with the mock | That a phone, a receiver or Windows behaves like the mock |
-| A turn storm sends no old command | How often an iPhone turns without a picture (M4, KI-31, CR-67), and where a tap lands (W4) |
+| A turn storm sends no old command | How often an iPhone turns without a picture or without a report (M4, KI-31, KI-33, CR-67), and where a tap lands (W4) |
 | The record of a fault is right and private | That an adapter reports the fault at all, and the text of its real errors (RT-04-30) |
 | The gap of KI-43 has no code in it | How long Windows stops the thread there. `diag` offers a histogram for P4. |
 | A release is requested and reported | That a key on the phone is up (B6, W tests) |
@@ -198,7 +198,7 @@ All times of the records stay `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
 |---|---|---|
 | 1 | P1B-3 is merged and CI is green | Met |
 | 2 | Windows CI has room for more tests | Met with the [split](testing.md#structure-of-ci) of pull request 15 |
-| 3 | CR-56, CR-57 and CR-67 are fixed in a task of their own | Done in Master Task 007.6.3, as soon as its pull request is merged |
+| 3 | CR-56, CR-57 and CR-67 are fixed in a task of their own | CR-56 and CR-57: done in Master Task 007.6.3, as soon as its pull request is merged. **CR-67: decided, not fixed.** The safe rule of before stays (Master Task 007.6.3.1, [ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). A test of P1B-4 that turns the phone has to send the picture after the report is heard, or to expect closed input. |
 | 4 | Ruling on CR-58 | Given: option A with conditions, [ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md). RT-X-03 can be written. |
 | 5 | Ruling on ADR-0029 (KI-44, CR-59) and on KI-42 | KI-42: given and corrected ([ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md)). **ADR-0029: open**, it stays proposed. |
 | 6 | The maintainer authorizes P1B-4 | **Open** |

@@ -55,7 +55,7 @@ Some changes do not alter the picture of the phone. The barrier may then complet
 |---|---|
 | 1 | The acknowledgement names the current session, stream epoch, control epoch and geometry epoch. |
 | 2 | Its frame is complete, `Valid`, and from the current stream epoch and geometry revision. It is the requested frame or a newer one, because the UI may already show a newer one on a moving picture. |
-| 3 | If any change since the last commit needed a new frame, the frame was received after that change. What counts as "after" is decided by [ADR-0034](adr/0034-evidence-of-a-turn.md). **A later resize, DPI change or reconnect does not remove this requirement.** |
+| 3 | If any change since the last commit needed a new frame, the frame was received after that change. It counts as "after" only if it arrived after the state had heard of the change ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). **A later resize, DPI change or reconnect does not remove this requirement.** |
 | 4 | The stream eligibility is `Full`. `Limited` keeps the rule of three new frames (ADR-0002, point 9). |
 | 5 | The viewport can hold the picture. A minimized window cannot. |
 | 6 | In a mode that needs a transform: metrics from the current control epoch, and two equal orientation readings taken after the change, one before and one after the presentation (ADR-0005, checks 2 and 5). `Unknown` stays `Ambiguous`. |

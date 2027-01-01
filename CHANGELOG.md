@@ -48,6 +48,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - ADR-0012, ADR-0013 and ADR-0028, accepted: who owes a release, recovery confirmed by the user, and no rebuild without isolation.
 - Integration review of phase P1B-3 with 12 findings that are not fixed yet, an audit of all 122 regression contracts, and the plan of phase P1B-4.
 - Proposed ADR-0029: the target can be confirmed only after a picture of it was presented.
+- ADR-0030 to ADR-0033 and ADR-0035, accepted: an old control link is really closed, a release waits for the unlock, the check that completes path A may fail twice, a release is repeated at most twice after a reported end, and a picture from before the report of a turn opens nothing. ADR-0034 was superseded before it was released.
 
 ### Changed
 
@@ -61,6 +62,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 
 ### Fixed
 
+- Orchestrator: whoever pressed something stays responsible for its release when its `Up` was refused (CR-57).
+- Orchestrator: an old link is closed also after its channel ended silently (CR-61). It closes before the next connection gets its number, so that a turn or a lock that it still reports is heard (CR-70).
+- Orchestrator: a release without an answer on a locked phone no longer uses up the reconnects (CR-58), one lost answer no longer ends the connection that completes path A (CR-56), and a release that failed after a reported end is repeated after new evidence (KI-42, CR-63).
 - Orchestrator: an unlock that is lost with other events, during or after a refused release, no longer leaves control waiting for ever (KI-36).
 - Orchestrator: `retry_after_ms` of a failed call reaches the state (CR-44).
 - Orchestrator: a failure of the metrics no longer hides a lock, a lost link or a lost authorization that the same check has seen, and the read of the geometry no longer drops them (CR-18).

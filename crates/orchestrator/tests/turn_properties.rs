@@ -1,10 +1,10 @@
-//! Random turns of a phone against the truth (CR-67, ADR-0034), on the reducer alone.
+//! Random turns of a phone against the truth (CR-67, ADR-0034, ADR-0035), on the reducer alone.
 //!
 //! The model knows when the phone really turned and what every picture really shows. The state
 //! knows only what it hears. G1: as long as a snapshot is in use, its picture is not older than any
 //! turn that the state has heard of, unless the picture arrived after that and the old rule accepts
-//! it (ADR-0005). G2: a picture that arrived before a report counts only with the whole evidence, by
-//! books of its own. G3: one turn on a static screen, with its evidence, ends with open input. And
+//! it (ADR-0005). G2: a picture that arrived before a report never gives positions (CR-67A), and
+//! without positions it counts only with the whole evidence, by books of its own. G3: one turn on a static screen, with its evidence, ends with open input. And
 //! 4 s after the last turn, nobody operates the phone with the geometry from before. G4: after
 //! all turns, one more picture opens input with the right geometry, whatever happened before.
 //!
@@ -383,6 +383,8 @@ impl World {
             prop_assert_eq!(books.reports.len(), 1, "{:?}", books.reports);
             let turned_us = books.turned_us.filter(|_| seen_us.is_some());
             prop_assert!(turned_us > *seen_us, "{:?}", books.reports);
+            // The phone could have turned again without a report, and nothing would show it.
+            prop_assert_eq!(self.mode, CoordinateMode::Relative, "before the report");
         }
         if books.reports.is_empty() {
             self.books.turned_us = books.turned_us;
@@ -396,7 +398,8 @@ impl World {
         counts.count("readings that are newer than the picture", is_newer);
         counts.count("snapshots", true);
         counts.count("with the picture from before the report", is_older);
-        counts.count("the same with positions", is_older && is_valid);
+        let has_positions = self.mode != CoordinateMode::Relative;
+        counts.count("snapshots with positions", has_positions && is_valid);
         Ok(())
     }
 }
@@ -410,11 +413,14 @@ fn has_evidence(turn: &Turn, mode: CoordinateMode, latency_us: u64, before: Orie
     let is_read = mode == CoordinateMode::Relative || is_in_time;
     let changes_shape = is_landscape(before) != is_landscape(turn.to);
     let heard_us = turn.seen_us + turn.read_us;
+    let is_after_the_report = heard_us.max(turn.stall_us) < latency_us;
     let is_proven = match turn.told {
-        // The picture comes after the change or even after the report.
-        Told::Once => turn.seen_us < latency_us && turn.read_us.max(turn.stall_us) < S,
+        // Without positions, it is enough that the picture comes after the change.
+        Told::Once if mode == CoordinateMode::Relative => {
+            turn.seen_us < latency_us && turn.read_us.max(turn.stall_us) < S
+        }
         Told::Never => true,
-        Told::Twice | Told::Lost => heard_us.max(turn.stall_us) < latency_us,
+        Told::Once | Told::Twice | Told::Lost => is_after_the_report,
     };
     changes_shape && !turn.is_dropped && is_proven && is_read
 }
@@ -563,11 +569,11 @@ fn g1_to_g4_the_picture_is_never_older_than_what_was_heard() {
         |case, counts| run(&case, counts),
         &[
             ("snapshots", 110_000),
-            ("with the picture from before the report", 12_000),
-            ("the same with positions", 7_500),
+            ("with the picture from before the report", 3_500),
+            ("snapshots with positions", 110_000),
             ("turns on a static screen", 55_000),
-            ("turns with their evidence", 20_000),
-            ("turns that need another picture", 26_000),
+            ("turns with their evidence", 16_000),
+            ("turns that need another picture", 38_000),
             ("stories that one more picture opens", 1),
         ],
     );

@@ -1,27 +1,21 @@
-//! Random disturbances between a turn of the phone and its positions (CR-67, ADR-0034), on the
-//! reducer alone.
+//! Random disturbances between a turn of the phone and its positions (CR-67, CR-67A, ADR-0035), on
+//! the reducer alone.
 //!
 //! The phone turns to landscape left, and one picture shows that. The state hears of the turn
-//! together with the picture or later, so the picture counts only by its turn. Nothing else arrives on
-//! the screen. At a random moment, the phone makes a half turn that nobody reports. Before and after
-//! that, windows change, values are missing or old, the link ends, or the stream is not proven for a
-//! while. Every answer and every presentation takes time.
+//! together with the picture or later. Nothing else arrives on the screen. At a random moment, the
+//! phone makes a half turn that nobody reports. Before and after that, windows change, values are
+//! missing or old, the link ends, or the stream is not proven for a while. Every answer and every
+//! presentation takes time.
 //!
-//! G5, as long as this picture is on the screen:
-//!
-//! - After **any** answer that the state waited for has said "landscape left", whatever else was wrong
-//!   with it, no position uses the other direction.
-//! - The picture supports one barrier with positions. If that barrier has asked the phone and ends
-//!   without them, or only relative input opened, no later one gives positions.
-//! - No position comes after an answer that still showed the old window 50 ms after the turn was
-//!   known.
+//! G5, as long as this picture is on the screen: from the moment in which the state hears of the
+//! turn, nothing gives positions. Not an answer of the phone, not a barrier that begins again, not a
+//! new connection, and not a backend that had relative input only. Before that, no position uses the
+//! other direction after an answer has said "landscape left".
 //!
 //! G6: when the disturbances are over, one more picture opens input with the right direction.
 //! `RETRY_CASES` and `RETRY_SEED` change the number of cases and the seed.
 //!
-//! A half turn before the state has heard the new direction looks exactly like the turn itself. It is
-//! counted and not judged (ADR-0034, limits; KI-31 and KI-33). An answer that nobody waits for any
-//! more changes nothing, as everywhere.
+//! An answer that nobody waits for any more changes nothing, as everywhere.
 
 #[path = "support/runner.rs"]
 mod runner;
@@ -39,8 +33,6 @@ use proptest::sample::select;
 use runner::{check_in_parts, Counts};
 use support::{area, capabilities, dpi, landscape, portrait, tap, Sim, LANDSCAPE_FRAME, MS};
 
-/// The barrier waits for a quiet moment.
-const SETTLE: u64 = 50 * MS;
 const STEP: u64 = 5 * MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,22 +154,15 @@ struct World {
     /// When each one is answered, and on which connection it was asked.
     questions: Vec<(u64, u64, Question)>,
 
-    /// The turn, the arrival of its picture, the moment of hearing of it, and the half turn.
+    /// The turn, the moment of hearing of it, and the half turn.
     turn_us: u64,
-    arrived_us: u64,
     heard_us: Option<u64>,
     half_turn_us: Option<u64>,
 
     /// An answer said "landscape left".
     was_left: bool,
-    /// An answer still showed the old window, although the turn was known for a while.
-    was_old: bool,
-    /// The barrier that asked the phone first after the report, or relative input that opened then.
-    first_epoch: Option<u64>,
     /// The last snapshot with positions.
     valid_epoch: Option<u64>,
-    was_right: bool,
-    was_wrong: bool,
 }
 
 impl World {
@@ -210,15 +195,10 @@ impl World {
             seen: 0,
             questions: Vec::new(),
             turn_us: sim.now,
-            arrived_us: u64::MAX,
             heard_us: None,
             half_turn_us: None,
             was_left: false,
-            was_old: false,
-            first_epoch: None,
             valid_epoch: None,
-            was_right: false,
-            was_wrong: false,
             sim,
         }
     }
@@ -256,7 +236,6 @@ impl World {
             top_px: 0,
             size: LANDSCAPE_FRAME,
         };
-        self.arrived_us = sim.now;
         let mut events = self.picture().to_vec();
         self.sim.wait(5 * MS);
         if self.case.report_us == 0 {
@@ -273,7 +252,6 @@ impl World {
 
     fn hears(&mut self) -> Event {
         self.heard_us = Some(self.sim.now);
-        self.valid_epoch = None;
         self.heard()
     }
 
@@ -311,10 +289,7 @@ impl World {
             ),
         };
         (self.sim.metrics, self.sim.orientation) = (metrics, orientation);
-        let heard_us = self.heard_us.unwrap_or(u64::MAX);
-        let known_us = self.arrived_us.min(heard_us).saturating_add(SETTLE);
         self.was_left |= orientation == Some(Orientation::LandscapeLeft);
-        self.was_old |= orientation == Some(Orientation::Portrait) && from_us >= known_us;
         orientation.map(|_| from_us)
     }
 
@@ -425,10 +400,6 @@ impl World {
             let epoch = self.sim.control_epoch();
             match effect {
                 Effect::ReadGeometry { request_id, .. } => {
-                    if self.heard_us.is_some() && self.valid_epoch.is_none() {
-                        let asks = self.sim.state.geometry_epoch();
-                        self.first_epoch = self.first_epoch.or(asks);
-                    }
                     let question = Question::Barrier(request_id);
                     self.questions
                         .push((at_us + self.case.read_us, epoch, question));
@@ -456,7 +427,7 @@ impl World {
             if control_epoch != self.sim.control_epoch() {
                 continue;
             }
-            let (was_left, was_old) = (self.was_left, self.was_old);
+            let was_left = self.was_left;
             let event = match question {
                 Question::Presentation(request) => {
                     self.sim.acknowledge(&request);
@@ -490,7 +461,7 @@ impl World {
             self.sim.control(event);
             if self.sim.state.counters().stale != stale {
                 // Nobody waited for it any more, so it changes nothing.
-                (self.was_left, self.was_old) = (was_left, was_old);
+                self.was_left = was_left;
             }
             self.look_at_the_log();
         }
@@ -502,22 +473,12 @@ impl World {
             return Ok(());
         };
         let epoch = snapshot.geometry_epoch();
-        let mode = self.sim.capabilities.coordinate_mode;
-        if mode == CoordinateMode::Relative && self.heard_us.is_some() {
-            self.first_epoch.get_or_insert(epoch);
-        }
         if snapshot.validity() != TransformValidity::Valid || self.valid_epoch == Some(epoch) {
             return Ok(());
         }
         let is_wrong = snapshot.orientation() != Some(Orientation::LandscapeLeft);
         prop_assert!(!is_wrong || !self.was_left, "the other direction was read");
-        // Before the report, and after good positions, the picture counts like any other.
-        if self.heard_us.is_some() && self.valid_epoch.is_none() {
-            prop_assert_eq!(self.first_epoch, Some(epoch), "one barrier");
-            prop_assert!(!self.was_old, "an answer still was the old one");
-            self.was_right |= !is_wrong;
-            self.was_wrong |= is_wrong;
-        }
+        prop_assert!(self.heard_us.is_none(), "a picture from before the report");
         self.valid_epoch = Some(epoch);
         Ok(())
     }
@@ -559,11 +520,7 @@ fn run(case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
     let was_open = world.sim.is_open();
     counts.count("stories", true);
     counts.count("stories with a half turn", world.half_turn_us.is_some());
-    counts.count("positions by the turn", world.was_right);
-    counts.count(
-        "half turns before the new direction was heard",
-        world.was_wrong,
-    );
+    counts.count("positions before the report", world.valid_epoch.is_some());
     counts.count("stories that need another picture", !was_open);
     let picture = world.picture();
     world.sim.send_batch(picture.to_vec());
@@ -597,9 +554,8 @@ fn g5_and_g6_the_picture_of_a_turn_gives_positions_once() {
         &[
             ("stories", 25_000),
             ("stories with a half turn", 9_000),
-            ("positions by the turn", 12_000),
-            ("half turns before the new direction was heard", 700),
-            ("stories that need another picture", 13_500),
+            ("positions before the report", 3_000),
+            ("stories that need another picture", 24_000),
         ],
     );
 }

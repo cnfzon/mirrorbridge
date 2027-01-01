@@ -14,8 +14,8 @@ use mirrorbridge_contracts::{
 use mirrorbridge_control::mock::{Answer, CommandScript, Fault, RemoteBehavior};
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_orchestrator::{
-    ClosingCause, CommandOutcome, ControlEvent, Crop, Effect, Frame, Path, ReleaseOwner, Report,
-    StreamEvent, Subsystem,
+    ClosingCause, CommandOutcome, ControlEvent, Crop, Effect, Frame, Path, Refusal, ReleaseOwner,
+    Report, StreamEvent, Subsystem,
 };
 use rig::{Mark, Method, Rig};
 use support::{button, key, landscape, tap, Auto, Sim, LANDSCAPE_FRAME, MS};
@@ -251,7 +251,14 @@ fn turns(rig: &mut Rig) {
     rig.fault(Fault::GeometryChanged(Some(landscape())));
     rig.stage().orientation = Some(Orientation::LandscapeLeft);
     rig.sleep(20 * MS);
-    let frame = Frame {
+    let frame = turned(rig.next_frame());
+    rig.stream(StreamEvent::FramePresented(frame));
+    rig.stall(5 * MS);
+}
+
+/// A picture of the phone in landscape.
+fn turned(frame: Frame) -> Frame {
+    Frame {
         geometry_revision: 2,
         size: LANDSCAPE_FRAME,
         crop: Crop {
@@ -259,14 +266,29 @@ fn turns(rig: &mut Rig) {
             top_px: 0,
             size: LANDSCAPE_FRAME,
         },
-        ..rig.next_frame()
-    };
-    rig.stream(StreamEvent::FramePresented(frame));
-    rig.stall(5 * MS);
+        ..frame
+    }
 }
 
-/// Input is open, and a tap arrives with the geometry of the turned phone.
+/// The picture is from before the report, so it gives no positions (ADR-0035). With the next one,
+/// input is open, and a tap arrives with the geometry of the turned phone.
 fn is_turned(rig: &mut Rig, context: &str) {
+    assert!(
+        rig.has(ClosingCause::GeometryPending),
+        "{context}: {:?}",
+        rig.state().closing_causes()
+    );
+    let sent = rig.executions();
+    let input = rig.give(None, tap());
+    let refusal = rig.refusal(input);
+    assert!(
+        matches!(refusal, Some(Refusal::GateClosed(_))),
+        "{context}: {refusal:?}"
+    );
+    let frame = turned(rig.next_frame());
+    rig.stream(StreamEvent::FramePresented(frame));
+    rig.run(300 * MS);
+    assert_eq!(rig.executions(), sent, "{context}: nothing old is sent");
     assert!(
         rig.is_open(),
         "{context}: {:?}",
@@ -285,7 +307,7 @@ fn is_turned(rig: &mut Rig, context: &str) {
 }
 
 /// CR-67 and KI-42: the phone turns while the connection still owes the release after the report.
-/// Both go on beside each other, and the picture of the turn is enough in the end.
+/// Both go on beside each other, and the next picture is enough in the end.
 #[test]
 fn a_turn_during_a_repetition() {
     for mode in WITH_POSITIONS {

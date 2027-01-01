@@ -1,7 +1,11 @@
-//! CR-67, RT-02-05 and ADR-0034: when the picture on a static screen shows a turn of the phone.
+//! CR-67, RT-02-05, ADR-0034 and ADR-0035: when the picture on a static screen shows a turn of the
+//! phone.
 //!
 //! Four times belong to one turn: when the backend saw it, when the state heard of that, when the
-//! picture arrived, and when it was presented. Mock data and virtual time only.
+//! picture arrived, and when it was presented. A picture from between the first two opens relative
+//! input. It never gives positions, because a second turn can hide behind it (CR-67A). So every case
+//! in which it proves the first turn ends with [`Story::shows_the_turn`], which says what follows.
+//! Mock data and virtual time only.
 
 #[path = "support/rig.rs"]
 mod rig;
@@ -41,12 +45,19 @@ struct Story {
     receiver: BackendEventReceiver,
     /// A report that the test has taken out of its batch.
     report_later: Option<Event>,
+    /// The last question to the phone before the turn.
+    old_request: u64,
 }
 
 impl Story {
     fn new(mode: CoordinateMode) -> Self {
         let mut sim = Sim::active(mode);
         sim.wait(MS);
+        let old_request = if mode == CoordinateMode::Relative {
+            0 // Nobody asks without positions.
+        } else {
+            sim.geometry_request()
+        };
         let (sender, receiver) = backend_events(sim.session, sim.control_epoch());
         Self {
             sim,
@@ -54,6 +65,7 @@ impl Story {
             sender,
             receiver,
             report_later: None,
+            old_request,
         }
     }
 
@@ -205,6 +217,22 @@ impl Story {
     }
 }
 
+impl Story {
+    /// The picture turned after the change that the backend saw, and nothing speaks against it. So
+    /// relative input is open. Positions wait for the next picture, because the phone could have
+    /// turned again without a report, and everything would look the same (ADR-0035).
+    ///
+    /// The contract asks for positions too (RT-02-05). That is not met, see `open_findings.rs`.
+    #[track_caller]
+    fn shows_the_turn(&mut self, context: &str) {
+        if self.mode == CoordinateMode::Relative {
+            self.is_right(context);
+        } else {
+            self.is_closed_until_the_next_picture(context);
+        }
+    }
+}
+
 fn permutations(events: &[Event]) -> Vec<Vec<Event>> {
     if events.len() < 2 {
         return vec![events.to_vec()];
@@ -236,7 +264,7 @@ fn rt_02_05_every_order_in_one_batch() {
             story.sim.send_batch(permutations(&events).remove(order));
             assert!(!story.sim.is_open(), "the barrier runs");
             story.rests();
-            story.is_right(&format!("order {order}"));
+            story.shows_the_turn(&format!("order {order}"));
             assert!(story.sim.admit(&old).is_err(), "from before the turn");
         }
     }
@@ -256,7 +284,41 @@ fn rt_02_05_every_order_one_after_another() {
                     story.sim.run(pause_us);
                 }
                 story.rests();
-                story.is_right(&format!("order {order}, {pause_us} us"));
+                story.shows_the_turn(&format!("order {order}, {pause_us} us"));
+            }
+        }
+    }
+}
+
+/// The same again, and the phone makes a half turn that nobody reports, before anything has read its
+/// direction. All later answers agree with each other, and the picture shows the other end
+/// (CR-67A). The tests of the actor are in `stale_picture.rs`.
+#[test]
+fn every_order_hides_a_half_turn() {
+    for mode in WITH_POSITIONS {
+        for order in 0..6 {
+            for pause_us in [0, 1, 10 * MS, 16 * MS] {
+                for turns_after in 0..=3 {
+                    let mut story = Story::new(mode);
+                    let events = permutations(&story.turn(LATER)).remove(order);
+                    story.sim.clear();
+                    for (index, event) in events.into_iter().enumerate() {
+                        if index == turns_after {
+                            story.turn_window(Orientation::LandscapeRight);
+                        }
+                        story.sim.send(event);
+                        story.sim.run(pause_us);
+                    }
+                    let context = format!("order {order}, {pause_us} us, {turns_after} before");
+                    assert_eq!(story.readings() + story.checks(), 0, "{context}");
+                    story.turn_window(Orientation::LandscapeRight);
+                    for _ in 0..20 {
+                        story.sim.run(200 * MS);
+                        let input = story.sim.submit(None, tap());
+                        assert!(!story.sim.was_dispatched(input), "{mode:?}, {context}");
+                    }
+                    story.is_closed_until_the_next_picture(&context);
+                }
             }
         }
     }
@@ -282,7 +344,7 @@ fn the_picture_has_to_come_after_the_change() {
                 story.rests();
                 let context = format!("{by} us, the report first: {is_first}");
                 if by > 0 {
-                    story.is_right(&context);
+                    story.shows_the_turn(&context);
                 } else {
                     story.is_closed_until_the_next_picture(&context);
                 }
@@ -319,7 +381,7 @@ fn a_report_that_comes_late() {
             story.rests();
             let context = format!("{age_us} us");
             if is_known {
-                story.is_right(&context);
+                story.shows_the_turn(&context);
             } else {
                 story.is_closed_until_the_next_picture(&context);
             }
@@ -590,7 +652,7 @@ fn the_same_turn_explains_no_second_report() {
         let events = story.turn(LATER);
         story.sim.send_batch(events);
         story.sim.run(300 * MS);
-        story.is_right("the first report");
+        story.shows_the_turn("the first report");
         story.sees_change(seen_us + 1);
         let report = story.report();
         story.sim.send(report);
@@ -619,7 +681,7 @@ fn every_turn_has_its_own_picture() {
             events.push(story.report());
             story.sim.send_batch(events);
             story.sim.run(2 * S);
-            story.is_right(&format!("turn {round}"));
+            story.shows_the_turn(&format!("turn {round}"));
         }
     }
 }
@@ -675,12 +737,17 @@ fn a_first_reading_that_is_still_the_old_one() {
                 story.sim.clear();
                 story.sim.send_batch(events);
                 story.sim.wait(60 * MS);
-                let request = story.sim.presentation();
+                // With the report, the barrier does not begin with this picture at all.
+                let asked = story.readings();
+                assert_eq!(asked, usize::from(!is_reported), "{mode:?}");
+                let request = (!is_reported).then(|| story.sim.presentation());
                 story.turn_window(Orientation::LandscapeLeft);
                 if orientation_later {
                     story.sim.orientation = Some(Orientation::Portrait);
                 }
-                story.sim.acknowledge(&request);
+                if let Some(request) = request {
+                    story.sim.acknowledge(&request);
+                }
                 story.turn_window(Orientation::LandscapeLeft);
                 story.sim.auto.present = true;
                 story.rests();
@@ -715,22 +782,33 @@ fn a_half_turn_after_a_turn_is_no_late_window() {
 }
 
 /// Between the two readings of a barrier, the phone turned from one landscape direction to the
-/// other. The picture cannot show which one it is.
+/// other. The picture cannot show which one it is, also if it came after the report.
 #[test]
 fn two_directions_in_one_barrier_need_a_new_picture() {
     for mode in WITH_POSITIONS {
-        let mut story = Story::new(mode);
-        let events = story.turn(LATER);
-        story.sim.auto.present = false;
-        story.sim.clear();
-        story.sim.send_batch(events);
-        story.sim.wait(60 * MS);
-        let request = story.sim.presentation();
-        story.turn_window(Orientation::LandscapeRight);
-        story.sim.acknowledge(&request);
-        story.sim.auto.present = true;
-        story.rests();
-        story.is_closed_until_the_next_picture("left and then right");
+        for is_fresh in [false, true] {
+            let mut story = Story::new(mode);
+            let events = story.turn(LATER);
+            story.sim.auto.present = false;
+            story.sim.clear();
+            story.sim.send_batch(events);
+            story.sim.wait(5 * MS);
+            if is_fresh {
+                story.sim.frame();
+            }
+            story.sim.wait(55 * MS);
+            assert_eq!(story.readings(), usize::from(is_fresh), "{mode:?}");
+            let request = is_fresh.then(|| story.sim.presentation());
+            story.turn_window(Orientation::LandscapeRight);
+            if let Some(request) = request {
+                story.sim.acknowledge(&request);
+                assert_eq!(story.readings(), 2, "{mode:?}");
+            }
+            story.sim.auto.present = true;
+            story.rests();
+            let context = format!("left and then right, a picture after the report: {is_fresh}");
+            story.is_closed_until_the_next_picture(&context);
+        }
     }
 }
 
@@ -864,8 +942,8 @@ fn a_late_window_is_right_with_the_next_picture() {
     }
 }
 
-/// The backend gives an orientation that it read before the barrier asked. Such answers end
-/// a barrier. The next picture begins another one.
+/// The backend would give an orientation from before the question. Nobody asks for it, because the
+/// picture of the turn begins no barrier. The next one does.
 #[test]
 fn an_old_orientation_is_right_with_the_next_picture() {
     for mode in WITH_POSITIONS {
@@ -904,7 +982,7 @@ fn an_old_orientation_is_right_with_the_next_picture() {
         let reads = story
             .sim
             .count(|effect| matches!(effect, Effect::ReadGeometry { .. }));
-        assert_eq!(reads, 4, "{mode:?}: the barrier gave up");
+        assert_eq!(reads, 0, "{mode:?}: the barrier waits for the next picture");
         story.sim.auto.read_geometry = true;
         story.rests();
         story.is_closed_until_the_next_picture("an old orientation");
@@ -1018,16 +1096,17 @@ enum Answer {
 const ANSWERS: [Answer; 3] = [Answer::Right, Answer::OldWindow, Answer::Nothing];
 
 impl Story {
-    /// The state has heard of the turn and its picture at once, and the barrier asks the phone for
-    /// the first time. From here on, the test answers the barrier.
-    fn asks_first(mode: CoordinateMode) -> Self {
+    /// The state has heard of the turn and its picture at once. The barrier could ask the phone now,
+    /// and it does not, because this picture gives no positions. From here on, the test answers, if
+    /// only to the last question from before the turn.
+    fn hears_of_a_turn(mode: CoordinateMode) -> Self {
         let mut story = Self::new(mode);
         let events = story.turn(LATER);
         story.sim.auto.read_geometry = false;
         story.sim.clear();
         story.sim.send_batch(events);
         story.sim.wait(55 * MS);
-        assert_eq!(story.readings(), 1, "{mode:?}");
+        assert_eq!(story.readings(), 0, "{mode:?}");
         story
     }
 
@@ -1056,11 +1135,20 @@ impl Story {
         for orientation in reading.orientations.iter_mut().flatten() {
             orientation.observed_us = observed_us;
         }
-        let request_id = self.sim.geometry_request();
+        let request_id = self.last_request();
         self.sim.control(ControlEvent::GeometryRead {
             request_id,
             reading,
         });
+    }
+
+    /// The newest question to the phone. It can be one that has its answer already.
+    fn last_request(&self) -> u64 {
+        if self.readings() > 0 {
+            self.sim.geometry_request()
+        } else {
+            self.old_request
+        }
     }
 
     fn readings(&self) -> usize {
@@ -1079,7 +1167,7 @@ impl Story {
             session_id: self.sim.session,
             control_epoch: self.sim.control_epoch(),
             event: ControlEvent::GeometryRead {
-                request_id: self.sim.geometry_request(),
+                request_id: self.last_request(),
                 reading: self.sim.geometry_reading(),
             },
         }
@@ -1121,21 +1209,19 @@ impl Story {
     }
 }
 
-/// The link ends together with the second reading, which gave no transform. So nobody may take the
-/// picture for the direction that the next connection reads.
+/// The link ends together with the second of two answers that nobody had asked for. Nobody may take
+/// the picture for the direction that the next connection reads.
 #[test]
 fn a_link_that_ends_with_the_second_answer_leaves_no_picture_for_the_next() {
     for mode in WITH_POSITIONS {
         for (first, second) in permutations_of_answers() {
             for is_link_first in [false, true] {
                 let context = format!("{first:?}, {second:?}, link first: {is_link_first}");
-                let mut story = Story::asks_first(mode);
+                let mut story = Story::hears_of_a_turn(mode);
                 let answer = story.answer(first);
                 story.sim.send(answer);
                 story.sim.wait(MS);
-                if story.readings() != 2 {
-                    continue; // The first answer was enough to ask for another picture.
-                }
+                assert_eq!(story.readings(), 0, "{context}");
                 let answer = story.answer(second);
                 let end = story.is_disconnected();
                 if is_link_first {
@@ -1159,8 +1245,8 @@ fn permutations_of_answers() -> Vec<(Answer, Answer)> {
     ANSWERS.into_iter().flat_map(pairs).collect()
 }
 
-/// The barrier has asked the phone, and then it begins again. A picture that counts only by its
-/// turn is not used a second time, because the phone can have turned again in between.
+/// The barrier waits for the next picture, and then it begins again. The picture of the turn does not
+/// become newer by that, whatever an answer says that nobody had asked for.
 #[test]
 fn a_barrier_that_begins_again_needs_the_next_picture() {
     type Restart = fn(&mut Story);
@@ -1191,7 +1277,7 @@ fn a_barrier_that_begins_again_needs_the_next_picture() {
             for answer in ANSWERS {
                 for is_heard in [false, true] {
                     let context = format!("{what}, {answer:?}, heard before: {is_heard}");
-                    let mut story = Story::asks_first(mode);
+                    let mut story = Story::hears_of_a_turn(mode);
                     story.sim.auto.present = false;
                     let answer = story.answer(answer);
                     if is_heard {
@@ -1282,7 +1368,7 @@ fn checks_with_a_minimized_window_notice_a_second_turn() {
             if turns_again.is_some() {
                 story.is_closed_until_the_next_picture(&context);
             } else {
-                story.is_right(&context);
+                story.shows_the_turn(&context);
             }
         }
     }
@@ -1332,7 +1418,7 @@ fn an_answer_that_nobody_can_use_still_tells_the_direction() {
             |story, events| {
                 story.sim.send_batch(events);
                 story.sim.wait(55 * MS);
-                assert_eq!(story.readings(), 1);
+                assert_eq!(story.readings(), 0);
                 let observed_us = story.sim.now + 1;
                 story.barrier_hears(observed_us);
             },
@@ -1340,7 +1426,7 @@ fn an_answer_that_nobody_can_use_still_tells_the_direction() {
         ("an old value for the barrier", |story, events| {
             story.sim.send_batch(events);
             story.sim.wait(55 * MS);
-            assert_eq!(story.readings(), 1);
+            assert_eq!(story.readings(), 0);
             let observed_us = story.sim.now - 10 * MS;
             story.barrier_hears(observed_us);
         }),
@@ -1404,7 +1490,7 @@ fn an_answer_that_nobody_can_use_still_tells_the_direction() {
                 if turns_again {
                     story.is_closed_until_the_next_picture(&context);
                 } else {
-                    story.is_right(&context);
+                    story.shows_the_turn(&context);
                 }
             }
         }
@@ -1448,7 +1534,7 @@ fn two_directions_before_the_report_use_the_picture_up() {
             if turns_again {
                 story.is_closed_until_the_next_picture(&context);
             } else {
-                story.is_right(&context);
+                story.shows_the_turn(&context);
             }
         }
     }
@@ -1483,7 +1569,7 @@ fn metrics_that_come_too_late_show_no_second_turn() {
             story.sim.ui(UiEvent::AreaChanged(window));
             story.sim.run(2 * S);
             if is_late {
-                story.is_right("the old window came too late");
+                story.shows_the_turn("the old window came too late");
             } else {
                 story.is_closed_until_the_next_picture("the window turned back");
             }
@@ -1517,7 +1603,7 @@ fn an_old_window_after_the_report_shows_a_second_turn() {
             story.sim.send_batch(pictures);
             story.sim.run(800 * MS);
             if is_known {
-                story.is_right("the window was a little late");
+                story.shows_the_turn("the window was a little late");
             } else {
                 story.is_closed_until_the_next_picture("the phone turned after the report");
             }
@@ -1533,7 +1619,7 @@ fn another_backend_has_heard_no_direction() {
         let events = story.turn(LATER);
         story.sim.send_batch(events);
         story.sim.run(300 * MS);
-        story.is_right("the first backend");
+        story.shows_the_turn("the first backend");
 
         // It is portrait again, and the second backend cannot tell a direction there.
         story.turn_window(Orientation::Portrait);
@@ -1560,37 +1646,46 @@ fn another_backend_has_heard_no_direction() {
         events.push(story.report());
         story.sim.send_batch(events);
         story.sim.run(800 * MS);
-        story.is_right("one turn with the second backend");
+        story.shows_the_turn("one turn with the second backend");
     }
 }
 
-/// A barrier that lost its chance asks for a picture from after its last answer. The same
-/// microsecond is not after it, because nobody knows which one was first.
+/// A picture from the microsecond in which the state heard of the turn is not newer, because nobody
+/// knows which one was first. One from a microsecond later is. An answer that nobody had asked for
+/// comes later and changes nothing.
 #[test]
-fn a_picture_from_the_time_of_the_last_answer_is_not_newer() {
+fn a_picture_from_the_time_of_the_report_is_not_newer() {
     for mode in WITH_POSITIONS {
-        for later_us in [0, 1] {
-            let mut story = Story::asks_first(mode);
-            let heard_us = story.sim.now;
-            story.barrier_hears(heard_us);
-            story.sim.wait(5 * MS);
-            let frame = Frame {
-                received_us: heard_us + later_us,
-                ..story.sim.next_frame()
-            };
-            story.sim.last_frame = Some(frame);
-            let presented = story.stream(StreamEvent::FramePresented(frame));
-            story.sim.send(presented);
-            story.sim.auto.read_geometry = true;
-            let window = Some(area(900.0, 1_200.0));
-            story.sim.ui(UiEvent::AreaChanged(window));
-            let window = Some(area(800.0, 1_200.0));
-            story.sim.ui(UiEvent::AreaChanged(window));
-            story.sim.run(800 * MS);
-            if later_us == 0 {
-                story.is_closed_until_the_next_picture("the same microsecond");
-            } else {
-                story.is_right("a microsecond later");
+        for from_answer in [false, true] {
+            for later_us in [0, 1] {
+                let mut story = Story::hears_of_a_turn(mode);
+                let answered_us = story.sim.now;
+                story.barrier_hears(answered_us);
+                story.sim.wait(5 * MS);
+                let from_us = if from_answer {
+                    answered_us
+                } else {
+                    answered_us - 55 * MS
+                };
+                let frame = Frame {
+                    received_us: from_us + later_us,
+                    ..story.sim.next_frame()
+                };
+                story.sim.last_frame = Some(frame);
+                let presented = story.stream(StreamEvent::FramePresented(frame));
+                story.sim.send(presented);
+                story.sim.auto.read_geometry = true;
+                let window = Some(area(900.0, 1_200.0));
+                story.sim.ui(UiEvent::AreaChanged(window));
+                let window = Some(area(800.0, 1_200.0));
+                story.sim.ui(UiEvent::AreaChanged(window));
+                story.sim.run(800 * MS);
+                let context = format!("{later_us} us, from the answer: {from_answer}");
+                if from_answer || later_us > 0 {
+                    story.is_right(&context);
+                } else {
+                    story.is_closed_until_the_next_picture(&context);
+                }
             }
         }
     }
@@ -1675,9 +1770,9 @@ fn relative_input_of_a_backend_without_directions_waits_for_the_next_picture() {
     }
 }
 
-/// A picture arrives while the barrier still runs that began with the one before. The readings that
-/// come after it contradict it too, or they are too old. So it does not count either. Here the phone
-/// then makes a half turn that nobody has reported yet, and that picture would show the wrong end.
+/// The next picture comes 55 ms after the report. The readings that come after it contradict it, or
+/// they are too old. So it does not count either. Here the phone then makes a half turn that nobody
+/// has reported yet, and that picture would show the wrong end.
 #[test]
 fn a_picture_from_during_the_barrier_counts_no_more_than_the_first() {
     for mode in WITH_POSITIONS {
@@ -1716,10 +1811,21 @@ fn a_picture_from_during_the_barrier_counts_no_more_than_the_first() {
             assert_eq!(reads, if is_old { 4 } else { 2 }, "{mode:?}: {is_old}");
             story.turn_window(Orientation::LandscapeRight);
             story.sim.auto.read_geometry = true;
-            for _ in 0..50 {
+            // Until the next check has read the phone.
+            for _ in 0..100 {
                 story.sim.run(20 * MS);
                 let input = story.sim.submit(None, tap());
                 assert!(!story.sim.was_dispatched(input), "{mode:?}: {is_old}");
+            }
+            if is_old {
+                // After four answers from before their questions, a barrier waits for a change.
+                story.sim.frame();
+                story.sim.run(2 * S);
+                assert!(!story.sim.is_open(), "{mode:?}");
+                story.sees_change(story.sim.now);
+                let report = story.report();
+                story.sim.send(report);
+                story.sim.run(300 * MS);
             }
             story.is_closed_until_the_next_picture("the picture of the first turn");
         }
@@ -1759,7 +1865,7 @@ fn a_reading_before_the_report_is_a_doubt_too() {
             story.rests();
             let context = format!("the picture {arrived_us} us after the reading");
             if is_enough {
-                story.is_right(&context);
+                story.shows_the_turn(&context);
             } else {
                 story.is_closed_until_the_next_picture(&context);
             }
@@ -1864,7 +1970,7 @@ fn a_new_connection_has_not_heard_of_everything() {
         events.push(story.report());
         story.sim.send_batch(events);
         story.rests();
-        story.is_right("the next turn");
+        story.shows_the_turn("the next turn");
     }
 }
 
@@ -1874,7 +1980,9 @@ fn a_new_connection_has_not_heard_of_everything() {
 #[test]
 fn rt_02_05_the_actor_hears_both_at_once() {
     for mode in MODES {
-        for (stall_us, is_enough) in [(LATER, true), (0, false)] {
+        // The picture of the turn is enough without positions (ADR-0035).
+        let has_no_positions = mode == CoordinateMode::Relative;
+        for (stall_us, is_enough) in [(LATER, has_no_positions), (0, false)] {
             let mut rig = Rig::active(mode, |_| {});
             rig.is_strict = true;
             rig.run(MS);

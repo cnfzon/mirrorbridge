@@ -330,6 +330,11 @@ impl Surroundings<'_> {
     fn needs_transform(&self) -> bool {
         self.mode.is_some_and(CoordinateMode::accepts_absolute)
     }
+
+    /// The backend is known, and it takes no positions. So nothing depends on the direction.
+    fn has_no_positions(&self) -> bool {
+        self.mode.is_some() && !self.needs_transform()
+    }
 }
 
 /// What the barrier needs from outside.
@@ -464,11 +469,11 @@ pub(crate) struct Geometry {
     heard: PhoneGeometry,
 
     changed_us: u64,
-    /// The running barrier began with a picture that only its turn makes count (ADR-0034). It has
-    /// heard nothing from the phone after this time.
+    /// The running barrier began with a picture that only its turn makes count (ADR-0034), so the
+    /// backend takes no positions (ADR-0035). It has heard nothing from the phone after this time.
     by_turn: Option<u64>,
     /// No position comes from a picture that arrived at this time or before. Such a picture counted
-    /// by its turn, and that led to no transform.
+    /// by its turn, and the backend may get positions later.
     positions_after_us: u64,
     step: Step,
     layout: Option<Layout>,
@@ -792,8 +797,8 @@ impl Geometry {
 
     /// Counts frames for the rule of `Limited`. Call it after a restart that the
     /// frame caused, because that frame already shows the new geometry.
-    pub fn count_frame(&mut self, frame: &Frame) {
-        if self.is_current(frame) {
+    pub fn count_frame(&mut self, frame: &Frame, around: &Surroundings) {
+        if self.is_current(frame, around) {
             self.frames = self.frames.saturating_add(1);
             let first = self
                 .frames_span
@@ -803,9 +808,18 @@ impl Geometry {
     }
 
     /// The frame shows the current geometry (conditions 2 and 3 of D3).
-    fn is_current(&self, frame: &Frame) -> bool {
-        frame.geometry_revision == self.revision
-            && (self.is_newer_than_all(frame) || self.shows_the_change(frame))
+    ///
+    /// For positions, only a frame counts that arrived after the state had heard of the change. Its
+    /// turn is not enough: after one more half turn that nobody reports, the picture, the report
+    /// and every later reading are the same as after a single turn (ADR-0035).
+    fn is_current(&self, frame: &Frame, around: &Surroundings) -> bool {
+        let is_newer = self.is_newer_than_all(frame);
+        let counts = if around.has_no_positions() {
+            is_newer || self.shows_the_change(frame)
+        } else {
+            is_newer && frame.received_us > self.positions_after_us
+        };
+        frame.geometry_revision == self.revision && counts
     }
 
     /// It arrived after the state had heard of every change.
@@ -816,7 +830,8 @@ impl Geometry {
 
     /// After the backend had seen the change, the picture turned between portrait and landscape, and
     /// no other report belongs to that turn. So the picture shows this change, also if the
-    /// state heard of it only later (ADR-0034).
+    /// state heard of it only later (ADR-0034). It does not show whether the phone turned again, so
+    /// this is enough only without positions (ADR-0035).
     fn shows_the_change(&self, frame: &Frame) -> bool {
         let (Some(Doubt::Reported { after_us, .. }), Some(turn)) = (self.doubt, self.turn) else {
             return false;
@@ -837,12 +852,9 @@ impl Geometry {
             }
             StreamEligibility::Closed => false,
         };
-        let has_positions = |frame: &Frame| {
-            frame.received_us > self.positions_after_us || !around.needs_transform()
-        };
         around
             .frame
-            .filter(|frame| enough && self.is_current(frame) && has_positions(frame))
+            .filter(|frame| enough && self.is_current(frame, around))
     }
 
     /// The barrier began with a picture from before the report, and that leads to no transform. The

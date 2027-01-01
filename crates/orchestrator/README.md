@@ -60,7 +60,7 @@ The test support checks all of them after every transition of every test and eve
 1. The gate is open only if no closing cause is set and the lifecycle is `Running`. Then control is `Ready`, the stream eligibility is not `Closed`, a snapshot is committed and the session is `Active`.
 2. A running session with control is `Active` exactly when its gate is open. A mirror-only session never opens it.
 3. `ControlUnavailable` is set exactly when control is not `Ready`, and `AuthorizationRequired` exactly when it is `Unauthorized`. `StreamStale` is set whenever the stream is not `Live`.
-4. A doubt excludes `Ready`, and nothing in this phase ends a doubt.
+4. A doubt excludes `Ready`, and only the [three paths](../../docs/phase-1b3-s6-design.md) of ADR-0004 end a doubt.
 5. Mirror-only has no `ReleasePending`, `DeviceLocked`, `AuthorizationRequired` or `ValidationActive`.
 6. Epochs and time never go back. `next_deadline()` is always in the future.
 7. The revision of a `SessionSnapshot` increases by one with each visible change and with nothing else.

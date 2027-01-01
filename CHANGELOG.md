@@ -43,13 +43,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The 
 - ADR-0024 to ADR-0027, accepted: a locked phone, "healthy for 30 s", the retry hint of a backend, and a stream attempt without a sender or a picture.
 - Designs for suspend and resume, a safe cancellation of a gesture, and turns that nobody reports. Not implemented.
 - The isolation check now runs a whole connection with a backend outside the workspace and without the test feature. No test had run the product configuration before. It also checks every package of the workspace, refuses code that exists only without the feature, and checks the forbidden lines in the release profile.
+- Orchestrator: the ways out of an unknown result (step S6). A reported end, a verified rebuild or the answer of the user can end a doubt, each only together with a release and a good check. A release that nobody confirmed stays recorded for the backend that owes it, also after a switch to another one.
+- Control: `ControlBackend::longest_operation`, with the default `None`. The user can answer for a command only if its backend declared this limit.
+- ADR-0012, ADR-0013 and ADR-0028, accepted: who owes a release, recovery confirmed by the user, and no rebuild without isolation.
+- Integration review of phase P1B-3 with 12 findings that are not fixed yet, an audit of all 122 regression contracts, and the plan of phase P1B-4.
+- Proposed ADR-0029: the target can be confirmed only after a picture of it was presented.
 
 ### Changed
 
 - Orchestrator: every event that reports a failed call has a `Failure` in the place of an `ErrorKind`. `Event::AttemptDue` exists only for tests.
 - Orchestrator: a link that failed is closed at once and not with the next connection, and so is one that works when only the user can go on (KI-34).
 - Orchestrator: a receiver whose sender shows no picture for 5,000 ms begins again.
-- CI runs the three test configurations on Linux in jobs of their own. No command, test or case was removed. Windows is unchanged.
+- CI runs the three test configurations on Linux in jobs of their own. No command, test or case was removed. Windows does the same now, and the check `Windows` is a summary of its jobs.
 - Orchestrator: a result names its command by session and number (`InputIdentity`). A command of a session that nobody knows gets no result.
 - Orchestrator: `ProbeSent` and `PeriodicMessage` carry the time at which it happened. A time in the future is refused.
 - Orchestrator: only the queue can record a dispatch. `ControlEvent::CommandDispatched` exists only for tests.

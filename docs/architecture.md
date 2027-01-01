@@ -29,7 +29,7 @@ flowchart LR
 | `contracts` | Shared types, errors, clock, commands, capabilities, backend events | Depend on another project crate | Yes, extended by later phases | P0, P1 |
 | `coord` | Pure coordinate and rotation functions | Do I/O; use `windows`, `tokio` or `reqwest` | Yes | P1 |
 | `control` | `ControlBackend`, commands, capabilities, mock | Depend on `stream` or a renderer | Yes, with the mock as the only backend | P1 |
-| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry, admission, the schedule of probes, the command queue with its dispatch policy, the actor that performs the effects, and the heartbeat of the control connection, see the [crate README](../crates/orchestrator/README.md). Reconnects and the recovery are missing. | P1, P3 |
+| `orchestrator` | Reducer, session state, scheduling, recovery | Implement protocols or call GPU APIs | Reducer, gate, cleanup, geometry, admission, the schedule of probes, the command queue with its dispatch policy, the actor that performs the effects, the heartbeat of the control connection, reconnects, and the recovery from an unknown command, see the [crate README](../crates/orchestrator/README.md). [Open findings](phase-1b3-integration-review.md) | P1, P3 |
 | `diag` | Diagnostic codes, reports, redaction | Reconnect or change settings | No | P1 |
 | `stream` | Jitter buffer, clocks, frame queue | Depend on `control` or the UI | No | P2 |
 | `adapters/*` | Receiver, decoder, BLE and WDA integrations | Hold session policy | No | P2, P4 |

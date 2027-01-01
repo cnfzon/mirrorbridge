@@ -1742,6 +1742,13 @@ impl Rig {
         self.settle();
     }
 
+    /// The world goes on, and the actor hears nothing of it yet. So it hears everything until the
+    /// next [`settle`](Self::settle) in one turn of its loop.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn sleep(&mut self, duration: u64) {
+        self.clock.advance_by(duration);
+    }
+
     // --- Events -------------------------------------------------------------
 
     pub fn send(&self, event: Event) {

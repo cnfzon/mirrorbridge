@@ -1,15 +1,24 @@
 //! Random turns of a phone against the truth (CR-67, ADR-0034), on the reducer alone.
 //!
 //! The model knows when the phone really turned and what every picture really shows. The state
-//! knows only what it hears. G1: when a snapshot is committed, its picture is not older than any
-//! change that the state had heard of, unless the picture arrived after that and the old rule
-//! accepts it (ADR-0005). G2: a picture from before the report counts only with the whole evidence,
-//! by books of its own. G3: one turn on a static screen, with its evidence, always ends with open
-//! input, and a phone that turned is never operated with the geometry from before.
+//! knows only what it hears. G1: as long as a snapshot is in use, its picture is not older than any
+//! turn that the state has heard of, unless the picture arrived after that and the old rule accepts
+//! it (ADR-0005). G2: a picture that arrived before a report counts only with the whole evidence, by
+//! books of its own. G3: one turn on a static screen, with its evidence, ends with open input. And
+//! 4 s after the last turn, nobody operates the phone with the geometry from before.
 //!
 //! Assumption: the first picture that shows a turn arrives before the next turn, or not at all.
 //! Otherwise nobody can tell the two apart (ADR-0034, limits). `RETRY_CASES` and `RETRY_SEED`
 //! change the number of cases and the seed.
+//!
+//! What it cannot exclude is counted as "readings that are newer than the picture": the phone made
+//! one more turn before the barrier had read it, and the state has not heard of that one yet
+//! (KI-31). G1 shows that no such turn was heard. This was possible before ADR-0034 as well, and the
+//! ADR has the numbers of both.
+//!
+//! Not generated, and tested with fixed examples in `turn_evidence.rs`: answers that take time, a new
+//! stream or connection between the two, missing metrics, square pictures and a stream that is
+//! `Limited`.
 
 #[path = "support/runner.rs"]
 mod runner;
@@ -101,9 +110,14 @@ fn turn() -> impl Strategy<Value = Turn> {
     let after = prop_oneof![1 => 0..S, 2 => 5 * S..7 * S];
     let read = prop_oneof![4 => short(), 1 => S - 2..S + 2];
     let stall = prop_oneof![1 => Just(0), 1 => 0..200 * MS];
+    // Mostly, the size and the orientation change together.
+    let window = prop_oneof![
+        3 => short().prop_map(|us| (us, us)),
+        1 => (short(), short()),
+    ];
     (
         (after, to, told),
-        (short(), read, short(), short()),
+        (short(), read, window),
         (stall, prop::bool::weighted(0.1), any::<bool>()),
     )
         .prop_map(|(turn, times, heard)| Turn {
@@ -112,8 +126,8 @@ fn turn() -> impl Strategy<Value = Turn> {
             told: turn.2,
             seen_us: times.0,
             read_us: times.1,
-            metrics_us: times.2,
-            orientation_us: times.3,
+            metrics_us: times.2 .0,
+            orientation_us: times.2 .1,
             stall_us: heard.0,
             is_dropped: heard.1,
             is_first: heard.2,
@@ -341,9 +355,6 @@ impl World {
         let Some(snapshot) = self.sim.state.geometry().copied() else {
             return Ok(());
         };
-        if self.epoch.replace(snapshot.geometry_epoch()) == Some(snapshot.geometry_epoch()) {
-            return Ok(());
-        }
         let Shown {
             taken_us,
             received_us,
@@ -358,13 +369,16 @@ impl World {
                 "the turn of {turned_us} was heard at {heard_us}, and the picture is from {taken_us}"
             );
         }
+        if self.epoch.replace(snapshot.geometry_epoch()) == Some(snapshot.geometry_epoch()) {
+            return Ok(());
+        }
         // G2.
         let books = std::mem::take(&mut self.books);
-        let mut later = books.reports.iter().filter(|(at, _)| received_us <= *at);
-        let report = later.next();
+        let report = books.reports.iter().find(|(at, _)| received_us <= *at);
         let is_older = report.is_some();
         if let Some((_, seen_us)) = report {
-            prop_assert!(later.next().is_none(), "{:?}", books.reports);
+            // Also a report from before the picture makes two changes.
+            prop_assert_eq!(books.reports.len(), 1, "{:?}", books.reports);
             let turned_us = books.turned_us.filter(|_| seen_us.is_some());
             prop_assert!(turned_us > *seen_us, "{:?}", books.reports);
         }
@@ -375,6 +389,9 @@ impl World {
         if is_valid {
             prop_assert_eq!(wide, snapshot.orientation().is_some_and(is_landscape));
         }
+        let (shown, now) = (self.at(taken_us), self.at(self.sim.now));
+        let is_newer = is_valid && shown != now && snapshot.orientation() == Some(now);
+        counts.count("readings that are newer than the picture", is_newer);
         counts.count("snapshots", true);
         counts.count("with the picture from before the report", is_older);
         counts.count("the same with positions", is_older && is_valid);
@@ -383,7 +400,12 @@ impl World {
 }
 
 /// Whether one turn has to end with open input, without another picture.
-fn has_evidence(turn: &Turn, latency_us: u64, before: Orientation) -> bool {
+fn has_evidence(turn: &Turn, mode: CoordinateMode, latency_us: u64, before: Orientation) -> bool {
+    // The first reading comes 50 ms after the picture. If it is still the old one, the picture is
+    // not enough. Neither is it if a heartbeat finds only one half of the change before.
+    let is_whole = turn.metrics_us == turn.orientation_us;
+    let is_in_time = is_whole && turn.metrics_us < latency_us + 50 * MS;
+    let is_read = mode == CoordinateMode::Relative || is_in_time;
     let changes_shape = is_landscape(before) != is_landscape(turn.to);
     let heard_us = turn.seen_us + turn.read_us;
     let is_proven = match turn.told {
@@ -392,7 +414,7 @@ fn has_evidence(turn: &Turn, latency_us: u64, before: Orientation) -> bool {
         Told::Never => true,
         Told::Twice | Told::Lost => heard_us.max(turn.stall_us) < latency_us,
     };
-    changes_shape && !turn.is_dropped && is_proven
+    changes_shape && !turn.is_dropped && is_proven && is_read
 }
 
 fn run(case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
@@ -425,7 +447,7 @@ fn run(case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
             acts.push((now + case.latency_us, now, Act::Picture { taken_us: now }));
         }
         stalls.push((now, now + turn.stall_us, turn.is_first));
-        ends.push((now, has_evidence(turn, case.latency_us, before)));
+        ends.push((now, has_evidence(turn, case.mode, case.latency_us, before)));
         before = turn.to;
     }
     let loses_pictures = case.turns.iter().any(|turn| turn.is_dropped);
@@ -531,7 +553,7 @@ fn g1_to_g3_the_picture_is_never_older_than_what_was_heard() {
             ("with the picture from before the report", 12_000),
             ("the same with positions", 7_500),
             ("turns on a static screen", 55_000),
-            ("turns with their evidence", 22_000),
+            ("turns with their evidence", 20_000),
             ("turns that need another picture", 26_000),
         ],
     );

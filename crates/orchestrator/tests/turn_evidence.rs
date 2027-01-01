@@ -7,7 +7,7 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Orientation};
+use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Delivery, ErrorKind, Orientation};
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_coord::{aspect_fit, PhysicalPoint, PixelSize};
@@ -121,6 +121,22 @@ impl Story {
         let [revised, presented] = self.picture(LANDSCAPE_FRAME, seen_us + after_us);
         self.sim.wait(5 * MS);
         vec![self.report(), revised, presented]
+    }
+
+    /// The backend refuses a command, because the geometry is not the one of the phone.
+    fn command_says_stale(&mut self) {
+        let command = if self.mode == CoordinateMode::Relative {
+            scroll(None)
+        } else {
+            tap()
+        };
+        let sequence = self.sim.dispatch(None, command);
+        self.sim.control(ControlEvent::CommandFinished {
+            sequence,
+            delivery: Delivery::NotSent,
+            error: Some(ErrorKind::StaleGeometry.into()),
+            longest_us: None,
+        });
     }
 
     /// The screen is static from here on. Every probe of the connection is answered.
@@ -602,19 +618,19 @@ fn every_turn_has_its_own_picture() {
     }
 }
 
-// --- The window of the phone follows its picture -------------------------------------------------
+// --- The window of the phone turns later than its picture ----------------------------------------
 
-/// Nobody reports the turn, and the window turns later than the picture. The heartbeat finds it,
-/// and the picture that had turned before is enough. That holds for a second. After that, nobody
-/// knows whether the two belong together.
+/// Nobody reports the turn, and the window turns later than the picture. Until the first reading of
+/// the barrier, both belong together. After that, the picture can also be from before another turn,
+/// and it cannot show a direction. So it is not used again.
 #[test]
 fn a_window_that_turns_after_the_picture() {
     for mode in WITH_POSITIONS {
-        for (later_us, is_same_turn) in [
+        for (later_us, is_in_time) in [
             (30 * MS, true),
-            (60 * MS, true),
-            (300 * MS, true),
-            (700 * MS, true),
+            (60 * MS, false),
+            (300 * MS, false),
+            (700 * MS, false),
             (2_500 * MS, false),
             (60 * S, false),
         ] {
@@ -626,7 +642,7 @@ fn a_window_that_turns_after_the_picture() {
             story.turn_window(Orientation::LandscapeLeft);
             story.rests();
             let context = format!("{later_us} us later");
-            if is_same_turn {
+            if is_in_time {
                 story.is_right(&context);
             } else {
                 story.is_closed_until_the_next_picture(&context);
@@ -636,7 +652,8 @@ fn a_window_that_turns_after_the_picture() {
 }
 
 /// The report is known, and the first reading of the barrier is still the old one. The orientation
-/// can even be one reading later than the size.
+/// can even be one reading later than the size. Two readings that contradict each other are a
+/// change, and nobody knows whether the picture shows it.
 #[test]
 fn a_first_reading_that_is_still_the_old_one() {
     for mode in WITH_POSITIONS {
@@ -658,45 +675,35 @@ fn a_first_reading_that_is_still_the_old_one() {
                     story.sim.orientation = Some(Orientation::Portrait);
                 }
                 story.sim.acknowledge(&request);
-                assert!(!story.sim.is_open(), "the two readings disagree");
                 story.turn_window(Orientation::LandscapeLeft);
                 story.sim.auto.present = true;
                 story.rests();
-                story.is_right(&format!("{is_reported}, {orientation_later}"));
+                let context = format!("reported: {is_reported}, {orientation_later}");
+                story.is_closed_until_the_next_picture(&context);
             }
         }
     }
 }
 
-/// The window turned with the picture, and then it went back. The picture does not show that, also
-/// if the window comes again.
+/// Why the two tests above ask for another picture. The phone turns to landscape, and its window
+/// still says portrait. Then it makes a half turn, and the window says so at once. The picture on
+/// the screen has the right size and the wrong end, until the next one arrives, if one does.
 #[test]
-fn a_window_that_goes_back_needs_a_new_picture() {
+fn a_half_turn_after_a_turn_is_no_late_window() {
     for mode in WITH_POSITIONS {
-        for goes_back in [false, true] {
+        for turned_us in [60 * MS, 600 * MS, 850 * MS, 990 * MS, 1_500 * MS] {
             let mut story = Story::new(mode);
-            let events = story.turn(LATER);
-            story.sim.auto.present = false;
-            story.sim.clear();
-            story.turn_window(Orientation::Portrait);
-            story.sim.send_batch(events);
-            story.sim.wait(60 * MS);
-            let request = story.sim.presentation();
-            story.turn_window(Orientation::LandscapeLeft);
-            story.sim.acknowledge(&request);
-            assert!(!story.sim.is_open());
-            if goes_back {
-                story.turn_window(Orientation::Portrait);
-                story.sim.wait(60 * MS);
-                story.turn_window(Orientation::LandscapeLeft);
+            let now = story.sim.now;
+            let events = story.picture(LANDSCAPE_FRAME, now);
+            story.sim.send_batch(events.into());
+            story.sim.run(turned_us);
+            story.turn_window(Orientation::LandscapeRight);
+            for _ in 0..600 {
+                story.sim.run(100 * MS);
+                let input = story.sim.submit(None, tap());
+                assert!(!story.sim.was_dispatched(input), "{mode:?}, {turned_us}");
             }
-            story.sim.auto.present = true;
-            story.rests();
-            if goes_back {
-                story.is_closed_until_the_next_picture("back and again");
-            } else {
-                story.is_right("once");
-            }
+            story.is_closed_until_the_next_picture(&format!("half a turn at {turned_us}"));
         }
     }
 }
@@ -721,6 +728,110 @@ fn two_directions_in_one_barrier_need_a_new_picture() {
     }
 }
 
+// --- Exactly one reason to doubt the picture -----------------------------------------------------
+
+/// Something happened before the change that was reported with its time. Then the picture that turned
+/// can belong to either of them.
+#[test]
+fn an_earlier_doubt_takes_the_time_away() {
+    for mode in MODES {
+        for earlier in [
+            "lost events",
+            "two changes",
+            "one change",
+            "a stale command",
+        ] {
+            let mut story = Story::new(mode);
+            match earlier {
+                "lost events" => story.sender.report_lost(1),
+                "two changes" => {
+                    story.sees_change(story.sim.now);
+                    story.sees_change(story.sim.now);
+                }
+                "one change" => story.sees_change(story.sim.now),
+                _ => {
+                    story.command_says_stale();
+                }
+            }
+            let report = story.report();
+            story.sim.send(report);
+            story.sim.wait(5 * MS);
+            let mut events = story.turn(LATER);
+            events.rotate_left(1);
+            story.sim.send_batch(events);
+            story.rests();
+            story.is_closed_until_the_next_picture(earlier);
+        }
+    }
+}
+
+/// The harm that this prevents. The event of a turn is lost, and the next one is reported with its
+/// time. The picture that arrives after that is the one of the first turn.
+#[test]
+fn the_picture_of_a_turn_that_was_lost_proves_nothing() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        story.sender.report_lost(1);
+        let report = story.report();
+        story.sim.send(report);
+        story.sim.wait(100 * MS);
+        story.sees_change(story.sim.now);
+        story.turn_window(Orientation::LandscapeRight);
+        story.sim.wait(100 * MS);
+        let now = story.sim.now;
+        let mut events = story.picture(LANDSCAPE_FRAME, now).to_vec();
+        events.push(story.report());
+        story.sim.send_batch(events);
+        story.rests();
+        story.is_closed_until_the_next_picture("the picture of the turn before");
+    }
+}
+
+/// The picture turned, and nobody reported it. Later a command says that the geometry is an old one.
+/// It does not say since when.
+#[test]
+fn a_stale_command_has_no_time() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        let mut events = story.turn(LATER);
+        events.remove(0);
+        story.sim.send_batch(events);
+        story.sim.run(300 * MS);
+        story.is_right("nobody reported the turn");
+        story.command_says_stale();
+        story.rests();
+        story.is_closed_until_the_next_picture("a stale command");
+    }
+}
+
+/// The picture turned, and then it became a square. A report from before the turn is about one of
+/// the two, and the square shows no direction.
+#[test]
+fn a_square_ends_the_turn() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        let mut events = story.turn(LATER);
+        let report = events.remove(0);
+        story.sim.send_batch(events);
+        story.sim.wait(5 * MS);
+        let now = story.sim.now;
+        let square = PixelSize {
+            width_px: LANDSCAPE_FRAME.height_px,
+            height_px: LANDSCAPE_FRAME.height_px,
+        };
+        let mut events = story.picture(square, now).to_vec();
+        story.sim.wait(5 * MS);
+        events.push(report);
+        story.sim.send_batch(events);
+        story.rests();
+        assert!(!story.sim.is_open(), "{mode:?}");
+        let [revised, presented] = story.picture(LANDSCAPE_FRAME, story.sim.now);
+        story.sim.send_batch(vec![revised, presented]);
+        story.sim.run(300 * MS);
+        story.is_right("a picture of the phone");
+    }
+}
+
 // --- The actor and the mock ----------------------------------------------------------------------
 
 /// The actor hears the report of the mock and the picture in one turn of its loop.
@@ -731,9 +842,10 @@ fn rt_02_05_the_actor_hears_both_at_once() {
             let mut rig = Rig::active(mode, |_| {});
             rig.is_strict = true;
             rig.run(MS);
+            let before = rig.stage().batches.len();
             rig.fault(Fault::GeometryChanged(Some(landscape())));
             rig.stage().orientation = Some(Orientation::LandscapeLeft);
-            rig.stall(stall_us);
+            rig.sleep(stall_us);
             let crop = Crop {
                 left_px: 0,
                 top_px: 0,
@@ -748,6 +860,22 @@ fn rt_02_05_the_actor_hears_both_at_once() {
             let frame = turned(rig.next_frame());
             rig.stream(StreamEvent::FramePresented(frame));
             rig.stall(5 * MS);
+            let is_report = |event: &Event| {
+                let Event::Control { event, .. } = event else {
+                    return false;
+                };
+                matches!(event, ControlEvent::Observed(_))
+            };
+            let is_picture = |event: &Event| {
+                let Event::Stream { event, .. } = event else {
+                    return false;
+                };
+                matches!(event, StreamEvent::FramePresented(_))
+            };
+            let has_both = |(_, batch): &(u64, Vec<Event>)| {
+                batch.iter().any(is_report) && batch.iter().any(is_picture)
+            };
+            assert!(rig.stage().batches[before..].iter().any(has_both));
             rig.run(60 * S);
             let causes = rig.state().closing_causes();
             assert_eq!(rig.is_open(), is_enough, "{mode:?}: {causes:?}");

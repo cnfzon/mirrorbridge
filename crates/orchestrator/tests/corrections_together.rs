@@ -250,7 +250,7 @@ fn releases_fail(rig: &Rig, count: usize) {
 fn turns(rig: &mut Rig) {
     rig.fault(Fault::GeometryChanged(Some(landscape())));
     rig.stage().orientation = Some(Orientation::LandscapeLeft);
-    rig.stall(20 * MS);
+    rig.sleep(20 * MS);
     let frame = Frame {
         geometry_revision: 2,
         size: LANDSCAPE_FRAME,

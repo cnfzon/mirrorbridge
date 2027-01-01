@@ -606,10 +606,8 @@ impl Control {
             first_us.is_some_and(|at_us| now_us >= at_us.saturating_add(UNREAD_LIMIT_US))
         };
         news.events_lost = news.lost_events > 0 || (newer && slots.into_iter().any(is_old));
-        // A time from the future comes from another clock.
         let change = snapshot.geometry.latest.map(|event| event.observed_us);
-        let is_alone = changes == 1 && !news.events_lost;
-        news.geometry_us = change.filter(|at_us| is_alone && *at_us <= now_us);
+        news.geometry_us = change.filter(|_| changes == 1 && !news.events_lost);
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
         // that reports it still exists. A report that waited is as true as before.

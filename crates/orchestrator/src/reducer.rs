@@ -1857,12 +1857,9 @@ impl Step<'_> {
         if reading.is_late {
             is_changed = geometry.read_too_late(reading.metrics.take(), &around);
         }
-        let comparison = if is_changed {
-            Comparison::Changed
-        } else {
-            geometry.read_finished(&reading, &around, self.core.now_us)
-        };
-        self.geometry_compared(comparison);
+        if is_changed || !geometry.read_finished(&reading, &around, self.core.now_us) {
+            self.geometry_compared(Comparison::Changed);
+        }
     }
 
     /// The health part of the check that the state waits for. Whatever closes input counts at
@@ -2156,9 +2153,7 @@ impl Step<'_> {
                 self.s.geometry.reading_changed(self.core.now_us);
                 self.restart_geometry();
             }
-            Comparison::Followed | Comparison::Lost | Comparison::Returned => {
-                self.restart_geometry();
-            }
+            Comparison::Lost | Comparison::Returned => self.restart_geometry(),
         }
     }
 

@@ -219,6 +219,15 @@ impl Step<'_> {
         }
     }
 
+    /// Only a good check is missing for path A: the end was reported on this connection, and the
+    /// release after that has worked. Then this connection is worth more than any other one
+    /// (ADR-0028 and ADR-0032).
+    pub(super) fn completes_path_a(&self) -> bool {
+        self.s.recovery.clearing.is_some_and(|clearing| {
+            clearing.doubt == Some(Path::ReportedEnd) && clearing.released_us.is_some()
+        })
+    }
+
     /// The first check after the release has answered. If it did not end what the user
     /// confirmed, the answer is used up, and the user is asked again (ADR-0013, point 4).
     pub(super) fn answer_was_used(&mut self) {

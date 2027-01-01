@@ -129,7 +129,6 @@ fn answer_probe(sim: &mut Sim) {
 /// The end is reported and the release after it worked. The check loses one answer, and the next
 /// one would be good. ADR-0028 keeps this connection, because only it can prove the end.
 #[test]
-#[ignore = "CR-56, waits for a decision of the maintainer"]
 fn cr_56_one_lost_answer_does_not_give_up_path_a() {
     let mut rig = in_doubt(None, vec![]);
     rig.run(500 * MS);

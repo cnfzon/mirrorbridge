@@ -1953,12 +1953,21 @@ impl Step<'_> {
 
     /// A check gave no usable answer.
     ///
-    /// If it had to prove something, one failure is enough. A heartbeat may fail twice in a
-    /// row, unless the error itself says what is wrong: then it means the same as the error of
-    /// a command.
+    /// If it had to prove something, one failure is enough. Only the check that completes path A
+    /// may fail like a heartbeat, because no other connection could complete it (ADR-0032). A
+    /// heartbeat may fail twice in a row, unless the error itself says what is wrong: then it
+    /// means the same as the error of a command.
     fn check_failed(&mut self, failure: Failure, is_proof: bool) {
         self.s.control.retry.end_span();
         if is_proof {
+            let is_passing = matches!(
+                failure.kind,
+                ErrorKind::Transient | ErrorKind::Timeout | ErrorKind::Cancelled
+            );
+            if is_passing && self.completes_path_a() {
+                self.s.control.owes_proof = true;
+                return self.heartbeat_failed(failure);
+            }
             return self.control_failed(failure, Failed::Read, None);
         }
         match failure.kind {

@@ -19,7 +19,7 @@ use mirrorbridge_contracts::{
     Contact, ControlCommand, CoordinateMode, DeviceMetrics, NormalizedPoint, Orientation, Phase,
     Rotation,
 };
-use mirrorbridge_control::mock::Fault;
+use mirrorbridge_control::mock::{Fault, ScrollKind, TraceStep};
 use mirrorbridge_coord::{PhysicalPoint, PixelSize};
 use mirrorbridge_orchestrator::{
     admit, ClosingCause, CommandOutcome, Crop, Event, EvidenceSupport, Frame, OrientationRecords,
@@ -27,8 +27,8 @@ use mirrorbridge_orchestrator::{
 };
 use rig::{Method, Rig};
 use support::{
-    area, button, dpi, key, landscape, motion, portrait, scroll, E1_ON_REQUEST, LANDSCAPE_FRAME,
-    MS, NO_EVIDENCE, PORTRAIT_FRAME, VERSIONS,
+    area, button, capabilities, dpi, key, landscape, motion, portrait, scroll, E1_ON_REQUEST,
+    LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME, VERSIONS,
 };
 use Orientation::{LandscapeLeft, LandscapeRight, Portrait};
 
@@ -164,6 +164,20 @@ impl Scene {
         let mut stage = self.rig.stage();
         stage.orientation = Some(to);
         stage.metrics_are = Some(window(to));
+    }
+
+    /// The backend reports other abilities, on the same connection.
+    fn changes_mode(&mut self, mode: CoordinateMode) {
+        let mut new = capabilities(mode);
+        let now = self
+            .rig
+            .state()
+            .capability_revision()
+            .expect("a connection");
+        new.capability_revision = now + 1;
+        self.rig.fault(Fault::CapabilitiesChanged(Box::new(new)));
+        self.rig.settle();
+        self.mode = mode;
     }
 
     /// The phone turns, and the backend reports it.
@@ -687,7 +701,7 @@ fn a_relative_backend_opens_and_takes_no_position() {
         for place in POINTS {
             for (gesture, command) in scene.positions(place) {
                 if matches!(command, ControlCommand::Scroll { .. }) {
-                    continue; // It ignores the place.
+                    continue; // It ignores the place. See the next test.
                 }
                 let input = scene.rig.give(gesture, command.clone());
                 scene.rig.run(50 * MS);
@@ -699,5 +713,132 @@ fn a_relative_backend_opens_and_takes_no_position() {
         assert_eq!(scene.received(), received);
         scene.rig.begin(None, motion());
         assert_eq!(scene.received(), received + 1);
+    }
+}
+
+/// A wheel has no place (ADR-0010). So a scroll that carries one is sent, and the phone scrolls where
+/// its pointer is. The place moves nothing.
+#[test]
+fn a_relative_backend_scrolls_without_the_place() {
+    let mut scene = Scene::new(CoordinateMode::Relative);
+    scene.turns_once_or_twice(LandscapeLeft, LandscapeRight, Hears::AtOnce);
+    scene.rig.run(4 * S);
+    for (x, y) in POINTS {
+        scene
+            .rig
+            .begin(None, scroll(Some(NormalizedPoint { x, y })));
+        scene.rig.run(50 * MS);
+    }
+    let steps = scene
+        .rig
+        .phone()
+        .trace()
+        .into_iter()
+        .map(|entry| entry.step);
+    let moves =
+        steps.filter(|step| matches!(step, TraceStep::Scrolled(_) | TraceStep::PointerMoved));
+    let expected = vec![TraceStep::Scrolled(ScrollKind::Relative); POINTS.len()];
+    assert_eq!(moves.collect::<Vec<_>>(), expected);
+}
+
+/// What happens to the picture of the first turns before the backend can do positions again.
+const DISTURBANCES: [Option<Disturb>; 3] = [
+    None,
+    Some(|scene| {
+        let window = Some(area(800.0, 1_100.0));
+        scene.rig.ui(UiEvent::AreaChanged(window));
+    }),
+    Some(|scene| {
+        scene.rig.fault(Fault::Disconnect);
+        scene.rig.attempt(Subsystem::Control);
+    }),
+];
+type Disturb = fn(&mut Scene);
+
+/// A session had positions in landscape left. Then the backend has relative input only, and the phone
+/// turns to portrait and to another landscape. The state hears of each turn with its picture, which is
+/// enough for relative input. Returns with that.
+fn two_turns_without_positions(mode: CoordinateMode, last: Orientation) -> Scene {
+    let mut scene = Scene::new(mode);
+    scene.turns_once_or_twice(LandscapeLeft, LandscapeLeft, Hears::AtOnce);
+    scene.rig.run(10 * MS);
+    scene.shows_a_picture();
+    scene.rig.run(S);
+    scene.sends_every_position("the first direction");
+    scene.changes_mode(CoordinateMode::Relative);
+    scene.rig.run(S);
+    for to in [Portrait, last] {
+        scene.turns_once_or_twice(to, to, Hears::AtOnce);
+        scene.rig.run(3 * S);
+    }
+    scene
+}
+
+/// Relative input opened with the picture of a turn, and nobody read the phone. That may not cost a
+/// second picture when the backend can do positions again: one picture of the phone is enough then,
+/// as if relative input had waited for it. A static screen may never send another one.
+#[test]
+fn a_time_without_positions_costs_no_second_picture() {
+    for mode in WITH_POSITIONS {
+        for last in [LandscapeLeft, LandscapeRight] {
+            for (number, disturb) in DISTURBANCES.iter().enumerate() {
+                let mut scene = two_turns_without_positions(mode, last);
+                if let Some(disturb) = disturb {
+                    disturb(&mut scene);
+                    scene.rig.run(3 * S);
+                }
+                scene.changes_mode(mode);
+                scene.rig.run(3 * S);
+                scene.needs_the_next_picture(&format!("{last:?}, disturbance {number}"));
+            }
+        }
+    }
+}
+
+/// The same, and a picture from after the last report comes while there are no positions. It answers
+/// that report. After a half turn that nobody reports, the other direction has no explanation any
+/// more, so the picture on the screen gives no positions.
+#[test]
+fn a_picture_from_a_time_without_positions_explains_no_later_turn() {
+    for mode in WITH_POSITIONS {
+        for (number, disturb) in DISTURBANCES.iter().enumerate() {
+            for pictures in 1..=2 {
+                let mut scene = two_turns_without_positions(mode, LandscapeLeft);
+                for _ in 0..pictures {
+                    scene.shows_a_picture();
+                    scene.rig.run(S);
+                }
+                scene.turns(LandscapeRight);
+                if let Some(disturb) = disturb {
+                    disturb(&mut scene);
+                    scene.rig.run(3 * S);
+                }
+                scene.changes_mode(mode);
+                scene.rig.run(3 * S);
+                let context = format!("{pictures} pictures, disturbance {number}");
+                scene.needs_the_next_picture(&context);
+            }
+        }
+    }
+}
+
+/// The picture arrived in the very microsecond in which the state heard of the turn. It is not newer
+/// then, also not for a backend that gets its positions later.
+#[test]
+fn a_picture_from_the_microsecond_of_the_report_gives_no_positions_later() {
+    for mode in WITH_POSITIONS {
+        for disturb in DISTURBANCES {
+            let mut scene = Scene::new(CoordinateMode::Relative);
+            scene.pauses.heard_us = 0;
+            scene.turns_once_or_twice(LandscapeLeft, LandscapeRight, Hears::AtOnce);
+            scene.rig.run(S);
+            if let Some(disturb) = disturb {
+                disturb(&mut scene);
+                scene.rig.run(S);
+            }
+            scene.changes_mode(mode);
+            scene.rig.run(3 * S);
+            scene.needs_the_next_picture("the same microsecond");
+        }
     }
 }

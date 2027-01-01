@@ -756,9 +756,9 @@ const DISTURBANCES: [Option<Disturb>; 3] = [
 type Disturb = fn(&mut Scene);
 
 /// A session had positions in landscape left. Then the backend has relative input only, and the phone
-/// turns to portrait and to another landscape. The state hears of each turn with its picture, which is
-/// enough for relative input. Returns with that.
-fn two_turns_without_positions(mode: CoordinateMode, last: Orientation) -> Scene {
+/// turns to portrait and to a landscape. The state hears of each turn so much later than its picture
+/// arrived, and that is enough for relative input. Returns with that.
+fn two_turns_without_positions(mode: CoordinateMode, last: Orientation, heard_us: u64) -> Scene {
     let mut scene = Scene::new(mode);
     scene.turns_once_or_twice(LandscapeLeft, LandscapeLeft, Hears::AtOnce);
     scene.rig.run(10 * MS);
@@ -767,6 +767,7 @@ fn two_turns_without_positions(mode: CoordinateMode, last: Orientation) -> Scene
     scene.sends_every_position("the first direction");
     scene.changes_mode(CoordinateMode::Relative);
     scene.rig.run(S);
+    scene.pauses.heard_us = heard_us;
     for to in [Portrait, last] {
         scene.turns_once_or_twice(to, to, Hears::AtOnce);
         scene.rig.run(3 * S);
@@ -781,15 +782,18 @@ fn two_turns_without_positions(mode: CoordinateMode, last: Orientation) -> Scene
 fn a_time_without_positions_costs_no_second_picture() {
     for mode in WITH_POSITIONS {
         for last in [LandscapeLeft, LandscapeRight] {
-            for (number, disturb) in DISTURBANCES.iter().enumerate() {
-                let mut scene = two_turns_without_positions(mode, last);
-                if let Some(disturb) = disturb {
-                    disturb(&mut scene);
+            for heard_us in [0, 5 * MS] {
+                for (number, disturb) in DISTURBANCES.iter().enumerate() {
+                    let mut scene = two_turns_without_positions(mode, last, heard_us);
+                    if let Some(disturb) = disturb {
+                        disturb(&mut scene);
+                        scene.rig.run(3 * S);
+                    }
+                    scene.changes_mode(mode);
                     scene.rig.run(3 * S);
+                    let context = format!("{last:?}, {heard_us} us, disturbance {number}");
+                    scene.needs_the_next_picture(&context);
                 }
-                scene.changes_mode(mode);
-                scene.rig.run(3 * S);
-                scene.needs_the_next_picture(&format!("{last:?}, disturbance {number}"));
             }
         }
     }
@@ -803,7 +807,7 @@ fn a_picture_from_a_time_without_positions_explains_no_later_turn() {
     for mode in WITH_POSITIONS {
         for (number, disturb) in DISTURBANCES.iter().enumerate() {
             for pictures in 1..=2 {
-                let mut scene = two_turns_without_positions(mode, LandscapeLeft);
+                let mut scene = two_turns_without_positions(mode, LandscapeLeft, 5 * MS);
                 for _ in 0..pictures {
                     scene.shows_a_picture();
                     scene.rig.run(S);
@@ -839,6 +843,43 @@ fn a_picture_from_the_microsecond_of_the_report_gives_no_positions_later() {
             scene.changes_mode(mode);
             scene.rig.run(3 * S);
             scene.needs_the_next_picture("the same microsecond");
+        }
+    }
+}
+
+/// A report explains another direction once, for the snapshot that follows it. Then the phone makes a
+/// half turn that nobody reports, and something starts the barrier again before a check has read the
+/// phone. The reading has no explanation, so the picture on the screen gives no positions.
+#[test]
+fn a_report_explains_only_the_next_snapshot() {
+    for mode in WITH_POSITIONS {
+        for during in [mode, CoordinateMode::Relative] {
+            let mut scene = Scene::new(mode);
+            scene.turns_once_or_twice(LandscapeLeft, LandscapeLeft, Hears::AtOnce);
+            scene.rig.run(10 * MS);
+            scene.shows_a_picture();
+            scene.rig.run(S);
+            scene.sends_every_position("the first direction");
+            if during != mode {
+                scene.changes_mode(during);
+                scene.rig.run(S);
+            }
+            // The same picture again, and this time it is newer than the report.
+            scene.turns_and_reports(LandscapeLeft);
+            scene.rig.run(10 * MS);
+            scene.shows_a_picture();
+            scene.rig.run(200 * MS);
+            assert!(scene.rig.is_open(), "{during:?}");
+
+            scene.turns(LandscapeRight);
+            if during == mode {
+                let window = Some(area(800.0, 1_100.0));
+                scene.rig.ui(UiEvent::AreaChanged(window));
+            } else {
+                scene.changes_mode(mode);
+            }
+            scene.rig.run(S);
+            scene.needs_the_next_picture(&format!("{during:?} during the report"));
         }
     }
 }

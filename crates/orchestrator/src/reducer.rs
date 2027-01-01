@@ -1120,6 +1120,7 @@ impl Step<'_> {
                 return;
             }
         }
+        self.listen_to_the_phone(&event);
         match event {
             ControlEvent::Connected {
                 capabilities,
@@ -1853,6 +1854,32 @@ impl Step<'_> {
             self.s.control.set(ControlState::Recovering, None);
         }
         self.heartbeat_failed(failure);
+    }
+
+    /// Whatever else happens to this answer, what it says about the phone is remembered. A second
+    /// turn ends a barrier that relies on the picture of the first one (ADR-0034).
+    fn listen_to_the_phone(&mut self, event: &ControlEvent) {
+        let (metrics, orientations, asked_us) = match event {
+            ControlEvent::StateRead {
+                began_us,
+                result: Ok(reading),
+                ..
+            } => {
+                let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
+                (metrics, &reading.orientations, Some(*began_us))
+            }
+            ControlEvent::GeometryRead { reading, .. } => {
+                let metrics = reading.metrics.filter(|_| !reading.is_late);
+                (metrics, &reading.orientations, None)
+            }
+            _ => return,
+        };
+        let geometry = &mut self.s.geometry;
+        let ends_barrier = geometry.listen(metrics, orientations, asked_us, self.core.now_us);
+        let mode = self.s.control.mode();
+        if ends_barrier && mode.is_some_and(CoordinateMode::accepts_absolute) {
+            self.geometry_compared(Comparison::Changed);
+        }
     }
 
     /// The answer to a read of the barrier. If it came after its limit, it can only show that the

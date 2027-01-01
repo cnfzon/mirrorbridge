@@ -39,6 +39,8 @@ struct Story {
     mode: CoordinateMode,
     sender: BackendEventSender,
     receiver: BackendEventReceiver,
+    /// A report that the test has taken out of its batch.
+    report_later: Option<Event>,
 }
 
 impl Story {
@@ -51,6 +53,7 @@ impl Story {
             mode,
             sender,
             receiver,
+            report_later: None,
         }
     }
 
@@ -1028,6 +1031,38 @@ impl Story {
         story
     }
 
+    fn checks(&self) -> usize {
+        let is_check = |effect: &Effect| matches!(effect, Effect::ReadState { .. });
+        self.sim.count(is_check)
+    }
+
+    /// The check answers with a direction from this time. Later ones answer by themselves.
+    fn check_says(&mut self, began_us: u64, request_id: u64, observed_us: u64) {
+        self.sim.auto.read_state = true;
+        let mut reading = self.sim.state_reading();
+        for orientation in reading.orientations.iter_mut().flatten() {
+            orientation.observed_us = observed_us;
+        }
+        self.sim.control(ControlEvent::StateRead {
+            request_id,
+            began_us,
+            result: Ok(Box::new(reading)),
+        });
+    }
+
+    /// The same for the newest reading of the barrier.
+    fn barrier_hears(&mut self, observed_us: u64) {
+        let mut reading = self.sim.geometry_reading();
+        for orientation in reading.orientations.iter_mut().flatten() {
+            orientation.observed_us = observed_us;
+        }
+        let request_id = self.sim.geometry_request();
+        self.sim.control(ControlEvent::GeometryRead {
+            request_id,
+            reading,
+        });
+    }
+
     fn readings(&self) -> usize {
         let is_reading = |effect: &Effect| matches!(effect, Effect::ReadGeometry { .. });
         self.sim.count(is_reading)
@@ -1248,6 +1283,138 @@ fn checks_with_a_minimized_window_notice_a_second_turn() {
                 story.is_closed_until_the_next_picture(&context);
             } else {
                 story.is_right(&context);
+            }
+        }
+    }
+}
+
+/// Something has said "landscape left" after the turn, but nobody could use that answer. Then the
+/// phone makes a half turn that nobody reports. The answer is remembered, so the picture gives no
+/// positions.
+#[test]
+fn an_answer_that_nobody_can_use_still_tells_the_direction() {
+    type Answers = fn(&mut Story, Vec<Event>);
+    let ways: [(&str, Answers); 6] = [
+        ("the user drags the edge of the window", |story, events| {
+            story.sim.send_batch(events);
+            for step in 0..200 {
+                let window = Some(area(800.0, 1_000.0 + f64::from(step)));
+                story.sim.ui(UiEvent::AreaChanged(window));
+                story.sim.wait(16 * MS);
+                if step % 10 == 0 {
+                    story.sim.probe(0);
+                }
+            }
+            assert_eq!(story.readings(), 0, "no barrier could begin");
+        }),
+        ("a slow check", |story, events| {
+            story.sim.auto.read_state = false;
+            while story.checks() == 0 {
+                story.sim.run(10 * MS);
+            }
+            let (began_us, request_id) = story.sim.last_state_request();
+            story.sim.send_batch(events);
+            story.sim.wait(143 * MS);
+            story.check_says(began_us, request_id, story.sim.now);
+        }),
+        ("an old value for the barrier", |story, events| {
+            story.sim.send_batch(events);
+            story.sim.wait(55 * MS);
+            assert_eq!(story.readings(), 1);
+            let observed_us = story.sim.now - 10 * MS;
+            story.barrier_hears(observed_us);
+        }),
+        ("old values for the checks", |story, events| {
+            story.sim.ui(UiEvent::AreaChanged(None));
+            story.sim.send_batch(events);
+            story.sim.auto.read_state = false;
+            while story.checks() == 0 {
+                story.sim.run(10 * MS);
+            }
+            let (began_us, request_id) = story.sim.last_state_request();
+            story.check_says(began_us, request_id, began_us - MS);
+        }),
+        ("a check that brings new abilities", |story, events| {
+            story.sim.ui(UiEvent::AreaChanged(None));
+            story.sim.send_batch(events);
+            story.sim.auto.read_state = false;
+            while story.checks() == 0 {
+                story.sim.run(10 * MS);
+            }
+            story.sim.capabilities.capability_revision += 1;
+            let (began_us, request_id) = story.sim.last_state_request();
+            story.check_says(began_us, request_id, story.sim.now);
+        }),
+        ("a check before the report", |story, mut events| {
+            story.sim.ui(UiEvent::AreaChanged(None));
+            let report = events.remove(0);
+            story.sim.send_batch(events);
+            story.sim.run(900 * MS);
+            assert!(story.checks() > 0);
+            story.report_later = Some(report);
+        }),
+    ];
+    for (what, answers) in ways {
+        for mode in WITH_POSITIONS {
+            for turns_again in [false, true] {
+                let context = format!("{what}, second turn: {turns_again}");
+                let mut story = Story::new(mode);
+                let events = story.turn(LATER);
+                story.sim.clear();
+                story.sim.auto.read_geometry = false;
+                answers(&mut story, events);
+                if turns_again {
+                    story.turns_upside_down();
+                }
+                story.sim.auto.read_geometry = true;
+                if let Some(report) = story.report_later.take() {
+                    story.sim.send(report);
+                }
+                let window = Some(area(800.0, 1_200.0));
+                story.sim.ui(UiEvent::AreaChanged(window));
+                if story.readings() > 0 {
+                    let (request_id, reading) =
+                        (story.sim.geometry_request(), story.sim.geometry_reading());
+                    story.sim.control(ControlEvent::GeometryRead {
+                        request_id,
+                        reading,
+                    });
+                }
+                story.sim.run(2 * S);
+                if turns_again {
+                    story.is_closed_until_the_next_picture(&context);
+                } else {
+                    story.is_right(&context);
+                }
+            }
+        }
+    }
+}
+
+/// The picture is heard first, and its barrier gets answers without a direction, or from the old
+/// window. Then the report comes. The picture had its chance, so it does not count by its turn.
+#[test]
+fn a_barrier_in_vain_before_the_report_uses_the_picture_up() {
+    for mode in WITH_POSITIONS {
+        for answer in [Answer::OldWindow, Answer::Nothing] {
+            for answers in [1, 2] {
+                let context = format!("{answer:?}, {answers} answers");
+                let mut story = Story::new(mode);
+                let mut events = story.turn(LATER);
+                let report = events.remove(0);
+                story.sim.clear();
+                story.sim.auto.read_geometry = false;
+                story.sim.send_batch(events);
+                story.sim.wait(55 * MS);
+                for _ in 0..answers {
+                    let answer = story.answer(answer);
+                    story.sim.send(answer);
+                    story.sim.wait(5 * MS);
+                }
+                story.turns_upside_down();
+                story.sim.send(report);
+                story.sim.run(800 * MS);
+                story.is_closed_until_the_next_picture(&context);
             }
         }
     }

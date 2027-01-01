@@ -11,8 +11,8 @@ use mirrorbridge_contracts::{
     BackendKind, ControlError, CoordinateMode, Delivery, ErrorKind, Support,
 };
 use mirrorbridge_orchestrator::{
-    ClosingCause, ControlEvent, Effect, Event, PipelineHealth, Refusal, ReleaseOwner, StreamEvent,
-    TestCounter, UiEvent, UserEvent,
+    next_deadline, ClosingCause, ControlEvent, Effect, Event, PipelineHealth, Refusal,
+    ReleaseOwner, StreamEvent, TestCounter, UiEvent, UserEvent,
 };
 use rig::{Mark, Method, Rig};
 use support::{
@@ -305,20 +305,34 @@ fn a_counter_that_ends_while_something_is_pressed_leaves_an_owner() {
 }
 
 /// The transition that uses the last number up already says that a release is missing. Nobody has to
-/// wait for the next one.
+/// wait for the next one. Another geometry finds that out early in a transition, and a heartbeat that
+/// is due finds it out late.
 #[test]
 fn the_last_number_and_the_missing_release_are_one_transition() {
-    let mut sim = dragging();
-    sim.state = sim
-        .state
-        .clone()
-        .with_remaining(TestCounter::GeometryEpoch, 0);
-    sim.step(Event::Ui {
-        session_id: sim.session,
-        event: UiEvent::DpiChanged(dpi(144)),
-    });
-    assert!(!sim.is_open());
-    assert!(sim.has(ClosingCause::ReleasePending), "{:?}", sim.causes());
+    for counter in [TestCounter::GeometryEpoch, TestCounter::RequestId] {
+        let mut sim = dragging();
+        sim.state = sim.state.clone().with_remaining(counter, 0);
+        if counter == TestCounter::GeometryEpoch {
+            sim.step(Event::Ui {
+                session_id: sim.session,
+                event: UiEvent::DpiChanged(dpi(144)),
+            });
+        }
+        let end = sim.now + 2_000 * MS;
+        while sim.is_open() && sim.now < end {
+            let due_us = next_deadline(&sim.state).expect("a heartbeat");
+            sim.now = due_us.min(sim.now + 200 * MS);
+            if sim.now == due_us {
+                sim.step(Event::Tick);
+            } else {
+                sim.probe(0);
+            }
+        }
+        assert!(!sim.is_open(), "{counter:?}");
+        let causes = sim.causes();
+        assert!(!causes.contains(ClosingCause::StreamStale), "{counter:?}");
+        assert!(causes.contains(ClosingCause::ReleasePending), "{causes:?}");
+    }
 }
 
 /// The same for the last probe: once because the next one is due, and once because a key has to wait

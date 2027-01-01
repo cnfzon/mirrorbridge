@@ -19,7 +19,8 @@ use mirrorbridge_orchestrator::{
 };
 use rig::Rig;
 use support::{
-    area, landscape, metrics, portrait, scroll, size, tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
+    area, landscape, metrics, motion, portrait, scroll, size, tap, Sim, LANDSCAPE_FRAME, MS,
+    PORTRAIT_FRAME,
 };
 
 const S: u64 = 1_000 * MS;
@@ -961,6 +962,91 @@ fn a_window_that_turns_in_steps_is_right_with_the_next_picture() {
             }
         }
     }
+}
+
+/// The same in `Both`, where the relative part needs no orientation. It opens at once if the two
+/// sizes agree, and the next picture brings the positions.
+#[test]
+fn a_window_that_turns_in_steps_gets_its_positions_from_the_next_picture() {
+    type Change = fn(&mut Sim);
+    let steps: [(&str, Change); 2] = [
+        ("no orientation yet", |sim| sim.orientation = None),
+        ("the rotation is the old one", |sim| {
+            let turned = |metrics| DeviceMetrics {
+                rotation: Rotation::R90,
+                ..metrics
+            };
+            sim.metrics = sim.metrics.map(turned);
+        }),
+    ];
+    for (what, change) in steps {
+        for later_us in [1, 20 * MS] {
+            let mut story = Story::new(CoordinateMode::Both);
+            let events = story.turn(LATER);
+            let (metrics, orientation) = (story.sim.metrics, story.sim.orientation);
+            change(&mut story.sim);
+            story.sim.send_batch(events);
+            story.sim.wait(50 * MS);
+            let read_us = story.sim.now;
+            let epoch = story.sim.state.geometry().map(|s| s.geometry_epoch());
+            assert!(story.sim.is_open(), "{what}: {:?}", story.sim.causes());
+            assert_eq!(story.sim.validity(), Some(TransformValidity::Ambiguous));
+            story.sim.wait(MS);
+            let input = story.sim.submit(None, motion());
+            assert!(
+                story.sim.was_dispatched(input),
+                "{what}: {:?}",
+                story.sim.outcome(input)
+            );
+            story.sim.answer_command();
+            assert!(story.sim.accepts(None, tap()).is_err(), "no positions");
+            // A picture from the moment of the last reading changes nothing.
+            let received_us = read_us;
+            let old = Frame {
+                received_us,
+                ..story.sim.next_frame()
+            };
+            let old = story.stream(StreamEvent::FramePresented(old));
+            story.sim.send(old);
+            let same = story.sim.state.geometry().map(|s| s.geometry_epoch());
+            assert_eq!(same, epoch, "{what}");
+            (story.sim.metrics, story.sim.orientation) = (metrics, orientation);
+            story.sim.wait(later_us);
+            story.sim.frame();
+            assert!(!story.sim.is_open(), "{what}: another barrier");
+            story.sim.run(100 * MS);
+            story.is_right(what);
+            // That was the only one.
+            let epoch = story.sim.state.geometry().map(|s| s.geometry_epoch());
+            for _ in 0..10 {
+                story.sim.frame();
+                story.sim.run(20 * MS);
+            }
+            let same = story.sim.state.geometry().map(|s| s.geometry_epoch());
+            assert_eq!(same, epoch, "{what}");
+            story.rests();
+            story.is_right(what);
+        }
+    }
+}
+
+/// A backend that never knows the orientation gets one more barrier and not one for each picture.
+#[test]
+fn a_backend_without_an_orientation_gets_one_more_barrier() {
+    let mut story = Story::new(CoordinateMode::Both);
+    let events = story.turn(LATER);
+    story.sim.orientation = None;
+    story.sim.send_batch(events);
+    story.sim.run(60 * MS);
+    let mut epochs = vec![story.sim.state.geometry().map(|s| s.geometry_epoch())];
+    for _ in 0..20 {
+        story.sim.frame();
+        story.sim.run(100 * MS);
+        assert!(story.sim.is_open(), "{:?}", story.sim.causes());
+        epochs.push(story.sim.state.geometry().map(|s| s.geometry_epoch()));
+    }
+    epochs.dedup();
+    assert_eq!(epochs.len(), 2);
 }
 
 /// A picture arrives while the barrier still runs that began with the one before. The readings that

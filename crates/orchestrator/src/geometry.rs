@@ -433,6 +433,9 @@ pub(crate) struct Geometry {
     changed_us: u64,
     /// The running barrier began with a picture from before the report (ADR-0034).
     is_by_turn: bool,
+    /// Such a barrier could only open relative input, with its last reading at this time. The first
+    /// picture after that gets a barrier of its own, because the phone may have been turning still.
+    second_look_us: Option<u64>,
     step: Step,
     layout: Option<Layout>,
     /// The frame that the UI showed with this layout, or a newer one.
@@ -475,6 +478,7 @@ impl Geometry {
             },
             changed_us: now_us,
             is_by_turn: false,
+            second_look_us: None,
             step: Step::Waiting,
             layout: None,
             shown_frame: 0,
@@ -510,6 +514,7 @@ impl Geometry {
         self.snapshot = None;
         self.changed_us = now_us;
         self.is_by_turn = false;
+        self.second_look_us = None;
         self.step = Step::Waiting;
         self.layout = None;
         self.shown_frame = 0;
@@ -525,6 +530,7 @@ impl Geometry {
     pub fn stop(&mut self) {
         self.snapshot = None;
         self.is_by_turn = false;
+        self.second_look_us = None;
         self.step = Step::GivenUp;
     }
 
@@ -765,6 +771,15 @@ impl Geometry {
             self.require_new_frame(now_us);
             return true;
         }
+        let second_look_us = self.second_look_us.filter(|read_us| {
+            let frame = around.frame;
+            frame.is_some_and(|frame| frame.received_us > *read_us && self.is_current(frame))
+        });
+        if let Some(read_us) = second_look_us {
+            // Another reading is no surprise then, and only a picture after the last one shows it.
+            self.reading_changed(read_us);
+            return true;
+        }
         match self.step {
             Step::Waiting | Step::Committed | Step::GivenUp => false,
             Step::Interrupted => around.eligibility != StreamEligibility::Closed,
@@ -948,7 +963,7 @@ impl Geometry {
 
     /// Commits the snapshot if everything holds at this moment. Returns whether
     /// the picture and the control window disagree about the direction.
-    pub fn commit(&mut self, around: &Surroundings) -> Option<bool> {
+    pub fn commit(&mut self, around: &Surroundings, now_us: u64) -> Option<bool> {
         if self.step != Step::Complete {
             return None;
         }
@@ -977,6 +992,9 @@ impl Geometry {
         if let Some(turn) = self.turn.as_mut().filter(|_| self.has_report) {
             turn.has_report = true;
         }
+        let is_unsure = verdict.validity == TransformValidity::Ambiguous;
+        let has_half = is_unsure && self.reading.metrics.is_some();
+        self.second_look_us = (self.is_by_turn && has_half).then_some(now_us);
         self.doubt = None;
         self.has_report = false;
         self.phone_reported = false;

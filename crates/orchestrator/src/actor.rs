@@ -178,6 +178,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 check: None,
                 link: None,
                 may_hold_link: false,
+                is_broken: false,
                 answers: Vec::new(),
                 batch: Vec::new(),
                 turns: 0,
@@ -273,8 +274,6 @@ struct Current {
     longest_us: Option<u64>,
     /// The state gave up on the command.
     is_dropped: bool,
-    /// The backend did not even close its link in time. It is not used again.
-    is_broken: bool,
 }
 
 /// A health check that has ended, while its metrics are read.
@@ -303,6 +302,10 @@ struct Core<C, T, P> {
     link: Option<Link>,
     /// The backend was called to connect, and nobody has closed that since.
     may_hold_link: bool,
+    /// The backend did not close its link: it returned an error, or nothing in time. Nobody knows
+    /// what it still holds, so its object goes as soon as the call is gone, and the next
+    /// connection gets a new one. That is no proof that the phone released anything (ADR-0030).
+    is_broken: bool,
 
     /// Results of calls that the state does not know yet. They come before anything new
     /// starts.
@@ -811,7 +814,6 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             until_us,
             longest_us: longest.and_then(|(_, longest_us)| longest_us),
             is_dropped: false,
-            is_broken: false,
         });
         command
     }
@@ -858,9 +860,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             Purpose::Disconnect { .. } => {
                 self.disconnected(purpose);
-                if let Some(current) = &mut self.current {
-                    current.is_broken = true;
-                }
+                self.is_broken = true;
             }
             // The backend may hold half a link. The state closes it after a timeout, and whatever
             // else ends the attempt comes with a disconnect.
@@ -891,7 +891,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     /// The future of the call is gone. Returns whether the backend has to go too.
     fn end(&mut self) -> bool {
-        self.current.take().is_some_and(|current| current.is_broken)
+        self.current = None;
+        std::mem::take(&mut self.is_broken)
     }
 
     /// The call returned by itself.
@@ -901,7 +902,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             (Purpose::Release { .. }, Answer::Released(result)) => {
                 self.released(purpose, began_us, result);
             }
-            (Purpose::Disconnect { .. }, Answer::Disconnected) => self.disconnected(purpose),
+            (Purpose::Disconnect { .. }, Answer::Disconnected(result)) => {
+                self.is_broken = result.is_err();
+                self.disconnected(purpose);
+            }
             (Purpose::Connect { link, .. }, Answer::Connected(Ok(connection))) => {
                 let Connection {
                     capabilities,

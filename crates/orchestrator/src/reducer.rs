@@ -1293,7 +1293,10 @@ impl Step<'_> {
                     teardown.disconnected = true;
                 }
             }
-            ControlEvent::Disconnected => self.connection_ended(),
+            ControlEvent::Disconnected => {
+                self.s.control.link = Link::Closed;
+                self.connection_ended();
+            }
         }
     }
 
@@ -1645,12 +1648,13 @@ impl Step<'_> {
         control.void_check();
     }
 
-    /// The link is gone.
+    /// The connection is over. Its link is gone too, or [`Link::Open`] says that it may still
+    /// live. Then it is closed like the link of any other connection that failed (ADR-0030).
     fn connection_ended(&mut self) {
-        self.s.control.link = Link::Closed;
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
-        if let Some(teardown) = &mut self.s.teardown {
+        let is_gone = self.s.control.link == Link::Closed;
+        if let Some(teardown) = self.s.teardown.as_mut().filter(|_| is_gone) {
             teardown.disconnect_requested = true;
             teardown.disconnected = true;
         }
@@ -1701,6 +1705,9 @@ impl Step<'_> {
         if news.ended {
             // A repeated read of the same end changes nothing.
             if self.s.control.link == Link::Open {
+                if !news.is_silent {
+                    self.s.control.link = Link::Closed;
+                }
                 self.connection_ended();
             }
             return;

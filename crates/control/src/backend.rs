@@ -59,6 +59,12 @@ pub trait ControlBackend: Send + Sync {
     async fn release_all(&mut self) -> Result<(), ControlError>;
 
     /// Closes the connection and its event sender. Safe to repeat.
+    ///
+    /// `Ok` means that nothing of the connection is left, and the same object may connect again.
+    /// After an error nobody knows what it still holds. The caller drops the object then and
+    /// never uses it again, as after a call that did not return in time. So dropping it must end
+    /// everything that it does by itself. Neither the error nor the drop says that the phone
+    /// released what was pressed (ADR-0030).
     async fn disconnect(&mut self) -> Result<(), ControlError>;
 
     /// Hands over the event receiver of the current connection, once.

@@ -122,6 +122,9 @@ struct Seen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct News {
     pub ended: bool,
+    /// Only the channel has ended, and the backend never said that the link has. So it may still
+    /// live, and somebody has to close it (ADR-0030).
+    pub is_silent: bool,
     pub authorization_lost: bool,
     /// The phone was locked at this time or, if it is unlocked again, before it.
     pub locked_us: Option<u64>,
@@ -516,14 +519,15 @@ impl Control {
             }
         };
         let seen = &mut self.seen;
+        // `Disconnected` is final, so it counts in every read.
+        let is_reported = fresh(&snapshot.connection, &mut seen.connection) > 0
+            || snapshot
+                .connection
+                .latest
+                .is_some_and(|event| event.belongs_to(session_id, epoch));
         let mut news = News {
-            // `Disconnected` is final, so it counts in every read.
-            ended: fresh(&snapshot.connection, &mut seen.connection) > 0
-                || snapshot.closed
-                || snapshot
-                    .connection
-                    .latest
-                    .is_some_and(|event| event.belongs_to(session_id, epoch)),
+            ended: is_reported || snapshot.closed,
+            is_silent: !is_reported,
             authorization_lost: fresh(&snapshot.authorization, &mut seen.authorization) > 0,
             geometry: fresh(&snapshot.geometry, &mut seen.geometry) > 0,
             ..News::default()

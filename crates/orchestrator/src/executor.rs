@@ -246,8 +246,9 @@ pub(crate) struct Connection {
 /// What a call returned.
 pub(crate) enum Answer {
     Released(Result<(), Failure>),
-    /// Whether it worked or not, the link is not used again.
-    Disconnected,
+    /// Whether it worked or not, the link is not used again. If it did not, neither is the backend
+    /// object (ADR-0030).
+    Disconnected(Result<(), Failure>),
     Connected(Result<Connection, Failure>),
     Executed(Result<CommandAck, ControlError>),
     /// Boxed, because the abilities are large.
@@ -271,8 +272,8 @@ pub(crate) async fn perform(
             Answer::Released(result.map_err(|error| Failure::from(&error)))
         }
         Purpose::Disconnect { .. } => {
-            let _ = backend.disconnect().await;
-            Answer::Disconnected
+            let result = backend.disconnect().await;
+            Answer::Disconnected(result.map_err(|error| Failure::from(&error)))
         }
         Purpose::Connect { link, .. } => {
             let context = ConnectContext {

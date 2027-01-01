@@ -290,7 +290,6 @@ fn cr_60_one_lost_probe_request_does_not_end_all_probes() {
 /// The event channel closes, and the link does not. ADR-0004 treats that as `Disconnected`, but
 /// nobody has told the backend. The key stays down, and no later `connect` can work.
 #[test]
-#[ignore = "CR-61, waits for a decision of the maintainer"]
 fn cr_61_a_link_with_a_closed_channel_is_disconnected() {
     let mut rig = Rig::active(CoordinateMode::Both, |_| {});
     rig.begin(None, key(true));
@@ -306,7 +305,6 @@ fn cr_61_a_link_with_a_closed_channel_is_disconnected() {
 
 /// `disconnect()` fails once. The state counts the link as closed, and the backend does not.
 #[test]
-#[ignore = "CR-61, waits for a decision of the maintainer"]
 fn cr_61_a_disconnect_that_fails_once_does_not_end_control() {
     let mut rig = Rig::active(CoordinateMode::Both, |_| {});
     let error = || Err(ControlError::not_sent(ErrorKind::Timeout));

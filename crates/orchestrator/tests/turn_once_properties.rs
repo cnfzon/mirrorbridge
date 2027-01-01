@@ -8,9 +8,9 @@
 //! presentation takes time.
 //!
 //! G5, as long as this picture is on the screen: from the moment in which the state hears of the
-//! turn, nothing gives positions. Not an answer of the phone, not a barrier that begins again, not a
-//! new connection, and not a backend that had relative input only. Before that, no position uses the
-//! other direction after an answer has said "landscape left".
+//! turn, nothing opens input, in any mode. Not an answer of the phone, not a barrier that begins
+//! again, not a new connection, and not a backend that had relative input only. Before that, no
+//! position uses the other direction after an answer has said "landscape left".
 //!
 //! G6: when the disturbances are over, one more picture opens input with the right direction.
 //! `RETRY_CASES` and `RETRY_SEED` change the number of cases and the seed.
@@ -476,13 +476,13 @@ impl World {
         let Some(snapshot) = self.sim.state.geometry().copied() else {
             return Ok(());
         };
+        prop_assert!(self.heard_us.is_none(), "a picture from before the report");
         let epoch = snapshot.geometry_epoch();
         if snapshot.validity() != TransformValidity::Valid || self.valid_epoch == Some(epoch) {
             return Ok(());
         }
         let is_wrong = snapshot.orientation() != Some(Orientation::LandscapeLeft);
         prop_assert!(!is_wrong || !self.was_left, "the other direction was read");
-        prop_assert!(self.heard_us.is_none(), "a picture from before the report");
         self.valid_epoch = Some(epoch);
         self.had_positions = true;
         Ok(())

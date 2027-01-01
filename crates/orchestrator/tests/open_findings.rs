@@ -405,12 +405,13 @@ fn cr_66_a_late_loop_does_not_blame_a_probe_that_was_never_sent() {
 /// picture came, and the backend says so, but the state hears both in the same moment. ADR-0005
 /// asks for a picture from after the change. It compares with the time of hearing instead.
 ///
-/// **Met for `Relative`, and not met for `Both` and `Absolute`.** With positions, input waits for the
-/// next picture, because a half turn that nobody reports would look the same (CR-67A, ADR-0035). So
-/// this test has to fail at `Both`. It is no proof that RT-02-05 is met, and it turns red as soon as
-/// somebody opens input there again. The safety that took its place is in `stale_picture.rs`.
+/// **Not met in any mode.** Input waits for the next picture, because a half turn that nobody reports
+/// would look the same (CR-67A). ADR-0034 met this contract, and ADR-0035 withdrew it, for relative
+/// input too (CR-67B). So this test has to fail, at its first mode. It is no proof that RT-02-05 is
+/// met, and it turns red as soon as somebody opens input there again. The safety that took its place
+/// is in `stale_picture.rs`, for every mode.
 #[test]
-#[should_panic(expected = "Both: {GeometryPending}")]
+#[should_panic(expected = "Relative: {GeometryPending}")]
 fn cr_67_the_picture_of_a_turn_counts_when_the_report_is_heard_with_it() {
     for mode in [CoordinateMode::Relative, CoordinateMode::Both] {
         let mut sim = Sim::active(mode);

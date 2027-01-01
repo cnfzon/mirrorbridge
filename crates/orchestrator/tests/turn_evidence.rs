@@ -2,14 +2,15 @@
 //! phone.
 //!
 //! Four times belong to one turn: when the backend saw it, when the state heard of that, when the
-//! picture arrived, and when it was presented. A picture from between the first two opens relative
-//! input. It never gives positions, because a second turn can hide behind it (CR-67A). So every case
-//! in which it proves the first turn ends with [`Story::shows_the_turn`], which says what follows.
+//! picture arrived, and when it was presented. ADR-0034 let a picture from between the first two open
+//! input. A second turn can hide behind such a picture (CR-67A), so ADR-0035 withdrew that, and input
+//! waits for a picture from after the state heard of the turn, in every mode. A case in which the
+//! picture proves the first turn ends with [`Story::shows_the_turn`], which says what follows.
 //!
 //! Some tests tell the same story with and without a second turn that an answer of the phone gives
-//! away. With positions, both end alike since ADR-0035: closed until the next picture. These tests hold
-//! that result. They do not show any more that the second turn was noticed, because nothing depends on
-//! it. Mock data and virtual time only.
+//! away, or with and without a piece of the evidence. Both end alike now: closed until the next
+//! picture. These tests hold that result. They do not show any more that the difference was noticed,
+//! because nothing depends on it. Mock data and virtual time only.
 
 #[path = "support/rig.rs"]
 mod rig;
@@ -222,18 +223,15 @@ impl Story {
 }
 
 impl Story {
-    /// The picture turned after the change that the backend saw, and nothing speaks against it. So
-    /// relative input is open. Positions wait for the next picture, because the phone could have
-    /// turned again without a report, and everything would look the same (ADR-0035).
+    /// The picture turned after the change that the backend saw, and nothing speaks against it. Input
+    /// waits for the next picture all the same, because the phone could have turned again without a
+    /// report, and everything would look the same (ADR-0035).
     ///
-    /// The contract asks for positions too (RT-02-05). That is not met, see `open_findings.rs`.
+    /// The contract asks for input with this picture (RT-02-05). That is not met, see
+    /// `open_findings.rs`.
     #[track_caller]
     fn shows_the_turn(&mut self, context: &str) {
-        if self.mode == CoordinateMode::Relative {
-            self.is_right(context);
-        } else {
-            self.is_closed_until_the_next_picture(context);
-        }
+        self.is_closed_until_the_next_picture(context);
     }
 }
 
@@ -357,8 +355,8 @@ fn the_picture_has_to_come_after_the_change() {
     }
 }
 
-/// The report can also come when the picture was already in use. It closes input, and the same
-/// picture opens it again. A report that nobody read for a second counts as lost (ADR-0004).
+/// The report can also come when the picture was already in use. It closes input until the next
+/// picture. A report that nobody read for a second counts as lost (ADR-0004), with the same result.
 #[test]
 fn a_report_that_comes_late() {
     for mode in MODES {
@@ -651,17 +649,20 @@ fn another_connection_or_stream_has_no_such_evidence() {
 #[test]
 fn the_same_turn_explains_no_second_report() {
     for mode in MODES {
-        let mut story = Story::new(mode);
-        let seen_us = story.sim.now;
-        let events = story.turn(LATER);
-        story.sim.send_batch(events);
-        story.sim.run(300 * MS);
-        story.shows_the_turn("the first report");
-        story.sees_change(seen_us + 1);
-        let report = story.report();
-        story.sim.send(report);
-        story.rests();
-        story.is_closed_until_the_next_picture("the second report");
+        for is_old in [true, false] {
+            let mut story = Story::new(mode);
+            let seen_us = story.sim.now;
+            let events = story.turn(LATER);
+            story.sim.send_batch(events);
+            story.sim.run(300 * MS);
+            story.shows_the_turn("the first report");
+            let again_us = if is_old { seen_us + 1 } else { story.sim.now };
+            story.sees_change(again_us);
+            let report = story.report();
+            story.sim.send(report);
+            story.rests();
+            story.is_closed_until_the_next_picture("the second report");
+        }
     }
 }
 
@@ -1315,10 +1316,10 @@ fn a_barrier_that_begins_again_needs_the_next_picture() {
     }
 }
 
-/// Without positions, nothing depends on the direction. So a window that is resized while the
-/// barrier runs does not close relative input on a static screen.
+/// Relative input has no other rule. A window that is resized while the barrier waits does not make
+/// the picture of the turn newer.
 #[test]
-fn relative_input_may_use_the_picture_of_a_turn_again() {
+fn relative_input_cannot_use_the_picture_of_a_turn_again() {
     let mut story = Story::new(CoordinateMode::Relative);
     let events = story.turn(LATER);
     story.sim.auto.present = false;
@@ -1329,26 +1330,25 @@ fn relative_input_may_use_the_picture_of_a_turn_again() {
         story.sim.ui(UiEvent::AreaChanged(window));
     }
     story.sim.auto.present = true;
-    story.sim.run(300 * MS);
-    story.is_right("resized");
+    story.rests();
+    story.is_closed_until_the_next_picture("resized");
 }
 
-/// The picture of the turn is enough for now, and the barrier waits for a current one (ADR-0035). That
-/// one changes nothing that the user could notice: the geometry keeps its number, a button stays down,
-/// and nothing is released. The window is asked to show the layout once more, and only once.
+/// After the turn and its next picture, more pictures change nothing that the user could notice: the
+/// geometry keeps its number, a button stays down, and nothing is released. The window is asked only
+/// once to show the layout.
 #[test]
-fn a_current_picture_does_not_interrupt_relative_input() {
+fn more_pictures_do_not_interrupt_relative_input() {
     let mut story = Story::new(CoordinateMode::Relative);
     let events = story.turn(LATER);
     story.sim.clear();
     story.sim.send_batch(events);
     let asked = |effect: &Effect| matches!(effect, Effect::PresentGeometry(_));
     story.rests();
-    assert_eq!(
-        story.sim.count(asked),
-        1,
-        "nothing goes on without a picture"
-    );
+    assert_eq!(story.sim.count(asked), 0, "the picture of the turn");
+    story.sim.frame();
+    story.sim.run(300 * MS);
+    assert_eq!(story.sim.count(asked), 1, "the next picture");
     let snapshot = *story.sim.state.geometry().expect("relative input is open");
     let down = story.sim.submit(Some(7), button(true));
     assert!(story.sim.was_dispatched(down));
@@ -1359,60 +1359,49 @@ fn a_current_picture_does_not_interrupt_relative_input() {
         story.sim.run(300 * MS);
         assert_eq!(story.sim.state.geometry(), Some(&snapshot));
     }
-    assert_eq!(story.sim.count(asked), 1);
+    assert_eq!(story.sim.count(asked), 0);
     let released = |effect: &Effect| matches!(effect, Effect::Release { .. });
     assert_eq!(story.sim.count(released), 0);
     let up = story.sim.submit(Some(7), button(false));
     assert!(story.sim.was_dispatched(up), "the button was still down");
 }
 
-/// What is enough for now stays enough when the window changes, and not when control connects again.
-/// Then relative input waits for a current picture too, as before ADR-0034.
+/// The picture from after the report serves relative input again and again, when the window changes
+/// and when control connects again. The picture of the turn does neither.
 #[test]
-fn what_is_enough_for_now_ends_with_its_connection() {
-    for (reconnects, is_open) in [(false, true), (true, false)] {
-        let mut story = Story::new(CoordinateMode::Relative);
-        let events = story.turn(LATER);
-        story.sim.send_batch(events);
-        story.sim.run(300 * MS);
-        story.is_right("the picture of the turn");
-        if reconnects {
-            let end = story.is_disconnected();
-            story.sim.send(end);
-            story.sim.attempt(Subsystem::Control);
-        } else {
-            let window = Some(area(800.0, 1_100.0));
-            story.sim.ui(UiEvent::AreaChanged(window));
-            let window = Some(area(800.0, 1_200.0));
-            story.sim.ui(UiEvent::AreaChanged(window));
-        }
-        story.rests();
-        if is_open {
-            story.is_right("resized");
-        } else {
-            story.is_closed_until_the_next_picture("another connection");
+fn relative_input_keeps_a_current_picture() {
+    for reconnects in [false, true] {
+        for is_current in [false, true] {
+            let mut story = Story::new(CoordinateMode::Relative);
+            let events = story.turn(LATER);
+            story.sim.send_batch(events);
+            story.sim.run(300 * MS);
+            if is_current {
+                story.shows_the_turn("the turn");
+            }
+            if reconnects {
+                let end = story.is_disconnected();
+                story.sim.send(end);
+                story.sim.attempt(Subsystem::Control);
+            } else {
+                for height in [1_100.0, 1_200.0] {
+                    let window = Some(area(800.0, height));
+                    story.sim.ui(UiEvent::AreaChanged(window));
+                }
+            }
+            story.rests();
+            let context = format!("reconnects: {reconnects}, a current picture: {is_current}");
+            if is_current {
+                story.is_right(&context);
+            } else {
+                story.is_closed_until_the_next_picture(&context);
+            }
         }
     }
 }
 
-/// The same report again, and the picture has not turned for it. So it is not even enough for now.
-#[test]
-fn one_turn_is_enough_for_now_only_once() {
-    let mut story = Story::new(CoordinateMode::Relative);
-    let events = story.turn(LATER);
-    story.sim.send_batch(events);
-    story.sim.run(300 * MS);
-    story.is_right("the picture of the turn");
-    story.sees_change(story.sim.now);
-    let report = story.report();
-    story.sim.send(report);
-    story.rests();
-    story.is_closed_until_the_next_picture("the second report");
-}
-
-/// Relative input opened with the picture of a turn, and nobody has read the phone. Then the
-/// backend can do positions. They need a picture from after the report, as if it had been heard
-/// before the picture.
+/// Relative input waits with the picture of a turn, and nobody has read the phone. Then the backend
+/// can do positions. They need a picture from after the report too.
 #[test]
 fn positions_that_come_later_need_the_next_picture() {
     for next in WITH_POSITIONS {
@@ -1422,7 +1411,7 @@ fn positions_that_come_later_need_the_next_picture() {
             let events = story.turn(LATER);
             story.sim.send_batch(events);
             story.sim.run(300 * MS);
-            story.is_right(&context);
+            assert!(!story.sim.is_open(), "{context}");
             story.turns_upside_down();
             story.sim.run(5 * S);
 
@@ -1785,14 +1774,16 @@ fn a_picture_from_the_time_of_the_report_is_not_newer() {
     }
 }
 
-/// Two checks differ while a barrier without positions waits for its picture. Nothing depends on
-/// the direction, so the barrier goes on.
+/// Two checks differ while a barrier without positions waits for the layout of a current picture.
+/// Nothing depends on the direction, so the barrier goes on.
 #[test]
 fn a_second_turn_does_not_stop_relative_input() {
     let mut story = Story::new(CoordinateMode::Relative);
     let events = story.turn(LATER);
     story.sim.auto.present = false;
     story.sim.send_batch(events);
+    story.sim.wait(5 * MS);
+    story.sim.frame();
     story.sim.run(900 * MS);
     let request = story.sim.presentation();
     story.turns_upside_down();
@@ -2070,13 +2061,12 @@ fn a_new_connection_has_not_heard_of_everything() {
 
 // --- The actor and the mock ----------------------------------------------------------------------
 
-/// The actor hears the report of the mock and the picture in one turn of its loop.
+/// The actor hears the report of the mock and the picture in one turn of its loop. That picture is not
+/// enough in any mode, and the next one is (ADR-0035).
 #[test]
 fn rt_02_05_the_actor_hears_both_at_once() {
     for mode in MODES {
-        // The picture of the turn is enough without positions (ADR-0035).
-        let has_no_positions = mode == CoordinateMode::Relative;
-        for (stall_us, is_enough) in [(LATER, has_no_positions), (0, false)] {
+        for stall_us in [LATER, 0] {
             let mut rig = Rig::active(mode, |_| {});
             rig.is_strict = true;
             rig.run(MS);
@@ -2115,14 +2105,12 @@ fn rt_02_05_the_actor_hears_both_at_once() {
             };
             assert!(rig.stage().batches[before..].iter().any(has_both));
             rig.run(60 * S);
+            assert!(!rig.is_open(), "{mode:?}, {stall_us} us");
+            let frame = turned(rig.next_frame());
+            rig.stream(StreamEvent::FramePresented(frame));
+            rig.run(300 * MS);
             let causes = rig.state().closing_causes();
-            assert_eq!(rig.is_open(), is_enough, "{mode:?}: {causes:?}");
-            if !is_enough {
-                let frame = turned(rig.next_frame());
-                rig.stream(StreamEvent::FramePresented(frame));
-                rig.run(300 * MS);
-                assert!(rig.is_open(), "{mode:?}");
-            }
+            assert!(rig.is_open(), "{mode:?}: {causes:?}");
             let snapshot = *rig.state().geometry().expect("a snapshot");
             assert_eq!(snapshot.frame_size(), LANDSCAPE_FRAME);
             let command = if mode == CoordinateMode::Relative {

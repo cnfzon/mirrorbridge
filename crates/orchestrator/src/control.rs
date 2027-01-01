@@ -133,8 +133,6 @@ pub(crate) struct News {
     pub unlocked_us: Option<u64>,
     pub capabilities: Option<u64>,
     pub geometry: bool,
-    /// When the backend saw that change, if it is the only one and nothing is missing.
-    pub geometry_us: Option<u64>,
     pub events_lost: bool,
     /// What the snapshot newly says about the end of the command that runs or is in doubt.
     pub end: EndReport,
@@ -562,10 +560,9 @@ impl Control {
             ended: is_reported || snapshot.closed,
             is_silent: !is_reported,
             authorization_lost: fresh(&snapshot.authorization, &mut seen.authorization) > 0,
+            geometry: fresh(&snapshot.geometry, &mut seen.geometry) > 0,
             ..News::default()
         };
-        let changes = fresh(&snapshot.geometry, &mut seen.geometry);
-        news.geometry = changes > 0;
         let locks = fresh(&snapshot.lock, &mut seen.lock);
         if locks > 0 {
             let latest = snapshot.lock.latest;
@@ -606,8 +603,6 @@ impl Control {
             first_us.is_some_and(|at_us| now_us >= at_us.saturating_add(UNREAD_LIMIT_US))
         };
         news.events_lost = news.lost_events > 0 || (newer && slots.into_iter().any(is_old));
-        let change = snapshot.geometry.latest.map(|event| event.observed_us);
-        news.geometry_us = change.filter(|_| changes == 1 && !news.events_lost);
         // `proves_end_of` knows only the snapshot. The rest is known here: the
         // event was not processed before, no event is missing, and the connection
         // that reports it still exists. A report that waited is as true as before.

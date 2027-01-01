@@ -197,11 +197,6 @@ fn class(width: f64, height: f64) -> Option<bool> {
     (width != height).then_some(width > height)
 }
 
-/// The same for a picture.
-fn direction_of(size: PixelSize) -> Option<bool> {
-    class(f64::from(size.width_px), f64::from(size.height_px))
-}
-
 const fn is_landscape(orientation: Orientation) -> bool {
     matches!(
         orientation,
@@ -277,10 +272,6 @@ impl PhoneGeometry {
         }
     }
 
-    fn is_complete(&self) -> bool {
-        self.metrics.is_some() && self.orientation.is_some()
-    }
-
     fn is_landscape(&self) -> Option<bool> {
         self.metrics.and_then(|m| class(m.width_pt, m.height_pt))
     }
@@ -330,11 +321,6 @@ impl Surroundings<'_> {
     fn needs_transform(&self) -> bool {
         self.mode.is_some_and(CoordinateMode::accepts_absolute)
     }
-
-    /// The backend is known, and it takes no positions. So nothing depends on the direction.
-    fn has_no_positions(&self) -> bool {
-        self.mode.is_some() && !self.needs_transform()
-    }
 }
 
 /// What the barrier needs from outside.
@@ -378,57 +364,6 @@ enum Step {
     Committed,
 }
 
-/// The picture turned between portrait and landscape (ADR-0034). It explains one report.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Turn {
-    /// When the first picture with the new shape arrived.
-    arrived_us: u64,
-    /// A snapshot was committed after the backend had reported a change, so this turn belongs to
-    /// that one.
-    has_report: bool,
-}
-
-/// Why the picture on the screen may be older than the phone.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Doubt {
-    /// Only a frame that arrives after this time shows the phone.
-    Since(u64),
-    /// The backend has reported one change since the last snapshot, and it said when it saw it. A
-    /// picture that turned after `after_us` shows it too, which is enough without positions.
-    Reported { after_us: u64, heard_us: u64 },
-}
-
-impl Doubt {
-    const fn heard_us(self) -> u64 {
-        let (Self::Since(heard_us) | Self::Reported { heard_us, .. }) = self;
-        heard_us
-    }
-}
-
-/// A value that was read from the phone, and the time that it is from.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Said<T> {
-    value: T,
-    from_us: u64,
-}
-
-impl<T: Copy + PartialEq> Said<T> {
-    /// The phone has turned more than once between the two. Either both are portrait or both are
-    /// landscape, and they differ. Or the older one still was from before the turn, although the
-    /// turn was known for a while (`quiet_us`).
-    fn has_turned_again(
-        older: Option<Self>,
-        newer: Option<Self>,
-        is_landscape: impl Fn(T) -> Option<bool>,
-        quiet_us: impl Fn(Option<bool>) -> u64,
-    ) -> bool {
-        older.zip(newer).is_some_and(|(older, newer)| {
-            let (before, after) = (is_landscape(older.value), is_landscape(newer.value));
-            older.value != newer.value && (before == after || older.from_us >= quiet_us(after))
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
     content: PhysicalRect,
@@ -445,24 +380,14 @@ pub(crate) struct Geometry {
     revision: u64,
     /// Size and crop of the newest frame of this stream epoch.
     shape: Option<(PixelSize, Crop)>,
-    /// The last turn of the picture in this stream epoch.
-    turn: Option<Turn>,
-    /// The picture of the phone may have changed. Stays until a snapshot is committed with a current
-    /// picture.
-    doubt: Option<Doubt>,
-    /// The backend reported something since the last snapshot, with or without a time. Or nobody
-    /// listened to it for a while, so it could not.
-    has_report: bool,
-    /// The control side reported a change since the last snapshot with a current picture, so a
-    /// different reading is no surprise.
+    /// A frame must have arrived after this time, because the picture of the phone
+    /// may have changed. Stays until a snapshot is committed.
+    frame_after_us: Option<u64>,
+    /// The control side reported a change since the last snapshot, so a different
+    /// reading is no surprise.
     phone_reported: bool,
     /// The phone as it was read last. Kept over a control reconnect.
     known: PhoneGeometry,
-    /// The last values that anything has read, also those that nobody could use.
-    last_metrics: Option<Said<DeviceMetrics>>,
-    last_orientation: Option<Said<Orientation>>,
-    /// When two of them contradicted each other.
-    turned_again_us: u64,
     /// Fresh values of the running barrier.
     reading: PhoneGeometry,
     /// Everything that the running barrier has heard, also too late. Two of its answers that
@@ -470,12 +395,6 @@ pub(crate) struct Geometry {
     heard: PhoneGeometry,
 
     changed_us: u64,
-    /// The running barrier began with a picture that only its turn makes count (ADR-0034), so the
-    /// backend takes no positions (ADR-0035). The time is when the state heard of the change.
-    by_turn: Option<u64>,
-    /// A picture that arrived at this time or before is never current. It counted by its turn, or
-    /// something had read a second turn.
-    positions_after_us: u64,
     step: Step,
     layout: Option<Layout>,
     /// The frame that the UI showed with this layout, or a newer one.
@@ -500,17 +419,12 @@ impl Geometry {
             dpi: None,
             revision: 0,
             shape: None,
-            turn: None,
-            doubt: None,
-            has_report: false,
+            frame_after_us: None,
             phone_reported: false,
             known: PhoneGeometry {
                 metrics: None,
                 orientation: None,
             },
-            last_metrics: None,
-            last_orientation: None,
-            turned_again_us: 0,
             reading: PhoneGeometry {
                 metrics: None,
                 orientation: None,
@@ -520,8 +434,6 @@ impl Geometry {
                 orientation: None,
             },
             changed_us: now_us,
-            by_turn: None,
-            positions_after_us: 0,
             step: Step::Waiting,
             layout: None,
             shown_frame: 0,
@@ -556,7 +468,6 @@ impl Geometry {
         self.epoch = epoch;
         self.snapshot = None;
         self.changed_us = now_us;
-        self.end_turn();
         self.step = Step::Waiting;
         self.layout = None;
         self.shown_frame = 0;
@@ -571,77 +482,34 @@ impl Geometry {
     /// Stops for good, because no further epoch exists.
     pub fn stop(&mut self) {
         self.snapshot = None;
-        self.by_turn = None;
         self.step = Step::GivenUp;
-    }
-
-    /// The barrier ends or begins again. If it relied on the turn of a picture, that picture is never
-    /// current, also not after the backend gains positions: nobody can tell whether the phone has
-    /// turned again since. The next one has to be newer than the report.
-    fn end_turn(&mut self) {
-        if let Some(heard_us) = self.by_turn.take() {
-            self.positions_after_us = self.positions_after_us.max(heard_us);
-        }
     }
 
     /// The picture of the phone may have changed. Only a frame that arrives after
     /// this moment shows it.
     pub fn require_new_frame(&mut self, now_us: u64) {
-        self.doubt = Some(Doubt::Since(now_us));
+        self.frame_after_us = Some(now_us);
     }
 
-    /// The control side reported that the size or the orientation changed. If the backend saw one
-    /// change, at `seen_us`, and this is the first report since the last snapshot, a picture that
-    /// turned after that time shows it as well (ADR-0034). Only relative input may use that (ADR-0035).
-    pub fn phone_changed(&mut self, now_us: u64, seen_us: Option<u64>) {
-        self.phone_reported = true;
-        // Something may have read a second turn already. Or the running barrier has an answer that
-        // gives no direction, so this picture had its chance.
-        let is_in_vain = self.has_first_answer() && !self.reading.is_complete();
-        if is_in_vain || seen_us.is_some_and(|seen_us| self.turned_again_us > seen_us) {
-            self.positions_after_us = now_us;
-        }
-        let is_first = !std::mem::replace(&mut self.has_report, true);
-        self.doubt = Some(match seen_us.filter(|_| is_first) {
-            // A reading can have shown a change before, and the picture has to be newer than that.
-            Some(seen_us) => Doubt::Reported {
-                after_us: self.doubt.map_or(0, Doubt::heard_us).max(seen_us),
-                heard_us: now_us,
-            },
-            None => Doubt::Since(now_us),
-        });
-    }
-
-    /// Nobody reported it, but what was read is not the same any more.
-    pub fn reading_changed(&mut self, now_us: u64) {
+    /// The control side reported that the size or the orientation changed.
+    pub fn phone_changed(&mut self, now_us: u64) {
         self.phone_reported = true;
         self.require_new_frame(now_us);
-    }
-
-    /// A new connection begins. The time of a report counts only on the one that brought it. And
-    /// nobody heard of what happened in between, so the next report may not be the first change.
-    pub fn forget_report(&mut self) {
-        if let Some(Doubt::Reported { heard_us, .. }) = self.doubt {
-            self.require_new_frame(heard_us);
-        }
-        self.has_report = true;
     }
 
     /// A new stream epoch has its own frames and revisions.
     pub fn forget_stream(&mut self) {
         self.revision = 0;
         self.shape = None;
-        self.turn = None;
     }
 
     /// A heartbeat or a proof read the phone. Says what follows (ADR-0017).
     ///
     /// Without a snapshot, a barrier runs. It reads the phone itself, twice, and knows which
     /// change the picture already shows. A restart from here would only ask for one more new
-    /// frame, and a static screen does not send one. Without positions, nothing depends on it.
+    /// frame, and a static screen does not send one.
     pub fn compare(
         &mut self,
-        has_positions: bool,
         metrics: Option<DeviceMetrics>,
         orientations: &[Option<OrientationReading>; 2],
         asked_us: u64,
@@ -654,7 +522,7 @@ impl Geometry {
             metrics,
             orientation,
         };
-        let Some(snapshot) = self.snapshot.as_ref().filter(|_| has_positions) else {
+        let Some(snapshot) = &self.snapshot else {
             return Comparison::Same;
         };
         // An orientation without metrics gives no transform, so it is no reason to close input.
@@ -674,82 +542,20 @@ impl Geometry {
         }
     }
 
-    /// Every answer that the state waited for is heard here first, also if nobody can use it: a check
-    /// while the window is minimized, a value that is too old, or an answer that brings new
-    /// abilities. If it contradicts what was heard before, the phone has turned again, and the turn
-    /// of the picture shows only the first one (ADR-0034). `asked_us` is `None` for the barrier.
-    ///
-    /// Since ADR-0035 no barrier with positions relies on a turn, so what is found here closes nothing
-    /// that is not closed anyway. It stays as the memory that CR-68 (KI-62) needs: a contradiction does
-    /// not yet end positions that rest on a newer picture.
-    ///
-    /// Returns whether a barrier runs with such a picture.
-    pub fn listen(
-        &mut self,
-        metrics: Option<DeviceMetrics>,
-        orientations: &[Option<OrientationReading>; 2],
-        asked_us: Option<u64>,
-        now_us: u64,
-    ) -> bool {
-        let metrics = metrics.and_then(|metrics| metrics.validate().ok());
-        let metrics = metrics.map(|value| Said {
-            value,
-            from_us: asked_us.unwrap_or(self.read_since_us),
-        });
-        // Also a value from a clock that runs ahead. It opens nothing, but it tells a direction.
-        let orientation = interface(orientations).and_then(|reading| {
-            usable(reading).map(|value| Said {
-                value,
-                from_us: reading.observed_us,
-            })
-        });
-        let heard_us = match self.doubt {
-            Some(Doubt::Reported { heard_us, .. }) => Some(heard_us),
-            _ => None,
-        };
-        let picture = self.shape.and_then(|(_, crop)| direction_of(crop.size));
-        let quiet_us = |after: Option<bool>| {
-            let turn = self
-                .turn
-                .filter(|turn| !turn.has_report && picture == after);
-            let known_us = turn.map(|turn| turn.arrived_us).into_iter().chain(heard_us);
-            known_us
-                .min()
-                .map_or(u64::MAX, |us| us.saturating_add(SETTLE_US))
-        };
-        let window = |metrics: DeviceMetrics| class(metrics.width_pt, metrics.height_pt);
-        let direction = |orientation| Some(is_landscape(orientation));
-        let has_turned = Said::has_turned_again(self.last_metrics, metrics, window, quiet_us)
-            || Said::has_turned_again(self.last_orientation, orientation, direction, quiet_us);
-        self.last_metrics = metrics.or(self.last_metrics);
-        self.last_orientation = orientation.or(self.last_orientation);
-        if has_turned {
-            self.turned_again_us = now_us;
-            self.positions_after_us = self.positions_after_us.max(heard_us.unwrap_or(0));
-        }
-        has_turned && self.by_turn.is_some()
-    }
-
     /// Metrics that came too late open nothing, because nobody knows when they were read. Returns
     /// whether they show a change that nothing else has shown yet, neither a report nor the
     /// picture. It is remembered, so the same value does not ask for a new picture twice.
-    pub fn read_too_late(
-        &mut self,
-        metrics: Option<DeviceMetrics>,
-        around: &Surroundings,
-        now_us: u64,
-    ) -> bool {
+    pub fn read_too_late(&mut self, metrics: Option<DeviceMetrics>, around: &Surroundings) -> bool {
         let late = PhoneGeometry {
             metrics: metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: None,
         };
-        self.hear(late, around, now_us)
+        self.hear(late, around)
     }
 
     /// Another backend starts without metrics and readings.
     pub fn forget_phone(&mut self) {
         self.known = PhoneGeometry::default();
-        (self.last_metrics, self.last_orientation) = (None, None);
     }
 
     /// Returns whether the window changed. `area` is `None` for a window that
@@ -781,23 +587,8 @@ impl Geometry {
             return self.snapshot.is_some();
         }
         let shape = Some((frame.size, frame.crop));
-        let before = std::mem::replace(&mut self.shape, shape);
-        self.see_turn(before, frame);
-        self.revise(frame.geometry_revision) || before != shape
-    }
-
-    /// Remembers that the picture turned between portrait and landscape. Anything between the two,
-    /// such as a square, leaves nothing that a report could be compared with.
-    fn see_turn(&mut self, before: Option<(PixelSize, Crop)>, frame: &Frame) {
-        let before = before.and_then(|(_, crop)| direction_of(crop.size));
-        let after = direction_of(frame.crop.size);
-        if before.is_some() && before == after {
-            return;
-        }
-        self.turn = before.and(after).map(|_| Turn {
-            arrived_us: frame.received_us,
-            has_report: false,
-        });
+        let reshaped = std::mem::replace(&mut self.shape, shape) != shape;
+        self.revise(frame.geometry_revision) || reshaped
     }
 
     /// Counts frames for the rule of `Limited`. Call it after a restart that the
@@ -812,44 +603,12 @@ impl Geometry {
         }
     }
 
-    /// The frame shows the current geometry (conditions 2 and 3 of D3): it arrived after the state had
-    /// heard of every change.
-    ///
-    /// Its turn is not enough for that. After one more half turn that nobody reports, the picture, the
-    /// report and every later reading are the same as after a single turn (ADR-0035).
+    /// The frame shows the current geometry (conditions 2 and 3 of D3).
     fn is_current(&self, frame: &Frame) -> bool {
         frame.geometry_revision == self.revision
-            && self.is_newer_than_all(frame)
-            && frame.received_us > self.positions_after_us
-    }
-
-    /// Without positions, nothing depends on the direction. So relative input may open with the picture
-    /// of the turn already, while the barrier goes on waiting for a current one (ADR-0035). That needs
-    /// a stream that proves by itself that it lives, and it does not replace a snapshot.
-    fn is_enough_for_now(&self, frame: &Frame, around: &Surroundings) -> bool {
-        self.snapshot.is_none()
-            && around.has_no_positions()
-            && around.eligibility == StreamEligibility::Full
-            && frame.geometry_revision == self.revision
-            && self.shows_the_change(frame)
-    }
-
-    /// It arrived after the state had heard of every change.
-    fn is_newer_than_all(&self, frame: &Frame) -> bool {
-        self.doubt
-            .is_none_or(|doubt| frame.received_us > doubt.heard_us())
-    }
-
-    /// After the backend had seen the change, the picture turned between portrait and landscape, and
-    /// no other report belongs to that turn. So the picture shows this change, also if the
-    /// state heard of it only later (ADR-0034). It does not show whether the phone turned again, so
-    /// this is enough only without positions (ADR-0035).
-    fn shows_the_change(&self, frame: &Frame) -> bool {
-        let (Some(Doubt::Reported { after_us, .. }), Some(turn)) = (self.doubt, self.turn) else {
-            return false;
-        };
-        let is_shown = frame.received_us >= turn.arrived_us;
-        !turn.has_report && turn.arrived_us > after_us && is_shown
+            && self
+                .frame_after_us
+                .is_none_or(|changed_us| frame.received_us > changed_us)
     }
 
     /// The frame, if the stream and the picture allow the barrier to go on.
@@ -864,44 +623,14 @@ impl Geometry {
             }
             StreamEligibility::Closed => false,
         };
-        around.frame.filter(|frame| {
-            (enough && self.is_current(frame)) || self.is_enough_for_now(frame, around)
-        })
+        around
+            .frame
+            .filter(|frame| enough && self.is_current(frame))
     }
 
-    /// The barrier began with a picture from before the report, and that leads to no transform. The
-    /// readings are too old, do not fit the picture or are not complete, for example because the
-    /// window of the phone turns later. Then the next picture has to count.
-    ///
-    /// Only readings can mislead, and a barrier that reads never begins with such a picture any more
-    /// (ADR-0035). So this is a second line of defence, like the same check in the reducer.
-    fn is_misled(&self, around: &Surroundings) -> bool {
-        let is_useless =
-            |frame: &Frame| self.judge(frame, around).validity != TransformValidity::Valid;
-        self.by_turn.is_some()
-            && match self.step {
-                Step::GivenUp => true,
-                Step::Complete => self.usable_frame(around).is_some_and(is_useless),
-                _ => false,
-            }
-    }
-
-    /// What the two readings of the barrier say about this picture.
-    fn judge(&self, frame: &Frame, around: &Surroundings) -> Verdict {
-        judge(
-            frame.crop.size,
-            self.reading,
-            around.records,
-            around.versions,
-        )
-    }
-
-    /// Whether the barrier has to begin again, because it began with the wrong picture, or because
-    /// the stream was unsafe after it had begun and is safe again.
+    /// Whether the barrier has to begin again, because the stream was unsafe
+    /// after it had begun and is safe again.
     pub fn must_begin_again(&mut self, around: &Surroundings) -> bool {
-        if self.is_misled(around) {
-            return true;
-        }
         match self.step {
             Step::Waiting | Step::Committed | Step::GivenUp => false,
             Step::Interrupted => around.eligibility != StreamEligibility::Closed,
@@ -923,10 +652,6 @@ impl Geometry {
             let (area, dpi) = (self.area?, self.dpi?);
             // Fails only if the picture would be thinner than a pixel.
             let content = aspect_fit(&area, frame.crop.size).ok()?;
-            self.by_turn = self
-                .doubt
-                .map(Doubt::heard_us)
-                .filter(|_| !self.is_newer_than_all(frame));
             self.layout = Some(Layout { content, dpi });
             if around.needs_transform() {
                 self.step = Step::ReadDue { second: false };
@@ -1003,18 +728,6 @@ impl Geometry {
         matches!(self.step, Step::FirstRead { .. } | Step::SecondRead { .. })
     }
 
-    /// The running barrier has its first answer.
-    const fn has_first_answer(&self) -> bool {
-        matches!(
-            self.step,
-            Step::PresentDue
-                | Step::Presenting { .. }
-                | Step::ReadDue { second: true }
-                | Step::SecondRead { .. }
-                | Step::Complete
-        )
-    }
-
     /// This read was requested. A newer one may have taken its place.
     pub const fn was_read(&self, id: u64) -> bool {
         id <= self.last_read
@@ -1026,8 +739,8 @@ impl Geometry {
             if request_id == id)
     }
 
-    /// The answer to the running read. `false` if the phone is not what the current
-    /// frame shows.
+    /// The answer to the running read. Returns `false` if the phone differs from
+    /// what the current frame shows.
     pub fn read_finished(
         &mut self,
         reading: &GeometryReading,
@@ -1035,7 +748,6 @@ impl Geometry {
         now_us: u64,
     ) -> bool {
         let second = matches!(self.step, Step::SecondRead { .. });
-        self.by_turn = self.by_turn.map(|_| now_us);
         let interface = interface(&reading.orientations);
         if interface.is_some_and(|r| r.observed_us < self.read_since_us || r.observed_us > now_us) {
             // An old value says nothing about the last change or presentation.
@@ -1051,7 +763,7 @@ impl Geometry {
             metrics: reading.metrics.and_then(|metrics| metrics.validate().ok()),
             orientation: interface.and_then(usable),
         };
-        if self.hear(fresh, around, now_us) {
+        if self.hear(fresh, around) {
             return false;
         }
         if second {
@@ -1073,8 +785,7 @@ impl Geometry {
     /// An answer is compared with the other one of the same barrier, which is what is known by
     /// then. What that one could not tell is compared with what was known before. Otherwise a turn
     /// between them would become the known state, and nothing would ever notice it.
-    fn hear(&mut self, fresh: PhoneGeometry, around: &Surroundings, now_us: u64) -> bool {
-        self.by_turn = self.by_turn.map(|_| now_us);
+    fn hear(&mut self, fresh: PhoneGeometry, around: &Surroundings) -> bool {
         let turned = fresh.differs_from(&self.heard)
             || (fresh.differs_from(&self.known) && !self.is_explained(&fresh, around));
         self.heard = fresh.or(self.heard);
@@ -1086,7 +797,10 @@ impl Geometry {
     /// reveals: the control side reported a change, so the frame had to be newer, or
     /// the picture turned between portrait and landscape together with the phone.
     fn is_explained(&self, fresh: &PhoneGeometry, around: &Surroundings) -> bool {
-        let picture = around.frame.and_then(|frame| direction_of(frame.crop.size));
+        let picture = around.frame.and_then(|frame| {
+            let size = frame.crop.size;
+            class(f64::from(size.width_px), f64::from(size.height_px))
+        });
         let turned_to_picture = |before: Option<bool>, after: Option<bool>| {
             after.is_some() && picture == after && before.is_some() && before != after
         };
@@ -1094,17 +808,13 @@ impl Geometry {
         // with its next answer is the same turn then.
         let follows = self.heard.is_landscape() == picture;
         let direction = |phone: &PhoneGeometry| phone.orientation.map(is_landscape);
-        let is_newer = |frame: &Frame| self.is_newer_than_all(frame);
-        (self.phone_reported && around.frame.is_some_and(is_newer))
+        self.phone_reported
             || turned_to_picture(self.known.is_landscape(), fresh.is_landscape())
             || (follows && turned_to_picture(direction(&self.known), direction(fresh)))
     }
 
     /// Commits the snapshot if everything holds at this moment. Returns whether
     /// the picture and the control window disagree about the direction.
-    ///
-    /// A snapshot with a picture that is enough for now is replaced by an equal one as soon as a
-    /// current picture comes. Input stays open then.
     pub fn commit(&mut self, around: &Surroundings) -> Option<bool> {
         if self.step != Step::Complete {
             return None;
@@ -1114,7 +824,12 @@ impl Geometry {
         if frame.frame_id < self.shown_frame {
             return None;
         }
-        let verdict = self.judge(frame, around);
+        let verdict = judge(
+            frame.crop.size,
+            self.reading,
+            around.records,
+            around.versions,
+        );
         self.snapshot = Some(GeometrySnapshot {
             geometry_epoch: self.epoch,
             stream_epoch: around.stream_epoch,
@@ -1131,22 +846,7 @@ impl Geometry {
                 .rotation
                 .map(|rotation| CoordinateTransform::new(layout.dpi, layout.content, rotation)),
         });
-        if !self.is_current(frame) {
-            // Relative input opens for now. The barrier goes on and waits for a current picture, and
-            // nothing that the state has heard is settled before that one comes.
-            self.end_turn();
-            self.has_report = false;
-            self.step = Step::Waiting;
-            return Some(verdict.mismatch);
-        }
-        // The readings gave no direction, so a later report finds no proof in this turn.
-        let is_in_vain = around.needs_transform() && verdict.validity != TransformValidity::Valid;
-        if let Some(turn) = self.turn.as_mut().filter(|_| self.has_report || is_in_vain) {
-            turn.has_report = true;
-        }
-        self.end_turn();
-        self.doubt = None;
-        self.has_report = false;
+        self.frame_after_us = None;
         self.phone_reported = false;
         self.step = Step::Committed;
         Some(verdict.mismatch)

@@ -1120,7 +1120,6 @@ impl Step<'_> {
                 return;
             }
         }
-        self.listen_to_the_phone(&event);
         match event {
             ControlEvent::Connected {
                 capabilities,
@@ -1385,7 +1384,7 @@ impl Step<'_> {
             }
             // Nobody knows when it changed, so the picture may be older than that, even if
             // the next reading looks the same.
-            ErrorKind::StaleGeometry => self.phone_changed(None),
+            ErrorKind::StaleGeometry => self.phone_changed(),
             // The abilities are not the ones that the command was made for.
             ErrorKind::CapabilityChanged | ErrorKind::UnsupportedOperation => self.check_again(),
             ErrorKind::Internal => {
@@ -1477,7 +1476,6 @@ impl Step<'_> {
         }
         self.s.cleanup.connection_lost();
         self.s.control.begin_connection(epoch);
-        self.s.geometry.forget_report();
         self.restart_geometry();
         self.effects.push(Effect::Connect {
             session_id: self.s.id,
@@ -1724,7 +1722,7 @@ impl Step<'_> {
         }
         // The next connection sees the same phone, so this counts also if the link ended.
         if news.geometry || news.events_lost {
-            self.phone_changed(news.geometry_us);
+            self.phone_changed();
         }
         if news.ended {
             // A repeated read of the same end changes nothing.
@@ -1760,11 +1758,10 @@ impl Step<'_> {
     }
 
     /// The size or the orientation of the phone is not the known one any more. That is a fact
-    /// about the phone, so it does not end with the connection that reported it. `seen_us` is when
-    /// the backend saw it, if it said so.
-    fn phone_changed(&mut self, seen_us: Option<u64>) {
+    /// about the phone, so it does not end with the connection that reported it.
+    fn phone_changed(&mut self) {
         if self.is_running() {
-            self.s.geometry.phone_changed(self.core.now_us, seen_us);
+            self.s.geometry.phone_changed(self.core.now_us);
             self.restart_geometry();
         }
     }
@@ -1856,33 +1853,6 @@ impl Step<'_> {
         self.heartbeat_failed(failure);
     }
 
-    /// Whatever else happens to this answer, what it says about the phone is remembered. A second
-    /// turn would end a barrier with positions that relies on the picture of the first one (ADR-0034).
-    /// None does since ADR-0035.
-    fn listen_to_the_phone(&mut self, event: &ControlEvent) {
-        let (metrics, orientations, asked_us) = match event {
-            ControlEvent::StateRead {
-                began_us,
-                result: Ok(reading),
-                ..
-            } => {
-                let metrics = reading.metrics.filter(|_| !reading.are_metrics_late);
-                (metrics, &reading.orientations, Some(*began_us))
-            }
-            ControlEvent::GeometryRead { reading, .. } => {
-                let metrics = reading.metrics.filter(|_| !reading.is_late);
-                (metrics, &reading.orientations, None)
-            }
-            _ => return,
-        };
-        let geometry = &mut self.s.geometry;
-        let ends_barrier = geometry.listen(metrics, orientations, asked_us, self.core.now_us);
-        let mode = self.s.control.mode();
-        if ends_barrier && mode.is_some_and(CoordinateMode::accepts_absolute) {
-            self.geometry_compared(Comparison::Changed);
-        }
-    }
-
     /// The answer to a read of the barrier. If it came after its limit, it can only show that the
     /// phone is not the known one any more. Otherwise it counts like missing metrics.
     fn barrier_read(&mut self, mut reading: GeometryReading) {
@@ -1890,10 +1860,12 @@ impl Step<'_> {
         let geometry = &mut self.s.geometry;
         let mut is_changed = false;
         if reading.is_late {
-            is_changed = geometry.read_too_late(reading.metrics.take(), &around, self.core.now_us);
+            is_changed = geometry.read_too_late(reading.metrics.take(), &around);
         }
         if is_changed || !geometry.read_finished(&reading, &around, self.core.now_us) {
-            self.geometry_compared(Comparison::Changed);
+            // The picture may be older than the change.
+            geometry.phone_changed(self.core.now_us);
+            self.restart_geometry();
         }
     }
 
@@ -2081,8 +2053,8 @@ impl Step<'_> {
             let around = surroundings(self.core, &self.s.stream, &self.s.control);
             let geometry = &mut self.s.geometry;
             let is_used = mode.accepts_absolute() && geometry.snapshot().is_some();
-            if is_used && geometry.read_too_late(late, &around, self.core.now_us) {
-                self.geometry_compared(Comparison::Changed);
+            if is_used && geometry.read_too_late(late, &around) {
+                self.phone_changed();
             }
         }
         if !is_good || capabilities.capability_revision < known {
@@ -2169,25 +2141,20 @@ impl Step<'_> {
         old_mode: Option<CoordinateMode>,
     ) {
         let now_us = self.core.now_us;
-        let has_positions = mode.accepts_absolute();
-        let geometry = &mut self.s.geometry;
-        let comparison = geometry.compare(has_positions, metrics, orientations, began_us, now_us);
-        if comparison == Comparison::Same && old_mode != Some(mode) {
-            return self.restart_geometry();
-        }
-        self.geometry_compared(comparison);
-    }
-
-    /// A reading of the phone was compared with the known geometry.
-    fn geometry_compared(&mut self, comparison: Comparison) {
+        let comparison = if mode.accepts_absolute() {
+            let geometry = &mut self.s.geometry;
+            geometry.compare(metrics, orientations, began_us, now_us)
+        } else {
+            Comparison::Same
+        };
         match comparison {
-            Comparison::Same => {}
             Comparison::Changed => {
-                // The picture may be older than the change.
-                self.s.geometry.reading_changed(self.core.now_us);
+                self.s.geometry.phone_changed(now_us);
                 self.restart_geometry();
             }
             Comparison::Lost | Comparison::Returned => self.restart_geometry(),
+            Comparison::Same if old_mode != Some(mode) => self.restart_geometry(),
+            Comparison::Same => {}
         }
     }
 

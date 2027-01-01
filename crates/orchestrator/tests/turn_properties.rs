@@ -3,10 +3,11 @@
 //! The model knows when the phone really turned and what every picture really shows. The state
 //! knows only what it hears. G1: as long as a snapshot is in use, its picture is not older than any
 //! turn that the state has heard of, unless the picture arrived after that and the old rule accepts
-//! it (ADR-0005). G2: a picture that arrived before a report never gives positions (CR-67A), and
-//! without positions it counts only with the whole evidence, by books of its own. G3: one turn on a static screen, with its evidence, ends with open input. And
-//! 4 s after the last turn, nobody operates the phone with the geometry from before. G4: after
-//! all turns, one more picture opens input with the right geometry, whatever happened before.
+//! it (ADR-0005). G2: in every mode, the picture arrived after the last report that the state has
+//! heard, however well it fits (CR-67A, ADR-0035). G3: one turn on a static screen whose picture
+//! arrives after its report, or that nobody reports, ends with open input. And 4 s after the last
+//! turn, nobody operates the phone with the geometry from before. G4: after all turns, one more
+//! picture opens input with the right geometry, whatever happened before.
 //!
 //! Assumption: the first picture that shows a turn arrives before the next turn, or not at all. If
 //! it does not arrive, no other picture from between the two is on its way at the next turn.
@@ -175,16 +176,6 @@ struct Shown {
     received_us: u64,
 }
 
-/// Books about the evidence, by the words of ADR-0034 and without a look into the state.
-#[derive(Debug, Default)]
-struct Books {
-    /// What was read from the channel since the last snapshot, and when: the time at which the
-    /// backend saw the only change, or that there is more than one, or a loss.
-    reports: Vec<(u64, Option<u64>)>,
-    /// When the picture turned last between portrait and landscape, until a report used it.
-    turned_us: Option<u64>,
-}
-
 struct World {
     sim: Sim,
     mode: CoordinateMode,
@@ -193,10 +184,9 @@ struct World {
     /// Every turn of the phone: when, and where to.
     truth: Vec<(u64, Orientation)>,
     /// The turns that are in the channel, and those that the state has heard of with the time.
-    sent: Vec<(u64, Option<u64>)>,
+    sent: Vec<u64>,
     heard: Vec<(u64, u64)>,
     shown: Shown,
-    books: Books,
     epoch: Option<u64>,
     next_probe: u64,
 }
@@ -219,7 +209,6 @@ impl World {
                 taken_us: received_us,
                 received_us,
             },
-            books: Books::default(),
             epoch,
             next_probe: sim.now + 200 * MS,
             sim,
@@ -267,9 +256,6 @@ impl World {
             stream_epoch,
             event,
         };
-        if is_wide != was_wide {
-            self.books.turned_us = Some(shown.received_us);
-        }
         self.shown = shown;
         let revision = frame.geometry_revision;
         vec![
@@ -281,14 +267,7 @@ impl World {
     fn read_channel(&mut self) -> Event {
         let now = self.sim.now;
         let sent = std::mem::take(&mut self.sent);
-        if let Some((first_us, _)) = sent.first() {
-            let times: Vec<_> = sent.iter().filter_map(|(_, seen_us)| *seen_us).collect();
-            // A loss, or an event that waited for a second.
-            let is_whole = times.len() == sent.len() && now < first_us.max(&times[0]) + S;
-            let report = (is_whole && times.len() == 1).then(|| times[0]);
-            self.books.reports.push((now, report));
-        }
-        self.heard.extend(sent.iter().map(|(turn, _)| (*turn, now)));
+        self.heard.extend(sent.into_iter().map(|turn| (turn, now)));
         Event::Control {
             session_id: self.sim.session,
             control_epoch: self.sim.control_epoch(),
@@ -307,11 +286,10 @@ impl World {
                     for _ in 0..if told == Told::Twice { 2 } else { 1 } {
                         if told == Told::Lost {
                             self.sender.report_lost(1);
-                            self.sent.push((*turned_us, None));
                         } else {
                             self.sender.send(BackendEventKind::GeometryChanged, *at_us);
-                            self.sent.push((*turned_us, Some(*at_us)));
                         }
+                        self.sent.push(*turned_us);
                     }
                 }
                 Act::Read => reads.push(()),
@@ -363,31 +341,21 @@ impl World {
         } = self.shown;
         let wide = snapshot.frame_size() == LANDSCAPE_FRAME;
         prop_assert_eq!(wide, is_landscape(self.at(taken_us)));
-        // G1.
         for (turned_us, heard_us) in &self.heard {
+            // G1.
             let is_new = taken_us >= *turned_us;
             prop_assert!(
                 is_new || received_us > *heard_us,
                 "the turn of {turned_us} was heard at {heard_us}, and the picture is from {taken_us}"
             );
+            // G2. The phone could have turned again without a report, and nothing would show it.
+            prop_assert!(
+                received_us > *heard_us,
+                "heard at {heard_us}, and the picture arrived at {received_us}"
+            );
         }
         if self.epoch.replace(snapshot.geometry_epoch()) == Some(snapshot.geometry_epoch()) {
             return Ok(());
-        }
-        // G2.
-        let books = std::mem::take(&mut self.books);
-        let report = books.reports.iter().find(|(at, _)| received_us <= *at);
-        let is_older = report.is_some();
-        if let Some((_, seen_us)) = report {
-            // Also a report from before the picture makes two changes.
-            prop_assert_eq!(books.reports.len(), 1, "{:?}", books.reports);
-            let turned_us = books.turned_us.filter(|_| seen_us.is_some());
-            prop_assert!(turned_us > *seen_us, "{:?}", books.reports);
-            // The phone could have turned again without a report, and nothing would show it.
-            prop_assert_eq!(self.mode, CoordinateMode::Relative, "before the report");
-        }
-        if books.reports.is_empty() {
-            self.books.turned_us = books.turned_us;
         }
         let is_valid = snapshot.validity() == TransformValidity::Valid;
         if is_valid {
@@ -397,7 +365,6 @@ impl World {
         let is_newer = is_valid && shown != now && snapshot.orientation() == Some(now);
         counts.count("readings that are newer than the picture", is_newer);
         counts.count("snapshots", true);
-        counts.count("with the picture from before the report", is_older);
         let has_positions = self.mode != CoordinateMode::Relative;
         counts.count("snapshots with positions", has_positions && is_valid);
         Ok(())
@@ -415,10 +382,6 @@ fn has_evidence(turn: &Turn, mode: CoordinateMode, latency_us: u64, before: Orie
     let heard_us = turn.seen_us + turn.read_us;
     let is_after_the_report = heard_us.max(turn.stall_us) < latency_us;
     let is_proven = match turn.told {
-        // Without positions, it is enough that the picture comes after the change.
-        Told::Once if mode == CoordinateMode::Relative => {
-            turn.seen_us < latency_us && turn.read_us.max(turn.stall_us) < S
-        }
         Told::Never => true,
         Told::Once | Told::Twice | Told::Lost => is_after_the_report,
     };
@@ -568,13 +531,12 @@ fn g1_to_g4_the_picture_is_never_older_than_what_was_heard() {
         case,
         |case, counts| run(&case, counts),
         &[
-            ("snapshots", 110_000),
-            ("with the picture from before the report", 3_500),
-            ("snapshots with positions", 110_000),
+            ("snapshots", 168_000),
+            ("snapshots with positions", 118_000),
             ("turns on a static screen", 55_000),
-            ("turns with their evidence", 16_000),
-            ("turns that need another picture", 38_000),
-            ("stories that one more picture opens", 1),
+            ("turns with their evidence", 14_000),
+            ("turns that need another picture", 41_000),
+            ("stories that one more picture opens", 46_000),
         ],
     );
 }

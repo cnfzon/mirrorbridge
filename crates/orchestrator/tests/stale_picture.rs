@@ -6,6 +6,11 @@
 //! the same as after one turn. Whoever takes the picture for the direction of the readings sends a
 //! tap to the wrong end of the phone.
 //!
+//! ADR-0034 did that. ADR-0035 withdrew it: in every mode, input waits for a picture from after the
+//! state heard of the turn. CR-67B is the second half of the finding, and the second half of this
+//! file: what a time with only relative input leaves behind for the positions after it. See also
+//! `mode_changes.rs`.
+//!
 //! The tests know the truth, which the product cannot know: the direction of the phone, and the
 //! direction that the picture on the screen shows. They look at the snapshot, the gate, the result
 //! of the command and what the backend received. Mock phone and virtual time only. Nothing here
@@ -623,8 +628,7 @@ fn a_stream_without_evidence_needs_three_pictures_from_after_the_report() {
     }
 }
 
-/// Relative input has no exception there. Such a stream sends pictures anyway, so nothing is gained by
-/// one that has to be trusted for its turn.
+/// Relative input has no exception there either.
 #[test]
 fn relative_input_without_evidence_needs_the_same_three_pictures() {
     for before in 1..=5 {
@@ -707,10 +711,11 @@ fn relative_input_of_both_waits_for_the_same_picture() {
     assert_eq!(scene.received(), received + 1);
 }
 
-/// A backend without positions reads no direction, so nothing depends on which one it is. It may use
-/// the picture of the turn (ADR-0034), and it still refuses every position.
+/// A backend without positions reads no direction. It waits for the same picture all the same, so that
+/// nothing can depend on the mode when its abilities change. With the picture, it takes relative input,
+/// and it still refuses every position.
 #[test]
-fn a_relative_backend_opens_and_takes_no_position() {
+fn a_relative_backend_waits_and_takes_no_position() {
     for (first, last) in [
         (LandscapeLeft, LandscapeLeft),
         (LandscapeLeft, LandscapeRight),
@@ -718,18 +723,29 @@ fn a_relative_backend_opens_and_takes_no_position() {
         let mut scene = Scene::new(CoordinateMode::Relative);
         scene.turns_once_or_twice(first, last, Hears::AtOnce);
         scene.rig.run(4 * S);
-        assert!(scene.rig.is_open());
         let received = scene.received();
-        for place in POINTS {
-            for (gesture, command) in scene.positions(place) {
-                if matches!(command, ControlCommand::Scroll { .. }) {
-                    continue; // It ignores the place. See the next test.
+        for is_open in [false, true] {
+            assert_eq!(scene.rig.is_open(), is_open);
+            for place in POINTS {
+                for (gesture, command) in scene.positions(place) {
+                    if is_open && matches!(command, ControlCommand::Scroll { .. }) {
+                        continue; // It ignores the place. See the next test.
+                    }
+                    let input = scene.rig.give(gesture, command.clone());
+                    scene.rig.run(50 * MS);
+                    let outcome = scene.rig.outcome(input);
+                    let is_refused = matches!(outcome, Some(CommandOutcome::NotSent(_)));
+                    assert!(is_refused, "{command:?} ended with {outcome:?}");
                 }
-                let input = scene.rig.give(gesture, command.clone());
+            }
+            if !is_open {
+                let input = scene.rig.give(None, motion());
                 scene.rig.run(50 * MS);
                 let outcome = scene.rig.outcome(input);
                 let is_refused = matches!(outcome, Some(CommandOutcome::NotSent(_)));
-                assert!(is_refused, "{command:?} ended with {outcome:?}");
+                assert!(is_refused, "motion ended with {outcome:?}");
+                scene.shows_a_picture();
+                scene.rig.run(S);
             }
         }
         assert_eq!(scene.received(), received);
@@ -745,6 +761,8 @@ fn a_relative_backend_scrolls_without_the_place() {
     let mut scene = Scene::new(CoordinateMode::Relative);
     scene.turns_once_or_twice(LandscapeLeft, LandscapeRight, Hears::AtOnce);
     scene.rig.run(4 * S);
+    scene.shows_a_picture();
+    scene.rig.run(S);
     for (x, y) in POINTS {
         scene
             .rig
@@ -779,7 +797,7 @@ type Disturb = fn(&mut Scene);
 
 /// A session had positions in landscape left. Then the backend has relative input only, and the phone
 /// turns to portrait and to a landscape. The state hears of each turn so much later than its picture
-/// arrived, and that is enough for relative input. Returns with that.
+/// arrived, and no other picture comes.
 fn two_turns_without_positions(mode: CoordinateMode, last: Orientation, heard_us: u64) -> Scene {
     let mut scene = Scene::new(mode);
     scene.turns_once_or_twice(LandscapeLeft, LandscapeLeft, Hears::AtOnce);
@@ -797,9 +815,9 @@ fn two_turns_without_positions(mode: CoordinateMode, last: Orientation, heard_us
     scene
 }
 
-/// Relative input opened with the picture of a turn, and nobody read the phone. That may not cost a
-/// second picture when the backend can do positions again: one picture of the phone is enough then,
-/// as if relative input had waited for it. A static screen may never send another one.
+/// Relative input waited with the picture of a turn, and nobody read the phone. That may not cost a
+/// second picture when the backend can do positions again: one picture of the phone is enough then.
+/// A static screen may never send another one.
 #[test]
 fn a_time_without_positions_costs_no_second_picture() {
     for mode in WITH_POSITIONS {

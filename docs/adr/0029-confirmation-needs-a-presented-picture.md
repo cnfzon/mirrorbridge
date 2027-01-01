@@ -7,6 +7,8 @@
 
 The maintainer chose the strict direction on 2026-12-31 (Master Task 007.6.2, A3): no confirmation of the target before the first valid picture was really presented. This record works it out. **It is not accepted, and nothing of it is implemented.**
 
+On 2027-01-01 the maintainer supported option C in principle and kept the record `Proposed` (Master Task 007.6.3, C1): a range of frame IDs does not prove that a picture was shown. The [supplement](#supplement-the-proof-that-a-picture-was-shown) replaces the frame ID of point 2. Where the two differ, the supplement is the proposal.
+
 ## Original requirement
 
 - ADR-0002, point 5: "`TargetUnconfirmed` […] is set at session start and whenever the control backend, control device or mirrored device changes. How the user confirms the target is designed in P3 (SR-13). Until that exists, only the mock may clear it."
@@ -92,6 +94,102 @@ No new condition. Condition 5 of ADR-0013 asks for a confirmation in the current
 | If the window has a defect | Nothing stops it | Stopped | Stopped | Stopped | Partly |
 
 **Recommendation: C.** A contradicts the direction of the maintainer, because it leaves the rule to one caller. B leaves the race in the third row. D makes path C impossible. E costs the user a new mirroring each time.
+
+## Supplement: the proof that a picture was shown
+
+Added on 2027-01-01 under Master Task 007.6.3, C1. `Proposed`, not implemented.
+
+### What is wrong with a frame ID
+
+1. **A range proves nothing about its inside.** Frames 10 and 12 were presented, and 11 was dropped by the renderer. A confirmation that names 11 passes "not older than the first, not newer than the last". The contract never promised that every frame is presented.
+2. **The state does not hear of every presented picture.** The inbox keeps few of them, so a list of the last IDs refuses good clicks on a moving picture and still needs a limit.
+3. **A bare ID names no phone.** IDs increase within a stream epoch. Nothing says what a receiver does when a second sender connects in the same epoch: it can count on or begin again. A late picture of the first sender can also be presented after the second one has connected. Today's `Frame` has no field that tells the two apart, so the state would take it for a picture of the new phone.
+
+### What is proposed instead
+
+**A. The receiver numbers its senders.** `SenderConnected`, every frame, every probe report and every periodic message carry a **source generation**. It begins with 1 in each stream epoch and goes up by one with each sender that connects, whether the old one was closed or not. The receiver takes it from the connection that the bytes came through, never from an address, a name or a size. A receiver that cannot do that has to report `TransportClosed` between two senders, which ends the epoch. If it does neither, it does not fulfil the port contract of P2. Within one generation, frame IDs increase. Across generations they say nothing.
+
+**B. The renderer gives a receipt.** When a frame was really presented, the renderer creates a `PresentationReceipt`: session, stream epoch, source generation, frame ID and time. It has no public constructor, like `TargetConfirmation` today, and only the code that presents can make one. So no receipt for frame 11 exists, and nobody can compute one. `FramePresented` carries the same receipt to the state.
+
+**C. The window hands over the receipt of the picture that was on the screen when the user clicked.** `TargetConfirmation` holds that receipt and the control epoch that the window showed beside it. It counts only if all of this holds, before and after the turn in which it is heard:
+
+| Condition | Against |
+|---|---|
+| The session, the stream epoch and the source generation of the receipt are the current ones | Another phone, an old stream, a late picture, IDs that begin again |
+| The control epoch is the current one, control is connected, and no switch is under way | Another controlled phone |
+| The table of ADR-0002 does not match rows 1 to 4 | A picture that nobody trusts any more |
+| The window has a visible area | A click that did not come from a visible picture |
+
+The ID in the receipt is not compared with other IDs. It is there for the diagnostics.
+
+**What stays bounded:** one receipt in a confirmation, one generation and one first picture in the state. No list grows, and no history is searched.
+
+**What the receipt does not prove.** It proves that the renderer handed the picture over for presentation. Whether the user looked at it, and whether another window covered it, nobody can know. Whether "presented" means the call or the moment on the glass belongs to P2. `[VERIFY_ON_DEVICE]`
+
+### The special cases
+
+| Case | Rule |
+|---|---|
+| A late picture of an old generation | Ignored and counted. It is no evidence for the liveness, the geometry or a confirmation of the new sender. |
+| Three senders in one turn | The inbox keeps the newest generation. It also keeps whether **every** sender since the last turn came with a proof that it is the phone before it. One without a proof is enough to end the confirmation. So the place for a second sender is replaced by one flag, and nothing can be dropped unseen. |
+| A confirmation and a new sender in one turn | Refused in either order, because it has to fit the state after the turn |
+| The window has no visible area | Refused. Minimized or empty at the moment of the click counts, not when it is heard: the window makes no confirmation then. The state also refuses if the area is gone when it hears of it. |
+| A new sender with a proof | The confirmation stays for the gate. A click that is on its way names the old generation and is refused. It costs one more click and keeps one rule. |
+| Probes and messages of the sender before | A new generation begins without evidence, as a new epoch does. Requested probes end, their answers are ignored by ID, and periodic messages need the generation, because they have no ID. |
+| The question of path C is on the screen | A new generation without a proof ends the confirmation, and with it the question. An answer to it is stale. |
+| The question was answered, and the release or the check still runs | The check after the answer already needs the confirmation of now (ADR-0013, point 7). Without it the answer is used up, and the doubt stays. |
+| No generation, for example from an adapter of today | No confirmation is possible. Nothing may guess from an ID, a size or a picture which phone it is. |
+
+### Alternatives for the proof
+
+| | Range of IDs | The last N IDs | A token of the state for the first picture | **Receipt** |
+|---|---|---|---|---|
+| Frame 11 that was never shown | Accepted | Refused, if the state heard of 10 and 12 | Not noticed | Cannot be named |
+| The user still sees the picture of the old phone | Accepted, if the IDs fit | The same | Accepted, because the token is about the state and not about the screen | Refused |
+| Moving picture, and the state heard only the newest frame | Good clicks are refused | Good clicks are refused | Accepted | Accepted |
+| Memory | 2 IDs | N IDs | 1 token | 1 receipt |
+
+### Check by a model
+
+A separate model, which uses no code of the product, went through every order of up to 8 steps: another sender, a picture that is presented, one that is not, a late one of the old sender, a click, and a turn of the state. Each was run with IDs that count on and with IDs that begin again, and with a window that names the right picture and one that wrongly names the newest picture that arrived.
+
+| Rule | Window names the picture on the screen | Window names the newest one that arrived |
+|---|---|---|
+| Range of IDs | 11,906 to 14,327 clicks wrongly accepted, for example: new sender, late picture, click | 7,104 to 9,332 |
+| Range with the generation | 0, and 6,878 good clicks refused | 616, and 5,765 good ones refused |
+| Last 4 IDs with the generation | 0, and 7,094 good clicks refused | 242, and 5,961 good ones refused |
+| Receipt | **0, and no good click refused** (30,377 accepted) | **0, and no good click refused** (23,833) |
+
+The generation removes the mistakes about the phone, and only the receipt also removes the pictures that were never shown. This is a check of the idea and **no test of an implementation**. The counts depend on the steps that were chosen.
+
+### What this needs
+
+- A field in the port contract of P2, and a receiver that can fill it. Whether the candidates can tell two senders apart is `UNVERIFIED`.
+- A decision whether the receipt is a type of `contracts` or of the renderer. It must not make `stream` and `control` depend on each other.
+- The option "a second sender always begins a new epoch" stays possible as the fallback of A. It costs the user a new start of the mirroring.
+
+### More regression tests
+
+A29-01 to A29-24 stay as they are. Where they say "frame ID", a receipt with that ID is meant. A29-18 then tests that no receipt can be made for an ID that was not presented.
+
+| ID | Situation | Expected |
+|---|---|---|
+| A29-25 | Second sender in the same epoch, and its frame IDs begin again with 1. Click with a receipt of the first sender whose ID also exists for the second. | Refused. With the receipt of the second: accepted. |
+| A29-26 | The same with IDs that count on | The same |
+| A29-27 | A late picture of the first sender is presented after the second one has connected, before and after the first picture of the second | No evidence, no geometry, no confirmation. Its receipt is refused. |
+| A29-28 | Three senders between two turns: no proof at the first, the second or the third, and proofs at all | The confirmation ends, except in the last case |
+| A29-29 | The same with open input, and with a command that runs | Input closes in this turn, one cleanup |
+| A29-30 | Confirmation and new sender in one turn, both orders, with and without a proof | Refused in all four |
+| A29-31 | Minimized, covered, area of zero, monitor removed, at the click and at the hearing | Refused if the window has no area at one of the two. Covered: documented limit. |
+| A29-32 | New sender with a proof, click on its way with the old generation, then a new click | Input stays as it was, the first click is refused, the second accepted |
+| A29-33 | Probe of the first sender, requested, sent and answered before and after the second one connects | Never evidence for the second |
+| A29-34 | Periodic message of the first sender after the second one connected | The same |
+| A29-35 | The question of path C is shown, and then a second sender comes; the answer in the same turn and later | Question withdrawn, answer stale, the doubt stays |
+| A29-36 | The question was answered; the second sender comes before the release, during it, after it, and during the check | The answer is used up, the doubt stays |
+| A29-37 | The same with a proof of the same phone | Path C goes on |
+| A29-38 | Frames 10 and 12 presented, 11 received and dropped; click while 10 is on the screen and the state has heard of 12 only | Accepted with the receipt of 10. No receipt for 11 exists. |
+| A29-39 | A receiver without generations | No confirmation is possible, the reason is in the snapshot |
+| A29-40 | Generation that goes back, stays or jumps | Back: ignored. The same number twice: a defect of the adapter, treated as a new sender without a proof. Jump: a new sender without a proof. |
 
 ## Effect on other records
 

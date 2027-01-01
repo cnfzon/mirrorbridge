@@ -311,7 +311,7 @@ fn a_report_that_comes_late() {
 #[test]
 fn without_the_evidence_input_stays_closed() {
     type Change = fn(&mut Story) -> Vec<Event>;
-    let cases: [(&str, Change); 9] = [
+    let cases: [(&str, Change); 10] = [
         ("events are lost in the same read", |story| {
             let seen_us = story.sim.now;
             story.sees_change(seen_us);
@@ -355,6 +355,17 @@ fn without_the_evidence_input_stays_closed() {
             story.sim.revision += 1;
             let revision = story.sim.revision;
             events.push(story.stream(StreamEvent::GeometryRevised { revision }));
+            events
+        }),
+        ("the next picture says that it is older", |story| {
+            let mut events = story.turn(LATER);
+            let received_us = story.sim.now - LATER - 6 * MS;
+            let frame = Frame {
+                received_us,
+                ..story.sim.next_frame()
+            };
+            story.sim.last_frame = Some(frame);
+            events.push(story.stream(StreamEvent::FramePresented(frame)));
             events
         }),
         ("the picture is square", |story| {

@@ -745,10 +745,8 @@ impl Geometry {
     /// state heard of it only later (ADR-0034).
     fn shows_the_change(&self, frame: &Frame, seen_us: u64) -> bool {
         self.turn.is_some_and(|turn| {
-            !turn.has_report
-                && turn.arrived_us > seen_us
-                && frame.received_us >= turn.arrived_us
-                && direction_of(frame.crop.size) == Some(turn.is_landscape)
+            let is_shown = frame.received_us >= turn.arrived_us;
+            !turn.has_report && turn.arrived_us > seen_us && is_shown
         })
     }
 

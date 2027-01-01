@@ -1340,8 +1340,15 @@ fn relative_input_may_use_the_picture_of_a_turn_again() {
 fn a_current_picture_does_not_interrupt_relative_input() {
     let mut story = Story::new(CoordinateMode::Relative);
     let events = story.turn(LATER);
+    story.sim.clear();
     story.sim.send_batch(events);
-    story.sim.run(300 * MS);
+    let asked = |effect: &Effect| matches!(effect, Effect::PresentGeometry(_));
+    story.rests();
+    assert_eq!(
+        story.sim.count(asked),
+        1,
+        "nothing goes on without a picture"
+    );
     let snapshot = *story.sim.state.geometry().expect("relative input is open");
     let down = story.sim.submit(Some(7), button(true));
     assert!(story.sim.was_dispatched(down));
@@ -1352,7 +1359,6 @@ fn a_current_picture_does_not_interrupt_relative_input() {
         story.sim.run(300 * MS);
         assert_eq!(story.sim.state.geometry(), Some(&snapshot));
     }
-    let asked = |effect: &Effect| matches!(effect, Effect::PresentGeometry(_));
     assert_eq!(story.sim.count(asked), 1);
     let released = |effect: &Effect| matches!(effect, Effect::Release { .. });
     assert_eq!(story.sim.count(released), 0);

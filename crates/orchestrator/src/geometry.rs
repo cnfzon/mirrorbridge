@@ -433,9 +433,6 @@ pub(crate) struct Geometry {
     changed_us: u64,
     /// The running barrier began with a picture from before the report (ADR-0034).
     is_by_turn: bool,
-    /// Such a barrier could only open relative input, with its last reading at this time. The first
-    /// picture after that gets a barrier of its own, because the phone may have been turning still.
-    second_look_us: Option<u64>,
     step: Step,
     layout: Option<Layout>,
     /// The frame that the UI showed with this layout, or a newer one.
@@ -478,7 +475,6 @@ impl Geometry {
             },
             changed_us: now_us,
             is_by_turn: false,
-            second_look_us: None,
             step: Step::Waiting,
             layout: None,
             shown_frame: 0,
@@ -514,7 +510,6 @@ impl Geometry {
         self.snapshot = None;
         self.changed_us = now_us;
         self.is_by_turn = false;
-        self.second_look_us = None;
         self.step = Step::Waiting;
         self.layout = None;
         self.shown_frame = 0;
@@ -530,7 +525,6 @@ impl Geometry {
     pub fn stop(&mut self) {
         self.snapshot = None;
         self.is_by_turn = false;
-        self.second_look_us = None;
         self.step = Step::GivenUp;
     }
 
@@ -733,19 +727,15 @@ impl Geometry {
             .filter(|frame| enough && self.is_current(frame))
     }
 
-    /// The barrier began with a picture from before the report, and that leads to nothing. The
-    /// readings are too old or do not fit the picture, for example because the window of the phone
-    /// turns later. Then the next picture has to count. Without metrics, nothing contradicts the
-    /// picture, and it counts as soon as they come.
+    /// The barrier began with a picture from before the report, and that leads to no transform. The
+    /// readings are too old, do not fit the picture or are not complete, for example because the
+    /// window of the phone turns later. Then the next picture has to count. The relative part of a
+    /// backend waits for it too: another turn can hide behind whatever is missing.
     fn is_misled(&self, around: &Surroundings) -> bool {
-        let is_useless = |frame: &Frame| match self.judge(frame, around).validity {
-            TransformValidity::Valid => false,
-            TransformValidity::Invalid => true,
-            TransformValidity::Ambiguous => {
-                around.mode == Some(CoordinateMode::Absolute) && self.reading.metrics.is_some()
-            }
-        };
+        let is_useless =
+            |frame: &Frame| self.judge(frame, around).validity != TransformValidity::Valid;
         self.is_by_turn
+            && around.needs_transform()
             && match self.step {
                 Step::GivenUp => true,
                 Step::Complete => self.usable_frame(around).is_some_and(is_useless),
@@ -767,17 +757,8 @@ impl Geometry {
     /// the stream was unsafe after it had begun and is safe again.
     pub fn must_begin_again(&mut self, around: &Surroundings, now_us: u64) -> bool {
         if self.is_misled(around) {
-            // The readings are newer than every picture until now, and they do not fit.
+            // The readings are newer than every picture until now, and they did not fit.
             self.require_new_frame(now_us);
-            return true;
-        }
-        let second_look_us = self.second_look_us.filter(|read_us| {
-            let frame = around.frame;
-            frame.is_some_and(|frame| frame.received_us > *read_us && self.is_current(frame))
-        });
-        if let Some(read_us) = second_look_us {
-            // Another reading is no surprise then, and only a picture after the last one shows it.
-            self.reading_changed(read_us);
             return true;
         }
         match self.step {
@@ -963,7 +944,7 @@ impl Geometry {
 
     /// Commits the snapshot if everything holds at this moment. Returns whether
     /// the picture and the control window disagree about the direction.
-    pub fn commit(&mut self, around: &Surroundings, now_us: u64) -> Option<bool> {
+    pub fn commit(&mut self, around: &Surroundings) -> Option<bool> {
         if self.step != Step::Complete {
             return None;
         }
@@ -992,9 +973,6 @@ impl Geometry {
         if let Some(turn) = self.turn.as_mut().filter(|_| self.has_report) {
             turn.has_report = true;
         }
-        let is_unsure = verdict.validity == TransformValidity::Ambiguous;
-        let has_half = is_unsure && self.reading.metrics.is_some();
-        self.second_look_us = (self.is_by_turn && has_half).then_some(now_us);
         self.doubt = None;
         self.has_report = false;
         self.phone_reported = false;

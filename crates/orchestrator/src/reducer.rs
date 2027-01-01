@@ -2534,7 +2534,7 @@ impl Step<'_> {
         }
         let around = surroundings(self.core, &self.s.stream, &self.s.control);
         let request = self.s.geometry.advance(&around, now_us);
-        let mismatch = self.s.geometry.commit(&around, now_us) == Some(true);
+        let mismatch = self.s.geometry.commit(&around) == Some(true);
         let delayed = self.s.geometry.report_delay(&around, now_us);
         match request {
             // Only the user can go on, so nobody asks the phone. The next connection begins again.

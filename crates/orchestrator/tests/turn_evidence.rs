@@ -908,69 +908,13 @@ fn an_old_orientation_is_right_with_the_next_picture() {
     }
 }
 
-/// The same with values that fit each other only in part. None of them gives a transform that could
-/// be used, so the next picture has to count. If the backend knows nothing at all for a moment,
-/// nothing contradicts the picture, and it is enough as soon as the values come.
+/// The same with values that fit each other only in part, or that are missing for a moment. None of
+/// them gives a transform, so the next picture has to count, in `Both` for the relative part too.
+/// Otherwise a second turn could hide behind what is missing.
 #[test]
 fn a_window_that_turns_in_steps_is_right_with_the_next_picture() {
     type Change = fn(&mut Sim);
-    let steps: [(&str, Change, bool); 5] = [
-        (
-            "the rotation is the old one",
-            |sim| {
-                let turned = |metrics| DeviceMetrics {
-                    rotation: Rotation::R90,
-                    ..metrics
-                };
-                sim.metrics = sim.metrics.map(turned);
-            },
-            false,
-        ),
-        (
-            "a size in between",
-            |sim| sim.metrics = Some(metrics(700.0, 500.0)),
-            false,
-        ),
-        ("no orientation yet", |sim| sim.orientation = None, false),
-        ("no metrics yet", |sim| sim.metrics = None, false),
-        (
-            "nothing yet",
-            |sim| (sim.metrics, sim.orientation) = (None, None),
-            true,
-        ),
-    ];
-    for (what, change, is_enough) in steps {
-        for has_next in [false, true] {
-            let mut story = Story::new(CoordinateMode::Absolute);
-            let events = story.turn(LATER);
-            let (metrics, orientation) = (story.sim.metrics, story.sim.orientation);
-            change(&mut story.sim);
-            story.sim.send_batch(events);
-            story.sim.run(100 * MS);
-            assert!(!story.sim.is_open(), "{what}");
-            (story.sim.metrics, story.sim.orientation) = (metrics, orientation);
-            story.sim.run(100 * MS);
-            if has_next {
-                story.sim.frame();
-                story.sim.run(300 * MS);
-            }
-            story.rests();
-            if has_next || is_enough {
-                story.is_right(what);
-            } else {
-                story.is_closed_until_the_next_picture(what);
-            }
-        }
-    }
-}
-
-/// The same in `Both`, where the relative part needs no orientation. It opens at once if the two
-/// sizes agree, and the next picture brings the positions.
-#[test]
-fn a_window_that_turns_in_steps_gets_its_positions_from_the_next_picture() {
-    type Change = fn(&mut Sim);
-    let steps: [(&str, Change); 2] = [
-        ("no orientation yet", |sim| sim.orientation = None),
+    let steps: [(&str, Change); 5] = [
         ("the rotation is the old one", |sim| {
             let turned = |metrics| DeviceMetrics {
                 rotation: Rotation::R90,
@@ -978,75 +922,117 @@ fn a_window_that_turns_in_steps_gets_its_positions_from_the_next_picture() {
             };
             sim.metrics = sim.metrics.map(turned);
         }),
+        ("a size in between", |sim| {
+            sim.metrics = Some(metrics(700.0, 500.0));
+        }),
+        ("no orientation yet", |sim| sim.orientation = None),
+        ("no metrics yet", |sim| sim.metrics = None),
+        ("nothing yet", |sim| {
+            (sim.metrics, sim.orientation) = (None, None);
+        }),
     ];
     for (what, change) in steps {
-        for later_us in [1, 20 * MS] {
-            let mut story = Story::new(CoordinateMode::Both);
-            let events = story.turn(LATER);
-            let (metrics, orientation) = (story.sim.metrics, story.sim.orientation);
-            change(&mut story.sim);
-            story.sim.send_batch(events);
-            story.sim.wait(50 * MS);
-            let read_us = story.sim.now;
-            let epoch = story.sim.state.geometry().map(|s| s.geometry_epoch());
-            assert!(story.sim.is_open(), "{what}: {:?}", story.sim.causes());
-            assert_eq!(story.sim.validity(), Some(TransformValidity::Ambiguous));
-            story.sim.wait(MS);
-            let input = story.sim.submit(None, motion());
-            assert!(
-                story.sim.was_dispatched(input),
-                "{what}: {:?}",
-                story.sim.outcome(input)
-            );
-            story.sim.answer_command();
-            assert!(story.sim.accepts(None, tap()).is_err(), "no positions");
-            // A picture from the moment of the last reading changes nothing.
-            let received_us = read_us;
-            let old = Frame {
-                received_us,
-                ..story.sim.next_frame()
-            };
-            let old = story.stream(StreamEvent::FramePresented(old));
-            story.sim.send(old);
-            let same = story.sim.state.geometry().map(|s| s.geometry_epoch());
-            assert_eq!(same, epoch, "{what}");
-            (story.sim.metrics, story.sim.orientation) = (metrics, orientation);
-            story.sim.wait(later_us);
-            story.sim.frame();
-            assert!(!story.sim.is_open(), "{what}: another barrier");
-            story.sim.run(100 * MS);
-            story.is_right(what);
-            // That was the only one.
-            let epoch = story.sim.state.geometry().map(|s| s.geometry_epoch());
-            for _ in 0..10 {
-                story.sim.frame();
-                story.sim.run(20 * MS);
+        for mode in WITH_POSITIONS {
+            for has_next in [false, true] {
+                let mut story = Story::new(mode);
+                let events = story.turn(LATER);
+                let (metrics, orientation) = (story.sim.metrics, story.sim.orientation);
+                change(&mut story.sim);
+                story.sim.send_batch(events);
+                story.sim.run(100 * MS);
+                assert!(!story.sim.is_open(), "{mode:?}, {what}");
+                (story.sim.metrics, story.sim.orientation) = (metrics, orientation);
+                story.sim.run(100 * MS);
+                if has_next {
+                    story.sim.frame();
+                    story.sim.run(300 * MS);
+                    story.is_right(what);
+                }
+                story.rests();
+                if has_next {
+                    story.is_right(what);
+                } else {
+                    story.is_closed_until_the_next_picture(what);
+                }
             }
-            let same = story.sim.state.geometry().map(|s| s.geometry_epoch());
-            assert_eq!(same, epoch, "{what}");
-            story.rests();
-            story.is_right(what);
         }
     }
 }
 
-/// A backend that never knows the orientation gets one more barrier and not one for each picture.
+/// While the values are missing, the phone makes a half turn that nobody reports. Then they come
+/// back, or control connects again. The picture still shows the first direction, so nothing opens.
 #[test]
-fn a_backend_without_an_orientation_gets_one_more_barrier() {
-    let mut story = Story::new(CoordinateMode::Both);
-    let events = story.turn(LATER);
-    story.sim.orientation = None;
-    story.sim.send_batch(events);
-    story.sim.run(60 * MS);
-    let mut epochs = vec![story.sim.state.geometry().map(|s| s.geometry_epoch())];
-    for _ in 0..20 {
-        story.sim.frame();
-        story.sim.run(100 * MS);
-        assert!(story.sim.is_open(), "{:?}", story.sim.causes());
-        epochs.push(story.sim.state.geometry().map(|s| s.geometry_epoch()));
+fn a_half_turn_behind_missing_values_opens_nothing() {
+    type Change = fn(&mut Sim);
+    let gaps: [(&str, Change); 3] = [
+        ("no orientation", |sim| sim.orientation = None),
+        ("no metrics", |sim| sim.metrics = None),
+        ("nothing", |sim| {
+            (sim.metrics, sim.orientation) = (None, None)
+        }),
+    ];
+    for (what, change) in gaps {
+        for mode in WITH_POSITIONS {
+            for reconnects in [false, true] {
+                let context = format!("{mode:?}, {what}, reconnects: {reconnects}");
+                let mut story = Story::new(mode);
+                let events = story.turn(LATER);
+                let metrics = story.sim.metrics;
+                change(&mut story.sim);
+                story.sim.send_batch(events);
+                story.sim.run(100 * MS);
+                if reconnects {
+                    story
+                        .sender
+                        .send(BackendEventKind::Disconnected, story.sim.now);
+                    let end = story.report();
+                    story.sim.send(end);
+                }
+                story.sim.metrics = metrics;
+                story.turn_window(Orientation::LandscapeRight);
+                if reconnects {
+                    story.sim.attempt(Subsystem::Control);
+                }
+                for _ in 0..50 {
+                    story.sim.run(100 * MS);
+                    let input = story.sim.submit(None, tap());
+                    assert!(!story.sim.was_dispatched(input), "{context}");
+                }
+                story.is_closed_until_the_next_picture(&context);
+            }
+        }
     }
-    epochs.dedup();
-    assert_eq!(epochs.len(), 2);
+}
+
+/// A `Both` backend without a tested direction never has positions. Its relative part opens with the
+/// next picture, and later pictures start no other barrier.
+#[test]
+fn relative_input_of_a_backend_without_directions_waits_for_the_next_picture() {
+    for is_known in [false, true] {
+        let mut story = Story::new(CoordinateMode::Both);
+        if is_known {
+            story.sim.verify([None; 4]);
+        }
+        let events = story.turn(LATER);
+        if !is_known {
+            story.sim.orientation = None;
+        }
+        story.sim.send_batch(events);
+        story.rests();
+        assert!(!story.sim.is_open(), "known: {is_known}");
+        let mut epochs = Vec::new();
+        for _ in 0..20 {
+            story.sim.frame();
+            story.sim.run(100 * MS);
+            assert!(story.sim.is_open(), "{is_known}: {:?}", story.sim.causes());
+            assert!(story.sim.accepts(None, tap()).is_err(), "no positions");
+            epochs.push(story.sim.state.geometry().map(|s| s.geometry_epoch()));
+        }
+        let input = story.sim.submit(None, motion());
+        assert!(story.sim.was_dispatched(input), "known: {is_known}");
+        epochs.dedup();
+        assert_eq!(epochs.len(), 1, "known: {is_known}");
+    }
 }
 
 /// A picture arrives while the barrier still runs that began with the one before. The readings that

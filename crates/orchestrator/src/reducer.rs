@@ -1070,8 +1070,7 @@ impl Step<'_> {
         if self.s.geometry.frame_changes_geometry(&frame) {
             self.restart_geometry();
         }
-        let around = surroundings(self.core, &self.s.stream, &self.s.control);
-        self.s.geometry.count_frame(&frame, &around);
+        self.s.geometry.count_frame(&frame);
     }
 
     /// Only the user can go on with the stream, with a new session.

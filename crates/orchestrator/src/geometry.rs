@@ -447,13 +447,14 @@ pub(crate) struct Geometry {
     shape: Option<(PixelSize, Crop)>,
     /// The last turn of the picture in this stream epoch.
     turn: Option<Turn>,
-    /// The picture of the phone may have changed. Stays until a snapshot is committed.
+    /// The picture of the phone may have changed. Stays until a snapshot is committed with a current
+    /// picture.
     doubt: Option<Doubt>,
     /// The backend reported something since the last snapshot, with or without a time. Or nobody
     /// listened to it for a while, so it could not.
     has_report: bool,
-    /// The control side reported a change since the last snapshot, so a different
-    /// reading is no surprise.
+    /// The control side reported a change since the last snapshot with a current picture, so a
+    /// different reading is no surprise.
     phone_reported: bool,
     /// The phone as it was read last. Kept over a control reconnect.
     known: PhoneGeometry,
@@ -470,11 +471,10 @@ pub(crate) struct Geometry {
 
     changed_us: u64,
     /// The running barrier began with a picture that only its turn makes count (ADR-0034), so the
-    /// backend takes no positions (ADR-0035). The time is when the state heard of the change, or an
-    /// answer to this barrier. Checks go on meanwhile and do not move it.
+    /// backend takes no positions (ADR-0035). The time is when the state heard of the change.
     by_turn: Option<u64>,
-    /// No position comes from a picture that arrived at this time or before. Such a picture counted
-    /// by its turn, and the backend may get positions later.
+    /// A picture that arrived at this time or before is never current. It counted by its turn, or
+    /// something had read a second turn.
     positions_after_us: u64,
     step: Step,
     layout: Option<Layout>,
@@ -575,8 +575,8 @@ impl Geometry {
         self.step = Step::GivenUp;
     }
 
-    /// The barrier ends or begins again. If it relied on the turn of a picture, that picture never
-    /// gives positions, also not after the backend gains some: nobody can tell whether the phone has
+    /// The barrier ends or begins again. If it relied on the turn of a picture, that picture is never
+    /// current, also not after the backend gains positions: nobody can tell whether the phone has
     /// turned again since. The next one has to be newer than the report.
     fn end_turn(&mut self) {
         if let Some(heard_us) = self.by_turn.take() {
@@ -802,11 +802,8 @@ impl Geometry {
 
     /// Counts frames for the rule of `Limited`. Call it after a restart that the
     /// frame caused, because that frame already shows the new geometry.
-    pub fn count_frame(&mut self, frame: &Frame, around: &Surroundings) {
-        if self.snapshot.is_some() {
-            self.answer_reports(frame);
-        }
-        if self.is_current(frame, around) {
+    pub fn count_frame(&mut self, frame: &Frame) {
+        if self.is_current(frame) {
             self.frames = self.frames.saturating_add(1);
             let first = self
                 .frames_span
@@ -815,29 +812,26 @@ impl Geometry {
         }
     }
 
-    /// A snapshot has this picture. It answers every report, if it is newer than all of them. A
-    /// picture that counted by its turn does not: only relative input opened, and nobody has read the
-    /// phone. So the next barrier with positions still knows why the phone is not the known one, and
-    /// it needs no second picture for that (ADR-0035).
-    fn answer_reports(&mut self, frame: &Frame) {
-        if frame.received_us > self.positions_after_us {
-            self.phone_reported = false;
-        }
+    /// The frame shows the current geometry (conditions 2 and 3 of D3): it arrived after the state had
+    /// heard of every change.
+    ///
+    /// Its turn is not enough for that. After one more half turn that nobody reports, the picture, the
+    /// report and every later reading are the same as after a single turn (ADR-0035).
+    fn is_current(&self, frame: &Frame) -> bool {
+        frame.geometry_revision == self.revision
+            && self.is_newer_than_all(frame)
+            && frame.received_us > self.positions_after_us
     }
 
-    /// The frame shows the current geometry (conditions 2 and 3 of D3).
-    ///
-    /// For positions, only a frame counts that arrived after the state had heard of the change. Its
-    /// turn is not enough: after one more half turn that nobody reports, the picture, the report
-    /// and every later reading are the same as after a single turn (ADR-0035).
-    fn is_current(&self, frame: &Frame, around: &Surroundings) -> bool {
-        let is_newer = self.is_newer_than_all(frame);
-        let counts = if around.has_no_positions() {
-            is_newer || self.shows_the_change(frame)
-        } else {
-            is_newer && frame.received_us > self.positions_after_us
-        };
-        frame.geometry_revision == self.revision && counts
+    /// Without positions, nothing depends on the direction. So relative input may open with the picture
+    /// of the turn already, while the barrier goes on waiting for a current one (ADR-0035). That needs
+    /// a stream that proves by itself that it lives, and it does not replace a snapshot.
+    fn is_enough_for_now(&self, frame: &Frame, around: &Surroundings) -> bool {
+        self.snapshot.is_none()
+            && around.has_no_positions()
+            && around.eligibility == StreamEligibility::Full
+            && frame.geometry_revision == self.revision
+            && self.shows_the_change(frame)
     }
 
     /// It arrived after the state had heard of every change.
@@ -870,9 +864,9 @@ impl Geometry {
             }
             StreamEligibility::Closed => false,
         };
-        around
-            .frame
-            .filter(|frame| enough && self.is_current(frame, around))
+        around.frame.filter(|frame| {
+            (enough && self.is_current(frame)) || self.is_enough_for_now(frame, around)
+        })
     }
 
     /// The barrier began with a picture from before the report, and that leads to no transform. The
@@ -1108,6 +1102,9 @@ impl Geometry {
 
     /// Commits the snapshot if everything holds at this moment. Returns whether
     /// the picture and the control window disagree about the direction.
+    ///
+    /// A snapshot with a picture that is enough for now is replaced by an equal one as soon as a
+    /// current picture comes. Input stays open then.
     pub fn commit(&mut self, around: &Surroundings) -> Option<bool> {
         if self.step != Step::Complete {
             return None;
@@ -1134,6 +1131,14 @@ impl Geometry {
                 .rotation
                 .map(|rotation| CoordinateTransform::new(layout.dpi, layout.content, rotation)),
         });
+        if !self.is_current(frame) {
+            // Relative input opens for now. The barrier goes on and waits for a current picture, and
+            // nothing that the state has heard is settled before that one comes.
+            self.end_turn();
+            self.has_report = false;
+            self.step = Step::Waiting;
+            return Some(verdict.mismatch);
+        }
         // The readings gave no direction, so a later report finds no proof in this turn.
         let is_in_vain = around.needs_transform() && verdict.validity != TransformValidity::Valid;
         if let Some(turn) = self.turn.as_mut().filter(|_| self.has_report || is_in_vain) {
@@ -1142,7 +1147,7 @@ impl Geometry {
         self.end_turn();
         self.doubt = None;
         self.has_report = false;
-        self.answer_reports(frame);
+        self.phone_reported = false;
         self.step = Step::Committed;
         Some(verdict.mismatch)
     }

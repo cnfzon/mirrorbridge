@@ -9,15 +9,17 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendKind, ControlError, ControlState, CoordinateMode, Delivery, ErrorKind, RecoveryReason,
-    StreamState,
+    BackendEventKind, BackendKind, ControlError, ControlState, CoordinateMode, Delivery, ErrorKind,
+    RecoveryReason, StreamState,
 };
 use mirrorbridge_control::mock::{Fault, MockHandle, Outcome};
+use mirrorbridge_control::{backend_events, EventSnapshot};
 use mirrorbridge_orchestrator::{
-    ClosingCause, Effect, Obstacle, ReleaseOwner, Report, Subsystem, UserEvent, Way,
+    ClosingCause, ControlEvent, Effect, Event, Obstacle, ReleaseOwner, Report, Subsystem, UiEvent,
+    UserEvent, Way,
 };
 use rig::{Mark, Method, Rig};
-use support::{key, other_target, MS};
+use support::{dpi, empty_snapshot, key, other_target, Auto, Sim, MS};
 
 const S: u64 = 1_000 * MS;
 
@@ -201,40 +203,76 @@ fn a_dropped_object_is_no_proof_of_a_release() {
     rig.check();
 }
 
-/// Both ends at once, or one after the other, and a release that fails beside them. There is one
-/// `disconnect` at most, one start and one charge.
+/// The same link ends again and again: silently, with a report, and with a release that fails beside
+/// them, in every order, each alone or all in one turn. There is one `disconnect` at most, one start
+/// and one charge, and the owner stays. A report that the link is gone saves the `disconnect`, if it
+/// comes before that call.
 #[test]
 fn several_ends_of_one_link_count_once() {
-    for (faults, closes) in [
-        (vec![Fault::Disconnect, Fault::SilentDisconnect], 0),
-        (vec![Fault::SilentDisconnect, Fault::Disconnect], 1),
-        (vec![Fault::SilentDisconnect, Fault::SilentDisconnect], 1),
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
     ] {
-        for gap_us in [0, 1, 10 * MS, 300 * MS] {
-            let (mut rig, phone) = holding();
-            for fault in &faults {
-                rig.fault(fault.clone());
-                if gap_us > 0 {
-                    rig.run(gap_us);
+        for is_together in [false, true] {
+            let context = format!("{order:?}, together: {is_together}");
+            let mut sim = Sim::active(CoordinateMode::Relative);
+            sim.perform(None, key(true));
+            sim.auto = Auto::NONE;
+            sim.wait(MS);
+            sim.clear();
+            sim.ui(UiEvent::DpiChanged(dpi(144)));
+            let (epoch, cleanup_id, attempt) = sim.release();
+            let silent = EventSnapshot {
+                closed: true,
+                ..empty_snapshot()
+            };
+            let (sender, mut receiver) = backend_events(sim.session, epoch);
+            sender.send(BackendEventKind::Disconnected, sim.now);
+            let reported = receiver.read();
+            let failed = ControlEvent::CleanupFinished {
+                cleanup_id,
+                attempt,
+                began_us: sim.now,
+                result: Err(ErrorKind::TransportLost.into()),
+            };
+            let all = [
+                ControlEvent::Observed(Box::new(silent)),
+                ControlEvent::Observed(Box::new(reported)),
+                failed,
+            ];
+            let ends = order.map(|number| Event::Control {
+                session_id: sim.session,
+                control_epoch: epoch,
+                event: all[number].clone(),
+            });
+            for _ in 0..2 {
+                if is_together {
+                    sim.send_batch(ends.to_vec());
+                } else {
+                    for end in &ends {
+                        sim.send(end.clone());
+                        sim.wait(MS);
+                    }
                 }
             }
-            rig.run(3 * S);
-            let context = format!("{faults:?} {gap_us}");
-            assert_eq!(rig.calls(Method::Disconnect), closes, "{context}");
-            came_back_once(&mut rig, &phone);
+            let closes = sim.count(|effect| matches!(effect, Effect::Disconnect { .. }));
+            let is_reported_in_time = is_together || order[0] == 1;
+            assert_eq!(closes, usize::from(!is_reported_in_time), "{context}");
+            assert_eq!(sim.state.release_owner(), FIRST, "{context}");
+            assert!(sim.has(ClosingCause::ReleasePending), "{context}");
+            sim.control(ControlEvent::Disconnected);
+            sim.auto = Auto::ALL;
+            sim.run(S);
+            assert_eq!(sim.connects(), 1, "{context}");
+            let status = sim.state.retry_status(Subsystem::Control).expect("control");
+            let starts = (status.automatic_starts, status.used_attempts);
+            assert_eq!(starts, (1, 1), "{context}");
         }
     }
-}
-
-/// A report `Disconnected` that is read together with the end of its channel is explicit, and the
-/// link is gone.
-#[test]
-fn an_explicit_end_wins_over_the_closed_channel() {
-    let (mut rig, phone) = holding();
-    rig.fault(Fault::Disconnect); // The mock reports it and closes the channel at once.
-    rig.run(3 * S);
-    assert_eq!(rig.calls(Method::Disconnect), 0);
-    came_back_once(&mut rig, &phone);
 }
 
 /// The user stops at any moment around the end of the channel. Two seconds hold, the link gets one
@@ -248,17 +286,19 @@ fn a_stop_closes_such_a_link_within_its_limit() {
                 let (mut rig, phone) = holding();
                 rig.stage().stuck.disconnect = hangs;
                 rig.stage().stuck.release = true;
+                let stopped;
                 if stop_first {
                     rig.user(UserEvent::Stop);
+                    stopped = rig.now();
                     rig.run(gap_us);
                     close_the_channel(&rig);
                 } else {
                     close_the_channel(&rig);
                     rig.run(gap_us);
                     rig.user(UserEvent::Stop);
+                    stopped = rig.now();
                 }
-                let limit = 2 * S;
-                rig.run(limit);
+                rig.run_until(stopped + 2 * S);
                 assert!(!rig.is_live(), "{context}\n{}", rig.story());
                 assert_eq!(rig.calls(Method::Disconnect), 1, "{context}");
                 assert_eq!(rig.calls(Method::Connect), 0, "{context}");
@@ -269,6 +309,37 @@ fn a_stop_closes_such_a_link_within_its_limit() {
                 rig.check_replay();
             }
         }
+    }
+}
+
+/// `disconnect` fails while the user stops. The session still ends in time, and it says that nobody
+/// confirmed the release. The next session gets another backend object, which releases the key.
+#[test]
+fn an_error_of_disconnect_during_a_stop_costs_the_object() {
+    for fails in [false, true] {
+        let (mut rig, phone) = holding();
+        plan(&rig, Method::Release, ErrorKind::TransportLost);
+        if fails {
+            plan(&rig, Method::Disconnect, ErrorKind::Internal);
+        }
+        rig.user(UserEvent::Stop);
+        rig.run(2 * S);
+        assert!(!rig.is_live(), "{}", rig.story());
+        assert_eq!(rig.calls(Method::Disconnect), 1, "fails: {fails}");
+        assert_eq!(rig.reports(Report::ReleaseUnconfirmed), 1, "fails: {fails}");
+        assert_eq!(phone.pressed(), 1, "fails: {fails}");
+        assert_eq!(rig.state().release_owner(), FIRST, "fails: {fails}");
+        rig.session += 1;
+        rig.start();
+        rig.go_live();
+        rig.run(S);
+        rig.confirm();
+        rig.run(MS);
+        assert_eq!(objects(&rig), 1 + usize::from(fails));
+        assert_eq!(phone.pressed(), 0, "fails: {fails}");
+        assert_eq!(rig.state().release_owner(), None, "fails: {fails}");
+        assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+        rig.check();
     }
 }
 

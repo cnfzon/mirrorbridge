@@ -173,6 +173,35 @@ fn the_third_failed_check_in_a_row_ends_the_connection() {
     }
 }
 
+/// The check after a failed one still has to prove the same. So an error that says more than "not
+/// now" ends the connection at once, and a heartbeat would not do that.
+#[test]
+fn the_check_after_a_failed_one_is_still_a_proof() {
+    let (mut sim, command) = checking(CoordinateMode::Relative, |_| {});
+    sim.answer_state(Err(ErrorKind::Transient));
+    next_check(&mut sim);
+    keeps_path_a(&sim, command, "one failure");
+    sim.answer_state(Err(ErrorKind::Internal));
+    assert!(sim.reconnects(Subsystem::Control), "the second one");
+    assert!(sim.state.doubt().is_some());
+}
+
+/// No check is asked for while the release after the report runs, however long that takes. So
+/// every check that counts here began after that release.
+#[test]
+fn no_check_runs_beside_the_release() {
+    let (mut sim, command) = doubtful(CoordinateMode::Relative, |_| {});
+    sim.auto.release = false;
+    sim.auto.read_state = false;
+    sim.clear();
+    sim.report_end(command.control_epoch, command.sequence);
+    sim.run(20 * S);
+    assert_eq!((sim.releases(), checks(&sim)), (1, 0));
+    keeps_path_a(&sim, command, "the release runs");
+    sim.answer_release(Ok(()));
+    assert_eq!(checks(&sim), 1);
+}
+
 /// The count is the one of the heartbeat, so the failures before the report belong to it.
 #[test]
 fn failures_from_before_the_report_count_too() {

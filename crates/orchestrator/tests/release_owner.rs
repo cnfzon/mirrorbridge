@@ -304,6 +304,23 @@ fn a_counter_that_ends_while_something_is_pressed_leaves_an_owner() {
     }
 }
 
+/// The transition that uses the last number up already says that a release is missing. Nobody has to
+/// wait for the next one.
+#[test]
+fn the_last_number_and_the_missing_release_are_one_transition() {
+    let mut sim = dragging();
+    sim.state = sim
+        .state
+        .clone()
+        .with_remaining(TestCounter::GeometryEpoch, 0);
+    sim.step(Event::Ui {
+        session_id: sim.session,
+        event: UiEvent::DpiChanged(dpi(144)),
+    });
+    assert!(!sim.is_open());
+    assert!(sim.has(ClosingCause::ReleasePending), "{:?}", sim.causes());
+}
+
 /// The same for the last probe: once because the next one is due, and once because a key has to wait
 /// for it.
 #[test]

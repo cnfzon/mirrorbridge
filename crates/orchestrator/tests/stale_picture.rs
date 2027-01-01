@@ -112,6 +112,8 @@ struct Scene {
     revision: u64,
     /// A gesture never uses a number again.
     gesture: u64,
+    /// How often the backend got other abilities.
+    abilities: u64,
 }
 
 impl Scene {
@@ -144,6 +146,7 @@ impl Scene {
             size: PORTRAIT_FRAME,
             revision: 1,
             gesture: 0,
+            abilities: 0,
         };
         scene.turns(Portrait);
         scene.rig.start();
@@ -166,15 +169,11 @@ impl Scene {
         stage.metrics_are = Some(window(to));
     }
 
-    /// The backend reports other abilities, on the same connection.
+    /// The backend has other abilities. It reports them, if it is connected.
     fn changes_mode(&mut self, mode: CoordinateMode) {
         let mut new = capabilities(mode);
-        let now = self
-            .rig
-            .state()
-            .capability_revision()
-            .expect("a connection");
-        new.capability_revision = now + 1;
+        self.abilities += 1;
+        new.capability_revision += self.abilities;
         self.rig.fault(Fault::CapabilitiesChanged(Box::new(new)));
         self.rig.settle();
         self.mode = mode;
@@ -880,6 +879,85 @@ fn a_report_explains_only_the_next_snapshot() {
             }
             scene.rig.run(S);
             scene.needs_the_next_picture(&format!("{during:?} during the report"));
+        }
+    }
+}
+
+/// One picture from after the last report is enough for positions, also if it comes while there are
+/// none and the barrier cannot use it yet: control is away, or the window has not shown it. Nobody
+/// has read the phone by then, and a resting phone sends no other picture.
+#[test]
+fn a_picture_that_no_barrier_has_used_gives_positions_later() {
+    for mode in WITH_POSITIONS {
+        for last in [LandscapeLeft, LandscapeRight] {
+            for is_away in [false, true] {
+                let context = format!("{last:?}, control is away: {is_away}");
+                let mut scene = two_turns_without_positions(mode, last, 5 * MS);
+                if is_away {
+                    scene.rig.fault(Fault::Disconnect);
+                    scene.rig.settle();
+                    scene.shows_a_picture();
+                    scene.changes_mode(mode);
+                    scene.rig.attempt(Subsystem::Control);
+                } else {
+                    scene.rig.stage().shows_geometry = false;
+                    scene.shows_a_picture();
+                    scene.rig.run(10 * MS);
+                    scene.rig.stage().shows_geometry = true;
+                    scene.changes_mode(mode);
+                }
+                scene.rig.run(60 * S);
+                scene.sends_every_position(&context);
+            }
+        }
+    }
+}
+
+/// A stream without evidence needs as many new pictures as ever after a time without positions, also
+/// if some came during that time.
+#[test]
+fn a_time_without_positions_costs_a_stream_without_evidence_nothing() {
+    for mode in WITH_POSITIONS {
+        for during in 0..=2 {
+            let mut scene = Scene::with(mode, NO_EVIDENCE);
+            let shows = |scene: &mut Scene, pictures: u32| {
+                for _ in 0..pictures {
+                    scene.rig.run(30 * MS);
+                    scene.shows_a_picture();
+                }
+            };
+            scene.turns_and_reports(LandscapeLeft);
+            shows(&mut scene, 4);
+            scene.rig.run(MS);
+            assert!(scene.rig.is_open());
+            scene.changes_mode(CoordinateMode::Relative);
+            shows(&mut scene, 4);
+            scene.turns_and_reports(Portrait);
+            shows(&mut scene, 8);
+
+            // Three pictures arrive before the state hears of the last turn.
+            scene.turns_and_reports(LandscapeRight);
+            for _ in 0..3 {
+                scene.rig.clock.advance_by(30 * MS);
+                let frame = scene.draw();
+                scene.rig.stream(StreamEvent::FramePresented(frame));
+            }
+            scene.rig.stall(5 * MS);
+            scene.rig.run(60 * MS);
+            for _ in 0..during {
+                scene.shows_a_picture();
+                scene.rig.run(15 * MS);
+            }
+            scene.changes_mode(mode);
+            scene.sends_no_position(&format!("{during} pictures"));
+            let mut pictures = 0;
+            while !scene.rig.is_open() && pictures < 20 {
+                shows(&mut scene, 1);
+                scene.rig.run(MS);
+                pictures += 1;
+            }
+            assert_eq!(pictures, 4, "{mode:?}, {during} pictures during that time");
+            scene.rig.begin(None, key(true));
         }
     }
 }

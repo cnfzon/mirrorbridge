@@ -125,6 +125,7 @@ struct World {
     window: Window,
     direction: Orientation,
     height: f64,
+    scaling: u32,
     is_minimized: bool,
     starves: bool,
     /// How much of the log the phone and the screen have seen.
@@ -163,6 +164,7 @@ impl World {
             window: Window::Known,
             direction: Orientation::LandscapeLeft,
             height: 1_200.0,
+            scaling: 0,
             is_minimized: case.is_minimized,
             starves: false,
             seen: 0,
@@ -279,8 +281,8 @@ impl World {
             }
             Act::Scale => {
                 self.begins_again();
-                let value = if self.sim.now % 2 == 0 { 120 } else { 144 };
-                self.sim.ui(UiEvent::DpiChanged(dpi(value)));
+                self.scaling = if self.scaling == 120 { 144 } else { 120 };
+                self.sim.ui(UiEvent::DpiChanged(dpi(self.scaling)));
             }
             Act::Minimize if !self.is_minimized => {
                 self.is_minimized = true;

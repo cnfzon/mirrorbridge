@@ -1491,6 +1491,40 @@ fn metrics_that_come_too_late_show_no_second_turn() {
     }
 }
 
+/// The report is heard long before the picture. 50 ms after it, the window of the phone is still the
+/// old one, and later it is the new one. So the phone turned after the report, and the picture, which
+/// had arrived before it, shows another turn.
+#[test]
+fn an_old_window_after_the_report_shows_a_second_turn() {
+    for mode in WITH_POSITIONS {
+        for (answer_us, is_known) in [(49 * MS, true), (51 * MS, false)] {
+            let mut story = Story::new(mode);
+            story.sim.auto.read_state = false;
+            story.sim.clear();
+            while story.checks() == 0 {
+                story.sim.run(MS);
+            }
+            let (_, request_id) = story.sim.last_state_request();
+            let mut events = story.turn(LATER);
+            let pictures = events.split_off(1);
+            story.sim.send_batch(events);
+            story.sim.wait(answer_us);
+            story.turn_window(Orientation::Portrait);
+            let now_us = story.sim.now;
+            story.check_says(now_us, request_id, now_us);
+            story.turn_window(Orientation::LandscapeLeft);
+            story.sim.run(S);
+            story.sim.send_batch(pictures);
+            story.sim.run(800 * MS);
+            if is_known {
+                story.is_right("the window was a little late");
+            } else {
+                story.is_closed_until_the_next_picture("the phone turned after the report");
+            }
+        }
+    }
+}
+
 /// What the first backend said about the direction means nothing to the second one.
 #[test]
 fn another_backend_has_heard_no_direction() {

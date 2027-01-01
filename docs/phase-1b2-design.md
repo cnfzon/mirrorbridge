@@ -144,6 +144,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 | 10 | Tenth start failed | — | `Failed` until the user retries | Stays | — | P1B-3 |
 | 11 | Any | Result of an older session, epoch, ID or attempt | No change, counted as `REC-002` | Stays | Same | P1B-2 |
 | 12 | In doubt | The first cleanup fails | Unchanged. ADR-0004 decides when the connection is rebuilt, and that start counts once. | Stays | Same | P1B-3 |
+| 12a | In doubt, and the end was reported on this connection | The release after the report fails with `Timeout`, `Transient`, `Cancelled` or `DeviceLocked` | Unchanged. After a new good check or a reported unlock: the same request, its next attempt, then a check. At most two repetitions for each connection, together with row 3a. | Stays | Same | P1B-3, ADR-0033 |
 
 P1B-2 only records that one reconnect is needed. The scheduler of P1B-3 starts it, and the start is the only place that increases `n`. Without the scheduler, control simply stays closed.
 

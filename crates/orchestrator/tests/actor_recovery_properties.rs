@@ -620,9 +620,8 @@ struct Report {
     /// command has run long before.
     at_us: i64,
     is_among_losses: bool,
-    /// The first release after the result works. This says what the second one does, if there is
-    /// one.
-    second_fails: bool,
+    /// The first release after the result works. This many fail after it, if there are as many.
+    fails: usize,
     /// Nobody polls the actor from here on, for so long.
     sleep: Option<(i64, u64)>,
 }
@@ -642,13 +641,13 @@ fn report() -> impl Strategy<Value = Report> {
     let lasts = prop_oneof![select(vec![S - 1, S, S + 1, 10 * S]), 1..4 * S,];
     let sleep = prop::option::weighted(0.6, (at(), lasts));
     let is_among_losses = prop::bool::weighted(0.1);
-    let second_fails = prop::bool::weighted(0.3);
-    (any::<bool>(), at(), is_among_losses, second_fails, sleep).prop_map(
-        |(is_isolated, at_us, is_among_losses, second_fails, sleep)| Report {
+    let fails = prop_oneof![70 => Just(0_usize), 15 => Just(1), 5 => Just(2), 10 => Just(3)];
+    (any::<bool>(), at(), is_among_losses, fails, sleep).prop_map(
+        |(is_isolated, at_us, is_among_losses, fails, sleep)| Report {
             is_isolated,
             at_us,
             is_among_losses,
-            second_fails,
+            fails,
             sleep,
         },
     )
@@ -690,10 +689,9 @@ fn a3_a_report_is_never_ignored() {
                 fate: Fate::Lost,
                 is_isolated: report.is_isolated,
                 limit: None,
-                releases: if report.second_fails {
-                    vec![Outcome::Succeed, Outcome::Fail(ErrorKind::Transient)]
-                } else {
-                    Vec::new()
+                releases: {
+                    let fails = vec![Outcome::Fail(ErrorKind::Transient); report.fails];
+                    [vec![Outcome::Succeed], fails].concat()
                 },
                 holds: false,
                 is_early: false,
@@ -723,9 +721,11 @@ fn a3_a_report_is_never_ignored() {
                 command_sequence: 1,
             });
             let until_us = sleep.map_or(0, |(_, until_us)| until_us);
+            // Each failure can cost a heartbeat or a connection.
+            let rest_us = if report.fails > 1 { 20 * S } else { 5 * S };
             sleep_until(
                 &mut rig,
-                at_us.max(until_us).max(gives_up_us) + 5 * S,
+                at_us.max(until_us).max(gives_up_us) + rest_us,
                 sleep,
             );
             rig.settle();
@@ -754,9 +754,24 @@ fn a3_a_report_is_never_ignored() {
             let is_heard =
                 !report.is_among_losses && (!report.is_isolated || seen(at_us) <= rebuild_us);
             // The first release begins after the result. If the report was there by then, path A
-            // needs no other one, and it does not matter that the second one would fail.
+            // needs no other one, and it does not matter that the next ones would fail.
             let is_early = seen(at_us) <= since_us;
-            let expected = if is_heard && (is_early || !report.second_fails) {
+            let is_late = is_heard && !is_early;
+            let fails = report.fails;
+            let is_connect = |method| method == Method::Connect;
+            // The first one, the one after the report, and the repetitions (ADR-0033).
+            let doubt = &past.doubts[0];
+            let until = doubt.until.map_or(stage.journal.len(), |(until, _)| until);
+            let calls = stage.journal[doubt.since..until].iter();
+            let calls = calls.filter_map(|(_, note)| match note {
+                Note::Call(method, Mark::Called) => Some(*method),
+                _ => None,
+            });
+            let on_the_original = calls.take_while(|method| !is_connect(*method));
+            let on_the_original = on_the_original.filter(|method| *method == Method::Release);
+            let on_the_original = on_the_original.count();
+            let has_worked = on_the_original > fails + 1;
+            let expected = if is_heard && (is_early || has_worked) {
                 Some(Path::ReportedEnd)
             } else {
                 report.is_isolated.then_some(Path::Isolation)
@@ -766,7 +781,6 @@ fn a3_a_report_is_never_ignored() {
                 prop_assert!(!status.hears_end, "nothing else will come");
             }
             drop(stage);
-            let is_connect = |method| method == Method::Connect;
             let connected = rig.times(is_connect, Mark::Called);
             // A sleep in the middle of a step can use up the limit of its call. The connection
             // is lost then, and nobody can foretell what is left. The judge has agreed. The first
@@ -783,16 +797,27 @@ fn a3_a_report_is_never_ignored() {
                 return Ok(());
             }
             prop_assert_eq!(path, expected);
-            // Without path A, the second release is the first one of the new connection.
-            let is_refused = report.second_fails && !is_heard;
+            // If one release was enough, the next one belongs to something else, such as a
+            // picture that had stopped, and then its failure costs a connection.
+            let is_kept = fails > 0 && is_early && is_heard;
+            if is_late {
+                // Each good heartbeat allows one more, at most two, and path B goes first.
+                let most = 2 + fails.min(2);
+                prop_assert!((2..=most).contains(&on_the_original), "{on_the_original}");
+                let rest_us = rebuild_us.saturating_sub(seen(at_us));
+                let has_time = sleep.is_none() && rest_us > fails as u64 * (S + 100 * MS);
+                if !report.is_isolated || has_time {
+                    prop_assert_eq!(on_the_original, most, "nothing repeats it");
+                }
+            } else {
+                prop_assert_eq!(on_the_original, 1, "nothing was reported");
+            }
+            // What has not failed yet fails on the new connections.
             let connects = if path == Some(Path::Isolation) {
-                1 + usize::from(is_refused)
+                fails + 2 - on_the_original
             } else {
                 0
             };
-            // If one release was enough, the next one belongs to something else, such as a
-            // picture that had stopped, and then its failure costs a connection.
-            let is_kept = report.second_fails && is_early && is_heard;
             let called = connected.len();
             prop_assert!(is_kept || called == connects, "{called}, not {connects}");
             let causes = rig.state().closing_causes();
@@ -803,9 +828,16 @@ fn a3_a_report_is_never_ignored() {
                 ("B", path == Some(Path::Isolation)),
                 ("reports before the result is unknown", at_us < since_us),
                 ("one release is enough", is_kept),
+                ("the release after the report fails", is_late && fails > 0),
+                ("repeated", is_late && on_the_original == 3),
+                ("repeated twice", is_late && on_the_original == 4),
                 (
-                    "the release after the report fails",
-                    is_heard && !is_early && report.second_fails,
+                    "nothing is left after two repetitions",
+                    is_late && path.is_none(),
+                ),
+                (
+                    "path B goes first",
+                    is_late && path == Some(Path::Isolation),
                 ),
                 ("reports that nobody read for 1 s", waited_us >= S),
                 ("reports among losses", report.is_among_losses),
@@ -829,6 +861,10 @@ fn a3_a_report_is_never_ignored() {
             ("reports before the result is unknown", 10_000),
             ("one release is enough", 3_600),
             ("the release after the report fails", 6_000),
+            ("repeated", 4_000),
+            ("repeated twice", 3_000),
+            ("nothing is left after two repetitions", 1_800),
+            ("path B goes first", 2_800),
             ("reports that nobody read for 1 s", 3_300),
             ("reports among losses", 4_000),
             ("reports in the turn of the rebuild", 3_700),

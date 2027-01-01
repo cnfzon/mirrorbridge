@@ -705,6 +705,48 @@ fn the_count_ends_with_a_release_that_works() {
 
 // --- Other evidence --------------------------------------------------------------------------
 
+/// "The end can still be reported" and "the end was reported, and its release is missing" are two
+/// things. The first one keeps its meaning.
+#[test]
+fn the_state_says_that_only_the_release_is_missing() {
+    let status = |sim: &Sim| {
+        let status = sim.state.recovery().expect("a doubt");
+        (status.hears_end, status.awaits_release_after_end)
+    };
+    let (mut sim, mut channel, command_sequence) = doubtful(CoordinateMode::Relative, |_| {});
+    assert_eq!(status(&sim), (true, false), "the end can come");
+    let end = BackendEventKind::OperationEnded { command_sequence };
+    let end = channel.says(end, sim.now);
+    sim.observe(end);
+    assert_eq!(status(&sim), (false, true), "the release runs");
+    for left in [true, true, false] {
+        sim.answer_release(Err(ErrorKind::Transient));
+        assert_eq!(status(&sim), (false, true), "it failed");
+        let way = sim.ways().0.expect("a doubt");
+        if left {
+            assert_eq!(way, Way::InProgress(Path::ReportedEnd));
+            next_check(&mut sim);
+            assert_eq!(status(&sim), (false, true), "the next one runs");
+        } else {
+            assert_eq!(way, Way::Unavailable(Obstacle::WaitsForEnd));
+        }
+    }
+    sim.run(2 * S);
+    assert_eq!(status(&sim), (false, true), "its attempts are used up");
+    let way = sim.ways().0.expect("a doubt");
+    assert_eq!(way, Way::Unavailable(Obstacle::LimitUnknown));
+    // The link is lost, so the report helps nobody any more.
+    let disconnected = channel.says(BackendEventKind::Disconnected, sim.now);
+    sim.observe(disconnected);
+    assert_eq!(status(&sim), (false, false), "another connection");
+
+    let (mut sim, _channel) = releasing(CoordinateMode::Relative, |_| {});
+    sim.auto.read_state = false;
+    sim.answer_release(Ok(()));
+    assert_eq!(status(&sim), (false, false), "only the check is missing");
+    assert_eq!(sim.ways().0, Some(Way::InProgress(Path::ReportedEnd)));
+}
+
 /// The user said that the operation is over, and the release for that failed. That is no report of
 /// the backend, so nothing is repeated, and the user is asked again.
 #[test]

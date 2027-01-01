@@ -1988,7 +1988,7 @@ impl Step<'_> {
     fn check_failed(&mut self, failure: Failure, is_proof: bool) {
         self.s.control.retry.end_span();
         if is_proof {
-            if repeat::is_passing(failure.kind) && self.completes_path_a() {
+            if repeat::is_passing(failure.kind) && self.s.recovery.completes_path_a() {
                 self.s.control.owes_proof = true;
                 return self.heartbeat_failed(failure);
             }
@@ -2247,6 +2247,7 @@ impl Step<'_> {
                 self.s.control.retry.end_span();
                 self.release_was_refused();
                 let failure = result.err().unwrap_or(ErrorKind::Internal.into());
+                self.owes_path_a(failure);
                 if refusal.is_some() || !self.waits_for_unlock(failure, began_us) {
                     self.control_failed(failure, Failed::Cleanup, refusal);
                 }

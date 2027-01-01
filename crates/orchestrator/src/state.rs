@@ -22,8 +22,8 @@ use crate::liveness::{Liveness, PipelineFault, StreamAssessment, StreamCondition
 use crate::pace::dispatch_rate;
 use crate::queue::{CommandQueue, CommandResult, QueuedCommand};
 use crate::recovery::{
-    hears_end, way_of_doubt, way_of_release, Obligation, Recovery, RecoveryStatus, ReleaseOwner,
-    PATH_A_US,
+    awaits_release_after_end, hears_end, way_of_doubt, way_of_release, Obligation, Recovery,
+    RecoveryStatus, ReleaseOwner, PATH_A_US,
 };
 use crate::retry::{Retry, RetryStatus};
 use crate::session::SessionInputs;
@@ -594,6 +594,8 @@ impl State {
             doubt,
             release,
             hears_end: session.is_some_and(|session| hears_end(core, session)),
+            awaits_release_after_end: session
+                .is_some_and(|session| awaits_release_after_end(core, session)),
             question: session.and_then(|session| session.recovery.question),
         })
     }

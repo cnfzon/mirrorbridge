@@ -4,6 +4,7 @@
 - Accepted: 2026-12-30, by the maintainer in Master Task 007.6, ruling D2
 - Date: 2026-12-30
 - Amends: [ADR-0004](0004-control-contract-amendments.md), point 5, the first bullet after the table of the paths
+- Amended by: [ADR-0033](0033-repeat-a-release-after-a-reported-end.md) of 2027-01-01 (P1B2-P08-04 after a reported end, on a connection that still works). The text below stays as it was accepted, and its open question stays open for a lost connection.
 - Classification: Conflict within an accepted record
 
 Only what is written under "Decision" was accepted. The [open question](#open-question) was not.

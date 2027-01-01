@@ -526,6 +526,18 @@ fn rt_04_17_a_stop_and_the_report_with_the_result() {
     }
 }
 
+/// The release after the report fails, and so do the two repetitions that the connection makes by
+/// itself (ADR-0033). After that, nobody releases again without the user.
+fn every_release_fails(sim: &mut Sim) {
+    let before = sim.releases();
+    for attempt in 0..3 {
+        assert_eq!(sim.releases(), before + attempt);
+        sim.answer_release(Err(ErrorKind::Transient));
+        sim.run(1_100 * MS);
+    }
+    assert_eq!(sim.releases(), before + 2);
+}
+
 /// The reported end stays true, whatever happens to the release after it. So the next release on
 /// this connection that works is enough, also if the user had asked for it (ADR-0004, point 5).
 #[test]
@@ -533,7 +545,7 @@ fn rt_04_17_a_later_release_completes_the_reported_end() {
     let (mut sim, command, _) = doubtful(|_| {});
     sim.auto.release = false;
     sim.report_end(command.control_epoch, command.sequence);
-    sim.answer_release(Err(ErrorKind::Transient));
+    every_release_fails(&mut sim);
     sim.auto.release = true;
     sim.run(LIMIT);
     assert!(is_closed(&sim, command), "nobody releases again by itself");
@@ -560,7 +572,7 @@ fn rt_04_17_the_end_that_waits_for_a_release_belongs_to_one_command_of_one_conne
         let (mut sim, command, _) = doubtful(|_| {});
         sim.auto.release = false;
         sim.report_end(command.control_epoch, command.sequence);
-        sim.answer_release(Err(ErrorKind::Transient));
+        every_release_fails(&mut sim);
         sim.auto.release = true;
         sim.run(LIMIT);
         assert!(is_closed(&sim, command), "nobody releases again by itself");
@@ -674,7 +686,7 @@ fn rt_04_17_no_end_without_the_metrics() {
     assert_eq!(ended(&sim), [Path::ReportedEnd]);
 }
 
-/// The same release fails, and nobody asks for another one.
+/// The same release always fails. Nobody asks for another one after the two repetitions.
 #[test]
 fn rt_04_17_the_release_after_the_report_fails() {
     let mut sim = ready(|sim| sim.longest_us = None);
@@ -682,7 +694,7 @@ fn rt_04_17_the_release_after_the_report_fails() {
     let sequence = sim.dispatch(None, key(true));
     sim.report_end(sim.control_epoch(), sequence);
     sim.finish(sequence, Delivery::Unknown);
-    sim.answer_release(Err(ErrorKind::Transient));
+    every_release_fails(&mut sim);
     sim.auto.release = true;
     sim.run(HOUR);
     assert_eq!(ended(&sim), []);

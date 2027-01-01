@@ -183,6 +183,10 @@ impl Step<'_> {
         let clearing = &mut self.s.recovery.clearing;
         if let Some(path) = proof {
             clearing.get_or_insert_default().doubt = Some(path);
+            // A repetition comes long after the report, and the check that it asked for has ended.
+            if path == Path::ReportedEnd {
+                self.s.control.need_proof();
+            }
         }
         if let Some(clearing) = clearing {
             clearing.released_us = Some(now_us);
@@ -217,15 +221,6 @@ impl Step<'_> {
             self.core.obligation = None;
             self.report(Report::ReleaseConfirmed);
         }
-    }
-
-    /// Only a good check is missing for path A: the end was reported on this connection, and the
-    /// release after that has worked. Then this connection is worth more than any other one
-    /// (ADR-0028 and ADR-0032).
-    pub(super) fn completes_path_a(&self) -> bool {
-        self.s.recovery.clearing.is_some_and(|clearing| {
-            clearing.doubt == Some(Path::ReportedEnd) && clearing.released_us.is_some()
-        })
     }
 
     /// The first check after the release has answered. If it did not end what the user

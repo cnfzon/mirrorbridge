@@ -1,13 +1,18 @@
-//! A release that failed and waits for its next attempt on the same connection (ADR-0031).
+//! A release that failed and waits for its next attempt on the same connection.
 //!
-//! The phone is locked, and the connection will hear of the unlock. Until then the heartbeat goes
-//! on, and no attempt of a reconnect is used. Evidence of the unlock allows one more release, and a
-//! good check after it makes control `Ready` again.
+//! There are two reasons to wait. In both, the heartbeat goes on, evidence allows one more release,
+//! and a good check has to follow it.
+//!
+//! - The phone is locked, and the connection will hear of the unlock (ADR-0031). The wait uses no
+//!   attempt of a reconnect.
+//! - The end of the operation in doubt was reported, and this is the only connection on which
+//!   that counts (ADR-0033).
 
 use mirrorbridge_contracts::{ControlState, ErrorKind, RecoveryReason};
 
 use super::Step;
 use crate::event::Failure;
+use crate::recovery::awaits_release_after_end;
 
 /// The same call can work a moment later on the same connection.
 pub(super) const fn is_passing(kind: ErrorKind) -> bool {
@@ -45,11 +50,31 @@ impl Step<'_> {
         true
     }
 
+    /// A release failed. If it began after the reported end of the operation in doubt, only
+    /// another one on this connection can complete path A. The next good check or the unlock allows
+    /// it (ADR-0033). The connection stays in doubt anyway (ADR-0004, point 5).
+    pub(super) fn owes_path_a(&mut self, failure: Failure) {
+        let can_work = is_passing(failure.kind) || failure.kind == ErrorKind::DeviceLocked;
+        if !can_work || !awaits_release_after_end(self.core, &self.s) {
+            return;
+        }
+        let control = &mut self.s.control;
+        let is_owed = control
+            .repeats
+            .failed(self.core.now_us, failure.retry_after_ms);
+        // Nobody reports the unlock again, so a check has to find out.
+        if is_owed && control.locked && !control.is_surely_locked() {
+            control.need_proof();
+        }
+    }
+
     /// The evidence that was missing is here, from this time. A lock that is known ends only with a
     /// check (ADR-0018), and that one comes after the release.
     pub(super) fn allow_release(&mut self, seen_us: u64) {
+        // In doubt, the state of control stays, and the check is asked for after the release.
+        let keeps_connection = self.keeps_failed_release();
         let control = &mut self.s.control;
-        if !control.repeats.allow(seen_us) {
+        if !control.repeats.allow(seen_us) || keeps_connection {
             return;
         }
         control.retry.restart_lock_clock(self.core.now_us);

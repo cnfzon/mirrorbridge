@@ -1247,6 +1247,9 @@ impl Ports for Desk {
         let open = is_open(state);
         if std::mem::replace(&mut stage.was_open, open) != open {
             stage.gates.push((turn.now_us, open));
+            if open {
+                stage.again.opened();
+            }
             stage.journal.push((turn.now_us, Note::Gate(open)));
         }
         if doubts.1.is_some() && doubts.0 != doubts.1 {

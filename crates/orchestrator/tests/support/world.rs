@@ -222,7 +222,7 @@ pub struct Tally {
     pub cleanups: u64,
     pub repeats: u64,
     /// Releases that were repeated on their connection after the unlock (ADR-0031).
-    pub unlocked: u64,
+    pub repeated: u64,
     pub releases: u64,
     pub grace_ends: u64,
     pub shortened: u64,
@@ -250,7 +250,7 @@ impl Tally {
             not_sent: self.not_sent + b.not_sent,
             cleanups: self.cleanups + b.cleanups,
             repeats: self.repeats + b.repeats,
-            unlocked: self.unlocked + b.unlocked,
+            repeated: self.repeated + b.repeated,
             releases: self.releases + b.releases,
             grace_ends: self.grace_ends + b.grace_ends,
             shortened: self.shortened + b.shortened,
@@ -1010,13 +1010,13 @@ impl World {
                         Some((last, tries)) if last == *id => {
                             rule!(*attempt == tries + 1, "P8: attempt {attempt} after {tries}");
                             let is_needed = std::mem::take(&mut has_operation_ended);
-                            let is_unlocked = stage.again.reasons.contains(&(*id, *attempt));
+                            let is_repeated = stage.again.reasons.contains(&(*id, *attempt));
                             rule!(
-                                is_needed || is_unlocked,
+                                is_needed || is_repeated,
                                 "P8: request {id} is repeated without a reason"
                             );
                             tally.repeats += u64::from(is_needed);
-                            tally.unlocked += u64::from(is_unlocked);
+                            tally.repeated += u64::from(is_repeated);
                         }
                         Some((last, _)) => {
                             rule!(*id > last, "P8: request {id} after {last}");

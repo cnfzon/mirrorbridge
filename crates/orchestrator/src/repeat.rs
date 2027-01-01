@@ -1,4 +1,4 @@
-//! A release that failed and is repeated on its own connection (ADR-0031).
+//! A release that failed and is repeated on its own connection (ADR-0031 and ADR-0033).
 //!
 //! Only for a connection that stays, because no other one could do better. Evidence allows one
 //! more attempt, never time alone. The request, its number and its connection stay the same.
@@ -53,6 +53,12 @@ impl Repeats {
     /// A release waits for another attempt.
     pub const fn is_owed(&self) -> bool {
         self.owed.is_some()
+    }
+
+    /// A release waits for another attempt, and only evidence is missing. No hint of the backend
+    /// delays it any more.
+    pub fn is_soon(&self, now_us: u64) -> bool {
+        self.owed.is_some_and(|owed| owed.not_before_us <= now_us)
     }
 
     /// Something from this time shows that another attempt makes sense. What is older than the

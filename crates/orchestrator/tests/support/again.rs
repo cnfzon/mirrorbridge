@@ -1,15 +1,16 @@
-//! An independent judge of a release that is repeated on its own connection (ADR-0031).
+//! An independent judge of a release that is repeated on its own connection (ADR-0031 and
+//! ADR-0033).
 //!
 //! It sees only what the backend said and when it was called, and it keeps its own books. It never
 //! reads the decisions of the state.
 
 use std::collections::BTreeSet;
 
-use mirrorbridge_contracts::{BackendEventKind, ErrorKind};
+use mirrorbridge_contracts::{BackendEventKind, Delivery, ErrorKind};
 use mirrorbridge_control::EventSnapshot;
 use mirrorbridge_orchestrator::{ControlEvent, Event, Failure};
 
-/// How often one connection may repeat a release that failed (ADR-0031).
+/// How often one connection may repeat a release that failed, for both reasons together.
 const MOST: u32 = 2;
 /// Older unread events count as lost (ADR-0004, point 7).
 const UNREAD_US: u64 = 1_000_000;
@@ -32,6 +33,10 @@ pub struct Book {
     unlocked_us: Option<u64>,
     /// The phone was locked when somebody looked last. Only a look ends that.
     is_locked: bool,
+    /// The result of this command of this connection is unknown.
+    in_doubt: Option<u64>,
+    /// This connection reported the end of this command.
+    ended: Option<u64>,
     waits: Option<Waits>,
     /// Something after the failure showed that the phone is not locked.
     has_evidence: bool,
@@ -53,6 +58,11 @@ impl Book {
             broken: self.broken.take(),
             ..Self::default()
         };
+    }
+
+    /// Input opened, so nothing is in doubt any more.
+    pub fn opened(&mut self) {
+        self.in_doubt = None;
     }
 
     /// `release_all` was called.
@@ -98,6 +108,11 @@ impl Book {
                 result: Err(failure),
                 ..
             } if failure.kind == ErrorKind::DeviceLocked => self.locked(*began_us),
+            ControlEvent::CommandFinished {
+                sequence,
+                delivery: Delivery::Unknown,
+                ..
+            } => self.in_doubt = Some(*sequence),
             ControlEvent::CleanupFinished {
                 cleanup_id,
                 attempt,
@@ -148,6 +163,16 @@ impl Book {
             Some(latest) => self.locked(latest.observed_us.min(now_us)),
             None => {}
         }
+        let operation = &snapshot.operation;
+        let latest = operation.latest.filter(|_| operation.new_events > 0);
+        if let Some(BackendEventKind::OperationEnded { command_sequence }) =
+            latest.map(|event| event.kind)
+        {
+            let is_gone = snapshot.closed || snapshot.connection.new_events > 0;
+            if snapshot.lost_events == 0 && !is_gone {
+                self.ended = Some(command_sequence);
+            }
+        }
         if snapshot.lost_events > 0 || is_old {
             // The unlock may be missing.
             self.locked_us = None;
@@ -173,7 +198,13 @@ impl Book {
             failure.kind,
             ErrorKind::Transient | ErrorKind::Timeout | ErrorKind::Cancelled
         );
-        let may_wait = is_passing && self.is_locked_for_certain();
+        let may_wait = if self.in_doubt.is_some() {
+            // Only the reported end makes another release worth anything.
+            let is_over = self.in_doubt == self.ended;
+            is_over && (is_passing || failure.kind == ErrorKind::DeviceLocked)
+        } else {
+            is_passing && self.is_locked_for_certain()
+        };
         let hint_us = failure.retry_after_ms.unwrap_or(0).saturating_mul(1_000);
         self.has_evidence = false;
         self.waits = may_wait.then(|| Waits {
@@ -245,6 +276,26 @@ mod tests {
             book.failed((1, 1), FAULT, 6, 10);
             book.checked(10, Some(false), true);
             assert!(!again(&mut book, 11));
+        }
+    }
+
+    #[test]
+    fn in_doubt_only_the_reported_end_of_this_command_counts() {
+        for (ended, is_reason) in [(None, false), (Some(3), false), (Some(4), true)] {
+            for locked_us in [None, Some(5)] {
+                let mut book = Book {
+                    in_doubt: Some(4),
+                    ended,
+                    locked_us,
+                    ..Book::default()
+                };
+                book.failed((1, 2), FAULT, 6, 10);
+                book.checked(10, Some(false), true);
+                assert_eq!(again(&mut book, 11), is_reason, "{ended:?}");
+                book.opened();
+                book.failed((1, 3), FAULT, 12, 13);
+                assert_eq!(book.waits.is_some(), locked_us.is_some(), "no doubt");
+            }
         }
     }
 

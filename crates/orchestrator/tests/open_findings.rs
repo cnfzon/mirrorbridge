@@ -449,7 +449,6 @@ fn cr_67_the_picture_of_a_turn_counts_when_the_report_is_heard_with_it() {
 /// KI-42 with a key that the operation pressed late. The release after the end fails once. The
 /// phone, the connection and the backend work, and nobody ever releases the key.
 #[test]
-#[ignore = "KI-42, stays open by ruling A4 of Master Task 007.6.2"]
 fn ki_42_a_key_is_not_held_for_ever_after_one_failed_release() {
     let transient = Outcome::Fail(ErrorKind::Transient);
     let cleanups = vec![Outcome::Succeed, Outcome::Succeed, transient];
@@ -460,7 +459,6 @@ fn ki_42_a_key_is_not_held_for_ever_after_one_failed_release() {
 
 /// KI-42 with a locked phone that refuses the release. The unlock is reported, and nothing follows.
 #[test]
-#[ignore = "KI-42, stays open by ruling A4 of Master Task 007.6.2"]
 fn ki_42_the_unlock_starts_the_release_again() {
     let locked = Outcome::Fail(ErrorKind::DeviceLocked);
     let mut rig = in_doubt(None, vec![Outcome::Succeed, Outcome::Succeed, locked]);

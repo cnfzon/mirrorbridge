@@ -15,12 +15,12 @@ use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSen
 use mirrorbridge_coord::{aspect_fit, PhysicalPoint, PixelSize};
 use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, ControlEvent, Crop, Effect, Event, Frame, PipelineHealth, Report,
-    StreamEvent, Subsystem, TransformValidity, UiEvent,
+    StreamEvent, Subsystem, TransformValidity, UiEvent, UserEvent,
 };
 use rig::Rig;
 use support::{
-    area, capabilities, dpi, landscape, metrics, motion, portrait, scroll, size, tap, Sim,
-    LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
+    area, capabilities, dpi, landscape, metrics, motion, portrait, scroll, second_target, size,
+    tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
 };
 
 const S: u64 = 1_000 * MS;
@@ -1294,7 +1294,7 @@ fn checks_with_a_minimized_window_notice_a_second_turn() {
 #[test]
 fn an_answer_that_nobody_can_use_still_tells_the_direction() {
     type Answers = fn(&mut Story, Vec<Event>);
-    let ways: [(&str, Answers); 6] = [
+    let ways: [(&str, Answers); 8] = [
         ("the user drags the edge of the window", |story, events| {
             story.sim.send_batch(events);
             for step in 0..200 {
@@ -1317,6 +1317,26 @@ fn an_answer_that_nobody_can_use_still_tells_the_direction() {
             story.sim.wait(143 * MS);
             story.check_says(began_us, request_id, story.sim.now);
         }),
+        ("a check right after the report", |story, events| {
+            story.sim.auto.read_state = false;
+            while story.checks() == 0 {
+                story.sim.run(10 * MS);
+            }
+            let (began_us, request_id) = story.sim.last_state_request();
+            story.sim.send_batch(events);
+            story.sim.wait(35 * MS);
+            story.check_says(began_us, request_id, story.sim.now);
+        }),
+        (
+            "a value from the future for the barrier",
+            |story, events| {
+                story.sim.send_batch(events);
+                story.sim.wait(55 * MS);
+                assert_eq!(story.readings(), 1);
+                let observed_us = story.sim.now + 1;
+                story.barrier_hears(observed_us);
+            },
+        ),
         ("an old value for the barrier", |story, events| {
             story.sim.send_batch(events);
             story.sim.wait(55 * MS);
@@ -1389,6 +1409,176 @@ fn an_answer_that_nobody_can_use_still_tells_the_direction() {
             }
         }
     }
+}
+
+/// Two checks read the phone before the state hears the report, which is almost a second old. They
+/// saw the second turn, which nobody reports, so the picture shows only the first one.
+#[test]
+fn two_directions_before_the_report_use_the_picture_up() {
+    for mode in WITH_POSITIONS {
+        for turns_again in [false, true] {
+            let context = format!("second turn before the report: {turns_again}");
+            let mut story = Story::new(mode);
+            story.sim.ui(UiEvent::AreaChanged(None));
+            story.sim.auto.read_state = false;
+            story.sim.clear();
+            while story.checks() == 0 {
+                story.sim.run(MS);
+            }
+            let (began_us, request_id) = story.sim.last_state_request();
+            // The next check comes a second after this one, so the phone turns while this one runs.
+            story.sim.wait(5 * MS);
+            let seen_us = story.sim.now;
+            let mut events = story.turn(LATER);
+            let report = events.remove(0);
+            story.sim.send_batch(events);
+            story.sim.clear();
+            story.check_says(began_us, request_id, story.sim.now);
+            if turns_again {
+                story.turns_upside_down();
+            }
+            while story.checks() == 0 {
+                story.sim.run(MS);
+            }
+            assert!(story.sim.now - seen_us < S, "{mode:?}, the report counts");
+            story.sim.send(report);
+            let window = Some(area(800.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+            story.sim.run(800 * MS);
+            if turns_again {
+                story.is_closed_until_the_next_picture(&context);
+            } else {
+                story.is_right(&context);
+            }
+        }
+    }
+}
+
+/// Nobody knows when metrics were read that come after their limit. So they contradict nothing that
+/// was heard in time.
+#[test]
+fn metrics_that_come_too_late_show_no_second_turn() {
+    for mode in WITH_POSITIONS {
+        for is_late in [true, false] {
+            let mut story = Story::new(mode);
+            story.sim.ui(UiEvent::AreaChanged(None));
+            let events = story.turn(LATER);
+            story.sim.send_batch(events);
+            story.sim.run(S);
+            story.sim.auto.read_state = false;
+            story.sim.clear();
+            while story.checks() == 0 {
+                story.sim.run(10 * MS);
+            }
+            let (began_us, request_id) = story.sim.last_state_request();
+            let mut reading = story.sim.state_reading();
+            (reading.metrics, reading.are_metrics_late) = (Some(portrait()), is_late);
+            story.sim.auto.read_state = true;
+            story.sim.control(ControlEvent::StateRead {
+                request_id,
+                began_us,
+                result: Ok(Box::new(reading)),
+            });
+            let window = Some(area(800.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+            story.sim.run(2 * S);
+            if is_late {
+                story.is_right("the old window came too late");
+            } else {
+                story.is_closed_until_the_next_picture("the window turned back");
+            }
+        }
+    }
+}
+
+/// What the first backend said about the direction means nothing to the second one.
+#[test]
+fn another_backend_has_heard_no_direction() {
+    for mode in WITH_POSITIONS {
+        let mut story = Story::new(mode);
+        let events = story.turn(LATER);
+        story.sim.send_batch(events);
+        story.sim.run(300 * MS);
+        story.is_right("the first backend");
+
+        // It is portrait again, and the second backend cannot tell a direction there.
+        story.turn_window(Orientation::Portrait);
+        story.sim.orientation = None;
+        story.sim.user(UserEvent::SelectControl(second_target()));
+        let now_us = story.sim.now;
+        let events = story.picture(PORTRAIT_FRAME, now_us);
+        story.sim.send_batch(events.into());
+        story.sim.run(S);
+        story.sim.frame();
+        story.sim.run(S);
+        story.sim.confirm();
+        story.sim.run(S);
+        assert_eq!(story.sim.validity(), Some(TransformValidity::Ambiguous));
+        let (sender, receiver) = backend_events(story.sim.session, story.sim.control_epoch());
+        (story.sender, story.receiver) = (sender, receiver);
+
+        let seen_us = story.sim.now;
+        story.sees_change(seen_us);
+        story.turn_window(Orientation::LandscapeRight);
+        story.sim.wait(LATER);
+        let mut events = story.picture(LANDSCAPE_FRAME, seen_us + LATER).to_vec();
+        story.sim.wait(5 * MS);
+        events.push(story.report());
+        story.sim.send_batch(events);
+        story.sim.run(800 * MS);
+        story.is_right("one turn with the second backend");
+    }
+}
+
+/// A barrier that lost its chance asks for a picture from after its last answer. The same
+/// microsecond is not after it, because nobody knows which one was first.
+#[test]
+fn a_picture_from_the_time_of_the_last_answer_is_not_newer() {
+    for mode in WITH_POSITIONS {
+        for later_us in [0, 1] {
+            let mut story = Story::asks_first(mode);
+            let heard_us = story.sim.now;
+            story.barrier_hears(heard_us);
+            story.sim.wait(5 * MS);
+            let frame = Frame {
+                received_us: heard_us + later_us,
+                ..story.sim.next_frame()
+            };
+            story.sim.last_frame = Some(frame);
+            let presented = story.stream(StreamEvent::FramePresented(frame));
+            story.sim.send(presented);
+            story.sim.auto.read_geometry = true;
+            let window = Some(area(900.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+            let window = Some(area(800.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+            story.sim.run(800 * MS);
+            if later_us == 0 {
+                story.is_closed_until_the_next_picture("the same microsecond");
+            } else {
+                story.is_right("a microsecond later");
+            }
+        }
+    }
+}
+
+/// Two checks differ while a barrier without positions waits for its picture. Nothing depends on
+/// the direction, so the barrier goes on.
+#[test]
+fn a_second_turn_does_not_stop_relative_input() {
+    let mut story = Story::new(CoordinateMode::Relative);
+    let events = story.turn(LATER);
+    story.sim.auto.present = false;
+    story.sim.send_batch(events);
+    story.sim.run(900 * MS);
+    let request = story.sim.presentation();
+    story.turns_upside_down();
+    story.sim.run(900 * MS);
+    assert!(story.checks() > 1 && !story.sim.is_open());
+    story.sim.auto.present = true;
+    story.sim.acknowledge(&request);
+    story.sim.run(100 * MS);
+    story.is_right("the checks saw two directions");
 }
 
 /// The picture is heard first, and its barrier gets answers without a direction, or from the old
@@ -1559,6 +1749,42 @@ fn a_report_explains_no_other_reading() {
         story.sim.send_batch(events);
         story.rests();
         story.is_closed_until_the_next_picture("the picture of the first turn");
+    }
+}
+
+/// The same with an answer of the barrier that came too late to count. It had no direction, but its
+/// metrics showed the first turn.
+#[test]
+fn a_report_does_not_explain_late_metrics() {
+    for mode in WITH_POSITIONS {
+        let mut story = Story::new(mode);
+        story.sim.auto.read_geometry = false;
+        story.sim.clear();
+        let window = Some(area(900.0, 1_200.0));
+        story.sim.ui(UiEvent::AreaChanged(window));
+        story.sim.wait(55 * MS);
+        assert_eq!(story.readings(), 1);
+        let mut reading = story.sim.geometry_reading();
+        reading.metrics = Some(DeviceMetrics {
+            rotation: Rotation::R90,
+            ..landscape()
+        });
+        (reading.orientations, reading.is_late) = ([None; 2], true);
+        let request_id = story.sim.geometry_request();
+        story.sim.control(ControlEvent::GeometryRead {
+            request_id,
+            reading,
+        });
+        story.sim.wait(5 * MS);
+
+        let events = story.turn(LATER);
+        story.sim.auto.read_geometry = true;
+        story.sim.send_batch(events);
+        story.sim.run(800 * MS);
+        let window = Some(area(800.0, 1_200.0));
+        story.sim.ui(UiEvent::AreaChanged(window));
+        story.sim.run(800 * MS);
+        story.is_closed_until_the_next_picture("the phone turned twice");
     }
 }
 

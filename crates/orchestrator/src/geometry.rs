@@ -686,8 +686,8 @@ impl Geometry {
             value,
             from_us: asked_us.unwrap_or(self.read_since_us),
         });
-        let interface = interface(orientations).filter(|reading| reading.observed_us <= now_us);
-        let orientation = interface.and_then(|reading| {
+        // Also a value from a clock that runs ahead. It opens nothing, but it tells a direction.
+        let orientation = interface(orientations).and_then(|reading| {
             usable(reading).map(|value| Said {
                 value,
                 from_us: reading.observed_us,

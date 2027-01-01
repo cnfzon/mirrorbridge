@@ -2612,6 +2612,8 @@ impl Step<'_> {
         }
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
+        // No snapshot outlives the connection whose backend it was made for.
+        self.restart_geometry();
         self.close_link();
         true
     }

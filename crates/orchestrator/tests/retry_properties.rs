@@ -1469,7 +1469,7 @@ fn an_hour_of_mixed_faults() {
     let report = long("an hour of faults", line, HOUR);
     assert!(report.connections > 200 && report.receivers > 5);
     // The same on Linux and Windows. A change of the rules may change it on purpose.
-    assert_eq!(report.trace, 0xF891_F6C5_4D70_50B1, "{:#x}", report.trace);
+    assert_eq!(report.trace, 0xC086_C677_6615_D87B, "{:#x}", report.trace);
 }
 
 /// The phone locks and refuses for hours. Without the user, control ends after 11 refusals.

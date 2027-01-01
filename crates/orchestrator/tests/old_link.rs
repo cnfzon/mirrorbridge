@@ -422,7 +422,7 @@ fn leaves(sim: &mut Sim, is_connecting: bool, action: UserEvent) -> u64 {
         assert!(sim.connects() > 0 && sim.view().control.state == ControlState::Pairing);
     } else {
         sim.control(ControlEvent::Observed(Box::new(EventSnapshot {
-            lock: reported(sim, BackendEventKind::DeviceLocked),
+            lock: reported(sim, BackendEventKind::DeviceLocked, 1),
             ..empty_snapshot()
         })));
     }
@@ -434,17 +434,17 @@ fn leaves(sim: &mut Sim, is_connecting: bool, action: UserEvent) -> u64 {
     epoch
 }
 
-/// One report of the connection that the state knows now.
-fn reported(sim: &Sim, kind: BackendEventKind) -> SlotReading {
+/// The report with this number of the connection that the state knows now.
+fn reported(sim: &Sim, kind: BackendEventKind, sequence: u64) -> SlotReading {
     SlotReading {
         latest: Some(BackendEvent {
             session_id: sim.session,
             control_epoch: sim.control_epoch(),
-            sequence: 1,
+            sequence,
             observed_us: sim.now,
             kind,
         }),
-        counter: 1,
+        counter: sequence,
         new_events: 1,
         first_unread_us: Some(sim.now),
     }
@@ -485,6 +485,17 @@ fn another_connection_begins_when_the_old_link_is_closed() {
             }
             sim.wait(5 * S);
             assert_eq!(closes(&sim), [closing], "{context}: nobody answered");
+            // Nobody asks the old backend for anything else.
+            let asks = |effect: &Effect| {
+                matches!(
+                    effect,
+                    Effect::ReadState { .. }
+                        | Effect::ReadGeometry { .. }
+                        | Effect::PresentGeometry(_)
+                        | Effect::Dispatch(_)
+                )
+            };
+            assert_eq!(sim.count(asks), 0, "{context}");
             assert_eq!(sim.control_epoch(), old, "{context}");
             sim.control(ControlEvent::Disconnected);
             let next = Effect::Connect {
@@ -514,36 +525,51 @@ fn what_the_old_link_says_while_it_closes_counts() {
         BackendEventKind::DeviceLocked,
         BackendEventKind::GeometryChanged,
     ] {
-        let mut sim = Sim::active(CoordinateMode::Both);
-        sim.auto = Auto::NONE;
-        sim.auto.release = true;
-        sim.clear();
-        sim.user(UserEvent::SelectControl(second_target()));
-        sim.frame(); // The one that another backend needs anyway.
-        sim.wait(MS);
-        let report = reported(&sim, kind);
-        let is_lock = kind == BackendEventKind::DeviceLocked;
-        let mut news = empty_snapshot();
-        if is_lock {
-            news.lock = report;
-        } else {
-            news.geometry = report;
-        }
-        sim.control(ControlEvent::Observed(Box::new(news)));
-        assert_eq!(sim.connects(), 0, "{kind:?}");
-        // The next backend knows nothing of a lock.
-        (sim.auto, sim.locked) = (Auto::ALL, None);
-        sim.control(ControlEvent::Disconnected);
-        sim.run(500 * MS);
-        sim.confirm();
-        sim.run(500 * MS);
-        assert_eq!(sim.has(ClosingCause::DeviceLocked), is_lock, "{kind:?}");
-        assert!(!sim.is_open(), "{kind:?}");
-        if !is_lock {
-            assert!(sim.has(ClosingCause::GeometryPending));
-            sim.frame();
+        for action in [
+            UserEvent::RetryControl,
+            UserEvent::SelectControl(second_target()),
+        ] {
+            let context = format!("{kind:?}, {action:?}");
+            let mut sim = Sim::active(CoordinateMode::Both);
+            if action == UserEvent::RetryControl {
+                // The user can retry a link that works only while the phone is locked.
+                leaves(&mut sim, false, action);
+            } else {
+                sim.auto = Auto::NONE;
+                sim.auto.release = true;
+                sim.clear();
+                sim.user(action);
+            }
+            sim.frame(); // The one that another backend needs anyway.
+            sim.wait(MS);
+            let is_lock = kind == BackendEventKind::DeviceLocked;
+            let unlocked = reported(&sim, BackendEventKind::DeviceUnlocked, 2);
+            let report = reported(&sim, kind, 1);
+            let mut news = EventSnapshot {
+                lock: unlocked,
+                ..empty_snapshot()
+            };
+            if is_lock {
+                news.lock = reported(&sim, kind, 3);
+            } else {
+                news.geometry = report;
+            }
+            sim.control(ControlEvent::Observed(Box::new(news)));
+            assert_eq!(sim.connects(), 0, "{context}");
+            // The next backend knows nothing of a lock.
+            (sim.auto, sim.locked) = (Auto::ALL, None);
+            sim.control(ControlEvent::Disconnected);
             sim.run(500 * MS);
-            assert!(sim.is_open(), "{:?}", sim.causes());
+            sim.confirm();
+            sim.run(500 * MS);
+            assert_eq!(sim.has(ClosingCause::DeviceLocked), is_lock, "{context}");
+            assert!(!sim.is_open(), "{context}");
+            if !is_lock {
+                assert!(sim.has(ClosingCause::GeometryPending), "{context}");
+                sim.frame();
+                sim.run(500 * MS);
+                assert!(sim.is_open(), "{context}: {:?}", sim.causes());
+            }
         }
     }
 }

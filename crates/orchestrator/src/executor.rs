@@ -9,7 +9,7 @@
 //! | Call | Its place is cleared by | It is given up when | The state hears |
 //! |---|---|---|---|
 //! | Release | A newer release | 1,000 ms passed, its link has to close or is gone | `CleanupFinished` |
-//! | Disconnect | A newer disconnect | 800 ms passed | `Disconnected`, at once if nobody called `connect` since the last one |
+//! | Disconnect | A newer disconnect | 800 ms passed | The last report of the link if nobody has read it, then `Disconnected`, at once if nobody called `connect` since the last one |
 //! | Connect | A newer connect, a disconnect, a stop | 5,000 ms passed, or one of these | `Connected`; `ConnectFailed` if it failed by itself or in time; `ConnectWithheld` if it was not made (CR-54) |
 //! | Execute | `DropCommand`, closed input, news before the start | `DropCommand` | `CommandFinished`, always |
 //! | Reads | A newer read, a new link, a stop | 1,500 ms passed, any other call waits, or its link is gone | The reading or an error; nothing if it begins again or its link is gone |

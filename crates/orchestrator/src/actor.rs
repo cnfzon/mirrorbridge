@@ -1337,10 +1337,11 @@ mod tests {
         assert!(core.places.is_empty());
     }
 
-    /// The state hears what the backend reported in the last moment of a link, and once (CR-70).
+    /// The state hears what the backend reported in the last moment of a link, and once (CR-70). It
+    /// does not matter whether `disconnect()` has answered or nobody waits for it any more.
     #[test]
     fn a_link_that_is_closed_has_a_last_word() {
-        for was_read in [false, true] {
+        for (was_read, hangs) in [(false, false), (false, true), (true, false), (true, true)] {
             let (_sender, mut core) = core();
             let (events, receiver) = mirrorbridge_control::backend_events(7, 3);
             core.events = Some(((7, 3), receiver));
@@ -1348,7 +1349,15 @@ mod tests {
             if was_read {
                 core.read_channel(&mut Vec::new());
             }
-            core.disconnected(Purpose::Disconnect { link: (7, 3) });
+            let purpose = Purpose::Disconnect { link: (7, 3) };
+            if hangs {
+                core.may_hold_link = true;
+                core.begin(purpose, None);
+                core.current.as_mut().expect("it runs").until_us = 0;
+                assert!(core.gives_up());
+            } else {
+                core.disconnected(purpose);
+            }
             let closed = control((7, 3), ControlEvent::Disconnected);
             assert_eq!(core.answers.last(), Some(&closed));
             let news = core.answers.iter().filter_map(|answer| match answer {
@@ -1366,7 +1375,8 @@ mod tests {
         }
     }
 
-    /// Whatever the old connection still reports is of no use (ADR-0004, point 6).
+    /// Before a new connection begins, the link of the old one is closed, and its last report was
+    /// read. Whatever comes after that has no number that still counts (ADR-0004, point 6).
     #[test]
     fn a_new_connection_gives_up_the_old_channel() {
         let (_sender, mut core) = core();

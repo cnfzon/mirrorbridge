@@ -924,6 +924,14 @@ impl Line {
             return None;
         }
         match event {
+            // The user gave this attempt up, and its link closes. Nobody waits for the result.
+            ControlEvent::Connected { .. }
+            | ControlEvent::ConnectFailed { .. }
+            | ControlEvent::ConnectWithheld
+                if self.closing == Some(*control_epoch) =>
+            {
+                None
+            }
             ControlEvent::Connected { .. } => {
                 self.is_connecting = false;
                 Some(Fact::Connected)

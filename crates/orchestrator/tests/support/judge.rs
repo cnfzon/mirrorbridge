@@ -780,14 +780,12 @@ impl ControlJudge {
             }
         }
         let mut connects = 0;
-        let mut closes_now = false;
         for effect in effects {
             match effect {
                 Effect::Connect { control_epoch, .. } => {
                     connects += 1;
-                    // The user need not wait: the old link is closed first in the same moment.
-                    let is_closing = self.is_closing && !(self.by_user && closes_now);
-                    if self.is_releasing || self.is_commanding || is_closing {
+                    // Nobody begins before the old link is closed, also not for the user (CR-70).
+                    if self.is_releasing || self.is_commanding || self.is_closing {
                         return Err(format!("{now}: a connection too early"));
                     }
                     self.link = Some(*control_epoch);
@@ -799,7 +797,6 @@ impl ControlJudge {
                     self.last_closed = Some(*control_epoch);
                     self.is_closing = true;
                     self.link = None;
-                    closes_now = true;
                 }
                 // The end of the link can be in the same batch.
                 Effect::Release { control_epoch, .. } if self.link == Some(*control_epoch) => {

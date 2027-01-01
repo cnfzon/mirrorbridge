@@ -191,9 +191,10 @@ fn a_fault_that_outlives_the_lock_uses_up_the_retries() {
     }
 }
 
-/// What `cr_58_the_unlock_brings_control_back` really does. Its twenty planned hangs are one each
-/// for a release, and the unlock takes none of them away. So its fault outlives the lock, and the
-/// rule that a lasting fault uses up the retries contradicts its last line.
+/// The script of the first test for CR-58, which asked for control after the unlock. Its twenty
+/// planned hangs are one each for a release, and the unlock takes none of them away. So its fault
+/// outlives the lock, and the rule that a lasting fault uses up the retries is right. That test was
+/// removed, see `docs/phase-1b3-corrections.md`.
 #[test]
 fn the_planned_hangs_of_cr_58_outlive_the_lock() {
     let planned = 20;

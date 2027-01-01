@@ -216,31 +216,9 @@ fn cr_58_a_release_that_times_out_on_a_locked_phone_uses_no_retry() {
     assert_eq!(rig.calls(Method::Connect), 0, "the phone is still locked");
 }
 
-/// The same, and what the user sees: control has given up, and the unlock changes nothing.
-///
-/// This one mixes two faults. Most of its planned hangs are left after the unlock, so its fault is a
-/// lasting one, and ADR-0031 settles that by the normal limit. `lock_wait.rs` has a test for each
-/// of the two, and `the_planned_hangs_of_cr_58_outlive_the_lock` shows where the hangs go. Nothing
-/// is changed here until the maintainer has decided.
-#[test]
-#[ignore = "CR-58, its fault outlives the lock, which contradicts ADR-0031: the maintainer decides"]
-fn cr_58_the_unlock_brings_control_back() {
-    let mut rig = Rig::active(CoordinateMode::Both, |script| {
-        script.cleanups = [vec![Outcome::Succeed], vec![Outcome::Hang; 20]]
-            .concat()
-            .into();
-    });
-    rig.begin(None, key(true));
-    rig.run(50 * MS);
-    rig.ui(UiEvent::DpiChanged(dpi(144)));
-    rig.run(100 * MS);
-    rig.fault(Fault::DeviceLocked);
-    rig.run(200 * S);
-    rig.fault(Fault::DeviceUnlocked);
-    rig.run(600 * S);
-    let state = rig.state().snapshot().expect("a session").control.state;
-    assert_ne!(state, ControlState::Failed, "only the lock was in the way");
-}
+// What happens after the unlock is in `lock_wait.rs`: a fault that ends with the lock costs nothing,
+// and one that outlives it uses up the normal limit (ADR-0031). A test that mixed the two was removed
+// with the consent of the maintainer, see `docs/phase-1b3-corrections.md`.
 
 // --- CR-59 -----------------------------------------------------------------------------------
 

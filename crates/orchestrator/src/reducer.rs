@@ -1862,7 +1862,7 @@ impl Step<'_> {
         let geometry = &mut self.s.geometry;
         let mut is_changed = false;
         if reading.is_late {
-            is_changed = geometry.read_too_late(reading.metrics.take(), &around);
+            is_changed = geometry.read_too_late(reading.metrics.take(), &around, self.core.now_us);
         }
         if is_changed || !geometry.read_finished(&reading, &around, self.core.now_us) {
             self.geometry_compared(Comparison::Changed);
@@ -2053,7 +2053,7 @@ impl Step<'_> {
             let around = surroundings(self.core, &self.s.stream, &self.s.control);
             let geometry = &mut self.s.geometry;
             let is_used = mode.accepts_absolute() && geometry.snapshot().is_some();
-            if is_used && geometry.read_too_late(late, &around) {
+            if is_used && geometry.read_too_late(late, &around, self.core.now_us) {
                 self.geometry_compared(Comparison::Changed);
             }
         }
@@ -2529,7 +2529,7 @@ impl Step<'_> {
     fn advance_geometry(&mut self) {
         let now_us = self.core.now_us;
         let around = surroundings(self.core, &self.s.stream, &self.s.control);
-        if self.s.geometry.must_begin_again(&around, now_us) {
+        if self.s.geometry.must_begin_again(&around) {
             self.restart_geometry();
         }
         let around = surroundings(self.core, &self.s.stream, &self.s.control);

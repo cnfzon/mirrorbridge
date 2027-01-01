@@ -15,12 +15,12 @@ use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSen
 use mirrorbridge_coord::{aspect_fit, PhysicalPoint, PixelSize};
 use mirrorbridge_orchestrator::{
     ClosingCause, CommandOutcome, ControlEvent, Crop, Effect, Event, Frame, PipelineHealth, Report,
-    StreamEvent, Subsystem, TransformValidity,
+    StreamEvent, Subsystem, TransformValidity, UiEvent,
 };
 use rig::Rig;
 use support::{
-    area, landscape, metrics, motion, portrait, scroll, size, tap, Sim, LANDSCAPE_FRAME, MS,
-    PORTRAIT_FRAME,
+    area, capabilities, dpi, landscape, metrics, motion, portrait, scroll, size, tap, Sim,
+    LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
 };
 
 const S: u64 = 1_000 * MS;
@@ -999,6 +999,244 @@ fn a_half_turn_behind_missing_values_opens_nothing() {
                     assert!(!story.sim.was_dispatched(input), "{context}");
                 }
                 story.is_closed_until_the_next_picture(&context);
+            }
+        }
+    }
+}
+
+/// What the phone says to one reading of the barrier, after its turn to landscape left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Answer {
+    Right,
+    OldWindow,
+    Nothing,
+}
+
+const ANSWERS: [Answer; 3] = [Answer::Right, Answer::OldWindow, Answer::Nothing];
+
+impl Story {
+    /// The state has heard of the turn and its picture at once, and the barrier asks the phone for
+    /// the first time. From here on, the test answers the barrier.
+    fn asks_first(mode: CoordinateMode) -> Self {
+        let mut story = Self::new(mode);
+        let events = story.turn(LATER);
+        story.sim.auto.read_geometry = false;
+        story.sim.clear();
+        story.sim.send_batch(events);
+        story.sim.wait(55 * MS);
+        assert_eq!(story.readings(), 1, "{mode:?}");
+        story
+    }
+
+    fn readings(&self) -> usize {
+        let is_reading = |effect: &Effect| matches!(effect, Effect::ReadGeometry { .. });
+        self.sim.count(is_reading)
+    }
+
+    /// The answer to the newest reading.
+    fn answer(&mut self, answer: Answer) -> Event {
+        match answer {
+            Answer::Right => self.turn_window(Orientation::LandscapeLeft),
+            Answer::OldWindow => self.turn_window(Orientation::Portrait),
+            Answer::Nothing => (self.sim.metrics, self.sim.orientation) = (None, None),
+        }
+        Event::Control {
+            session_id: self.sim.session,
+            control_epoch: self.sim.control_epoch(),
+            event: ControlEvent::GeometryRead {
+                request_id: self.sim.geometry_request(),
+                reading: self.sim.geometry_reading(),
+            },
+        }
+    }
+
+    /// The phone makes a half turn that nobody reports, and answers the barrier by itself again.
+    fn turns_upside_down(&mut self) {
+        self.sim.metrics = Some(landscape());
+        self.turn_window(Orientation::LandscapeRight);
+        self.sim.auto.read_geometry = true;
+    }
+
+    /// The link is gone. The event says so.
+    fn is_disconnected(&mut self) -> Event {
+        let now_us = self.sim.now;
+        self.sender.send(BackendEventKind::Disconnected, now_us);
+        self.report()
+    }
+}
+
+/// The link ends together with the second reading, which gave no transform. So nobody may take the
+/// picture for the direction that the next connection reads.
+#[test]
+fn a_link_that_ends_with_the_second_answer_leaves_no_picture_for_the_next() {
+    for mode in WITH_POSITIONS {
+        for (first, second) in permutations_of_answers() {
+            for is_link_first in [false, true] {
+                let context = format!("{first:?}, {second:?}, link first: {is_link_first}");
+                let mut story = Story::asks_first(mode);
+                let answer = story.answer(first);
+                story.sim.send(answer);
+                story.sim.wait(MS);
+                if story.readings() != 2 {
+                    continue; // The first answer was enough to ask for another picture.
+                }
+                let answer = story.answer(second);
+                let end = story.is_disconnected();
+                if is_link_first {
+                    story.sim.send(end);
+                    story.sim.send(answer);
+                } else {
+                    story.sim.send_batch(vec![answer, end]);
+                }
+                story.sim.wait(5 * MS);
+                story.turns_upside_down();
+                story.sim.attempt(Subsystem::Control);
+                story.sim.run(3 * S);
+                story.is_closed_until_the_next_picture(&context);
+            }
+        }
+    }
+}
+
+fn permutations_of_answers() -> Vec<(Answer, Answer)> {
+    let pairs = |first| ANSWERS.map(|second| (first, second));
+    ANSWERS.into_iter().flat_map(pairs).collect()
+}
+
+/// The barrier has asked the phone, and then it begins again. A picture that counts only by its
+/// turn is not used a second time, because the phone can have turned again in between.
+#[test]
+fn a_barrier_that_begins_again_needs_the_next_picture() {
+    type Restart = fn(&mut Story);
+    let restarts: [(&str, Restart); 4] = [
+        ("the window is resized", |story| {
+            for height in [1_100.0, 1_200.0] {
+                let window = Some(area(800.0, height));
+                story.sim.ui(UiEvent::AreaChanged(window));
+            }
+        }),
+        ("another scaling", |story| {
+            story.sim.ui(UiEvent::DpiChanged(dpi(120)));
+        }),
+        ("the window was minimized", |story| {
+            story.sim.ui(UiEvent::AreaChanged(None));
+            story.sim.wait(100 * MS);
+            let window = Some(area(800.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+        }),
+        ("the stream was not proven for a while", |story| {
+            while !story.sim.has(ClosingCause::StreamStale) {
+                story.sim.wait(10 * MS);
+            }
+        }),
+    ];
+    for (what, restart) in restarts {
+        for mode in WITH_POSITIONS {
+            for answer in ANSWERS {
+                for is_heard in [false, true] {
+                    let context = format!("{what}, {answer:?}, heard before: {is_heard}");
+                    let mut story = Story::asks_first(mode);
+                    story.sim.auto.present = false;
+                    let answer = story.answer(answer);
+                    if is_heard {
+                        story.sim.send(answer.clone());
+                    }
+                    restart(&mut story);
+                    if !is_heard {
+                        story.sim.send(answer);
+                    }
+                    story.sim.auto.present = true;
+                    story.turns_upside_down();
+                    story.sim.prove(3);
+                    story.sim.run(3 * S);
+                    story.is_closed_until_the_next_picture(&context);
+                }
+            }
+        }
+    }
+}
+
+/// Without positions, nothing depends on the direction. So a window that is resized while the
+/// barrier runs does not close relative input on a static screen.
+#[test]
+fn relative_input_may_use_the_picture_of_a_turn_again() {
+    let mut story = Story::new(CoordinateMode::Relative);
+    let events = story.turn(LATER);
+    story.sim.auto.present = false;
+    story.sim.send_batch(events);
+    story.sim.wait(55 * MS);
+    for height in [1_100.0, 1_200.0] {
+        let window = Some(area(800.0, height));
+        story.sim.ui(UiEvent::AreaChanged(window));
+    }
+    story.sim.auto.present = true;
+    story.sim.run(300 * MS);
+    story.is_right("resized");
+}
+
+/// Relative input opened with the picture of a turn, and nobody has read the phone. Then the
+/// backend can do positions. They need a picture from after the report, as if it had been heard
+/// before the picture.
+#[test]
+fn positions_that_come_later_need_the_next_picture() {
+    for next in WITH_POSITIONS {
+        for reconnects in [false, true] {
+            let context = format!("then {next:?}, reconnects: {reconnects}");
+            let mut story = Story::new(CoordinateMode::Relative);
+            let events = story.turn(LATER);
+            story.sim.send_batch(events);
+            story.sim.run(300 * MS);
+            story.is_right(&context);
+            story.turns_upside_down();
+            story.sim.run(5 * S);
+
+            let revision = story.sim.capabilities.capability_revision + 1;
+            story.sim.capabilities = capabilities(next);
+            story.sim.capabilities.capability_revision = revision;
+            story.mode = next;
+            if reconnects {
+                let end = story.is_disconnected();
+                story.sim.send(end);
+                story.sim.attempt(Subsystem::Control);
+            } else {
+                let changed = BackendEventKind::CapabilitiesChanged {
+                    capability_revision: revision,
+                };
+                story.sender.send(changed, story.sim.now);
+                let changed = story.report();
+                story.sim.send(changed);
+            }
+            story.sim.run(3 * S);
+            story.is_closed_until_the_next_picture(&context);
+        }
+    }
+}
+
+/// No barrier can begin, because the window is minimized. The checks go on and read the phone. If
+/// they saw a second turn, the picture of the first one gives no positions.
+#[test]
+fn checks_with_a_minimized_window_notice_a_second_turn() {
+    for mode in WITH_POSITIONS {
+        for turns_again in [None, Some(false), Some(true)] {
+            let context = format!("second turn, seen by a check: {turns_again:?}");
+            let mut story = Story::new(mode);
+            story.sim.ui(UiEvent::AreaChanged(None));
+            let events = story.turn(LATER);
+            story.sim.send_batch(events);
+            story.sim.run(10 * S);
+            if let Some(is_seen) = turns_again {
+                story.turns_upside_down();
+                if is_seen {
+                    story.sim.run(10 * S);
+                }
+            }
+            let window = Some(area(800.0, 1_200.0));
+            story.sim.ui(UiEvent::AreaChanged(window));
+            story.sim.run(900 * MS);
+            if turns_again.is_some() {
+                story.is_closed_until_the_next_picture(&context);
+            } else {
+                story.is_right(&context);
             }
         }
     }

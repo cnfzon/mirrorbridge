@@ -76,6 +76,31 @@ impl MockHandle {
     pub fn pressed(&self) -> usize {
         self.phone.lock().pressed()
     }
+
+    /// Another backend object for the same phone, such as an application makes after it dropped
+    /// the first one. It goes on with the script of the phone.
+    ///
+    /// Whatever link the old object held is gone with it. That releases nothing: only
+    /// `release_all` of a connection that works does.
+    #[must_use]
+    pub fn another_backend(&self) -> MockBackend {
+        let mut phone = self.phone.lock();
+        phone.close_connection(self.clock.now_us());
+        let policy = BackendPolicy {
+            reports_events: phone.script.reports_events,
+            allow_experimental: phone.script.allow_experimental,
+        };
+        MockBackend {
+            clock: self.clock.clone(),
+            phone: self.phone.clone(),
+            policy,
+            isolation: phone.script.isolation,
+            longest_operation: phone.script.longest_operation,
+            validator: CommandValidator::new(policy),
+            receiver: None,
+            last_attempt: None,
+        }
+    }
 }
 
 impl MockBackend {

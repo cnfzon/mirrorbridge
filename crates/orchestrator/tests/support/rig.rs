@@ -353,7 +353,11 @@ pub struct Stage {
     pub probe_latency: Option<u64>,
     pub orientation: Option<Orientation>,
     pub scripts: VecDeque<MockScript>,
+    /// One entry for each backend object, also if several belong to the same phone.
     pub phones: Vec<MockHandle>,
+    /// The next backend objects belong to the phone that is there already. Otherwise each one
+    /// has a phone of its own, and nothing is pressed on that.
+    pub is_same_phone: bool,
     /// Submitted ends that have no result yet, with their gestures.
     ends_of: Ends,
     /// The gestures of the submitted movements.
@@ -992,6 +996,15 @@ impl Ports for Desk {
             return Err(kind);
         }
         stage.fact(self.clock.now_us(), Fact::Backend(*target));
+        if let Some(phone) = stage.phones.last().filter(|_| stage.is_same_phone).cloned() {
+            stage.phones.push(phone.clone());
+            drop(stage);
+            return Ok(Box::new(Watched {
+                inner: phone.another_backend(),
+                clock: self.clock.clone(),
+                shared: Arc::clone(&self.shared),
+            }));
+        }
         let script = stage.scripts.pop_front().unwrap_or(MockScript {
             capabilities: capabilities(self.mode),
             ..MockScript::default()

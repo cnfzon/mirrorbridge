@@ -9,17 +9,17 @@ mod rig;
 mod support;
 
 use mirrorbridge_contracts::{
-    BackendEventKind, BackendKind, ControlError, ControlState, CoordinateMode, Delivery, ErrorKind,
-    RecoveryReason, StreamState,
+    BackendEvent, BackendEventKind, BackendKind, ControlError, ControlState, CoordinateMode,
+    Delivery, ErrorKind, RecoveryReason, SessionLifecycle, StreamState,
 };
 use mirrorbridge_control::mock::{Fault, MockHandle, Outcome};
-use mirrorbridge_control::{backend_events, EventSnapshot};
+use mirrorbridge_control::{backend_events, EventSnapshot, SlotReading};
 use mirrorbridge_orchestrator::{
     ClosingCause, ControlEvent, Effect, Event, Obstacle, ReleaseOwner, Report, Subsystem, UiEvent,
     UserEvent, Way,
 };
 use rig::{Mark, Method, Rig};
-use support::{dpi, empty_snapshot, key, other_target, Auto, Sim, MS};
+use support::{dpi, empty_snapshot, key, other_target, second_target, target, Auto, Sim, MS};
 
 const S: u64 = 1_000 * MS;
 
@@ -410,4 +410,160 @@ fn a_wait_for_the_unlock_ends_with_its_channel() {
     assert!(rig.calls(Method::Connect) >= 1, "{}", rig.story());
     rig.check();
     rig.check_replay();
+}
+
+// --- CR-70: the user wants another connection while the old link still works -----------------------
+
+/// Only the user replaces a link that works, or an attempt that still runs.
+fn leaves(sim: &mut Sim, is_connecting: bool, action: UserEvent) -> u64 {
+    if is_connecting {
+        sim.auto.connect = false;
+        sim.user(UserEvent::SelectControl(second_target()));
+        assert!(sim.connects() > 0 && sim.view().control.state == ControlState::Pairing);
+    } else {
+        sim.control(ControlEvent::Observed(Box::new(EventSnapshot {
+            lock: reported(sim, BackendEventKind::DeviceLocked),
+            ..empty_snapshot()
+        })));
+    }
+    sim.auto = Auto::NONE;
+    sim.auto.release = true;
+    sim.clear();
+    let epoch = sim.control_epoch();
+    sim.user(action);
+    epoch
+}
+
+/// One report of the connection that the state knows now.
+fn reported(sim: &Sim, kind: BackendEventKind) -> SlotReading {
+    SlotReading {
+        latest: Some(BackendEvent {
+            session_id: sim.session,
+            control_epoch: sim.control_epoch(),
+            sequence: 1,
+            observed_us: sim.now,
+            kind,
+        }),
+        counter: 1,
+        new_events: 1,
+        first_unread_us: Some(sim.now),
+    }
+}
+
+fn closes(sim: &Sim) -> Vec<Effect> {
+    let mut effects = sim.effects();
+    effects.retain(|effect| matches!(effect, Effect::Disconnect { .. } | Effect::Connect { .. }));
+    effects
+}
+
+/// The new connection gets its number when the old link is closed, and not before. Until then the
+/// state still hears the old one. The last choice of the user counts, and the link is closed once.
+#[test]
+fn another_connection_begins_when_the_old_link_is_closed() {
+    let retry = UserEvent::RetryControl;
+    let choice = UserEvent::SelectControl(other_target());
+    for (is_connecting, action) in [(false, retry), (false, choice), (true, choice)] {
+        for changes_mind in [false, true] {
+            let context = format!("{action:?}, connecting {is_connecting}, {changes_mind}");
+            let mut sim = Sim::active(CoordinateMode::Both);
+            let old = leaves(&mut sim, is_connecting, action);
+            let closing = Effect::Disconnect {
+                session_id: sim.session,
+                control_epoch: old,
+            };
+            assert_eq!(closes(&sim), [closing], "{context}");
+            sim.wait(5 * S);
+            let mut expected = if action == retry {
+                target()
+            } else {
+                other_target()
+            };
+            if changes_mind {
+                sim.user(UserEvent::SelectControl(other_target()));
+                sim.user(UserEvent::SelectControl(target()));
+                expected = target();
+            }
+            sim.wait(5 * S);
+            assert_eq!(closes(&sim), [closing], "{context}: nobody answered");
+            assert_eq!(sim.control_epoch(), old, "{context}");
+            sim.control(ControlEvent::Disconnected);
+            let next = Effect::Connect {
+                session_id: sim.session,
+                control_epoch: old + 1,
+                target: expected,
+            };
+            assert_eq!(closes(&sim), [closing, next], "{context}");
+            // From now on, the old one changes nothing (RT-06-10).
+            let (view, stale) = (sim.view(), sim.state.counters().stale);
+            sim.send_control(old, ControlEvent::Disconnected);
+            assert_eq!((sim.view(), sim.state.counters().stale), (view, stale + 1));
+            assert_eq!(closes(&sim), [closing, next], "{context}");
+        }
+    }
+}
+
+fn is_running(sim: &Sim) -> bool {
+    sim.view().lifecycle != SessionLifecycle::Stopped
+}
+
+/// What the old link still says about the phone counts for the next connection: a lock and a turn.
+/// It brings the old connection back in no way.
+#[test]
+fn what_the_old_link_says_while_it_closes_counts() {
+    for kind in [
+        BackendEventKind::DeviceLocked,
+        BackendEventKind::GeometryChanged,
+    ] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        sim.auto = Auto::NONE;
+        sim.auto.release = true;
+        sim.clear();
+        sim.user(UserEvent::SelectControl(second_target()));
+        sim.frame(); // The one that another backend needs anyway.
+        sim.wait(MS);
+        let report = reported(&sim, kind);
+        let is_lock = kind == BackendEventKind::DeviceLocked;
+        let mut news = empty_snapshot();
+        if is_lock {
+            news.lock = report;
+        } else {
+            news.geometry = report;
+        }
+        sim.control(ControlEvent::Observed(Box::new(news)));
+        assert_eq!(sim.connects(), 0, "{kind:?}");
+        // The next backend knows nothing of a lock.
+        (sim.auto, sim.locked) = (Auto::ALL, None);
+        sim.control(ControlEvent::Disconnected);
+        sim.run(500 * MS);
+        sim.confirm();
+        sim.run(500 * MS);
+        assert_eq!(sim.has(ClosingCause::DeviceLocked), is_lock, "{kind:?}");
+        assert!(!sim.is_open(), "{kind:?}");
+        if !is_lock {
+            assert!(sim.has(ClosingCause::GeometryPending));
+            sim.frame();
+            sim.run(500 * MS);
+            assert!(sim.is_open(), "{:?}", sim.causes());
+        }
+    }
+}
+
+/// The user stops while the old link closes for the next connection. The same answer ends the
+/// session, and no other connection begins.
+#[test]
+fn a_stop_needs_no_second_answer_of_the_old_link() {
+    for action in [
+        UserEvent::RetryControl,
+        UserEvent::SelectControl(other_target()),
+    ] {
+        let mut sim = Sim::active(CoordinateMode::Both);
+        leaves(&mut sim, false, action);
+        sim.auto.stop_receiver = true;
+        sim.wait(100 * MS);
+        sim.user(UserEvent::Stop);
+        assert!(is_running(&sim), "the link still closes");
+        sim.control(ControlEvent::Disconnected);
+        assert!(!is_running(&sim), "{action:?}");
+        assert_eq!(closes(&sim).len(), 1, "{action:?}");
+    }
 }

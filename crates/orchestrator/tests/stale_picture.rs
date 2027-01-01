@@ -32,8 +32,8 @@ use mirrorbridge_orchestrator::{
 };
 use rig::{Method, Rig};
 use support::{
-    area, button, capabilities, dpi, key, landscape, motion, portrait, scroll, E1_ON_REQUEST,
-    LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME, VERSIONS,
+    area, button, capabilities, dpi, key, landscape, motion, portrait, scroll, second_target,
+    E1_ON_REQUEST, LANDSCAPE_FRAME, MS, NO_EVIDENCE, PORTRAIT_FRAME, VERSIONS,
 };
 use Orientation::{LandscapeLeft, LandscapeRight, Portrait};
 
@@ -999,6 +999,155 @@ fn a_time_without_positions_costs_a_stream_without_evidence_nothing() {
             }
             assert_eq!(pictures, 4, "{mode:?}, {during} pictures during that time");
             scene.rig.begin(None, key(true));
+        }
+    }
+}
+
+// --- CR-70: the link that the user leaves still reports --------------------------------------------
+
+/// Why an old link that still works is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// The phone is locked, and the user wants another attempt.
+    Locked,
+    /// The same, and the release of a key waits for the unlock, so the link stays (ADR-0031).
+    LockedWithAKey,
+    /// The user chooses the other backend of the same phone.
+    Chooses,
+}
+
+/// When the phone makes the second turn. `None` means that it never does.
+type SecondTurn = Option<Reported>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reported {
+    /// Before the user acts.
+    Before,
+    /// So long after it, while the old link closes.
+    Later(u64),
+    /// In the very moment in which the old link is closed.
+    AtTheEnd,
+}
+
+/// The old link needs so much time to close.
+const CLOSING_US: u64 = 300 * MS;
+
+/// The phone turns to landscape left. The backend reports it, and a picture from after the report
+/// shows it. No barrier has used that picture yet. Then the user wants another connection, and the
+/// phone makes a half turn that the backend reports too, without a picture.
+fn the_user_leaves(mode: CoordinateMode, leaves: Leaves, waits: bool, second: SecondTurn) -> Scene {
+    let mut scene = Scene::new(mode);
+    scene.rig.stage().is_same_phone = true;
+    if leaves == Leaves::LockedWithAKey {
+        scene.rig.begin(None, key(true));
+        scene.rig.run(50 * MS);
+        scene.rig.stage().stuck.release = true;
+    }
+    if leaves != Leaves::Chooses {
+        scene.rig.fault(Fault::DeviceLocked);
+        scene.rig.run(3 * S);
+    }
+    if waits {
+        // The barrier cannot end without a window, however long it takes.
+        scene.rig.ui(UiEvent::AreaChanged(None));
+        scene.rig.run(S);
+    }
+    scene.rig.stage().disconnect_us = CLOSING_US;
+    scene.turns_and_reports(LandscapeLeft);
+    scene.rig.run(2 * MS);
+    if leaves != Leaves::Chooses {
+        scene.shows_a_picture();
+        scene.rig.run(if waits { 5 * S } else { 10 * MS });
+    }
+    if second == Some(Reported::Before) {
+        scene.turns_and_reports(LandscapeRight);
+        scene.rig.settle();
+    }
+    scene.rig.stage().stuck.release = false;
+    if leaves == Leaves::Chooses {
+        // Another backend needs a picture from after the choice anyway.
+        scene.rig.user(UserEvent::SelectControl(second_target()));
+        scene.rig.run(5 * MS);
+        if second != Some(Reported::Before) {
+            scene.shows_a_picture();
+        }
+    } else {
+        scene.rig.user(UserEvent::RetryControl);
+    }
+    scene.rig.settle();
+    match second {
+        Some(Reported::Later(pause_us)) => {
+            scene.rig.run(pause_us);
+            scene.turns_and_reports(LandscapeRight);
+            scene.rig.settle();
+        }
+        Some(Reported::AtTheEnd) => {
+            scene.turns(LandscapeRight);
+            let report = Fault::GeometryChanged(Some(window(LandscapeRight)));
+            scene.rig.stage().last_words = Some(report);
+        }
+        Some(Reported::Before) | None => {}
+    }
+    scene.rig.run(S);
+    assert!(scene.rig.stage().last_words.is_none(), "it was reported");
+    if leaves != Leaves::Chooses {
+        scene.rig.fault(Fault::DeviceUnlocked);
+    }
+    scene
+        .rig
+        .ui(UiEvent::AreaChanged(Some(area(800.0, 1_200.0))));
+    scene.rig.run(2 * S);
+    scene.rig.confirm();
+    scene.rig.run(2 * S);
+    scene
+}
+
+const LEAVES: [Leaves; 3] = [Leaves::Locked, Leaves::LockedWithAKey, Leaves::Chooses];
+
+/// Every turn was reported, so the state has to know of every one. An event of an old connection
+/// changes nothing (RT-06-10), and so the old link is closed before the new connection gets its
+/// number. Otherwise the second report is lost, both directions have the same size, and the picture
+/// of the first one sends a tap to the wrong end.
+#[test]
+fn a_turn_that_the_old_link_reports_while_it_closes_counts() {
+    let whens = [
+        Reported::Before,
+        Reported::Later(0),
+        Reported::Later(1),
+        Reported::Later(150 * MS),
+        Reported::Later(CLOSING_US - 1),
+        Reported::AtTheEnd,
+    ];
+    for mode in WITH_POSITIONS {
+        for leaves in LEAVES {
+            for waits in [false, true] {
+                for when in whens {
+                    let mut scene = the_user_leaves(mode, leaves, waits, Some(when));
+                    let context = format!("{leaves:?}, without a window {waits}, {when:?}");
+                    assert_eq!(scene.shown == LandscapeLeft, when_shown(leaves, when));
+                    scene.needs_the_next_picture(&context);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the picture of the first landscape is on the screen. Only a choice of the user after both
+/// turns leaves the one of portrait there.
+fn when_shown(leaves: Leaves, when: Reported) -> bool {
+    leaves != Leaves::Chooses || when != Reported::Before
+}
+
+/// Without a second turn, the same picture is right, and another connection costs no new one. A
+/// phone that rests may never send one.
+#[test]
+fn another_connection_costs_no_picture() {
+    for mode in WITH_POSITIONS {
+        for leaves in LEAVES {
+            for waits in [false, true] {
+                let mut scene = the_user_leaves(mode, leaves, waits, None);
+                scene.sends_every_position(&format!("{leaves:?}, without a window {waits}"));
+            }
         }
     }
 }

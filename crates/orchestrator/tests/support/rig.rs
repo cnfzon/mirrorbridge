@@ -314,6 +314,9 @@ pub struct Stage {
     pub stuck: Stuck,
     /// How long a call of `disconnect` takes at least.
     pub disconnect_us: u64,
+    /// What the phone reports in the moment in which the next `disconnect` ends. The call is over
+    /// when the actor looks at the channel again.
+    pub last_words: Option<Fault>,
     /// How long these calls take before the mock answers.
     pub health_us: u64,
     pub metrics_us: u64,
@@ -765,7 +768,17 @@ impl ControlBackend for Watched {
         visit!(self, Method::Disconnect, |s| s.disconnect, async {
             let duration = enter(&self.shared).disconnect_us;
             self.clock.sleep(duration).await;
-            self.inner.disconnect().await
+            let (shared, mut closing) = (&self.shared, self.inner.disconnect());
+            // The mock answers after its latency, so this poll is the last one.
+            let (clock, latency_us) = (&self.clock, MockScript::default().latency_us);
+            let ends_us = clock.now_us() + latency_us;
+            poll_fn(|cx| {
+                if clock.now_us() >= ends_us {
+                    last_words(shared);
+                }
+                closing.as_mut().poll(cx)
+            })
+            .await
         })
     }
 
@@ -796,6 +809,16 @@ impl ControlBackend for Watched {
             || self.inner.longest_operation(command),
             |limit_of| limit_of(command),
         )
+    }
+}
+
+fn last_words(shared: &Shared) {
+    let (words, phone) = {
+        let mut stage = enter(shared);
+        (stage.last_words.take(), stage.phones.last().cloned())
+    };
+    if let Some((fault, phone)) = words.zip(phone) {
+        phone.inject(fault);
     }
 }
 

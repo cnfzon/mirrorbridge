@@ -12,7 +12,11 @@ use mirrorbridge_contracts::{ControlState, ErrorKind, RecoveryReason};
 
 use super::Step;
 use crate::event::Failure;
+use crate::heartbeat::CHECK_LIMIT_US;
 use crate::recovery::awaits_release_after_end;
+
+/// Long enough for the check that ran at the first loss, and for the one after it.
+const UNSURE_LIMIT_US: u64 = 2 * CHECK_LIMIT_US;
 
 /// The same call can work a moment later on the same connection.
 pub(super) const fn is_passing(kind: ErrorKind) -> bool {
@@ -90,10 +94,12 @@ impl Step<'_> {
         control.set(ControlState::Recovering, reason);
     }
 
-    /// The phone is locked again, before the next attempt has begun.
+    /// The phone is locked again, before the next attempt has begun. Also if a check that failed had
+    /// taken the evidence back before.
     pub(super) fn lock_holds_release(&mut self) {
-        let control = &mut self.s.control;
-        if control.repeats.hold() && !self.keeps_failed_release() {
+        let repeats = &mut self.s.control.repeats;
+        repeats.hold();
+        if repeats.is_owed() && !self.keeps_failed_release() {
             let control = &mut self.s.control;
             control.retry.stop_lock_clock();
             let reason = RecoveryReason::WaitingForUnlock;
@@ -119,13 +125,29 @@ impl Step<'_> {
                 self.release_was_allowed();
             }
         } else if !control.is_surely_locked() && !self.keeps_failed_release() {
-            // The unlock may be among lost events, and the check cannot tell. So no other report
-            // of it may follow, and nobody waits for ever. A new connection finds out.
-            self.s.control.end_connection();
-            self.s.cleanup.connection_lost();
-            self.end_unlock_wait();
+            // The unlock may be among lost events, and the check cannot tell.
+            self.end_wait_for_release();
         }
         true
+    }
+
+    /// Events are missing again. The check that follows finds out how the phone is now. But if they
+    /// go on missing, no check ever has an answer that is newer, and nobody waits for ever.
+    pub(super) fn losses_end_wait(&mut self) {
+        let now_us = self.core.now_us;
+        let control = &self.s.control;
+        let is_hopeless = control.repeats.needs_evidence()
+            && now_us >= control.unsure_us.saturating_add(UNSURE_LIMIT_US);
+        if is_hopeless && control.connected && !self.keeps_failed_release() {
+            self.end_wait_for_release();
+        }
+    }
+
+    /// Nobody has to report the unlock any more. A new connection finds out.
+    fn end_wait_for_release(&mut self) {
+        self.s.control.end_connection();
+        self.s.cleanup.connection_lost();
+        self.end_unlock_wait();
     }
 
     /// The next attempt, if something allows it and the backend did not ask to wait for longer.

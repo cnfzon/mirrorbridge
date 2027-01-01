@@ -3,6 +3,11 @@
 //!
 //! It sees only what the backend said and when it was called, and it keeps its own books. It never
 //! reads the decisions of the state.
+//!
+//! It finds a repetition that should not be there, and not one that is missing. It also allows a
+//! little more than the state does: a check that fails takes no evidence back here, and an unlock
+//! counts from the start of the refused call. Fixed examples test both (`lock_wait.rs` and
+//! `release_retries.rs`).
 
 use std::collections::BTreeSet;
 

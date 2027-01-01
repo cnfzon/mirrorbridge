@@ -505,6 +505,62 @@ fn an_unlock_that_crossed_the_repetition_is_found_by_a_check() {
     still_owes(&sim, 3, "a check said that it is not locked");
 }
 
+/// The same with a backend whose health reports never say whether the phone is locked. Nobody can tell
+/// which of the two was newer, and a lock ends only with a proof (ADR-0018). So everything stays as it
+/// is, until an unlock is reported that is certainly newer.
+#[test]
+fn an_unlock_that_crossed_the_refusal_is_not_enough_if_no_check_can_tell() {
+    for is_first in [true, false] {
+        let (mut sim, mut channel) = releasing(CoordinateMode::Relative, |_| {});
+        sim.locked = None;
+        let began_us = sim.now;
+        sim.wait(10 * MS);
+        let unlocked = channel.says(BackendEventKind::DeviceUnlocked, sim.now);
+        sim.wait(10 * MS);
+        if is_first {
+            sim.observe(unlocked);
+            fail(&mut sim, ErrorKind::DeviceLocked, began_us);
+        } else {
+            fail(&mut sim, ErrorKind::DeviceLocked, began_us);
+            sim.observe(unlocked);
+        }
+        sim.run(HOUR);
+        still_owes(&sim, 1, "nobody knows");
+        assert!(sim.has(ClosingCause::DeviceLocked));
+        let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
+        sim.observe(locked);
+        sim.wait(MS);
+        let unlocked = channel.says(BackendEventKind::DeviceUnlocked, sim.now);
+        sim.observe(unlocked);
+        still_owes(&sim, 2, "a new unlock");
+        sim.answer_release(Ok(()));
+        sim.run(200 * MS);
+        assert_eq!(ended(&sim), [Path::ReportedEnd]);
+    }
+}
+
+/// No other connection could complete path A. So a heartbeat that fails after the refusal ends this
+/// one only if two more do so in a row, like any other (ADR-0016).
+#[test]
+fn a_heartbeat_after_the_refusal_proves_nothing() {
+    for kind in [ErrorKind::DeviceLocked, ErrorKind::Transient] {
+        let (mut sim, _channel) = owing(CoordinateMode::Relative);
+        next_check(&mut sim);
+        still_owes(&sim, 2, "the repetition");
+        sim.auto.read_state = false;
+        sim.answer_release(Err(kind));
+        for failures in 1..=2 {
+            next_check(&mut sim);
+            sim.answer_state(Err(ErrorKind::Transient));
+            still_owes(&sim, 2, &format!("{kind:?}: {failures} failures"));
+        }
+        next_check(&mut sim);
+        sim.answer_state(Err(ErrorKind::Transient));
+        let has_ended = sim.count(|e| matches!(e, Effect::Disconnect { .. })) == 1;
+        assert!(has_ended, "{kind:?}: three in a row");
+    }
+}
+
 /// The phone is unlocked, no event is missing, and the backend never says so. Its health reports do.
 #[test]
 fn a_heartbeat_can_say_that_it_is_not_locked_any_more() {

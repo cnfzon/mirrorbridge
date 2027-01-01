@@ -219,6 +219,8 @@ pub(crate) struct Control {
     /// This connection said that the phone is locked, and since then no event is missing. An
     /// event counts from its own time, and an answer from the start of its call.
     pub lock_seen_us: Option<u64>,
+    /// When the first event was missing after such a time.
+    pub unsure_us: u64,
     /// The release of this connection that failed and waits for another attempt here.
     pub repeats: Repeats,
     /// When it tries again.
@@ -276,6 +278,7 @@ impl Control {
             refused_us: 0,
             lost_us: None,
             lock_seen_us: None,
+            unsure_us: 0,
             repeats: Repeats::NONE,
             retry: Retry::of_control(retry_seed),
         }
@@ -446,7 +449,9 @@ impl Control {
     /// Events are missing, and the unlock may be one of them.
     pub fn events_lost(&mut self, now_us: u64) {
         self.lost_us = Some(now_us);
-        self.lock_seen_us = None;
+        if self.lock_seen_us.take().is_some() {
+            self.unsure_us = now_us;
+        }
     }
 
     /// The time of a call, if no event was lost since then. Otherwise its answer may be older than

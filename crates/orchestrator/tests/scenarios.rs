@@ -438,7 +438,7 @@ fn a_recorded_trace_is_the_same_on_every_platform() {
     let found = (hash(&effects), hash(&(effects + &state)));
     assert_eq!(
         found,
-        (0x4EAF_999A_373C_D3CE, 0xFC4B_4FEE_3AD3_8F67),
+        (0x4EAF_999A_373C_D3CE, 0x5BAB_84D0_344C_A493),
         "{found:#x?}, {} effects",
         sim.log.len()
     );

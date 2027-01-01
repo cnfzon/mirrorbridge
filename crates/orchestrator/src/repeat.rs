@@ -59,6 +59,11 @@ impl Repeats {
         self.owed.is_some()
     }
 
+    /// A release waits for evidence, and nothing allows another attempt yet.
+    pub fn needs_evidence(&self) -> bool {
+        self.owed.is_some_and(|owed| !owed.is_allowed)
+    }
+
     /// A release waits for another attempt, and only evidence is missing. No hint of the backend
     /// delays it any more.
     pub fn is_soon(&self, now_us: u64) -> bool {
@@ -83,10 +88,11 @@ impl Repeats {
         owed.map(|owed| owed.is_allowed = true).is_some()
     }
 
-    /// The evidence does not hold any more. Returns whether there was some.
-    pub fn hold(&mut self) -> bool {
-        let owed = self.owed.as_mut();
-        owed.is_some_and(|owed| std::mem::take(&mut owed.is_allowed))
+    /// The evidence does not hold any more.
+    pub fn hold(&mut self) {
+        if let Some(owed) = &mut self.owed {
+            owed.is_allowed = false;
+        }
     }
 
     /// When the next attempt may begin, if it is allowed.
@@ -154,7 +160,9 @@ mod tests {
     fn evidence_can_be_taken_back() {
         let mut repeats = Repeats::NONE;
         assert!(repeats.failed(1, 1, None) && repeats.allow_by_check(1));
-        assert!(repeats.hold() && !repeats.hold());
+        assert!(!repeats.needs_evidence());
+        repeats.hold();
+        assert!(repeats.needs_evidence());
         assert!(!repeats.take(1) && repeats.allow_by_check(2) && repeats.take(2));
         assert!(repeats.failed(3, 3, None) && repeats.allow_by_check(3));
         repeats.withdraw();

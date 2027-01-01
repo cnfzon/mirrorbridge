@@ -608,9 +608,10 @@ fn the_wait_is_no_part_of_the_five_minutes() {
         still_waits(&sim, "after a refusal");
         sim.auto.connect = false;
         if is_taken_back {
-            sim.run(S);
+            sim.run(S + 100 * MS);
             let report = unlocked(&sim, &mut channel);
             sim.send(report);
+            assert_eq!(sim.view().control.recovery, None, "the evidence is here");
             sim.run(S);
             let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
             sim.observe(locked);
@@ -628,6 +629,87 @@ fn the_wait_is_no_part_of_the_five_minutes() {
             "taken back: {is_taken_back}: {:?}",
             sim.view().control
         );
+    }
+}
+
+/// The same if a check that failed had taken the evidence of the unlock back, before the phone was
+/// locked again.
+#[test]
+fn a_new_lock_after_a_failed_check_has_no_limit_either() {
+    let (mut sim, mut channel, _) = releasing_after_a_refusal();
+    fail_with_hint(&mut sim, 20_000);
+    sim.auto.connect = false;
+    sim.run(5 * S + 100 * MS);
+    sim.auto.read_state = false;
+    sim.run(S);
+    let (began_us, request_id) = sim.last_state_request();
+    sim.wait(MS);
+    let report = unlocked(&sim, &mut channel);
+    let old_check = ControlEvent::StateRead {
+        request_id,
+        began_us,
+        result: Err(ErrorKind::Timeout.into()),
+    };
+    let old_check = event(&sim, old_check);
+    sim.send_batch(vec![report, old_check]);
+    assert_eq!(sim.view().control.recovery, None, "the check took it back");
+    sim.wait(300 * MS);
+    let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
+    sim.auto.read_state = true;
+    sim.observe(locked);
+    still_waits(&sim, "locked again");
+    sim.run(HOUR + 10 * MS);
+    still_waits(&sim, "an hour");
+    sim.locked = Some(false);
+    let report = unlocked(&sim, &mut channel);
+    sim.send(report);
+    assert_eq!(sim.releases(), 2);
+}
+
+/// The wait is over with the unlock, or with a check that cannot tell after a loss. The five minutes
+/// begin again at that moment, and not with whatever fails next.
+#[test]
+fn the_five_minutes_begin_again_with_the_end_of_the_wait() {
+    for is_loss in [false, true] {
+        let (mut sim, mut channel, _) = releasing_after_a_refusal();
+        sim.auto.connect = false;
+        sim.answer_release(Err(ErrorKind::Timeout));
+        sim.run(HOUR + 10 * MS);
+        still_waits(&sim, "an hour");
+        let mut over_us = sim.now;
+        // The next start would be later than the end of the five minutes.
+        let with_hint = |kind| Failure {
+            kind,
+            retry_after_ms: Some(299_500),
+        };
+        if is_loss {
+            sim.locked = None;
+            let lost = channel.loses();
+            sim.observe(lost);
+            while !sim.reconnects(Subsystem::Control) {
+                sim.run(MS);
+            }
+            over_us = sim.state_request_us(); // Its answer came at once.
+            sim.control(ControlEvent::Disconnected);
+            sim.run(0);
+            assert_eq!(sim.connects(), 1);
+            sim.wait(S);
+            sim.control(connect_failed(with_hint(ErrorKind::DeviceLocked)));
+        } else {
+            let report = unlocked(&sim, &mut channel);
+            sim.auto.read_state = false;
+            sim.send(report);
+            assert_eq!(sim.releases(), 2);
+            sim.wait(S);
+            let now = sim.now;
+            fail(&mut sim, with_hint(ErrorKind::Timeout), now);
+        }
+        sim.run(over_us + 300 * S - 1 - sim.now);
+        let state = sim.view().control.state;
+        assert_eq!(state, ControlState::Recovering, "a loss: {is_loss}");
+        sim.run(1);
+        let state = sim.view().control.state;
+        assert_eq!(state, ControlState::Failed, "a loss: {is_loss}");
     }
 }
 
@@ -917,6 +999,92 @@ fn lost_events_are_followed_by_a_question() {
                 assert_eq!((sim.connects(), starts(&sim)), (1, 1));
             }
         }
+    }
+}
+
+/// The locked phone refuses the release. If events are missing since that call began, the unlock may
+/// be one of them, and nobody waits for a report that may never come. The same microsecond counts as
+/// since then, because nobody knows which was first.
+#[test]
+fn a_refusal_from_before_the_loss_is_no_certainty() {
+    for (after_us, waits) in [(-1, false), (0, false), (1, true)] {
+        let (mut sim, mut channel) = releasing(CoordinateMode::Relative);
+        sim.wait(10 * MS);
+        let lost = channel.loses();
+        sim.observe(lost);
+        let began_us = sim.now.strict_add_signed(after_us);
+        sim.wait(10 * MS);
+        fail(&mut sim, ErrorKind::DeviceLocked, began_us);
+        let waited = sim.view().control.recovery == WAITS;
+        assert_eq!(waited, waits, "{after_us}");
+        assert_eq!(sim.reconnects(Subsystem::Control), !waits, "{after_us}");
+    }
+}
+
+/// Events go on missing, and each time before the check that follows can answer. So no check ever
+/// says how the phone is now, and nobody waits for ever for a source that loses its events. A few
+/// losses in a row are not enough for that.
+#[test]
+fn losses_without_an_end_end_the_wait() {
+    for (losses, is_over) in [(4, false), (1_000, true)] {
+        let (mut sim, mut channel) = waiting(CoordinateMode::Relative);
+        sim.auto.connect = false;
+        sim.auto.read_state = false;
+        let first = sim.now;
+        for _ in 0..losses {
+            sim.run(400 * MS);
+            let lost = channel.loses();
+            sim.observe(lost);
+            if sim.reconnects(Subsystem::Control) {
+                break;
+            }
+        }
+        assert_eq!(sim.releases(), 1);
+        assert_eq!(sim.reconnects(Subsystem::Control), is_over);
+        if is_over {
+            assert!(sim.now - first < 5 * S, "{}", sim.now - first);
+        } else {
+            sim.auto.read_state = true;
+            sim.answer_state(Ok(()));
+            sim.run(HOUR);
+            still_waits(&sim, "a check has answered");
+            // The next loss is a new one.
+            let lost = channel.loses();
+            sim.observe(lost);
+            still_waits(&sim, "one loss");
+        }
+    }
+}
+
+/// The lock comes with a time from the future, so its clock is another one. That time must not hide
+/// the unlock that is reported later: then a check has to tell, and if it cannot, the wait ends.
+#[test]
+fn a_lock_from_the_future_hides_no_unlock() {
+    for answer in [Some(false), None] {
+        let mut sim = Sim::active(CoordinateMode::Relative);
+        sim.perform(Some(1), button(true));
+        sim.auto.release = false;
+        sim.auto.connect = false;
+        sim.wait(MS);
+        sim.clear();
+        let mut channel = Channel::new(&sim);
+        let locked = channel.says(BackendEventKind::DeviceLocked, sim.now + 10 * S);
+        sim.locked = Some(true);
+        sim.observe(locked);
+        sim.wait(20 * MS);
+        sim.answer_release(Err(ErrorKind::Timeout));
+        still_waits(&sim, "locked");
+        sim.run(2 * S + 100 * MS);
+        sim.locked = answer;
+        let report = unlocked(&sim, &mut channel);
+        sim.send(report);
+        sim.run(1_100 * MS);
+        let (releases, is_over) = (sim.releases(), sim.reconnects(Subsystem::Control));
+        let is_unlocked = answer.is_some();
+        assert_eq!(
+            (releases, is_over),
+            (1 + usize::from(is_unlocked), !is_unlocked)
+        );
     }
 }
 

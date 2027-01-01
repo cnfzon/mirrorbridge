@@ -1739,6 +1739,9 @@ impl Step<'_> {
         {
             self.end_unlock_wait();
         }
+        if news.events_lost && self.is_running() {
+            self.losses_end_wait();
+        }
         if !self.s.control.connected || !self.is_running() {
             return;
         }

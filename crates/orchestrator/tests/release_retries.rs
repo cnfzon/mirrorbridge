@@ -901,6 +901,38 @@ fn the_user_can_be_faster_than_the_hint() {
     }
 }
 
+/// The release of the user fails in a way that passes. The end was reported, so the connection
+/// repeats this one, and both reasons together still allow only two repetitions.
+#[test]
+fn the_release_of_the_user_takes_what_is_left() {
+    for used in [0, 1] {
+        let (mut sim, _channel) = releasing(CoordinateMode::Relative, |sim| {
+            sim.longest_us = Some(5 * S);
+        });
+        for _ in 0..used {
+            sim.answer_release(Err(ErrorKind::Transient));
+            next_check(&mut sim);
+        }
+        fail_with_hint(&mut sim, 100_000);
+        sim.run(10 * S);
+        assert!(sim.question().is_some(), "{used}");
+        sim.confirm_recovery();
+        let (_, request, _) = sim.release();
+        let mut attempts = 1;
+        for _ in 0..5 {
+            let before = sim.releases();
+            sim.answer_release(Err(ErrorKind::Transient));
+            sim.run(1_100 * MS);
+            if sim.releases() == before {
+                break;
+            }
+            attempts += 1;
+            assert_eq!(sim.release().1, request, "{used}: the same request");
+        }
+        assert_eq!(attempts, 3 - used, "{used}");
+    }
+}
+
 /// The user said that the operation is over, and the release for that failed. That is no report of
 /// the backend, so nothing is repeated, and the user is asked again.
 #[test]

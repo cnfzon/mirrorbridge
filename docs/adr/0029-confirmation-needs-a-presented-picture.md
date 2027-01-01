@@ -160,7 +160,23 @@ A separate model, which uses no code of the product, went through every order of
 | Last 4 IDs with the generation | 0, and 7,094 good clicks refused | 242, and 5,961 good ones refused |
 | Receipt | **0, and no good click refused** (30,377 accepted) | **0, and no good click refused** (23,833) |
 
-The generation removes the mistakes about the phone, and only the receipt also removes the pictures that were never shown. This is a check of the idea and **no test of an implementation**. The counts depend on the steps that were chosen.
+The generation removes the mistakes about the phone, and only the receipt also removes the pictures that were never shown. This is a check of the idea and **no test of an implementation**. The counts depend on the steps that were chosen. "No good click refused" holds for clicks that the state hears after the turn with the first picture of the sender. If it hears both in one turn, the click is refused, because it has to fit the state before the turn as well.
+
+### What the receipt leaves open
+
+An independent review (AI, no human review) looked for gaps in this supplement. These points need an answer before an implementation:
+
+| # | Gap | Proposed answer |
+|---|---|---|
+| 1 | **Somebody clicks for the picture that was there a moment ago.** The receipt names the picture at the click, and the user reacts some tenths of a second later. | The button becomes active only after pictures of this generation have been on the screen for a minimum time. Its value is `[ASSUMPTION]` and a question for the maintainer. |
+| 2 | **A late picture of the old phone is really presented** after the new one has connected. Ignoring it as evidence is not enough: the user now sees the old phone and would operate the new one. | The renderer does not present a picture of an older generation. If it reports one, input closes until a picture of the current generation has been presented. |
+| 3 | **The control epoch in a confirmation is the word of the window.** A window that reads it only at the time of sending confirms a phone that the user never saw beside the picture. | The window takes picture and control epoch together from one snapshot, and the confirmation names the revision of that snapshot |
+| 4 | **The private constructor.** Rust hides a constructor within one crate. The renderer, the contracts and the state are different crates, so somebody has to be able to make a receipt. | One owned capability to present, created once at the start and given to the renderer. Other code has none. It is a protection against mistakes and not against an attack. |
+| 5 | The generation of a receipt | Copied from the frame that was presented, never from what the state thinks is current |
+| 6 | An old receipt of the same generation, or from before the renderer was rebuilt | Valid, because the phone is the same. The liveness conditions decide about the rest. |
+| 7 | **Other events without a generation:** `GeometryRevised`, `FramesMissing`, `PipelineReported`, `TransportClosed` and `Fatal` of the old sender | They need it too. Otherwise a late `TransportClosed` of the old sender ends the new one, and a late revision asks the barrier for a picture that never comes. |
+| 8 | Receivers that number their probes themselves | The answer needs the generation, as a periodic message does |
+| 9 | What the state remembers about the picture: its shape, its last turn ([ADR-0034](0034-evidence-of-a-turn.md)) and its newest revision | Forgotten with each new generation |
 
 ### What this needs
 
@@ -190,6 +206,11 @@ A29-01 to A29-24 stay as they are. Where they say "frame ID", a receipt with tha
 | A29-38 | Frames 10 and 12 presented, 11 received and dropped; click while 10 is on the screen and the state has heard of 12 only | Accepted with the receipt of 10. No receipt for 11 exists. |
 | A29-39 | A receiver without generations | No confirmation is possible, the reason is in the snapshot |
 | A29-40 | Generation that goes back, stays or jumps | Back: ignored. The same number twice: a defect of the adapter, treated as a new sender without a proof. Jump: a new sender without a proof. |
+| A29-41 | A picture of the old generation is presented while input is open for the new one | Input closes, one cleanup, and it opens only with a picture of the current generation |
+| A29-42 | `GeometryRevised`, `FramesMissing`, `PipelineReported`, `TransportClosed` and `Fatal` of the old generation after the new sender | Ignored and counted |
+| A29-43 | The first picture of the new sender has the other direction, and a turn is reported right before or after it | The change of the sender is no turn of the phone |
+| A29-44 | A click within the minimum time, at its end and after it | Refused, accepted, accepted |
+| A29-45 | The control connection changes between the snapshot that the window shows and the click | Refused |
 
 ## Effect on other records
 

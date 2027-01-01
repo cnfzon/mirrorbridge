@@ -32,6 +32,8 @@ Everything else stays:
 - **What the user said is used up by the first check that fails**, also if the same check was about path A. The exception keeps only what the backend has proved.
 - A new connection that should prove the isolation (path B), an answer of the user (path C), a connection that has just opened, and the time before the release has worked have no exception.
 
+If another origin also owes a release and the user has confirmed that one (ADR-0013), a failed check uses up that answer and keeps path A. The two cannot meet today, because input stays closed while something is owed, so no new command can come into doubt.
+
 `Cancelled` has no mark that says whether another try makes sense. The contracts only have `retry_after_ms`. So every `Cancelled` of a health check counts here. A heartbeat treats it in the same way.
 
 ## Compatibility impact

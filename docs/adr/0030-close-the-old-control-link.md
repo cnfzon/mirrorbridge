@@ -31,7 +31,7 @@ Nothing else changes: the closing belongs to the reconnect that was due anyway, 
 | Test | Before | Now |
 |---|---|---|
 | P1B2-P08-02, in `cleanup.rs` and `heartbeat.rs` | The third signal was a channel that closed without an event, and the test expected no `Disconnect` after it | Both kinds of an end, each in all six orders. With the event, the old expectation is unchanged. Without it, exactly one `Disconnect`. One request to connect again in both. |
-| `an_hour_of_faults_replays_to_the_same_trace` | `0x7074F1BFD83DEFB1` | `0x6BBF9C290910D47C`. In each process that differs, the first new line is a `Disconnect` after a channel that closed silently. |
+| `an_hour_of_faults_replays_to_the_same_trace` | `0x7074F1BFD83DEFB1` | `0x6BBF9C290910D47C`. In each process that differs, the first new line is a `Disconnect` after a channel that closed silently. The release that waits for the unlock ([ADR-0031](0031-wait-for-the-unlock-with-a-pending-release.md)) changed it once more, to `0x518D3CC6315B73EA`. |
 
 ## Compatibility impact
 

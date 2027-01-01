@@ -3,8 +3,8 @@
 - Status: Accepted
 - Accepted: 2027-01-01, under the maintainer's authorization in Master Task 007.6.3, ruling B3 (option A with conditions)
 - Date: 2027-01-01
-- Amends: P-08 of the [design of P1B-2](../phase-1b2-design.md#p-08-failed-cleanup), rows 3 and 8. Clarifies RT-X-03.
-- Keeps: [ADR-0018](0018-evidence-of-an-unlock.md) and [ADR-0024](0024-reconnects-while-the-phone-is-locked.md) word by word
+- Amends: P-08 of the [design of P1B-2](../phase-1b2-design.md#p-08-failed-cleanup), rows 3 and 8, and with it [ADR-0003](0003-input-gate-and-release.md#logical-cleanup) for a repetition. Clarifies RT-X-03.
+- Keeps: [ADR-0018](0018-evidence-of-an-unlock.md) and [ADR-0024](0024-retries-while-the-phone-is-locked.md) word by word
 - Classification: Gap between accepted records. Finding CR-58.
 
 Up to 2 repetitions is `[ASSUMPTION]` `[VERIFY_ON_DEVICE]`.
@@ -53,10 +53,15 @@ The 5 minutes stand still while control waits, as in rule 1 of ADR-0024. They be
 | Event | Result |
 |---|---|
 | A reported unlock by ADR-0018, or a good check that began after the failure and says "not locked" | One more release on this connection: the same request, the next attempt. Not before the time of the hint. Then a good check, and only that makes control `Ready`. |
+| A check that fails after that, before the release begins | The evidence does not hold any more. The next unlock or good check is needed. |
 | Another lock before this release begins | The wait goes on |
 | Events lost | A check decides. "Locked" is new evidence, so the wait goes on. "Not locked" allows the release. If the check cannot tell, or its answer is not usable, the wait ends. |
 | `Disconnected`, a closed channel, three failed heartbeats in a row, `TransportLost` | The connection ends. The next start is at least 30 s after the failed release (ADR-0024, rule 3), and after every other limit. An unlock from the start of that release on ends these 30 s, as in ADR-0024. |
 | `UserStop`, another target, lost authorization, `RetryControl` | At once, as always. What is owed stays by [ADR-0012](0012-release-ownership.md). |
+
+**What is newer than the failure.** An unlock counts from the **start** of the release that failed, because nobody knows when in the call the phone was locked (ADR-0024, rule 3). A repeated report of the same unlock ends no lock, so it is no evidence. A check counts if it began after the failure.
+
+**A check that says "not locked" ends only the wait.** The lock itself stays until the check after the release, as in the last section of ADR-0018. Without this rule, a backend whose health reports are right and whose report of the unlock never comes would hold the release back for ever. The first version of this change had that fault, and the independent review found it.
 
 **A check is newer than a loss** if the state asked for it because of the loss, also in the same microsecond. An answer to a check that already ran proves nothing (ADR-0018).
 
@@ -79,6 +84,13 @@ The refusal `DeviceLocked` keeps its own way. The connection ends, and a new one
 
 `cr_58_the_unlock_brings_control_back` plans 20 hanging releases and asks that control is not `Failed` 600 s after the unlock. With this decision 1 of them hangs during the lock and 11 after it, so for this test the fault **lasts after the unlock**, and the normal limits apply. Its assertion contradicts the ruling "a fault that lasts after the unlock follows the normal limit". The test keeps its text and its `#[ignore]` until the maintainer has decided about it. Three tests replace what it wanted to show: `a_fault_that_ends_with_the_lock_costs_nothing`, `a_fault_that_outlives_the_lock_uses_up_the_retries` and `the_planned_hangs_of_cr_58_outlive_the_lock`.
 
+## What is not decided
+
+**Proposed only**, see [KI-60](../known-issues.md):
+
+- **The link is lost during the lock, or the user tries again.** The new connection calls its first release before anything on it has said that the phone is locked. So that release is settled like any other failure, and the budget is used up after about 110 s, or 90 s after a retry. Then an unlock alone brings nothing back. Before this ADR, the same happened without any loss.
+- **A doubt without a reported end, on a locked phone.** The unlock repeats no release there, because P1B2-P08-04 forbids it.
+
 ## Compatibility impact
 
 None for the interfaces. While the phone is locked, control shows `Recovering` with the reason `WaitingForUnlock`.
@@ -91,4 +103,4 @@ None for the interfaces. While the phone is locked, control shows `Recovering` w
 
 ## Required regression tests
 
-`lock_wait.rs`: each of the three errors; a fault that ends with the lock; one that outlasts it; no start and no charge during the lock; lost events with each answer of the check; a closed channel, a reported loss and three failed checks; no events; a lock nobody confirmed; a hint; a stop, another target and lost authorization; a second lock. `retry_properties.rs`, P21, has 100,000 random cases in which the phone locks while a release fails. Its judge calculates when such a release waits, what that costs, and when the next attempt and the next start have to come. `support/again.rs` keeps books of its own about each repetition in the random worlds of the actor.
+`lock_wait.rs`: each of the three errors; a fault that ends with the lock; one that outlasts it; no start and no charge during the lock; lost events with each answer of the check; health reports that say "not locked" without a report of the unlock; an unlock from before the call, from its start and from its time; a failed check that takes the evidence back; an answer from before a loss; a closed channel, a reported loss and three failed checks; no events; a lock nobody confirmed; the five minutes, and a wait that is no part of them; a hint, also for the next connection; the count of each connection; path B; a stop, another target and lost authorization; a second lock; and the new connection during a lock that is not decided yet. `retry_properties.rs`, P21, has 100,000 random cases in which the phone locks while a release fails. Its judge calculates when such a release waits, what that costs, and when the next attempt and the next start have to come. `support/again.rs` keeps books of its own about each repetition in the random worlds of the actor.

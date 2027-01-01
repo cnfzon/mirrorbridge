@@ -14,7 +14,7 @@ After a turn, the barrier needs a picture from after the change (D3, condition 3
 
 ## Evidence of the conflict
 
-The state compared the arrival of the picture with the moment at which **it heard** of the turn. The phone turned, the backend saw it, and the only picture arrived 20 ms later. The state heard of both in one turn of its loop, and then the picture did not count, although it was from after the change. Nothing else comes on a static screen, so input stayed closed for ever. The same happened when the window of the phone turned a little later than the picture, and when the first reading of the barrier was still the old one.
+The state compared the arrival of the picture with the moment at which **it heard** of the turn. The phone turned, the backend saw it, and the only picture arrived 20 ms later. The state heard of both in one turn of its loop, and then the picture did not count, although it was from after the change. Nothing else comes on a static screen, so input stayed closed until the next picture, if there ever was one.
 
 ## Four times
 
@@ -25,7 +25,7 @@ The state compared the arrival of the picture with the moment at which **it hear
 | The picture **arrived** | `Frame::received_us`, monotonic | The phone showed it at that time or before |
 | The picture was **presented** | The stream reports only presented pictures | The user can see it |
 
-The first and the third come from the monotonic clock of this process, so they can be compared. A time that is later than the transition comes from another clock and is not used.
+The first and the third come from the monotonic clock of this process ([KI-27](../known-issues.md)), so they can be compared. If a backend gives a time from the future, no picture that has arrived is later than that, so such a time never helps.
 
 ## Decision
 
@@ -33,24 +33,17 @@ A picture that arrived after the state had heard of every change counts as befor
 
 A picture that arrived before also counts, **only** if all of this holds:
 
-1. Since the last snapshot, the state has heard of exactly one change, on this control connection, and it has the time at which the backend saw it. Nothing was lost, and nothing waited unread for a second.
+1. Since the last snapshot, the backend has reported exactly one change, on this control connection, and with the time at which it saw it. This report was the **first** sign of a change that came from the backend: no event was lost before it or beside it, none waited unread for a second, and no command had ended with `StaleGeometry`.
 2. In this stream epoch, the presented picture itself turned between portrait and landscape, and its visible part is neither empty nor square.
-3. The first picture of the new shape arrived **after** the backend had seen the change. The same microsecond is not after.
+3. The first picture of the new shape arrived **after** the backend had seen the change. The same microsecond is not after. If a reading had already shown another phone, or something else had asked for a new picture, it also arrived after that.
 4. No earlier report has used this turn of the picture. One turn explains one report.
-5. The picture has the newest revision, and nothing else asked for a new one.
+5. The picture has the newest revision, and nothing has asked for a new one after the report.
 
 It does not matter in which order the state hears of these things, or how much later. A report always ends the snapshot and starts the barrier, and all other conditions of the barrier stay: 50 ms of rest, two equal readings, the presentation, the stream eligibility and every check of ADR-0005, point 3.
 
 **The size proves no half turn.** From one landscape direction to the other, or upside down, no shape changes. Condition 2 is not met, so such a turn needs a picture from after the report ([KI-31](../known-issues.md)). The picture never says which landscape direction it is. Only the two readings say that.
 
-### A reading that follows its picture
-
-Without a report, or beside it, a reading can still be from before the turn. Until now, a later reading that differed always asked for another picture. It no longer does, if all of this holds:
-
-1. The answer has the size of the window, and every value that changed went from the shape before the turn of the picture to the shape after it.
-2. The call that brought the new value began after the first picture of the new shape had arrived, and less than 2,000 ms after it. `[ASSUMPTION]` That is twice the interval at which a backend without events is read (ADR-0005, point 4).
-
-Then the barrier starts again with the same picture, and two new readings have to agree. Any other change, back or between two directions, needs a new picture as before. Metrics that came after the limit of their read have no time of their own, so they stay under the old rule ([ADR-0021](0021-evidence-after-the-limit.md)).
+**A reading has no such time.** If a reading differs from the one before it, nobody knows when the phone changed. So it asks for another picture, as before, also if the picture on the screen has the right shape already.
 
 ## What stays closed
 
@@ -59,6 +52,8 @@ Then the barrier starts again with the same picture, and two new readings have t
 | The picture arrived before the backend saw the change, or at the same microsecond | It can be older than the change |
 | Two changes since the last snapshot, lost events, an event that waited for 1,000 ms | One picture cannot show which change it belongs to |
 | `StaleGeometry` from a command, or a reading that changed for no known reason | Nobody knows when the phone changed |
+| The window of the phone turns later than its picture, and no report says so | The reading that shows it differs from the one before. It can also be a second turn that the picture does not show. |
+| The first reading of the barrier is still the old one, and the second one is not | The same. Two readings that contradict each other are a change. |
 | A half turn, or left and right | The size cannot tell |
 | A square picture, another crop or size of the same shape | It is no turn |
 | The first picture of a stream | Nothing to compare it with |
@@ -67,13 +62,16 @@ Then the barrier starts again with the same picture, and two new readings have t
 
 ## Limits
 
-- **A picture that is still on its way.** If the phone turns twice within the delay of a picture, the picture of the first turn can arrive after the second change was seen. Input could then open with a picture that is too old, until the next one arrives. The old rule has the same limit, counted from the moment of hearing instead of seeing. `[VERIFY_ON_DEVICE]` M4 measures the delay.
-- **The picture of a half turn is lost** and the backend has no event for it, within 2,000 ms after a turn that the picture did show. Then the reading follows its picture, and the old one stays. Before, the same could happen within the barrier of that turn. A backend that reports its changes is not affected.
+- **A window that turns later than its picture** needs another picture ([KI-59](../known-issues.md)). That was so before CR-67 too. A first version of this ADR let such a reading "follow" its picture for 2,000 ms. The independent review disproved it: a turn and then a half turn look exactly the same, and the tap would have gone to the wrong end of the phone. So the rule is gone, and RT-02-05 counts such a window as a later change.
+- **A second turn that the state has not heard of yet** ([KI-31](../known-issues.md)). If the phone turns once more before the barrier has read it, the snapshot can belong to a picture from before that turn, until the report or the next reading comes. That was possible before, and it is not more frequent now. In 100,000 random stories with the truth about the phone, 69 of 140,309 snapshots had the wrong end, and 71 of 129,276 before this change. 4 s after a turn, the two had the same 10 cases, in which the backend had lost or never sent the report, while input was open in 85,990 cases instead of 74,578.
+- **A picture that is still on its way.** If the phone turns twice within the delay of a picture, the picture of the first turn can arrive after the second change was seen. The old rule has the same limit, counted from the moment of hearing instead of seeing. `[VERIFY_ON_DEVICE]` M4 measures the delay.
+- **More than four pictures wait in the inbox.** Of two with the same shape, the inbox drops the older one. So the first picture of the new shape can be missing, and a later one counts as the turn. A change that the backend saw between the two then belongs to it, although the picture had turned before. That needs five pictures and the report within one turn of the loop, and the picture still arrived after the change, so it is the limit above once more.
+- **A backend clock that is behind** would date a change too early, and a picture from before the change could count. KI-27 requires the clock of the application from every adapter.
 - It is a mock phase rule. No real backend and no receiver has been measured.
 
 ## Compatibility impact
 
-None for backends and receivers. No contract, no wire format and no existing time limit changes. The 2,000 ms are new. The state has three new private fields, so the printed state differs. The recorded effects of `scenarios.rs` are the same as before.
+None for backends and receivers. No contract, no wire format and no time limit changes. The state has three new private fields and one that is replaced, so the printed state differs. The recorded effects of `scenarios.rs` are the same as before.
 
 ## Alternatives considered
 
@@ -81,9 +79,10 @@ None for backends and receivers. No contract, no wire format and no existing tim
 - **Count a picture that is heard in the same transition.** The order of two queues would decide about safety.
 - **Ask the sender for a new picture.** No such request exists in the receivers that were examined.
 - **Wait longer, and then accept the picture.** Time proves nothing (ADR-0005, point 3).
+- **Let a later reading follow its picture for a while.** See the first limit.
 
 ## Required regression tests
 
-`turn_evidence.rs`, each in all three modes: every order of report, revision and picture, in one batch and one after another with pauses of up to 480 ms; one microsecond before, the same and one after; a report that is read up to one second late, and later; every missing piece of evidence; half turns; an impossible crop; an expired stream; another connection and another stream; a second report; six turns in a row; a window that turns later; a first reading that is still the old one; a window that goes back; two directions within one barrier; and the actor with the mock. Where input opens, the tests check the transform of three points and a command that is dispatched.
+`turn_evidence.rs`: every order of report, revision and picture, in one batch and one after another with pauses of up to 480 ms, in all three modes; one microsecond before, the same and one after; a report that is read up to one second late, and later; every missing piece of evidence; a change that was known before the report; half turns; an impossible crop and a square; an expired stream; another connection and another stream; a second report; six turns in a row; a window that turns later, a first reading that is still the old one, and the half turn that looks like them; two directions within one barrier; a stale command; and the actor with the mock, which hears the report and the picture in one turn. Where input opens, the tests check the transform of three points and a command that is dispatched.
 
 `turn_properties.rs`: 100,000 random stories against the truth about the phone and its pictures. `cr_67_…` in `open_findings.rs` runs with all tests now.

@@ -599,11 +599,12 @@ fn after_the_five_minutes_nothing_waits() {
 
 /// An attempt was refused before, and now a connection waits for the unlock. That wait has no limit,
 /// so its hours are no part of the five minutes. The same after an unlock that a new lock has taken
-/// back.
+/// back, and with health reports that never say whether the phone is locked.
 #[test]
 fn the_wait_is_no_part_of_the_five_minutes() {
-    for is_taken_back in [false, true] {
+    for (is_taken_back, tells) in [(false, true), (false, false), (true, true), (true, false)] {
         let (mut sim, mut channel, _) = releasing_after_a_refusal();
+        sim.locked = tells.then_some(true);
         fail_with_hint(&mut sim, 5_000);
         still_waits(&sim, "after a refusal");
         sim.auto.connect = false;
@@ -1082,6 +1083,73 @@ fn a_loss_counts_from_the_first_one_without_an_answer() {
             assert_eq!(has_ended, is_over && answer.is_none(), "{context}");
         }
     }
+}
+
+/// A backend can also answer every check with the error that the phone is locked. That is as good as
+/// a report (ADR-0018), so it ends the count as well. An old loss then ends no wait, however long ago
+/// it was. Such an answer from before the loss says nothing.
+#[test]
+fn a_check_that_is_refused_by_the_lock_is_an_answer_too() {
+    for is_newer in [true, false] {
+        let (mut sim, mut channel) = waiting(CoordinateMode::Relative);
+        sim.auto.connect = false;
+        sim.auto.read_state = false;
+        let checks = |sim: &Sim| sim.count(|e| matches!(e, Effect::ReadState { .. }));
+        let asked = checks(&sim);
+        while checks(&sim) == asked {
+            sim.run(10 * MS);
+        }
+        if is_newer {
+            sim.answer_state(Ok(()));
+        }
+        let lost = channel.loses();
+        sim.observe(lost);
+        let first = sim.now;
+        if is_newer {
+            sim.run(1_100 * MS);
+        }
+        sim.answer_state(Err(ErrorKind::DeviceLocked));
+        sim.auto.read_state = is_newer;
+        sim.run(first + 5 * S - sim.now);
+        assert!(!sim.reconnects(Subsystem::Control), "newer: {is_newer}");
+        let lost = channel.loses();
+        sim.observe(lost);
+        assert_eq!(
+            sim.reconnects(Subsystem::Control),
+            !is_newer,
+            "newer: {is_newer}"
+        );
+    }
+}
+
+/// The same with the actor and the mock, for minutes, and then the unlock.
+#[test]
+fn a_refused_check_keeps_the_wait_for_the_unlock() {
+    let mut rig = holding();
+    let phone = rig.phone();
+    releases_fail(&rig, ErrorKind::Timeout);
+    let refused = || Err(ControlError::not_sent(ErrorKind::DeviceLocked));
+    let answers = (0..999).map(|_| (Method::Health, refused()));
+    rig.stage().planned.extend(answers);
+    rig.fault(Fault::DeviceLocked);
+    for _ in 0..3 {
+        rig.run(60 * S);
+        rig.fault(Fault::EventsLost(1));
+    }
+    rig.run(10 * S);
+    is_safe(&rig);
+    assert_eq!(used(&rig), (0, 0), "nothing is charged");
+    assert_eq!(rig.calls(Method::Connect), 0);
+    releases_work(&rig);
+    rig.fault(Fault::DeviceUnlocked);
+    rig.run(S);
+    assert_eq!(phone.pressed(), 0, "the phone that held it");
+    // A turn of the phone may be among the lost events.
+    rig.frame();
+    rig.run(S);
+    assert!(rig.is_open(), "{:?}", rig.state().closing_causes());
+    rig.check();
+    rig.check_replay();
 }
 
 /// The lock comes with a time from the future, so its clock is another one. That time must not hide

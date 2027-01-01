@@ -1339,8 +1339,12 @@ impl Step<'_> {
             Err(failure) => {
                 if failure.kind == ErrorKind::DeviceLocked {
                     // The connection works, and the next check finds out.
-                    self.s.control.owes_proof = is_proof;
-                    self.s.control.retry.charge();
+                    let control = &mut self.s.control;
+                    control.owes_proof = is_proof;
+                    control.retry.charge();
+                    if control.since_loss(began_us).is_some() {
+                        control.repeats.check_answered();
+                    }
                     self.locked_by_answer(began_us, saw_unlock, true);
                     return;
                 }

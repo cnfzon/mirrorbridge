@@ -77,7 +77,7 @@ impl Repeats {
         })
     }
 
-    /// A good check has answered, so somebody knows how the phone is.
+    /// A check has answered, so somebody knows how the phone is.
     pub fn check_answered(&mut self) {
         if let Some(owed) = &mut self.owed {
             owed.unsure_since_us = None;

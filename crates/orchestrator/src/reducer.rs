@@ -1858,7 +1858,8 @@ impl Step<'_> {
     }
 
     /// Whatever else happens to this answer, what it says about the phone is remembered. A second
-    /// turn ends a barrier that relies on the picture of the first one (ADR-0034).
+    /// turn would end a barrier with positions that relies on the picture of the first one (ADR-0034).
+    /// None does since ADR-0035.
     fn listen_to_the_phone(&mut self, event: &ControlEvent) {
         let (metrics, orientations, asked_us) = match event {
             ControlEvent::StateRead {

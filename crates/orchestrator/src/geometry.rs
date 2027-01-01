@@ -394,7 +394,7 @@ enum Doubt {
     /// Only a frame that arrives after this time shows the phone.
     Since(u64),
     /// The backend has reported one change since the last snapshot, and it said when it saw it. A
-    /// picture that turned after `after_us` shows it too.
+    /// picture that turned after `after_us` shows it too, which is enough without positions.
     Reported { after_us: u64, heard_us: u64 },
 }
 
@@ -470,7 +470,8 @@ pub(crate) struct Geometry {
 
     changed_us: u64,
     /// The running barrier began with a picture that only its turn makes count (ADR-0034), so the
-    /// backend takes no positions (ADR-0035). It has heard nothing from the phone after this time.
+    /// backend takes no positions (ADR-0035). The time is when the state heard of the change, or an
+    /// answer to this barrier. Checks go on meanwhile and do not move it.
     by_turn: Option<u64>,
     /// No position comes from a picture that arrived at this time or before. Such a picture counted
     /// by its turn, and the backend may get positions later.
@@ -574,9 +575,9 @@ impl Geometry {
         self.step = Step::GivenUp;
     }
 
-    /// The barrier ends without a transform, or it began again. A picture that counts only by its
-    /// turn gets no second one for positions: nobody can tell any more whether the phone has turned
-    /// again since. The next picture has to be newer than everything that the barrier has heard.
+    /// The barrier ends or begins again. If it relied on the turn of a picture, that picture never
+    /// gives positions, also not after the backend gains some: nobody can tell whether the phone has
+    /// turned again since. The next one has to be newer than the report.
     fn end_turn(&mut self) {
         if let Some(heard_us) = self.by_turn.take() {
             self.positions_after_us = self.positions_after_us.max(heard_us);
@@ -591,7 +592,7 @@ impl Geometry {
 
     /// The control side reported that the size or the orientation changed. If the backend saw one
     /// change, at `seen_us`, and this is the first report since the last snapshot, a picture that
-    /// turned after that time shows it as well (ADR-0034).
+    /// turned after that time shows it as well (ADR-0034). Only relative input may use that (ADR-0035).
     pub fn phone_changed(&mut self, now_us: u64, seen_us: Option<u64>) {
         self.phone_reported = true;
         // Something may have read a second turn already. Or the running barrier has an answer that
@@ -677,6 +678,10 @@ impl Geometry {
     /// while the window is minimized, a value that is too old, or an answer that brings new
     /// abilities. If it contradicts what was heard before, the phone has turned again, and the turn
     /// of the picture shows only the first one (ADR-0034). `asked_us` is `None` for the barrier.
+    ///
+    /// Since ADR-0035 no barrier with positions relies on a turn, so what is found here closes nothing
+    /// that is not closed anyway. It stays as the memory that CR-68 (KI-62) needs: a contradiction does
+    /// not yet end positions that rest on a newer picture.
     ///
     /// Returns whether a barrier runs with such a picture.
     pub fn listen(
@@ -798,12 +803,25 @@ impl Geometry {
     /// Counts frames for the rule of `Limited`. Call it after a restart that the
     /// frame caused, because that frame already shows the new geometry.
     pub fn count_frame(&mut self, frame: &Frame, around: &Surroundings) {
+        if self.snapshot.is_some() {
+            self.answer_reports(frame);
+        }
         if self.is_current(frame, around) {
             self.frames = self.frames.saturating_add(1);
             let first = self
                 .frames_span
                 .map_or(frame.received_us, |(first, _)| first);
             self.frames_span = Some((first, frame.received_us));
+        }
+    }
+
+    /// A snapshot has this picture. It answers every report, if it is newer than all of them. A
+    /// picture that counted by its turn does not: only relative input opened, and nobody has read the
+    /// phone. So the next barrier with positions still knows why the phone is not the known one, and
+    /// it needs no second picture for that (ADR-0035).
+    fn answer_reports(&mut self, frame: &Frame) {
+        if frame.received_us > self.positions_after_us {
+            self.phone_reported = false;
         }
     }
 
@@ -859,8 +877,10 @@ impl Geometry {
 
     /// The barrier began with a picture from before the report, and that leads to no transform. The
     /// readings are too old, do not fit the picture or are not complete, for example because the
-    /// window of the phone turns later. Then the next picture has to count. The relative part of a
-    /// backend waits for it too: another turn can hide behind whatever is missing.
+    /// window of the phone turns later. Then the next picture has to count.
+    ///
+    /// Only readings can mislead, and a barrier that reads never begins with such a picture any more
+    /// (ADR-0035). So this is a second line of defence, like the same check in the reducer.
     fn is_misled(&self, around: &Surroundings) -> bool {
         let is_useless =
             |frame: &Frame| self.judge(frame, around).validity != TransformValidity::Valid;
@@ -1114,19 +1134,15 @@ impl Geometry {
                 .rotation
                 .map(|rotation| CoordinateTransform::new(layout.dpi, layout.content, rotation)),
         });
-        let is_valid = verdict.validity == TransformValidity::Valid;
         // The readings gave no direction, so a later report finds no proof in this turn.
-        let is_in_vain = around.needs_transform() && !is_valid;
+        let is_in_vain = around.needs_transform() && verdict.validity != TransformValidity::Valid;
         if let Some(turn) = self.turn.as_mut().filter(|_| self.has_report || is_in_vain) {
             turn.has_report = true;
-        }
-        if is_valid {
-            self.by_turn = None; // Both readings fit the picture, so it does show the phone.
         }
         self.end_turn();
         self.doubt = None;
         self.has_report = false;
-        self.phone_reported = false;
+        self.answer_reports(frame);
         self.step = Step::Committed;
         Some(verdict.mismatch)
     }

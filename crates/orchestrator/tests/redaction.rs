@@ -25,13 +25,16 @@ const MOTION: i32 = 98_765;
 const DEVICE: u64 = 918_273_645_546;
 const ADDRESS: u64 = 827_364_554_637;
 const NAME: u64 = 736_455_463_728;
+/// How long both texts are. A length says something about a password.
+const LENGTH: usize = 7_919;
 
 const POINT: NormalizedPoint = NormalizedPoint { x: X, y: Y };
 
 /// No secret appears, neither in decimal nor in hexadecimal form.
 fn assert_no_canary(value: &impl Debug) {
     for output in [format!("{value:?}"), format!("{value:#?}")] {
-        for number in [DEVICE, ADDRESS, NAME, u64::from(USAGE), 98_765] {
+        let length = u64::try_from(LENGTH).expect("small");
+        for number in [DEVICE, ADDRESS, NAME, u64::from(USAGE), 98_765, length] {
             assert!(!output.contains(&number.to_string()), "{output}");
             assert!(!output.contains(&format!("{number:x}")), "{output}");
         }
@@ -39,6 +42,11 @@ fn assert_no_canary(value: &impl Debug) {
             assert!(!output.contains(secret), "{secret} appears in {output}");
         }
     }
+}
+
+/// The same text, filled up to a length that occurs nowhere else.
+fn filled(text: &str) -> String {
+    format!("{text:x<LENGTH$}")
 }
 
 fn commands() -> Vec<(Option<u64>, ControlCommand)> {
@@ -109,12 +117,12 @@ fn commands() -> Vec<(Option<u64>, ControlCommand)> {
                 pressed: true,
             },
         ),
-        (None, ControlCommand::Text { text: TEXT.into() }),
+        (None, ControlCommand::Text { text: filled(TEXT) }),
         (None, ControlCommand::ClipboardRead),
         (
             None,
             ControlCommand::ClipboardWrite {
-                text: CLIPBOARD.into(),
+                text: filled(CLIPBOARD),
             },
         ),
         (Some(1), ControlCommand::CancelGesture { gesture_id: 1 }),

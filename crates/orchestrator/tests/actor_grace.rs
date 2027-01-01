@@ -124,8 +124,8 @@ fn many_geometry_changes_do_not_extend_the_grace_time() {
     ended_at(&rig, id, start + 500 * MS);
 }
 
-/// RT-04-06 up to the release. The recovery belongs to S6, so the contract stays
-/// `PARTIAL`: the doubt keeps input closed, and nothing sends the command again.
+/// RT-04-06 up to the release: the doubt keeps input closed, and nothing sends the command again.
+/// The recovery after it is in `actor_recovery.rs`, under the same contract.
 #[test]
 fn rt_04_06_a_timeout_closes_discards_drops_records_and_releases_in_this_order() {
     let mut rig = Rig::active(CoordinateMode::Both, |_| {});
@@ -165,7 +165,10 @@ fn rt_04_06_a_timeout_closes_discards_drops_records_and_releases_in_this_order()
         matches!(event, ControlEvent::CleanupFinished { cleanup_id: 2, .. })
     };
     assert!(events.any(is_answer));
-    assert!(rig.state().doubt().is_some(), "6. no recovery before S6");
+    assert!(
+        rig.state().doubt().is_some(),
+        "6. no recovery without evidence"
+    );
     let view = rig.state().snapshot().expect("a session");
     let recovery = view.control.recovery;
     assert_eq!(recovery, Some(RecoveryReason::UnknownOperation));

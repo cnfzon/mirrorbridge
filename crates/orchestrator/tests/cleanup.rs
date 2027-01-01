@@ -184,6 +184,7 @@ fn rt_03_07_a_foreign_cleanup_result_is_ignored() {
     let base = pending();
     let (epoch, id, attempt) = base.release();
     for (session_id, control_epoch, cleanup_id, attempt) in [
+        (base.session - 1, epoch, id, attempt),
         (base.session + 1, epoch, id, attempt),
         (base.session, epoch - 1, id, attempt),
         (base.session, epoch + 1, id, attempt),

@@ -1022,36 +1022,64 @@ fn a_refusal_from_before_the_loss_is_no_certainty() {
 }
 
 /// Events go on missing, and each time before the check that follows can answer. So no check ever
-/// says how the phone is now, and nobody waits for ever for a source that loses its events. A few
-/// losses in a row are not enough for that.
+/// says how the phone is now, and nobody waits for ever for a source that loses its events. It makes
+/// no difference that the same old lock is reported again each time.
 #[test]
 fn losses_without_an_end_end_the_wait() {
-    for (losses, is_over) in [(4, false), (1_000, true)] {
+    for repeats_the_lock in [false, true] {
         let (mut sim, mut channel) = waiting(CoordinateMode::Relative);
         sim.auto.connect = false;
         sim.auto.read_state = false;
-        let first = sim.now;
-        for _ in 0..losses {
+        let (locked_us, mut first) = (sim.now, None);
+        while !sim.reconnects(Subsystem::Control) {
             sim.run(400 * MS);
+            if repeats_the_lock {
+                channel
+                    .sender
+                    .send(BackendEventKind::DeviceLocked, locked_us);
+            }
             let lost = channel.loses();
             sim.observe(lost);
-            if sim.reconnects(Subsystem::Control) {
-                break;
-            }
+            let first = *first.get_or_insert(sim.now);
+            assert!(
+                sim.now - first < 6 * S,
+                "the lock again: {repeats_the_lock}"
+            );
         }
         assert_eq!(sim.releases(), 1);
-        assert_eq!(sim.reconnects(Subsystem::Control), is_over);
-        if is_over {
-            assert!(sim.now - first < 5 * S, "{}", sim.now - first);
-        } else {
-            sim.auto.read_state = true;
-            sim.answer_state(Ok(()));
-            sim.run(HOUR);
-            still_waits(&sim, "a check has answered");
-            // The next loss is a new one.
+    }
+}
+
+/// The limit for that is 5 s after the first loss. Any good check in between ends the count, whatever
+/// it says about the lock, and so does the evidence that it brings.
+#[test]
+fn a_loss_counts_from_the_first_one_without_an_answer() {
+    for (later_us, is_over) in [(5 * S - 1, false), (5 * S, true)] {
+        for answer in [None, Some(true), Some(false)] {
+            let context = format!("{later_us} us, a check said {answer:?}");
+            let (mut sim, mut channel) = releasing(CoordinateMode::Relative);
+            sim.auto.connect = false;
+            fail_with_hint(&mut sim, 200_000);
+            let first = sim.now;
+            sim.auto.read_state = false;
             let lost = channel.loses();
             sim.observe(lost);
-            still_waits(&sim, "one loss");
+            if answer.is_some() {
+                sim.run(S);
+                sim.locked = answer;
+                sim.answer_state(Ok(()));
+                sim.run(1_100 * MS);
+                sim.answer_state(Ok(()));
+                // The next heartbeat fails. It takes the evidence back, if there was any.
+                sim.run(1_100 * MS);
+                sim.answer_state(Err(ErrorKind::Transient));
+            }
+            sim.run(first + later_us - sim.now);
+            assert!(!sim.reconnects(Subsystem::Control), "{context}");
+            let lost = channel.loses();
+            sim.observe(lost);
+            let has_ended = sim.reconnects(Subsystem::Control);
+            assert_eq!(has_ended, is_over && answer.is_none(), "{context}");
         }
     }
 }

@@ -539,6 +539,24 @@ fn an_unlock_that_crossed_the_refusal_is_not_enough_if_no_check_can_tell() {
     }
 }
 
+/// Events go on missing, and no check can answer in between. Without a doubt, the connection would be
+/// given up after a while (ADR-0031). This one stays, because no other one could complete path A.
+#[test]
+fn losses_without_an_end_keep_the_original_connection() {
+    let (mut sim, mut channel) = releasing(CoordinateMode::Relative, |_| {});
+    let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
+    sim.observe(locked);
+    sim.locked = Some(true);
+    sim.answer_release(Err(ErrorKind::Timeout));
+    sim.auto.read_state = false;
+    for _ in 0..100 {
+        sim.run(400 * MS);
+        let lost = channel.loses();
+        sim.observe(lost);
+        still_owes(&sim, 1, "a loss");
+    }
+}
+
 /// No other connection could complete path A. So a heartbeat that fails after the refusal ends this
 /// one only if two more do so in a row, like any other (ADR-0016).
 #[test]

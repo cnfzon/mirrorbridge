@@ -219,8 +219,6 @@ pub(crate) struct Control {
     /// This connection said that the phone is locked, and since then no event is missing. An
     /// event counts from its own time, and an answer from the start of its call.
     pub lock_seen_us: Option<u64>,
-    /// When the first event was missing after such a time.
-    pub unsure_us: u64,
     /// The release of this connection that failed and waits for another attempt here.
     pub repeats: Repeats,
     /// When it tries again.
@@ -278,7 +276,6 @@ impl Control {
             refused_us: 0,
             lost_us: None,
             lock_seen_us: None,
-            unsure_us: 0,
             repeats: Repeats::NONE,
             retry: Retry::of_control(retry_seed),
         }
@@ -449,9 +446,7 @@ impl Control {
     /// Events are missing, and the unlock may be one of them.
     pub fn events_lost(&mut self, now_us: u64) {
         self.lost_us = Some(now_us);
-        if self.lock_seen_us.take().is_some() {
-            self.unsure_us = now_us;
-        }
+        self.lock_seen_us = None;
     }
 
     /// The time of a call, if no event was lost since then. Otherwise its answer may be older than
@@ -629,5 +624,22 @@ impl Control {
         seen.stale = seen.stale.max(snapshot.stale.counter);
         news.stale = stale.saturating_add(foreign);
         news
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is missing can be newer than an answer to a call from before, and nobody knows which was
+    /// first within one microsecond.
+    #[test]
+    fn a_call_counts_only_if_it_began_after_the_loss() {
+        let mut control = Control::new(None, 1, 1);
+        assert_eq!(control.since_loss(0), Some(0), "nothing was lost");
+        control.events_lost(10);
+        assert_eq!(control.since_loss(9), None);
+        assert_eq!(control.since_loss(10), None);
+        assert_eq!(control.since_loss(11), Some(11));
     }
 }

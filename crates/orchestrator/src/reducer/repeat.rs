@@ -12,11 +12,7 @@ use mirrorbridge_contracts::{ControlState, ErrorKind, RecoveryReason};
 
 use super::Step;
 use crate::event::Failure;
-use crate::heartbeat::CHECK_LIMIT_US;
 use crate::recovery::awaits_release_after_end;
-
-/// Long enough for the check that ran at the first loss, and for the one after it.
-const UNSURE_LIMIT_US: u64 = 2 * CHECK_LIMIT_US;
 
 /// The same call can work a moment later on the same connection.
 pub(super) const fn is_passing(kind: ErrorKind) -> bool {
@@ -118,6 +114,7 @@ impl Step<'_> {
         if !control.repeats.is_owed() {
             return false;
         }
+        control.repeats.check_answered();
         if !control.locked || is_unlocked {
             // It counts like a reported unlock (ADR-0024).
             control.retry.unlocked(began_us);
@@ -134,11 +131,8 @@ impl Step<'_> {
     /// Events are missing again. The check that follows finds out how the phone is now. But if they
     /// go on missing, no check ever has an answer that is newer, and nobody waits for ever.
     pub(super) fn losses_end_wait(&mut self) {
-        let now_us = self.core.now_us;
-        let control = &self.s.control;
-        let is_hopeless = control.repeats.needs_evidence()
-            && now_us >= control.unsure_us.saturating_add(UNSURE_LIMIT_US);
-        if is_hopeless && control.connected && !self.keeps_failed_release() {
+        let control = &mut self.s.control;
+        if control.repeats.lost_events(self.core.now_us) && !self.keeps_failed_release() {
             self.end_wait_for_release();
         }
     }

@@ -3,9 +3,15 @@
 //! Only for a connection that stays, because no other one could do better. Evidence allows one
 //! more attempt, never time alone. The request, its number and its connection stay the same.
 
+use crate::heartbeat::{CHECK_LIMIT_US, HEARTBEAT_US, PATIENCE_US};
+
 /// How often one connection repeats a release that failed. After that, a release that fails is
 /// settled like any other. `[ASSUMPTION]`
 pub(crate) const MAX_REPEATS: u8 = 2;
+/// For so long, events may be missing again and again while a release waits for evidence. A check
+/// that runs already, the longest wait of the next one for the barrier, and that check itself need
+/// less. `[ASSUMPTION]`
+const UNSURE_LIMIT_US: u64 = 2 * CHECK_LIMIT_US + HEARTBEAT_US + PATIENCE_US;
 /// The longest hint that anybody waits for (ADR-0026).
 const HINT_LIMIT_MS: u64 = 300_000;
 
@@ -26,6 +32,8 @@ struct Owed {
     not_before_us: u64,
     /// The evidence that was missing is here.
     is_allowed: bool,
+    /// Events are missing since then, and no good check has answered after that.
+    unsure_since_us: Option<u64>,
 }
 
 impl Repeats {
@@ -45,6 +53,7 @@ impl Repeats {
             failed_us: now_us,
             not_before_us: now_us.saturating_add(hint_ms.saturating_mul(1_000)),
             is_allowed: false,
+            unsure_since_us: None,
         });
         may_wait
     }
@@ -59,9 +68,20 @@ impl Repeats {
         self.owed.is_some()
     }
 
-    /// A release waits for evidence, and nothing allows another attempt yet.
-    pub fn needs_evidence(&self) -> bool {
-        self.owed.is_some_and(|owed| !owed.is_allowed)
+    /// Events are missing. Returns whether that has gone on for so long, without a good check in
+    /// between, that no evidence can be expected any more.
+    pub fn lost_events(&mut self, now_us: u64) -> bool {
+        self.owed.as_mut().is_some_and(|owed| {
+            let since_us = *owed.unsure_since_us.get_or_insert(now_us);
+            !owed.is_allowed && now_us - since_us >= UNSURE_LIMIT_US
+        })
+    }
+
+    /// A good check has answered, so somebody knows how the phone is.
+    pub fn check_answered(&mut self) {
+        if let Some(owed) = &mut self.owed {
+            owed.unsure_since_us = None;
+        }
     }
 
     /// A release waits for another attempt, and only evidence is missing. No hint of the backend
@@ -160,13 +180,29 @@ mod tests {
     fn evidence_can_be_taken_back() {
         let mut repeats = Repeats::NONE;
         assert!(repeats.failed(1, 1, None) && repeats.allow_by_check(1));
-        assert!(!repeats.needs_evidence());
         repeats.hold();
-        assert!(repeats.needs_evidence());
         assert!(!repeats.take(1) && repeats.allow_by_check(2) && repeats.take(2));
         assert!(repeats.failed(3, 3, None) && repeats.allow_by_check(3));
         repeats.withdraw();
         assert!(!repeats.take(3) && !repeats.allow_by_check(3));
+    }
+
+    #[test]
+    fn losses_count_from_the_first_one_that_no_check_has_answered() {
+        const LIMIT_US: u64 = 5_000_000;
+        let mut repeats = Repeats::NONE;
+        assert!(!repeats.lost_events(0) && !repeats.lost_events(LIMIT_US));
+        assert!(repeats.failed(1, 1, None));
+        assert!(!repeats.lost_events(10), "one loss");
+        assert!(!repeats.lost_events(9 + LIMIT_US) && repeats.lost_events(10 + LIMIT_US));
+        repeats.check_answered();
+        assert!(!repeats.lost_events(11 + LIMIT_US), "the first one again");
+        assert!(repeats.allow_by_check(1));
+        assert!(!repeats.lost_events(u64::MAX), "the evidence is here");
+        repeats.hold();
+        assert!(repeats.lost_events(u64::MAX));
+        assert!(repeats.failed(2, 2, None));
+        assert!(!repeats.lost_events(u64::MAX), "another release");
     }
 
     #[test]

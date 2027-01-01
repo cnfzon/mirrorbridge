@@ -163,6 +163,8 @@ struct World {
     was_left: bool,
     /// The last snapshot with positions.
     valid_epoch: Option<u64>,
+    /// There was one before the report.
+    had_positions: bool,
 }
 
 impl World {
@@ -199,6 +201,7 @@ impl World {
             half_turn_us: None,
             was_left: false,
             valid_epoch: None,
+            had_positions: false,
             sim,
         }
     }
@@ -252,6 +255,7 @@ impl World {
 
     fn hears(&mut self) -> Event {
         self.heard_us = Some(self.sim.now);
+        self.valid_epoch = None; // Also a snapshot from before has to end now.
         self.heard()
     }
 
@@ -480,6 +484,7 @@ impl World {
         prop_assert!(!is_wrong || !self.was_left, "the other direction was read");
         prop_assert!(self.heard_us.is_none(), "a picture from before the report");
         self.valid_epoch = Some(epoch);
+        self.had_positions = true;
         Ok(())
     }
 }
@@ -520,8 +525,9 @@ fn run(case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
     let was_open = world.sim.is_open();
     counts.count("stories", true);
     counts.count("stories with a half turn", world.half_turn_us.is_some());
-    counts.count("positions before the report", world.valid_epoch.is_some());
+    counts.count("positions before the report", world.had_positions);
     counts.count("stories that need another picture", !was_open);
+    prop_assert!(!was_open, "still the picture from before the report");
     let picture = world.picture();
     world.sim.send_batch(picture.to_vec());
     // The new picture shows the phone as it is, so G5 has nothing more to say.

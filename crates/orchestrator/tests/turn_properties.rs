@@ -5,9 +5,11 @@
 //! turn that the state has heard of, unless the picture arrived after that and the old rule accepts
 //! it (ADR-0005). G2: a picture that arrived before a report counts only with the whole evidence, by
 //! books of its own. G3: one turn on a static screen, with its evidence, ends with open input. And
-//! 4 s after the last turn, nobody operates the phone with the geometry from before.
+//! 4 s after the last turn, nobody operates the phone with the geometry from before. G4: after
+//! all turns, one more picture opens input with the right geometry, whatever happened before.
 //!
-//! Assumption: the first picture that shows a turn arrives before the next turn, or not at all.
+//! Assumption: the first picture that shows a turn arrives before the next turn, or not at all. If
+//! it does not arrive, no other picture from between the two is on its way at the next turn.
 //! Otherwise nobody can tell the two apart (ADR-0034, limits). `RETRY_CASES` and `RETRY_SEED`
 //! change the number of cases and the seed.
 //!
@@ -537,14 +539,25 @@ fn run(case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
             }
         }
     }
+    // G4.
+    let (now, was_open) = (world.sim.now, world.sim.is_open());
+    world.acts(&[(now, 0, Act::Picture { taken_us: now })], true);
+    world.run_until(now + 300 * MS, counts)?;
+    prop_assert!(world.sim.is_open(), "{:?}", world.sim.causes());
+    if world.mode != CoordinateMode::Relative {
+        let snapshot = world.sim.state.geometry().expect("open");
+        prop_assert_eq!(snapshot.orientation(), Some(world.at(now)));
+        prop_assert_eq!(snapshot.validity(), TransformValidity::Valid);
+    }
+    counts.count("stories that one more picture opens", !was_open);
     Ok(())
 }
 
 #[test]
-fn g1_to_g3_the_picture_is_never_older_than_what_was_heard() {
+fn g1_to_g4_the_picture_is_never_older_than_what_was_heard() {
     check_in_parts(
         file!(),
-        "G1 to G3",
+        "G1 to G4",
         0,
         case,
         |case, counts| run(&case, counts),
@@ -555,6 +568,7 @@ fn g1_to_g3_the_picture_is_never_older_than_what_was_heard() {
             ("turns on a static screen", 55_000),
             ("turns with their evidence", 20_000),
             ("turns that need another picture", 26_000),
+            ("stories that one more picture opens", 1),
         ],
     );
 }

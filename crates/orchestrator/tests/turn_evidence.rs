@@ -12,8 +12,8 @@ use mirrorbridge_control::mock::Fault;
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_coord::{aspect_fit, PhysicalPoint, PixelSize};
 use mirrorbridge_orchestrator::{
-    ClosingCause, CommandOutcome, ControlEvent, Crop, Event, Frame, PipelineHealth, StreamEvent,
-    Subsystem, TransformValidity,
+    ClosingCause, CommandOutcome, ControlEvent, Crop, Effect, Event, Frame, PipelineHealth, Report,
+    StreamEvent, Subsystem, TransformValidity,
 };
 use rig::Rig;
 use support::{
@@ -829,6 +829,185 @@ fn a_square_ends_the_turn() {
         story.sim.send_batch(vec![revised, presented]);
         story.sim.run(300 * MS);
         story.is_right("a picture of the phone");
+    }
+}
+
+// --- The picture from before the report leads to nothing -----------------------------------------
+
+/// The picture turned in time, and the window of the phone follows later. Then the picture from
+/// before the report is not enough. The next one is, as if the first one had never counted.
+#[test]
+fn a_late_window_is_right_with_the_next_picture() {
+    for mode in WITH_POSITIONS {
+        for (window_us, next_us) in [(60, 100), (200, 300), (500, 600)] {
+            let mut story = Story::new(mode);
+            let events = story.turn(LATER);
+            story.turn_window(Orientation::Portrait);
+            story.sim.send_batch(events);
+            story.sim.run(window_us * MS);
+            let context = format!("the window after {window_us} ms");
+            assert!(!story.sim.is_open(), "{mode:?}, {context}");
+            assert_eq!(story.sim.reports(Report::GeometryMismatch), 0, "{context}");
+            story.turn_window(Orientation::LandscapeLeft);
+            story.sim.run((next_us - window_us) * MS);
+            assert!(!story.sim.is_open(), "{mode:?}, {context}: no new picture");
+            story.sim.frame();
+            story.sim.run(300 * MS);
+            story.is_right(&context);
+        }
+    }
+}
+
+/// The backend gives an orientation that it read before the barrier asked. Such answers end
+/// a barrier. The next picture begins another one.
+#[test]
+fn an_old_orientation_is_right_with_the_next_picture() {
+    for mode in WITH_POSITIONS {
+        let mut story = Story::new(mode);
+        let events = story.turn(LATER);
+        let read_us = story.sim.now - 30 * MS;
+        story.sim.auto.read_geometry = false;
+        story.sim.clear();
+        story.sim.send_batch(events);
+        let mut answered = None;
+        for _ in 0..300 {
+            story.sim.run(MS);
+            let asked = story
+                .sim
+                .log
+                .iter()
+                .rev()
+                .find_map(|(_, effect)| match effect {
+                    Effect::ReadGeometry { request_id, .. } => Some(*request_id),
+                    _ => None,
+                });
+            if asked == answered {
+                continue;
+            }
+            answered = asked;
+            let mut reading = story.sim.geometry_reading();
+            for orientation in reading.orientations.iter_mut().flatten() {
+                orientation.observed_us = read_us;
+            }
+            let request_id = asked.expect("a read");
+            story.sim.control(ControlEvent::GeometryRead {
+                request_id,
+                reading,
+            });
+        }
+        let reads = story
+            .sim
+            .count(|effect| matches!(effect, Effect::ReadGeometry { .. }));
+        assert_eq!(reads, 4, "{mode:?}: the barrier gave up");
+        story.sim.auto.read_geometry = true;
+        story.rests();
+        story.is_closed_until_the_next_picture("an old orientation");
+    }
+}
+
+// --- A heartbeat or a new connection before the report -------------------------------------------
+
+/// The phone turns just before a heartbeat reads it, and nobody has reported the turn yet. Returns
+/// the time of the reading.
+fn turned_before_a_heartbeat(story: &mut Story) -> u64 {
+    story.sim.run(S);
+    while story.sim.state_request_us() + 950 * MS != story.sim.now {
+        story.sim.run(MS);
+    }
+    story.turn_window(Orientation::LandscapeLeft);
+    assert!(story.sim.is_open(), "nobody knows of the turn");
+    story.sim.run(50 * MS);
+    assert!(!story.sim.is_open(), "the reading is another one");
+    story.sim.now
+}
+
+/// From such a reading on, a picture has to be later than the reading, whatever the report says
+/// about the time of the change (ADR-0034, condition 3).
+#[test]
+fn a_reading_before_the_report_is_a_doubt_too() {
+    for mode in WITH_POSITIONS {
+        for (arrived_us, is_enough) in [(-10, false), (0, false), (1, true)] {
+            let mut story = Story::new(mode);
+            let read_us = turned_before_a_heartbeat(&mut story);
+            story.sees_change(read_us - 20 * MS);
+            let at_us = read_us.strict_add_signed(arrived_us);
+            let mut events = story.picture(LANDSCAPE_FRAME, at_us).to_vec();
+            story.sim.wait(25 * MS);
+            events.push(story.report());
+            story.sim.send_batch(events);
+            story.rests();
+            let context = format!("the picture {arrived_us} us after the reading");
+            if is_enough {
+                story.is_right(&context);
+            } else {
+                story.is_closed_until_the_next_picture(&context);
+            }
+        }
+    }
+}
+
+/// The heartbeat saw the first turn, and the report is about a half turn after it. The only picture
+/// is the one of the first turn. It turned, but the readings of the barrier differ from the one of
+/// the heartbeat in a way that no picture shows.
+#[test]
+fn a_report_explains_no_other_reading() {
+    for mode in WITH_POSITIONS {
+        let mut story = Story::new(mode);
+        let read_us = turned_before_a_heartbeat(&mut story);
+        story.turn_window(Orientation::LandscapeRight);
+        story.sees_change(read_us + 10 * MS);
+        let mut events = story.picture(LANDSCAPE_FRAME, read_us + 20 * MS).to_vec();
+        story.sim.wait(25 * MS);
+        events.push(story.report());
+        story.sim.send_batch(events);
+        story.rests();
+        story.is_closed_until_the_next_picture("the picture of the first turn");
+    }
+}
+
+/// Nobody listened while the connection was away. So the first report of the next one may not be
+/// the first change: here, the phone turned in between, its picture was not presented, and the one
+/// that is reported is a half turn. A picture of the first turn arrives after that.
+#[test]
+fn a_new_connection_has_not_heard_of_everything() {
+    for mode in MODES {
+        let mut story = Story::new(mode);
+        story
+            .sender
+            .send(BackendEventKind::Disconnected, story.sim.now);
+        let end = story.report();
+        story.sim.send(end);
+        story.turn_window(Orientation::LandscapeLeft);
+        story.sim.run(100 * MS);
+        story.sim.auto.present = false;
+        let old_epoch = story.sim.control_epoch();
+        story.sim.attempt(Subsystem::Control);
+        assert!(story.sim.control_epoch() > old_epoch, "{mode:?}");
+        let (sender, receiver) = backend_events(story.sim.session, story.sim.control_epoch());
+        (story.sender, story.receiver) = (sender, receiver);
+
+        let seen_us = story.sim.now;
+        story.sees_change(seen_us);
+        story.turn_window(Orientation::LandscapeRight);
+        story.sim.wait(LATER);
+        let mut events = story.picture(LANDSCAPE_FRAME, seen_us + LATER).to_vec();
+        story.sim.wait(5 * MS);
+        events.push(story.report());
+        story.sim.auto.present = true;
+        story.sim.send_batch(events);
+        story.rests();
+        story.is_closed_until_the_next_picture("the picture of the turn that nobody reported");
+
+        // After a snapshot of this connection, a report is the first sign again.
+        story.turn_window(Orientation::Portrait);
+        let seen_us = story.sim.now;
+        story.sees_change(seen_us);
+        story.sim.wait(LATER);
+        let mut events = story.picture(PORTRAIT_FRAME, seen_us + LATER).to_vec();
+        events.push(story.report());
+        story.sim.send_batch(events);
+        story.rests();
+        story.is_right("the next turn");
     }
 }
 

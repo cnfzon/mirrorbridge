@@ -416,7 +416,8 @@ pub(crate) struct Geometry {
     turn: Option<Turn>,
     /// The picture of the phone may have changed. Stays until a snapshot is committed.
     doubt: Option<Doubt>,
-    /// The backend reported something since the last snapshot, with or without a time.
+    /// The backend reported something since the last snapshot, with or without a time. Or nobody
+    /// listened to it for a while, so it could not.
     has_report: bool,
     /// The control side reported a change since the last snapshot, so a different
     /// reading is no surprise.
@@ -430,6 +431,8 @@ pub(crate) struct Geometry {
     heard: PhoneGeometry,
 
     changed_us: u64,
+    /// The running barrier began with a picture from before the report (ADR-0034).
+    is_by_turn: bool,
     step: Step,
     layout: Option<Layout>,
     /// The frame that the UI showed with this layout, or a newer one.
@@ -471,6 +474,7 @@ impl Geometry {
                 orientation: None,
             },
             changed_us: now_us,
+            is_by_turn: false,
             step: Step::Waiting,
             layout: None,
             shown_frame: 0,
@@ -505,6 +509,7 @@ impl Geometry {
         self.epoch = epoch;
         self.snapshot = None;
         self.changed_us = now_us;
+        self.is_by_turn = false;
         self.step = Step::Waiting;
         self.layout = None;
         self.shown_frame = 0;
@@ -519,6 +524,7 @@ impl Geometry {
     /// Stops for good, because no further epoch exists.
     pub fn stop(&mut self) {
         self.snapshot = None;
+        self.is_by_turn = false;
         self.step = Step::GivenUp;
     }
 
@@ -550,8 +556,15 @@ impl Geometry {
         self.require_new_frame(now_us);
     }
 
-    /// The time of a report counts only on the connection that brought it.
+    /// A new connection begins. The time of a report counts only on the one that brought it. And
+    /// nobody heard of what happened in between, so the next report may not be the first change.
     pub fn forget_report(&mut self) {
+        self.forget_report_time();
+        self.has_report = true;
+    }
+
+    /// From now on, only a picture from after the report shows the phone.
+    fn forget_report_time(&mut self) {
         if let Some(Doubt::Reported { heard_us, .. }) = self.doubt {
             self.require_new_frame(heard_us);
         }
@@ -719,9 +732,36 @@ impl Geometry {
             .filter(|frame| enough && self.is_current(frame))
     }
 
-    /// Whether the barrier has to begin again, because the stream was unsafe
-    /// after it had begun and is safe again.
+    /// The barrier began with a picture from before the report, and that leads to nothing. The
+    /// readings are too old or contradict the picture, for example because the window of the phone
+    /// turns later. Then the next picture has to count as if this one had never been enough.
+    fn is_misled(&self, around: &Surroundings) -> bool {
+        let is_mismatch = |frame: &Frame| self.judge(frame, around).mismatch;
+        self.is_by_turn
+            && match self.step {
+                Step::GivenUp => true,
+                Step::Complete => self.usable_frame(around).is_some_and(is_mismatch),
+                _ => false,
+            }
+    }
+
+    /// What the two readings of the barrier say about this picture.
+    fn judge(&self, frame: &Frame, around: &Surroundings) -> Verdict {
+        judge(
+            frame.crop.size,
+            self.reading,
+            around.records,
+            around.versions,
+        )
+    }
+
+    /// Whether the barrier has to begin again, because it began with the wrong picture, or because
+    /// the stream was unsafe after it had begun and is safe again.
     pub fn must_begin_again(&mut self, around: &Surroundings) -> bool {
+        if self.is_misled(around) {
+            self.forget_report_time();
+            return true;
+        }
         match self.step {
             Step::Waiting | Step::Committed | Step::GivenUp => false,
             Step::Interrupted => around.eligibility != StreamEligibility::Closed,
@@ -743,6 +783,7 @@ impl Geometry {
             let (area, dpi) = (self.area?, self.dpi?);
             // Fails only if the picture would be thinner than a pixel.
             let content = aspect_fit(&area, frame.crop.size).ok()?;
+            self.is_by_turn = !self.is_newer_than_all(frame);
             self.layout = Some(Layout { content, dpi });
             if around.needs_transform() {
                 self.step = Step::ReadDue { second: false };
@@ -913,12 +954,7 @@ impl Geometry {
         if frame.frame_id < self.shown_frame {
             return None;
         }
-        let verdict = judge(
-            frame.crop.size,
-            self.reading,
-            around.records,
-            around.versions,
-        );
+        let verdict = self.judge(frame, around);
         self.snapshot = Some(GeometrySnapshot {
             geometry_epoch: self.epoch,
             stream_epoch: around.stream_epoch,

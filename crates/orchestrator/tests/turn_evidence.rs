@@ -7,7 +7,9 @@
 mod rig;
 mod support;
 
-use mirrorbridge_contracts::{BackendEventKind, CoordinateMode, Delivery, ErrorKind, Orientation};
+use mirrorbridge_contracts::{
+    BackendEventKind, CoordinateMode, Delivery, DeviceMetrics, ErrorKind, Orientation, Rotation,
+};
 use mirrorbridge_control::mock::Fault;
 use mirrorbridge_control::{backend_events, BackendEventReceiver, BackendEventSender};
 use mirrorbridge_coord::{aspect_fit, PhysicalPoint, PixelSize};
@@ -17,7 +19,7 @@ use mirrorbridge_orchestrator::{
 };
 use rig::Rig;
 use support::{
-    area, landscape, portrait, scroll, size, tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
+    area, landscape, metrics, portrait, scroll, size, tap, Sim, LANDSCAPE_FRAME, MS, PORTRAIT_FRAME,
 };
 
 const S: u64 = 1_000 * MS;
@@ -902,6 +904,113 @@ fn an_old_orientation_is_right_with_the_next_picture() {
         story.sim.auto.read_geometry = true;
         story.rests();
         story.is_closed_until_the_next_picture("an old orientation");
+    }
+}
+
+/// The same with values that fit each other only in part. None of them gives a transform that could
+/// be used, so the next picture has to count. If the backend knows nothing at all for a moment,
+/// nothing contradicts the picture, and it is enough as soon as the values come.
+#[test]
+fn a_window_that_turns_in_steps_is_right_with_the_next_picture() {
+    type Change = fn(&mut Sim);
+    let steps: [(&str, Change, bool); 5] = [
+        (
+            "the rotation is the old one",
+            |sim| {
+                let turned = |metrics| DeviceMetrics {
+                    rotation: Rotation::R90,
+                    ..metrics
+                };
+                sim.metrics = sim.metrics.map(turned);
+            },
+            false,
+        ),
+        (
+            "a size in between",
+            |sim| sim.metrics = Some(metrics(700.0, 500.0)),
+            false,
+        ),
+        ("no orientation yet", |sim| sim.orientation = None, false),
+        ("no metrics yet", |sim| sim.metrics = None, false),
+        (
+            "nothing yet",
+            |sim| (sim.metrics, sim.orientation) = (None, None),
+            true,
+        ),
+    ];
+    for (what, change, is_enough) in steps {
+        for has_next in [false, true] {
+            let mut story = Story::new(CoordinateMode::Absolute);
+            let events = story.turn(LATER);
+            let (metrics, orientation) = (story.sim.metrics, story.sim.orientation);
+            change(&mut story.sim);
+            story.sim.send_batch(events);
+            story.sim.run(100 * MS);
+            assert!(!story.sim.is_open(), "{what}");
+            (story.sim.metrics, story.sim.orientation) = (metrics, orientation);
+            story.sim.run(100 * MS);
+            if has_next {
+                story.sim.frame();
+                story.sim.run(300 * MS);
+            }
+            story.rests();
+            if has_next || is_enough {
+                story.is_right(what);
+            } else {
+                story.is_closed_until_the_next_picture(what);
+            }
+        }
+    }
+}
+
+/// A picture arrives while the barrier still runs that began with the one before. The readings that
+/// come after it contradict it too, or they are too old. So it does not count either. Here the phone
+/// then makes a half turn that nobody has reported yet, and that picture would show the wrong end.
+#[test]
+fn a_picture_from_during_the_barrier_counts_no_more_than_the_first() {
+    for mode in WITH_POSITIONS {
+        for is_old in [false, true] {
+            let mut story = Story::new(mode);
+            let events = story.turn(LATER);
+            let read_us = story.sim.now - 30 * MS;
+            if !is_old {
+                story.turn_window(Orientation::Portrait);
+            }
+            story.sim.auto.read_geometry = false;
+            story.sim.clear();
+            story.sim.send_batch(events);
+            let mut reads = 0;
+            for elapsed in 1..=100 {
+                story.sim.wait(MS);
+                if elapsed == 55 {
+                    story.sim.frame();
+                }
+                let asked = story
+                    .sim
+                    .count(|effect| matches!(effect, Effect::ReadGeometry { .. }));
+                if elapsed % 10 == 0 && asked > reads {
+                    reads = asked;
+                    let request_id = story.sim.geometry_request();
+                    let mut reading = story.sim.geometry_reading();
+                    for orientation in reading.orientations.iter_mut().flatten() {
+                        orientation.observed_us = if is_old { read_us } else { story.sim.now };
+                    }
+                    story.sim.control(ControlEvent::GeometryRead {
+                        request_id,
+                        reading,
+                    });
+                }
+            }
+            assert_eq!(reads, if is_old { 4 } else { 2 }, "{mode:?}: {is_old}");
+            story.turn_window(Orientation::LandscapeRight);
+            story.sim.auto.read_geometry = true;
+            for _ in 0..50 {
+                story.sim.run(20 * MS);
+                let input = story.sim.submit(None, tap());
+                assert!(!story.sim.was_dispatched(input), "{mode:?}: {is_old}");
+            }
+            story.is_closed_until_the_next_picture("the picture of the first turn");
+        }
     }
 }
 

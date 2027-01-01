@@ -2525,7 +2525,7 @@ impl Step<'_> {
     fn advance_geometry(&mut self) {
         let now_us = self.core.now_us;
         let around = surroundings(self.core, &self.s.stream, &self.s.control);
-        if self.s.geometry.must_begin_again(&around) {
+        if self.s.geometry.must_begin_again(&around, now_us) {
             self.restart_geometry();
         }
         let around = surroundings(self.core, &self.s.stream, &self.s.control);

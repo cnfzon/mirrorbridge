@@ -559,15 +559,10 @@ impl Geometry {
     /// A new connection begins. The time of a report counts only on the one that brought it. And
     /// nobody heard of what happened in between, so the next report may not be the first change.
     pub fn forget_report(&mut self) {
-        self.forget_report_time();
-        self.has_report = true;
-    }
-
-    /// From now on, only a picture from after the report shows the phone.
-    fn forget_report_time(&mut self) {
         if let Some(Doubt::Reported { heard_us, .. }) = self.doubt {
             self.require_new_frame(heard_us);
         }
+        self.has_report = true;
     }
 
     /// A new stream epoch has its own frames and revisions.
@@ -733,14 +728,21 @@ impl Geometry {
     }
 
     /// The barrier began with a picture from before the report, and that leads to nothing. The
-    /// readings are too old or contradict the picture, for example because the window of the phone
-    /// turns later. Then the next picture has to count as if this one had never been enough.
+    /// readings are too old or do not fit the picture, for example because the window of the phone
+    /// turns later. Then the next picture has to count. Without metrics, nothing contradicts the
+    /// picture, and it counts as soon as they come.
     fn is_misled(&self, around: &Surroundings) -> bool {
-        let is_mismatch = |frame: &Frame| self.judge(frame, around).mismatch;
+        let is_useless = |frame: &Frame| match self.judge(frame, around).validity {
+            TransformValidity::Valid => false,
+            TransformValidity::Invalid => true,
+            TransformValidity::Ambiguous => {
+                around.mode == Some(CoordinateMode::Absolute) && self.reading.metrics.is_some()
+            }
+        };
         self.is_by_turn
             && match self.step {
                 Step::GivenUp => true,
-                Step::Complete => self.usable_frame(around).is_some_and(is_mismatch),
+                Step::Complete => self.usable_frame(around).is_some_and(is_useless),
                 _ => false,
             }
     }
@@ -757,9 +759,10 @@ impl Geometry {
 
     /// Whether the barrier has to begin again, because it began with the wrong picture, or because
     /// the stream was unsafe after it had begun and is safe again.
-    pub fn must_begin_again(&mut self, around: &Surroundings) -> bool {
+    pub fn must_begin_again(&mut self, around: &Surroundings, now_us: u64) -> bool {
         if self.is_misled(around) {
-            self.forget_report_time();
+            // The readings are newer than every picture until now, and they do not fit.
+            self.require_new_frame(now_us);
             return true;
         }
         match self.step {

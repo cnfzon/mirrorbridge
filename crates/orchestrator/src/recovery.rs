@@ -100,7 +100,8 @@ pub enum Obstacle {
     Locked,
     /// A release or a check of the connection has not ended.
     Checking,
-    /// The backend that pressed it could not release it. Its next connection tries again.
+    /// The backend that pressed it could not release it. It tries again later, on this connection or
+    /// on its next one.
     ReleaseFailed,
     /// No iPhone sends a picture.
     NoPicture,
@@ -488,8 +489,9 @@ pub(crate) fn way_of_doubt(core: &Core, session: Option<&Session>) -> Option<Way
     if let Some(path) = s.recovery.clearing.and_then(|clearing| clearing.doubt) {
         return Some(Way::InProgress(path));
     }
-    if repeats_soon(core, s) {
-        return Some(if s.control.locked {
+    let is_repeating = awaits_release_after_end(core, s) && s.cleanup.is_calling();
+    if is_repeating || repeats_soon(core, s) {
+        return Some(if s.control.locked && !is_repeating {
             Way::Unavailable(Obstacle::Locked)
         } else {
             Way::InProgress(Path::ReportedEnd)

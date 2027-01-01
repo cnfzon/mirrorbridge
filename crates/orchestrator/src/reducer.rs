@@ -1799,7 +1799,7 @@ impl Step<'_> {
         }
         // A repeated report ends no lock, so it is no new evidence.
         if control.connected && old.1.is_some() && control.unlock_from_us.is_none() {
-            self.allow_release(self.core.now_us);
+            self.unlock_allows_release(observed_us);
         }
         let control = &mut self.s.control;
         if !control.connected && control.recovery == Some(RecoveryReason::WaitingForUnlock) {
@@ -2017,8 +2017,10 @@ impl Step<'_> {
     }
 
     /// One more check in a row without an answer. Only the last one ends the connection, so only
-    /// its hint counts.
+    /// its hint counts. A release that waits needs new evidence, because the older one does not hold
+    /// any more.
     fn heartbeat_failed(&mut self, failure: Failure) {
+        self.s.control.repeats.hold();
         if self.s.control.heartbeat.failed() {
             self.hear_hint(Some(failure));
             self.connection_failed();
@@ -2101,7 +2103,7 @@ impl Step<'_> {
         }
         self.renew_if_healthy();
 
-        if self.check_allows_release(began_us) {
+        if self.check_allows_release(began_us, health.device_locked == Some(false)) {
             return;
         }
         let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
@@ -2255,7 +2257,7 @@ impl Step<'_> {
                 self.s.control.retry.end_span();
                 self.release_was_refused();
                 let failure = result.err().unwrap_or(ErrorKind::Internal.into());
-                self.owes_path_a(failure);
+                self.owes_path_a(failure, began_us);
                 if refusal.is_some() || !self.waits_for_unlock(failure, began_us) {
                     self.control_failed(failure, Failed::Cleanup, refusal);
                 }

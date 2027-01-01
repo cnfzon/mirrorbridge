@@ -19,6 +19,8 @@ pub(crate) struct Repeats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Owed {
+    /// When the release that failed was called, and when its error arrived.
+    called_us: u64,
     failed_us: u64,
     /// The backend asked to wait until then.
     not_before_us: u64,
@@ -32,12 +34,14 @@ impl Repeats {
         owed: None,
     };
 
-    /// A release failed. Returns whether it waits for another attempt here.
+    /// A release that was called at this time failed. Returns whether it waits for another attempt
+    /// here.
     #[must_use]
-    pub fn failed(&mut self, now_us: u64, retry_after_ms: Option<u64>) -> bool {
+    pub fn failed(&mut self, called_us: u64, now_us: u64, retry_after_ms: Option<u64>) -> bool {
         let hint_ms = retry_after_ms.unwrap_or(0);
         let may_wait = self.used < MAX_REPEATS && hint_ms <= HINT_LIMIT_MS;
         self.owed = may_wait.then(|| Owed {
+            called_us,
             failed_us: now_us,
             not_before_us: now_us.saturating_add(hint_ms.saturating_mul(1_000)),
             is_allowed: false,
@@ -61,11 +65,21 @@ impl Repeats {
         self.owed.is_some_and(|owed| owed.not_before_us <= now_us)
     }
 
-    /// Something from this time shows that another attempt makes sense. What is older than the
-    /// failure shows nothing. Returns whether that is new.
-    pub fn allow(&mut self, seen_us: u64) -> bool {
+    /// A check that began at this time shows that another attempt makes sense. It has to be newer
+    /// than the failure. Returns whether that is new.
+    pub fn allow_by_check(&mut self, began_us: u64) -> bool {
+        self.allow(|owed| began_us >= owed.failed_us)
+    }
+
+    /// The same for an unlock that the backend saw at this time. Also one during the call is newer
+    /// than the lock that made it fail (ADR-0024).
+    pub fn allow_by_unlock(&mut self, seen_us: u64) -> bool {
+        self.allow(|owed| seen_us >= owed.called_us)
+    }
+
+    fn allow(&mut self, is_newer: impl Fn(&Owed) -> bool) -> bool {
         let owed = self.owed.as_mut();
-        let owed = owed.filter(|owed| !owed.is_allowed && seen_us >= owed.failed_us);
+        let owed = owed.filter(|owed| !owed.is_allowed && is_newer(owed));
         owed.map(|owed| owed.is_allowed = true).is_some()
     }
 
@@ -100,48 +114,64 @@ mod tests {
     #[test]
     fn evidence_allows_one_attempt_and_time_allows_none() {
         let mut repeats = Repeats::NONE;
-        assert!(!repeats.allow(u64::MAX) && !repeats.take(u64::MAX));
-        assert!(repeats.failed(10, None));
+        assert!(!repeats.allow_by_check(u64::MAX) && !repeats.allow_by_unlock(u64::MAX));
+        assert!(!repeats.take(u64::MAX));
+        assert!(repeats.failed(5, 10, None));
         assert!(repeats.is_owed());
         assert!(!repeats.take(u64::MAX), "time alone");
-        assert!(!repeats.allow(9), "older than the failure");
-        assert!(repeats.allow(10) && !repeats.allow(11), "once");
+        assert!(!repeats.allow_by_check(9), "older than the failure");
+        assert!(
+            repeats.allow_by_check(10) && !repeats.allow_by_check(11),
+            "once"
+        );
         assert!(repeats.take(10) && !repeats.take(10), "once");
         assert!(!repeats.is_owed());
+    }
+
+    #[test]
+    fn an_unlock_counts_from_the_call() {
+        let mut repeats = Repeats::NONE;
+        assert!(repeats.failed(5, 10, None));
+        assert!(!repeats.allow_by_unlock(4), "older than the call");
+        assert!(
+            repeats.allow_by_unlock(5) && !repeats.allow_by_unlock(6),
+            "once"
+        );
+        assert!(repeats.take(10));
     }
 
     #[test]
     fn two_attempts_and_no_more() {
         let mut repeats = Repeats::NONE;
         for _ in 0..MAX_REPEATS {
-            assert!(repeats.failed(1, None) && repeats.allow(1) && repeats.take(1));
+            assert!(repeats.failed(1, 1, None) && repeats.allow_by_check(1) && repeats.take(1));
         }
-        assert!(!repeats.failed(1, None));
-        assert!(!repeats.allow(1) && !repeats.take(1));
+        assert!(!repeats.failed(1, 1, None));
+        assert!(!repeats.allow_by_check(1) && !repeats.take(1));
     }
 
     #[test]
     fn evidence_can_be_taken_back() {
         let mut repeats = Repeats::NONE;
-        assert!(repeats.failed(1, None) && repeats.allow(1));
+        assert!(repeats.failed(1, 1, None) && repeats.allow_by_check(1));
         assert!(repeats.hold() && !repeats.hold());
-        assert!(!repeats.take(1) && repeats.allow(2) && repeats.take(2));
-        assert!(repeats.failed(3, None) && repeats.allow(3));
+        assert!(!repeats.take(1) && repeats.allow_by_check(2) && repeats.take(2));
+        assert!(repeats.failed(3, 3, None) && repeats.allow_by_check(3));
         repeats.withdraw();
-        assert!(!repeats.take(3) && !repeats.allow(3));
+        assert!(!repeats.take(3) && !repeats.allow_by_check(3));
     }
 
     #[test]
     fn a_hint_moves_the_attempt_and_a_long_one_forbids_it() {
         let mut repeats = Repeats::NONE;
-        assert!(repeats.failed(7, Some(300_000)) && repeats.allow(7));
+        assert!(repeats.failed(7, 7, Some(300_000)) && repeats.allow_by_check(7));
         assert_eq!(repeats.due_us(), Some(300_000_007));
         assert!(!repeats.take(300_000_006) && repeats.take(300_000_007));
-        assert!(!repeats.failed(7, Some(300_001)));
-        assert!(!repeats.failed(7, Some(u64::MAX)));
+        assert!(!repeats.failed(7, 7, Some(300_001)));
+        assert!(!repeats.failed(7, 7, Some(u64::MAX)));
         assert!(!repeats.is_owed());
         let mut late = Repeats::NONE;
-        assert!(late.failed(u64::MAX - 1, Some(1)) && late.allow(u64::MAX));
+        assert!(late.failed(0, u64::MAX - 1, Some(1)) && late.allow_by_check(u64::MAX));
         assert!(!late.take(u64::MAX - 1) && late.take(u64::MAX));
     }
 }

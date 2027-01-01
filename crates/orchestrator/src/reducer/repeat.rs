@@ -35,7 +35,11 @@ impl Step<'_> {
             && self.s.control.is_surely_locked()
             && !self.s.control.retry.is_over(now_us);
         let control = &mut self.s.control;
-        if !may_wait || !control.repeats.failed(now_us, failure.retry_after_ms) {
+        if !may_wait
+            || !control
+                .repeats
+                .failed(called_us, now_us, failure.retry_after_ms)
+        {
             return false;
         }
         // An attempt that runs has its result. The wait itself costs nothing. If it ends without
@@ -50,33 +54,36 @@ impl Step<'_> {
         true
     }
 
-    /// A release failed. If it began after the reported end of the operation in doubt, only
-    /// another one on this connection can complete path A. The next good check or the unlock allows
-    /// it (ADR-0033). The connection stays in doubt anyway (ADR-0004, point 5).
-    pub(super) fn owes_path_a(&mut self, failure: Failure) {
+    /// A release that began at `called_us` failed. If that was after the reported end of the
+    /// operation in doubt, only another one on this connection can complete path A. The next good
+    /// heartbeat or the unlock allows it (ADR-0033). The heartbeat goes on, so an unlock that
+    /// nobody reports is found as well. The connection stays in doubt anyway (ADR-0004, point 5).
+    pub(super) fn owes_path_a(&mut self, failure: Failure, called_us: u64) {
         let can_work = is_passing(failure.kind) || failure.kind == ErrorKind::DeviceLocked;
         if !can_work || !awaits_release_after_end(self.core, &self.s) {
             return;
         }
-        let control = &mut self.s.control;
-        let is_owed = control
-            .repeats
-            .failed(self.core.now_us, failure.retry_after_ms);
-        // Nobody reports the unlock again, so a check has to find out.
-        if is_owed && control.locked && !control.is_surely_locked() {
-            control.need_proof();
+        let now_us = self.core.now_us;
+        let repeats = &mut self.s.control.repeats;
+        // If it does not wait for another one, the user is asked.
+        let _ = repeats.failed(called_us, now_us, failure.retry_after_ms);
+    }
+
+    /// The backend saw at this time that the phone was unlocked.
+    pub(super) fn unlock_allows_release(&mut self, seen_us: u64) {
+        if self.s.control.repeats.allow_by_unlock(seen_us) {
+            self.release_was_allowed();
         }
     }
 
-    /// The evidence that was missing is here, from this time. A lock that is known ends only with a
-    /// check (ADR-0018), and that one comes after the release.
-    pub(super) fn allow_release(&mut self, seen_us: u64) {
+    /// The evidence that was missing is here. A lock that is known ends only with a check (ADR-0018),
+    /// and that one comes after the release.
+    fn release_was_allowed(&mut self) {
         // In doubt, the state of control stays, and the check is asked for after the release.
-        let keeps_connection = self.keeps_failed_release();
-        let control = &mut self.s.control;
-        if !control.repeats.allow(seen_us) || keeps_connection {
+        if self.keeps_failed_release() {
             return;
         }
+        let control = &mut self.s.control;
         control.retry.restart_lock_clock(self.core.now_us);
         control.need_proof();
         let reason = self.core.doubt.map(|_| RecoveryReason::UnknownOperation);
@@ -96,15 +103,21 @@ impl Step<'_> {
 
     /// A good check that began at this time has answered. Returns whether control still waits for a
     /// release, so nothing else follows from the check.
-    pub(super) fn check_allows_release(&mut self, began_us: u64) -> bool {
-        let control = &self.s.control;
+    ///
+    /// If it says that the phone is not locked, the release may go on, also if no unlock was reported.
+    /// Otherwise a report that never comes would hold it back for ever. The lock itself stays until
+    /// the check after the release (ADR-0018).
+    pub(super) fn check_allows_release(&mut self, began_us: u64, is_unlocked: bool) -> bool {
+        let control = &mut self.s.control;
         if !control.repeats.is_owed() {
             return false;
         }
-        if !control.locked {
+        if !control.locked || is_unlocked {
             // It counts like a reported unlock (ADR-0024).
-            self.s.control.retry.unlocked(began_us);
-            self.allow_release(began_us);
+            control.retry.unlocked(began_us);
+            if control.repeats.allow_by_check(began_us) {
+                self.release_was_allowed();
+            }
         } else if !control.is_surely_locked() && !self.keeps_failed_release() {
             // The unlock may be among lost events, and the check cannot tell. So no other report
             // of it may follow, and nobody waits for ever. A new connection finds out.
@@ -125,8 +138,6 @@ impl Step<'_> {
         }
         let call = self.s.cleanup.again();
         if let Some(call) = call {
-            // The pace belonged to the attempt that failed. If this one fails too, it sets its own.
-            self.s.control.retry.end_pace();
             self.release(call);
         }
         call.is_some()

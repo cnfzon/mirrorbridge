@@ -172,16 +172,21 @@ fn a_lasting_failure_is_tried_twice_more_and_never_again() {
 
 /// The running release fails, and the backend asks to wait.
 fn fail_with_hint(sim: &mut Sim, hint_ms: u64) {
-    let (epoch, cleanup_id, attempt) = sim.release();
     let failure = Failure {
         kind: ErrorKind::Transient,
         retry_after_ms: Some(hint_ms),
     };
+    fail(sim, failure, sim.now);
+}
+
+/// The running release fails. Its call began at this time.
+fn fail(sim: &mut Sim, failure: impl Into<Failure>, began_us: u64) {
+    let (epoch, cleanup_id, attempt) = sim.release();
     let event = ControlEvent::CleanupFinished {
         cleanup_id,
         attempt,
-        began_us: sim.now,
-        result: Err(failure),
+        began_us,
+        result: Err(failure.into()),
     };
     sim.send_control(epoch, event);
 }
@@ -195,6 +200,11 @@ struct Channel {
 impl Channel {
     fn says(&mut self, kind: BackendEventKind, at_us: u64) -> EventSnapshot {
         self.sender.send(kind, at_us);
+        self.receiver.read()
+    }
+
+    fn loses(&mut self) -> EventSnapshot {
+        self.sender.report_lost(1);
         self.receiver.read()
     }
 }
@@ -457,17 +467,8 @@ fn an_unlock_that_nobody_reports_later_is_found_by_a_check() {
             let unlocked = channel.says(BackendEventKind::DeviceUnlocked, sim.now);
             sim.observe(unlocked);
             sim.wait(10 * MS);
-            let (epoch, cleanup_id, attempt) = sim.release();
             let began_us = sim.now - 20 * MS;
-            sim.send_control(
-                epoch,
-                ControlEvent::CleanupFinished {
-                    cleanup_id,
-                    attempt,
-                    began_us,
-                    result: Err(ErrorKind::DeviceLocked.into()),
-                },
-            );
+            fail(&mut sim, ErrorKind::DeviceLocked, began_us);
         } else {
             let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
             sim.observe(locked);
@@ -476,8 +477,7 @@ fn an_unlock_that_nobody_reports_later_is_found_by_a_check() {
             sim.run(5 * S);
             still_owes(&sim, 1, how);
             sim.locked = Some(false);
-            channel.sender.report_lost(1);
-            let lost = channel.receiver.read();
+            let lost = channel.loses();
             sim.observe(lost);
         }
         sim.run(1_100 * MS);
@@ -485,6 +485,91 @@ fn an_unlock_that_nobody_reports_later_is_found_by_a_check() {
         sim.answer_release(Ok(()));
         sim.run(200 * MS);
         assert_eq!(ended(&sim), [Path::ReportedEnd], "{how}");
+    }
+}
+
+/// The repetition is refused, and an unlock crossed it. Nobody reports that unlock again, so the
+/// next good check allows the last attempt.
+#[test]
+fn an_unlock_that_crossed_the_repetition_is_found_by_a_check() {
+    let (mut sim, mut channel) = owing(CoordinateMode::Relative);
+    next_check(&mut sim);
+    still_owes(&sim, 2, "the repetition");
+    let began_us = sim.now;
+    sim.wait(10 * MS);
+    let unlocked = channel.says(BackendEventKind::DeviceUnlocked, sim.now);
+    sim.observe(unlocked);
+    sim.wait(10 * MS);
+    fail(&mut sim, ErrorKind::DeviceLocked, began_us);
+    sim.run(1_100 * MS);
+    still_owes(&sim, 3, "a check said that it is not locked");
+}
+
+/// The phone is unlocked, no event is missing, and the backend never says so. Its health reports do.
+#[test]
+fn a_heartbeat_can_say_that_it_is_not_locked_any_more() {
+    let (mut sim, mut channel) = releasing(CoordinateMode::Relative, |_| {});
+    let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
+    sim.observe(locked);
+    sim.locked = Some(true);
+    sim.answer_release(Err(ErrorKind::DeviceLocked));
+    sim.run(3 * S);
+    still_owes(&sim, 1, "locked");
+    sim.locked = Some(false);
+    sim.run(1_100 * MS);
+    still_owes(&sim, 2, "a check said that it is not locked");
+}
+
+/// Events are lost while the phone is locked, and no check can tell how it is now. No other
+/// connection could complete path A, so this one stays. It repeats nothing until a check can tell.
+#[test]
+fn the_original_connection_stays_if_no_check_can_tell() {
+    let (mut sim, mut channel) = releasing(CoordinateMode::Relative, |_| {});
+    let locked = channel.says(BackendEventKind::DeviceLocked, sim.now);
+    sim.observe(locked);
+    sim.locked = None;
+    sim.answer_release(Err(ErrorKind::DeviceLocked));
+    sim.run(3 * S);
+    let lost = channel.loses();
+    sim.observe(lost);
+    sim.run(HOUR);
+    still_owes(&sim, 1, "an hour later");
+    sim.locked = Some(false);
+    sim.run(1_100 * MS);
+    still_owes(&sim, 2, "now a check can tell");
+}
+
+/// The phone was not locked, and the backend says that it was unlocked. That ends nothing, so it
+/// is no reason to try again. The next heartbeat is one.
+#[test]
+fn an_unlock_without_a_lock_is_no_evidence() {
+    let (mut sim, mut channel) = owing(CoordinateMode::Relative);
+    for _ in 0..3 {
+        sim.wait(MS);
+        let unlocked = channel.says(BackendEventKind::DeviceUnlocked, sim.now);
+        sim.observe(unlocked);
+        still_owes(&sim, 1, "a report alone");
+    }
+    next_check(&mut sim);
+    still_owes(&sim, 2, "the heartbeat");
+}
+
+/// Any other error says more than "not now". It is settled like without a doubt, and the original
+/// connection never calls that release again.
+#[test]
+fn no_other_error_is_repeated() {
+    for kind in support::ERROR_KINDS {
+        if PASSING.contains(&kind) || kind == ErrorKind::DeviceLocked {
+            continue;
+        }
+        let (mut sim, _channel) = releasing(CoordinateMode::Relative, |_| {});
+        let epoch = sim.control_epoch();
+        sim.answer_release(Err(kind));
+        sim.run(60 * S);
+        let is_here = |e: &Effect| matches!(*e, Effect::Release { control_epoch, .. } if control_epoch == epoch);
+        assert_eq!(sim.count(is_here), 1, "{kind:?}");
+        assert!(ended(&sim).is_empty(), "{kind:?}");
+        assert!(sim.state.doubt().is_some(), "{kind:?}");
     }
 }
 
@@ -745,6 +830,75 @@ fn the_state_says_that_only_the_release_is_missing() {
     sim.answer_release(Ok(()));
     assert_eq!(status(&sim), (false, false), "only the check is missing");
     assert_eq!(sim.ways().0, Some(Way::InProgress(Path::ReportedEnd)));
+}
+
+/// The view says whether the next attempt comes by itself. While the backend wants to wait, it
+/// does not, and nobody claims that something is in progress.
+#[test]
+fn the_ways_tell_a_repetition_from_a_wait() {
+    let soon = (
+        Some(Way::InProgress(Path::ReportedEnd)),
+        Some(Way::InProgress(Path::Release)),
+    );
+    let (mut sim, _channel) = releasing_for_the_first_time();
+    assert_eq!(sim.ways(), soon, "it runs");
+    sim.answer_release(Err(ErrorKind::Transient));
+    assert_eq!(sim.ways(), soon, "it waits for the next check");
+
+    let (mut sim, _channel) = releasing_for_the_first_time();
+    fail_with_hint(&mut sim, 5_000);
+    for _ in 0..4 {
+        let (doubt, obligation) = sim.ways();
+        assert_eq!(doubt, Some(Way::Unavailable(Obstacle::WaitsForEnd)));
+        let is_waiting = matches!(obligation, Some(Way::Unavailable(_)));
+        assert!(is_waiting, "{obligation:?}");
+        sim.run(300 * MS);
+    }
+    let later = Some(Way::Unavailable(Obstacle::ReleaseFailed));
+    assert_eq!(sim.ways().1, later, "the backend wants to wait");
+    sim.run(3_799 * MS);
+    assert_eq!((sim.releases(), sim.ways().1), (2, later));
+    sim.run(MS);
+    assert_eq!((sim.releases(), sim.ways()), (3, soon), "the time is over");
+}
+
+/// The end was reported, and the backend asked to wait for a long time. The user says earlier that
+/// the operation is over. Their release replaces the one that waits, so nothing comes at the old
+/// time, whatever becomes of the new one.
+#[test]
+fn the_user_can_be_faster_than_the_hint() {
+    for result in [Ok(()), Err(ErrorKind::Internal)] {
+        let (mut sim, _channel) = releasing(CoordinateMode::Relative, |sim| {
+            sim.longest_us = Some(5 * S);
+        });
+        let failed = sim.now;
+        fail_with_hint(&mut sim, 100_000);
+        sim.run(10 * S);
+        still_owes(&sim, 1, "the backend wants to wait");
+        let (_, waiting, _) = sim.release();
+        assert!(sim.question().is_some(), "the user can be faster");
+        sim.confirm_recovery();
+        let (epoch, request, attempt) = sim.release();
+        assert!(request != waiting && attempt == 1);
+        // It hangs until after the old time, and that time wakes nobody.
+        sim.auto = Auto::NONE;
+        sim.wait(failed + 100 * S - sim.now);
+        let next = next_deadline(&sim.state);
+        assert!(next.is_none_or(|at_us| at_us > sim.now), "{next:?}");
+        assert_eq!(sim.releases(), 2);
+        sim.auto = Auto::ALL;
+        sim.auto.release = false;
+        sim.answer_release(result);
+        sim.run(30 * S);
+        let is_old = |e: &Effect| {
+            matches!(*e, Effect::Release { control_epoch, cleanup_id, attempt, .. }
+            if control_epoch == epoch && (cleanup_id == waiting || attempt > 1))
+        };
+        assert_eq!(sim.count(is_old), 1, "{result:?}: only the one that failed");
+        // The report is the better evidence, and a release after it has worked too.
+        let is_over = ended(&sim) == [Path::ReportedEnd];
+        assert_eq!(is_over, result.is_ok(), "{result:?}: {:?}", ended(&sim));
+    }
 }
 
 /// The user said that the operation is over, and the release for that failed. That is no report of

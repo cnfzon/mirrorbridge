@@ -20,6 +20,7 @@ const UNREAD_US: u64 = 1_000_000;
 struct Waits {
     /// The number of the request and of the attempt that failed.
     release: (u64, u32),
+    called_us: u64,
     failed_us: u64,
     /// The backend asked to wait until then.
     not_before_us: u64,
@@ -33,6 +34,8 @@ pub struct Book {
     unlocked_us: Option<u64>,
     /// The phone was locked when somebody looked last. Only a look ends that.
     is_locked: bool,
+    /// The lock that no unlock has ended since was seen at this time.
+    unlocks_from_us: Option<u64>,
     /// The result of this command of this connection is unknown.
     in_doubt: Option<u64>,
     /// This connection reported the end of this command.
@@ -137,8 +140,19 @@ impl Book {
 
     fn locked(&mut self, seen_us: u64) {
         self.locked_us = self.locked_us.max(Some(seen_us));
+        self.unlocks_from_us = self.unlocks_from_us.max(Some(seen_us));
         self.is_locked = true;
         self.has_evidence = false;
+    }
+
+    /// An unlock is evidence if it ends a lock that was known, and if it is not older than the call
+    /// that failed. A repeated report ends nothing, and a time from the future is not comparable.
+    fn unlocked(&mut self, seen_us: u64, now_us: u64) {
+        self.unlocked_us = self.unlocked_us.max(Some(seen_us));
+        let is_newer = |from_us: &mut u64| (*from_us..=now_us).contains(&seen_us);
+        let has_ended = self.unlocks_from_us.take_if(is_newer).is_some();
+        let waits = self.waits.filter(|waits| seen_us >= waits.called_us);
+        self.has_evidence |= has_ended && waits.is_some();
     }
 
     fn observed(&mut self, snapshot: &EventSnapshot, now_us: u64) {
@@ -157,8 +171,7 @@ impl Book {
         let lock = &snapshot.lock;
         match lock.latest.filter(|_| lock.new_events > 0) {
             Some(latest) if latest.kind == BackendEventKind::DeviceUnlocked => {
-                self.unlocked_us = self.unlocked_us.max(Some(latest.observed_us));
-                self.has_evidence = self.waits.is_some();
+                self.unlocked(latest.observed_us, now_us);
             }
             Some(latest) => self.locked(latest.observed_us.min(now_us)),
             None => {}
@@ -209,6 +222,7 @@ impl Book {
         self.has_evidence = false;
         self.waits = may_wait.then(|| Waits {
             release,
+            called_us: began_us,
             failed_us: now_us,
             not_before_us: now_us.saturating_add(hint_us),
         });
@@ -254,6 +268,22 @@ mod tests {
         book.checked(10, Some(false), true);
         assert!(again(&mut book, 14));
         assert_eq!(book.broken, None);
+    }
+
+    #[test]
+    fn only_an_unlock_that_ends_the_lock_allows_it() {
+        // The lock was seen at 5, the call began at 6, and its error came at 10.
+        for (seen_us, is_reason) in [(4, false), (5, false), (6, true), (20, true), (21, false)] {
+            let mut book = waiting();
+            book.unlocked(seen_us, 20);
+            assert_eq!(again(&mut book, 20), is_reason, "{seen_us}");
+        }
+        let mut book = waiting();
+        book.unlocked(12, 12);
+        assert!(again(&mut book, 12));
+        book.failed((1, 2), FAULT, 13, 14);
+        book.unlocked(15, 15);
+        assert!(!again(&mut book, 15), "the same report again");
     }
 
     #[test]

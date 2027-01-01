@@ -486,11 +486,6 @@ impl Retry {
         self.pace.take_if(|pace| at_us >= pace.called_us);
     }
 
-    /// Something newer has settled the refusal or the failure that the pace belonged to.
-    pub fn end_pace(&mut self) {
-        self.pace = None;
-    }
-
     /// Control waits for a reported unlock. That wait has no limit.
     pub fn stop_lock_clock(&mut self) {
         if let Some(lock) = &mut self.lock {

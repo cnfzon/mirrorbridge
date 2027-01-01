@@ -1,0 +1,703 @@
+//! CR-67A: a picture from before the state heard of a turn gives no positions.
+//!
+//! The phone turns, the backend reports it, and one picture comes. Before the state has read the new
+//! direction, the phone makes a half turn that nobody reports, and it sends no picture. Both
+//! landscape directions have the same size, so the picture, the report and every later reading are
+//! the same as after one turn. Whoever takes the picture for the direction of the readings sends a
+//! tap to the wrong end of the phone.
+//!
+//! The tests know the truth, which the product cannot know: the direction of the phone, and the
+//! direction that the picture on the screen shows. They look at the snapshot, the gate, the result
+//! of the command and what the backend received. Mock phone and virtual time only. Nothing here
+//! measures where a finger lands on a real phone.
+
+#[path = "support/rig.rs"]
+mod rig;
+mod support;
+
+use mirrorbridge_contracts::{
+    Contact, ControlCommand, CoordinateMode, DeviceMetrics, NormalizedPoint, Orientation, Phase,
+    Rotation,
+};
+use mirrorbridge_control::mock::Fault;
+use mirrorbridge_coord::{PhysicalPoint, PixelSize};
+use mirrorbridge_orchestrator::{
+    admit, ClosingCause, CommandOutcome, Crop, Event, EvidenceSupport, Frame, OrientationRecords,
+    Refusal, StreamEvent, Subsystem, UiEvent, UserEvent,
+};
+use rig::{Method, Rig};
+use support::{
+    area, button, dpi, key, landscape, motion, portrait, scroll, E1_ON_REQUEST, LANDSCAPE_FRAME,
+    MS, NO_EVIDENCE, PORTRAIT_FRAME, VERSIONS,
+};
+use Orientation::{LandscapeLeft, LandscapeRight, Portrait};
+
+const S: u64 = 1_000 * MS;
+const WITH_POSITIONS: [CoordinateMode; 2] = [CoordinateMode::Absolute, CoordinateMode::Both];
+/// The phone answers from 1 to 60 more checks in this time. None of them proves anything.
+const WAITS: [u64; 3] = [300 * MS, 4 * S, 60 * S];
+/// Where the user points, from the top left corner of the picture. None of them is the center,
+/// which every direction would hit.
+const POINTS: [(f64, f64); 3] = [(0.9, 0.1), (0.25, 0.25), (0.1, 0.6)];
+
+/// Every direction was tested with another rotation, so a wrong one cannot pass unnoticed.
+const fn rotation(orientation: Orientation) -> Rotation {
+    match orientation {
+        Orientation::PortraitUpsideDown => Rotation::R180,
+        LandscapeLeft => Rotation::R90,
+        LandscapeRight => Rotation::R270,
+        _ => Rotation::R0,
+    }
+}
+
+/// Where a place of the picture is on the phone, if the picture shows this direction. Written down
+/// by hand, without the product: the picture is the phone, turned clockwise.
+fn on_the_phone((x, y): (f64, f64), shown: Orientation) -> NormalizedPoint {
+    let (x, y) = match rotation(shown) {
+        Rotation::R0 => (x, y),
+        Rotation::R90 => (y, 1.0 - x),
+        Rotation::R180 => (1.0 - x, 1.0 - y),
+        Rotation::R270 => (1.0 - y, x),
+    };
+    NormalizedPoint { x, y }
+}
+
+fn window(orientation: Orientation) -> DeviceMetrics {
+    let size = match orientation {
+        LandscapeLeft | LandscapeRight => landscape(),
+        _ => portrait(),
+    };
+    DeviceMetrics {
+        rotation: rotation(orientation),
+        ..size
+    }
+}
+
+/// How the state hears of the report and of the picture, which arrived before.
+#[derive(Debug, Clone, Copy)]
+enum Hears {
+    /// Both in one turn of its loop.
+    AtOnce,
+    /// The report, and so much later the picture that had arrived before the report was heard.
+    ReportFirst(u64),
+}
+
+const ORDERS: [Hears; 4] = [
+    Hears::AtOnce,
+    Hears::ReportFirst(0),
+    Hears::ReportFirst(10 * MS),
+    Hears::ReportFirst(200 * MS),
+];
+
+/// What happens how much later.
+#[derive(Debug, Clone, Copy)]
+struct Pauses {
+    /// The picture after the turn.
+    picture_us: u64,
+    /// The state hears of the turn so much after the picture arrived.
+    heard_us: u64,
+    /// The phone turns again, after the state has heard of everything. The first reading comes
+    /// after 50 ms.
+    turn_us: u64,
+}
+
+/// A session with open input in portrait, and the truth about its phone.
+struct Scene {
+    rig: Rig,
+    mode: CoordinateMode,
+    pauses: Pauses,
+    phone: Orientation,
+    shown: Orientation,
+    size: PixelSize,
+    revision: u64,
+    /// A gesture never uses a number again.
+    gesture: u64,
+}
+
+impl Scene {
+    fn new(mode: CoordinateMode) -> Self {
+        Self::with(mode, E1_ON_REQUEST)
+    }
+
+    fn with(mode: CoordinateMode, support: EvidenceSupport) -> Self {
+        let mut rig = Rig::new(mode, |_| {});
+        (rig.is_strict, rig.support) = (true, support);
+        rig.send(Event::VersionsChanged(Some(VERSIONS)));
+        let passed = [
+            Portrait,
+            Orientation::PortraitUpsideDown,
+            LandscapeLeft,
+            LandscapeRight,
+        ];
+        let records = OrientationRecords::for_test(VERSIONS, passed.map(|o| Some(rotation(o))));
+        rig.send(Event::RecordsChanged(Some(records)));
+        let mut scene = Self {
+            rig,
+            mode,
+            pauses: Pauses {
+                picture_us: 20 * MS,
+                heard_us: 5 * MS,
+                turn_us: 0,
+            },
+            phone: Portrait,
+            shown: Portrait,
+            size: PORTRAIT_FRAME,
+            revision: 1,
+            gesture: 0,
+        };
+        scene.turns(Portrait);
+        scene.rig.start();
+        scene.rig.go_live();
+        for _ in 0..30 {
+            scene.rig.run(30 * MS);
+            scene.shows_a_picture();
+        }
+        scene.rig.confirm();
+        scene.rig.run(MS);
+        assert!(scene.rig.is_open(), "{}", scene.rig.story());
+        scene
+    }
+
+    /// The phone turns, and no event says so.
+    fn turns(&mut self, to: Orientation) {
+        self.phone = to;
+        let mut stage = self.rig.stage();
+        stage.orientation = Some(to);
+        stage.metrics_are = Some(window(to));
+    }
+
+    /// The phone turns, and the backend reports it.
+    fn turns_and_reports(&mut self, to: Orientation) {
+        self.turns(to);
+        self.rig.fault(Fault::GeometryChanged(Some(window(to))));
+    }
+
+    /// A picture of the phone as it is now. It arrives now.
+    fn draw(&mut self) -> Frame {
+        self.shown = self.phone;
+        let size = match self.phone {
+            LandscapeLeft | LandscapeRight => LANDSCAPE_FRAME,
+            _ => PORTRAIT_FRAME,
+        };
+        if self.size != size {
+            self.size = size;
+            self.revision += 1; // The stream sees another size, and no direction.
+        }
+        Frame {
+            geometry_revision: self.revision,
+            size,
+            crop: Crop {
+                left_px: 0,
+                top_px: 0,
+                size,
+            },
+            ..self.rig.next_frame()
+        }
+    }
+
+    fn shows_a_picture(&mut self) {
+        let frame = self.draw();
+        self.rig.stream(StreamEvent::FramePresented(frame));
+        self.rig.settle();
+    }
+
+    /// One turn that the backend reports, and its picture. The state hears of both only after that.
+    /// Then the phone may turn again. Nobody reports that, and no picture comes.
+    fn turns_once_or_twice(&mut self, first: Orientation, then: Orientation, hears: Hears) {
+        self.turns_and_reports(first);
+        self.rig.clock.advance_by(self.pauses.picture_us);
+        let frame = self.draw();
+        let presented = StreamEvent::FramePresented(frame);
+        if let Hears::ReportFirst(pause_us) = hears {
+            self.rig.stall(self.pauses.heard_us);
+            self.rig.run(pause_us);
+            self.rig.stream(presented);
+            self.rig.settle();
+        } else {
+            self.rig.stream(presented);
+            self.rig.stall(self.pauses.heard_us);
+        }
+        self.rig.run(self.pauses.turn_us);
+        self.turns(then);
+    }
+
+    /// Every command that carries a position, for one place of the picture. The window uses the
+    /// transform of the snapshot. If there is none, a broken window sends the place as it is.
+    fn positions(&mut self, place: (f64, f64)) -> Vec<(Option<u64>, ControlCommand)> {
+        let snapshot = self.rig.state().geometry().copied();
+        let transform = snapshot.and_then(|snapshot| snapshot.transform());
+        let at = transform.map_or_else(
+            || NormalizedPoint {
+                x: place.0,
+                y: place.1,
+            },
+            |transform| {
+                let content = transform.content();
+                let point = PhysicalPoint {
+                    x_px: content.left() + place.0 * content.width(),
+                    y_px: content.top() + place.1 * content.height(),
+                };
+                transform.physical_to_device(point).expect("inside")
+            },
+        );
+        let contact = |phase, offset_ms| Contact {
+            id: 0,
+            point: at,
+            phase,
+            offset_ms,
+        };
+        let first = self.gesture;
+        self.gesture += 4;
+        let touch = |phase| ControlCommand::Touch {
+            gesture_id: first,
+            contact: contact(phase, 0),
+        };
+        let swipe = ControlCommand::Swipe {
+            from: at,
+            to: at,
+            duration_ms: 50,
+        };
+        let long_press = ControlCommand::LongPress {
+            at,
+            duration_ms: 50,
+        };
+        let multi_touch = ControlCommand::MultiTouch {
+            contacts: vec![contact(Phase::Down, 0), contact(Phase::Up, 20)],
+        };
+        vec![
+            (None, ControlCommand::Tap { at }),
+            (None, scroll(Some(at))),
+            (Some(first), touch(Phase::Down)),
+            (Some(first), touch(Phase::Move)),
+            (Some(first), touch(Phase::Up)),
+            (Some(first + 1), swipe),
+            (Some(first + 2), long_press),
+            (Some(first + 3), multi_touch),
+        ]
+    }
+
+    fn received(&self) -> usize {
+        self.rig.phone().received().len()
+    }
+
+    /// No position reaches the backend, whatever the window sends.
+    #[track_caller]
+    fn sends_no_position(&mut self, context: &str) {
+        let context = format!("{:?}, {context}", self.mode);
+        for place in POINTS {
+            for (gesture, command) in self.positions(place) {
+                let (executions, received) = (self.rig.executions(), self.received());
+                let state = self.rig.state();
+                let has_transform = state.geometry().is_some_and(|g| g.transform().is_some());
+                let mut envelope = self.rig.envelope(gesture, command.clone());
+                envelope.sequence = u64::MAX; // The state numbers a command only when it sends it.
+                let gate = admit(&state, &envelope, self.rig.now());
+                let is_admitted = !matches!(gate, Err(Refusal::GateClosed(_)));
+                let input = self.rig.give(gesture, command.clone());
+                self.rig.run(MS);
+                let outcome = self.rig.outcome(input);
+                let is_sent = !matches!(
+                    outcome,
+                    Some(CommandOutcome::NotSent(Refusal::GateClosed(_)))
+                );
+                let is_executed = self.rig.executions() > executions;
+                let has_arrived = self.received() > received;
+                assert_eq!(
+                    (
+                        has_transform,
+                        is_admitted,
+                        is_sent,
+                        is_executed,
+                        has_arrived
+                    ),
+                    (false, false, false, false, false),
+                    "{context}: transform, gate, result, execute, backend for {command:?}"
+                );
+            }
+        }
+        assert!(!self.rig.is_open(), "{context}");
+        assert!(self.rig.has(ClosingCause::GeometryPending), "{context}");
+    }
+
+    /// New commands arrive where the user points, each one once, and nothing else arrives.
+    #[track_caller]
+    fn sends_every_position(&mut self, context: &str) {
+        let context = format!("{:?}, {context}", self.mode);
+        assert_eq!(self.phone, self.shown, "{context}: the test itself");
+        assert!(self.rig.is_open(), "{context}");
+        for place in POINTS {
+            let expected = on_the_phone(place, self.shown);
+            for (gesture, command) in self.positions(place) {
+                let received = self.received();
+                self.rig.begin(gesture, command.clone());
+                self.rig.run(60 * MS); // It ends before the next one.
+                let arrived = self.rig.phone().received().split_off(received);
+                assert_eq!(arrived.len(), 1, "{context}: {command:?}");
+                for at in places(&arrived[0].command) {
+                    let is_right =
+                        (at.x - expected.x).abs() < 1e-9 && (at.y - expected.y).abs() < 1e-9;
+                    assert!(is_right, "{context}: {command:?} at a wrong place");
+                }
+            }
+        }
+    }
+
+    /// Nothing was sent before the picture of the phone came. That picture opens input, and nothing
+    /// that was refused before is sent then.
+    #[track_caller]
+    fn needs_the_next_picture(&mut self, context: &str) {
+        self.sends_no_position(context);
+        let received = self.received();
+        self.shows_a_picture();
+        self.rig.run(S);
+        assert_eq!(self.received(), received, "{context}: an old command");
+        self.sends_every_position(context);
+    }
+}
+
+/// All the places of a command.
+fn places(command: &ControlCommand) -> Vec<NormalizedPoint> {
+    match command {
+        ControlCommand::Tap { at } | ControlCommand::LongPress { at, .. } => vec![*at],
+        ControlCommand::Swipe { from, to, .. } => vec![*from, *to],
+        ControlCommand::MultiTouch { contacts } => contacts.iter().map(|c| c.point).collect(),
+        ControlCommand::Touch { contact, .. } => vec![contact.point],
+        ControlCommand::Scroll { at, .. } => vec![at.expect("a place")],
+        other => panic!("{other:?} has no place"),
+    }
+}
+
+/// The finding. The picture shows one landscape direction, and the phone has the other one. The
+/// answers of the phone agree with each other, for a minute and through 60 checks, and the picture
+/// is still wrong.
+#[test]
+fn a_half_turn_that_nobody_reports_sends_no_position() {
+    for mode in WITH_POSITIONS {
+        for (first, then) in [
+            (LandscapeLeft, LandscapeRight),
+            (LandscapeRight, LandscapeLeft),
+        ] {
+            for hears in ORDERS {
+                for wait_us in WAITS {
+                    let mut scene = Scene::new(mode);
+                    let checks = scene.rig.calls(Method::Health);
+                    scene.turns_once_or_twice(first, then, hears);
+                    scene.rig.run(wait_us);
+                    let checks = scene.rig.calls(Method::Health) - checks;
+                    assert!(wait_us < 60 * S || checks >= 59, "{checks} checks");
+                    let context = format!("{first:?}, {then:?}, {hears:?}, {wait_us} us");
+                    scene.needs_the_next_picture(&context);
+                }
+            }
+        }
+    }
+}
+
+/// It does not depend on how long anything takes.
+#[test]
+fn no_pause_makes_the_old_picture_right() {
+    for mode in WITH_POSITIONS {
+        for (first, then) in [
+            (LandscapeLeft, LandscapeRight),
+            (LandscapeRight, LandscapeLeft),
+        ] {
+            for picture_us in [1, 60 * MS, 500 * MS] {
+                for heard_us in [1, 49 * MS, 51 * MS, 400 * MS] {
+                    for turn_us in [0, 25 * MS, 49 * MS] {
+                        for hears in [Hears::AtOnce, Hears::ReportFirst(0)] {
+                            let mut scene = Scene::new(mode);
+                            scene.pauses = Pauses {
+                                picture_us,
+                                heard_us,
+                                turn_us,
+                            };
+                            let context = format!("{first:?}, {hears:?}, {:?}", scene.pauses);
+                            scene.turns_once_or_twice(first, then, hears);
+                            scene.rig.run(S);
+                            scene.needs_the_next_picture(&context);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Why the next tests keep input closed after a turn in which nothing was hidden. Everything that
+/// the actor and the reducer get is the same in both stories, at the same microsecond: the report
+/// with its time, the picture with its size, crop, revision and arrival, and every answer of the
+/// phone, as long as none of them was read between the two turns. So no rule can open input after the one and keep it closed after the other.
+#[test]
+fn one_turn_and_a_hidden_half_turn_look_the_same() {
+    for mode in WITH_POSITIONS {
+        for last in [LandscapeLeft, LandscapeRight] {
+            // The last order has an answer of the phone between the two turns.
+            for hears in &ORDERS[..3] {
+                let other = match last {
+                    LandscapeLeft => LandscapeRight,
+                    _ => LandscapeLeft,
+                };
+                let [one, two] = [last, other].map(|first| {
+                    let mut scene = Scene::new(mode);
+                    scene.turns_once_or_twice(first, last, *hears);
+                    scene.rig.run(60 * S);
+                    let stage = scene.rig.stage();
+                    let calls = stage.calls.clone();
+                    (stage.batches.clone(), stage.performed.clone(), calls)
+                });
+                let context = format!("{mode:?}, {last:?}, {hears:?}");
+                assert!(one.0.len() > 200, "{context}: a minute of events");
+                assert!(one.0 == two.0, "{context}: what the reducer hears");
+                assert!(one.1 == two.1, "{context}: what it asks for");
+                assert!(one.2 == two.2, "{context}: what the backend is asked");
+            }
+        }
+    }
+}
+
+/// The price: after a single turn, the one picture that arrived before the state heard of it gives
+/// no positions either. The next picture does.
+#[test]
+fn a_single_turn_waits_for_the_next_picture_too() {
+    for mode in WITH_POSITIONS {
+        for to in [LandscapeLeft, LandscapeRight] {
+            for hears in ORDERS {
+                for wait_us in WAITS {
+                    let mut scene = Scene::new(mode);
+                    scene.turns_once_or_twice(to, to, hears);
+                    scene.rig.run(wait_us);
+                    scene.needs_the_next_picture(&format!("{to:?}, {hears:?}, {wait_us} us"));
+                }
+            }
+        }
+    }
+}
+
+/// The other side: a picture that arrives after the state has heard of the turn opens input, with
+/// and without the hidden half turn, and every command arrives at the right place.
+#[test]
+fn a_picture_from_after_the_report_gives_positions() {
+    for mode in WITH_POSITIONS {
+        for first in [LandscapeLeft, LandscapeRight] {
+            for last in [LandscapeLeft, LandscapeRight] {
+                for hears in ORDERS {
+                    for (picture_us, wait_us) in [(1, S), (10 * MS, 300 * MS), (70 * MS, 60 * S)] {
+                        let mut scene = Scene::new(mode);
+                        scene.turns_once_or_twice(first, last, hears);
+                        scene.rig.run(picture_us);
+                        scene.shows_a_picture();
+                        scene.rig.run(wait_us);
+                        let context = format!("{first:?}, {last:?}, {hears:?}, {picture_us} us");
+                        scene.sends_every_position(&context);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One session, six turns. Each time, input is refused until a picture of the phone comes, and then
+/// new commands arrive. What was refused is never sent, also not rounds later.
+#[test]
+fn one_session_refuses_and_opens_again_and_again() {
+    for mode in WITH_POSITIONS {
+        let mut scene = Scene::new(mode);
+        scene.sends_every_position("before the first turn");
+        for (round, (first, last)) in [
+            (LandscapeLeft, LandscapeRight),
+            (Portrait, Orientation::PortraitUpsideDown),
+            (LandscapeRight, LandscapeRight),
+            (Portrait, Portrait),
+            (LandscapeRight, LandscapeLeft),
+            (Orientation::PortraitUpsideDown, Portrait),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            scene.turns_once_or_twice(first, last, Hears::AtOnce);
+            scene.rig.run(2 * S);
+            scene.needs_the_next_picture(&format!("turn {round}"));
+        }
+        let taps = POINTS.len() * scene.positions(POINTS[0]).len();
+        assert_eq!(scene.received(), 7 * taps, "{mode:?}: only what was sent");
+    }
+}
+
+/// The barrier begins again for another reason, or control connects again, before and after the
+/// phone was read. The picture on the screen does not become newer by that.
+#[test]
+fn a_barrier_that_begins_again_gives_no_position() {
+    type Restart = fn(&mut Scene);
+    let restarts: [(&str, Restart); 5] = [
+        ("the window is resized", |scene| {
+            let window = Some(area(800.0, 1_100.0));
+            scene.rig.ui(UiEvent::AreaChanged(window));
+        }),
+        ("another scaling", |scene| {
+            scene.rig.ui(UiEvent::DpiChanged(dpi(144)));
+        }),
+        ("the window was minimized", |scene| {
+            scene.rig.ui(UiEvent::AreaChanged(None));
+            scene.rig.run(3 * S);
+            let window = Some(area(800.0, 1_200.0));
+            scene.rig.ui(UiEvent::AreaChanged(window));
+        }),
+        ("control connects again", |scene| {
+            scene.rig.fault(Fault::Disconnect);
+            scene.rig.attempt(Subsystem::Control);
+        }),
+        ("the stream was not proven for a while", |scene| {
+            scene.rig.stage().probe_latency = None;
+            scene.rig.run(900 * MS);
+            assert!(scene.rig.has(ClosingCause::StreamStale));
+            scene.rig.stage().probe_latency = Some(20 * MS);
+        }),
+    ];
+    for mode in WITH_POSITIONS {
+        for (what, restart) in restarts {
+            for at_us in [10 * MS, 52 * MS, 300 * MS, 2_500 * MS] {
+                let mut scene = Scene::new(mode);
+                let first = (LandscapeLeft, LandscapeRight);
+                scene.turns_once_or_twice(first.0, first.1, Hears::AtOnce);
+                scene.rig.run(at_us);
+                restart(&mut scene);
+                scene.rig.run(5 * S);
+                scene.needs_the_next_picture(&format!("{what} after {at_us} us"));
+            }
+        }
+    }
+}
+
+/// A stream that proves nothing by itself needs three pictures (`Limited`). None of them counts that
+/// arrived before the state had heard of the turn, however many there were. After that, the third
+/// one opens input, and not the first one that makes three.
+#[test]
+fn a_stream_without_evidence_needs_three_pictures_from_after_the_report() {
+    for mode in WITH_POSITIONS {
+        for first in [LandscapeLeft, LandscapeRight] {
+            for last in [LandscapeLeft, LandscapeRight] {
+                for before in 1..=5 {
+                    let context = format!("{first:?}, {last:?}, {before} pictures");
+                    let mut scene = Scene::with(mode, NO_EVIDENCE);
+                    scene.turns_and_reports(first);
+                    for _ in 0..before {
+                        scene.rig.clock.advance_by(30 * MS);
+                        let frame = scene.draw();
+                        scene.rig.stream(StreamEvent::FramePresented(frame));
+                    }
+                    scene.rig.stall(5 * MS);
+                    scene.turns(last);
+                    scene.rig.run(80 * MS);
+                    scene.sends_no_position(&context);
+                    for _ in 0..2 {
+                        scene.shows_a_picture();
+                        scene.rig.run(30 * MS);
+                        scene.sends_no_position(&context);
+                    }
+                    scene.shows_a_picture();
+                    scene.rig.run(30 * MS);
+                    let received = scene.received();
+                    let tap = scene.positions(POINTS[0])[0].1.clone();
+                    scene.rig.begin(None, tap);
+                    let arrived = scene.rig.phone().received().split_off(received);
+                    let expected = on_the_phone(POINTS[0], last);
+                    let at = places(&arrived[0].command)[0];
+                    assert!((at.x - expected.x).abs() < 1e-9, "{context}");
+                    assert!((at.y - expected.y).abs() < 1e-9, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// What a closed gate still owes. The turn ends a drag and releases what is pressed, once, and the
+/// user can end the session. The picture has no say in any of it.
+#[test]
+fn releases_and_the_end_of_the_session_need_no_picture() {
+    for mode in WITH_POSITIONS {
+        for does_stop in [false, true] {
+            let mut scene = Scene::new(mode);
+            let (gesture, down) = if mode == CoordinateMode::Both {
+                (Some(1_000), button(true))
+            } else {
+                scene.positions(POINTS[0])[2].clone()
+            };
+            scene.rig.begin(gesture, down);
+            scene.rig.run(20 * MS);
+            assert_eq!(scene.rig.phone().pressed(), 1, "{mode:?}");
+            let releases = scene.rig.calls(Method::Release);
+            scene.turns_once_or_twice(LandscapeLeft, LandscapeRight, Hears::AtOnce);
+            scene.rig.run(10 * MS);
+            assert_eq!(scene.rig.calls(Method::Release), releases + 1, "{mode:?}");
+            assert_eq!(scene.rig.phone().pressed(), 0, "{mode:?}");
+            scene.rig.run(2 * S);
+            assert_eq!(scene.rig.calls(Method::Release), releases + 1, "{mode:?}");
+            if does_stop {
+                scene.rig.user(UserEvent::Stop);
+                scene.rig.run(3 * S);
+                assert!(!scene.rig.is_live(), "{mode:?}");
+                assert_eq!(scene.rig.calls(Method::Disconnect), 1, "{mode:?}");
+            } else {
+                scene.needs_the_next_picture("after a drag");
+            }
+        }
+    }
+}
+
+/// In `Both`, the gate knows one geometry for the whole backend, so relative input and keys wait for
+/// the same picture. They are refused and not sent later.
+#[test]
+fn relative_input_of_both_waits_for_the_same_picture() {
+    let mut scene = Scene::new(CoordinateMode::Both);
+    scene.turns_once_or_twice(LandscapeLeft, LandscapeRight, Hears::AtOnce);
+    scene.rig.run(4 * S);
+    let received = scene.received();
+    for (gesture, command) in [
+        (None, motion()),
+        (None, scroll(None)),
+        (None, key(true)),
+        (Some(1_000), button(true)),
+    ] {
+        let input = scene.rig.give(gesture, command.clone());
+        scene.rig.run(50 * MS);
+        let outcome = scene.rig.outcome(input);
+        let is_refused = matches!(outcome, Some(CommandOutcome::NotSent(_)));
+        assert!(is_refused, "{command:?} ended with {outcome:?}");
+    }
+    scene.shows_a_picture();
+    scene.rig.run(S);
+    assert_eq!(scene.received(), received, "nothing old is sent");
+    scene.rig.begin(None, motion());
+    assert_eq!(scene.received(), received + 1);
+}
+
+/// A backend without positions reads no direction, so nothing depends on which one it is. It may use
+/// the picture of the turn (ADR-0034), and it still refuses every position.
+#[test]
+fn a_relative_backend_opens_and_takes_no_position() {
+    for (first, last) in [
+        (LandscapeLeft, LandscapeLeft),
+        (LandscapeLeft, LandscapeRight),
+    ] {
+        let mut scene = Scene::new(CoordinateMode::Relative);
+        scene.turns_once_or_twice(first, last, Hears::AtOnce);
+        scene.rig.run(4 * S);
+        assert!(scene.rig.is_open());
+        let received = scene.received();
+        for place in POINTS {
+            for (gesture, command) in scene.positions(place) {
+                if matches!(command, ControlCommand::Scroll { .. }) {
+                    continue; // It ignores the place.
+                }
+                let input = scene.rig.give(gesture, command.clone());
+                scene.rig.run(50 * MS);
+                let outcome = scene.rig.outcome(input);
+                let is_refused = matches!(outcome, Some(CommandOutcome::NotSent(_)));
+                assert!(is_refused, "{command:?} ended with {outcome:?}");
+            }
+        }
+        assert_eq!(scene.received(), received);
+        scene.rig.begin(None, motion());
+        assert_eq!(scene.received(), received + 1);
+    }
+}

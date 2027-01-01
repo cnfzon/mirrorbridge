@@ -1622,6 +1622,12 @@ pub fn check_transition(
         return Ok(());
     }
     ensure(
+        old.control.gate != InputGate::Open
+            || new.control.gate == InputGate::Open
+            || after.release_owner().is_some(),
+        "whoever could press something owes a release after input closed",
+    )?;
+    ensure(
         new.control.state != ControlState::Ready
             || count(|e| matches!(e, Effect::Connect { .. } | Effect::Disconnect { .. })) == 0
             || new.lifecycle != SessionLifecycle::Running,

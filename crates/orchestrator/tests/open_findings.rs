@@ -1,9 +1,11 @@
 //! Open findings of the integration review of P1B-3 (`docs/phase-1b3-integration-review.md`).
 //!
 //! Every test asserts what the contract asks for or, where two rules disagree, what the review
-//! recommends. So **it fails today, on purpose**. All of them are ignored: they wait for a decision
-//! of the maintainer and are never counted as passed. A fix that follows the recommendation
-//! removes the `#[ignore]` of its test and changes nothing else in it.
+//! recommended. A correction removes the `#[ignore]` of its test and changes nothing else in it, and
+//! from then on the test runs with all the others.
+//!
+//! Whatever is still ignored **fails today, on purpose**. It waits for a decision of the maintainer
+//! and is never counted as passed.
 //!
 //! ```sh
 //! cargo test -p mirrorbridge-orchestrator --test open_findings --locked -- --ignored
@@ -150,7 +152,6 @@ fn cr_56_one_lost_answer_does_not_give_up_path_a() {
 /// new revision of the abilities. The specification (2.2, rule 5) forbids that to a backend, but
 /// the button is still down. ADR-0012 says that another backend cannot let go of it.
 #[test]
-#[ignore = "CR-57, waits for a decision of the maintainer"]
 fn cr_57_a_refusal_at_its_place_still_owes_the_release() {
     let mut sim = open_sim(CoordinateMode::Relative);
     sim.backend_us = None;

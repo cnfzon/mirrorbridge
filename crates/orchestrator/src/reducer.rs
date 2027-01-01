@@ -2108,6 +2108,16 @@ impl Step<'_> {
 
     // --- Cleanup ------------------------------------------------------------
 
+    /// Input was open and closes now. Every way on which that happens comes here, exactly once.
+    ///
+    /// Whoever pressed something is written down first, and only then anything can change about
+    /// the connection or the target. Otherwise the release of another phone could pay the debt of
+    /// this one (ADR-0012, CR-57).
+    fn end_input(&mut self) {
+        self.owe_release();
+        self.begin_cleanup();
+    }
+
     /// Starts a request, because the gate closed or a new connection opened.
     fn begin_cleanup(&mut self) {
         let control = &mut self.s.control;
@@ -2221,9 +2231,9 @@ impl Step<'_> {
         self.assign_causes();
         self.expire_commands();
         self.limit_command(moment);
-        if was_open && (!self.s.is_open() || self.needs_cleanup) {
-            self.owe_release();
-            self.begin_cleanup();
+        let has_ended = was_open && (!self.s.is_open() || self.needs_cleanup);
+        if has_ended {
+            self.end_input();
         }
         self.end_was_known();
         if self.is_running() {
@@ -2232,6 +2242,11 @@ impl Step<'_> {
         self.advance_recovery(moment);
         self.stop_if_exhausted();
         self.assign_causes();
+        if was_open && !has_ended && !self.s.is_open() {
+            // The last number of a counter was used up only now.
+            self.end_input();
+            self.assign_causes();
+        }
         if !was_open && self.s.is_open() {
             self.s.opened_us = self.core.now_us;
         }

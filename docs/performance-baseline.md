@@ -498,6 +498,6 @@ The allocations were counted with a throwaway allocator outside the repository, 
 | Bound | Limit | Most that was found |
 |---|---|---|
 | Events in the inbox | 82. It was 79, and each of the three sessions has one more place for the answer of the user. | 82, in a test |
-| Events of one batch | 92 | 89 |
+| Events of one batch | 92 | 89. 90 since [CR-70](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves), with the last report of a link that was closed. |
 | Doubts, obligations, questions and answers in work | One each | One each |
 | Deadlines of the recovery | 2 | 2 |

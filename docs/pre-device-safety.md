@@ -79,7 +79,9 @@ The first row changes "an end never waits" (ADR-0002, D4) and what goes before a
 | Orientation of the backend, tested in W4 | Yes, when it is read | Yes, when it is read | Yes, when it is read |
 | `GeometryChanged` | Yes, if it arrives | Yes, if it arrives | Yes, if it arrives |
 
-So between two reads only the event helps, and nobody promises that it arrives. Equal metrics never prove an equal direction.
+So between two reads only the event helps, and nobody promises that it arrives. Equal metrics never prove an equal direction. More reads with the same answer do not help either: if nothing had read the first direction, they all agree with the wrong one, for as long as no picture comes ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)).
+
+An event that arrived is not always **heard**. While the user leaves a link, it is since [CR-70](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves). During a `connect()` that does not succeed, it is still lost ([KI-65](known-issues.md)).
 
 **Situations to test,** each with a tap at a corner, in the middle and at 25% and 75%, in the three modes:
 
@@ -95,8 +97,9 @@ So between two reads only the event helps, and nobody promises that it arrives. 
 | 8 | Same metrics, other direction | Never accepted as "unchanged" |
 | 9 | Turn between the last read and `execute`, and during `execute` | **Cannot be excluded by any read.** The remaining risk has to be measured and stated. |
 | 10 | Turn back within one interval of the checks | No wrong position, or stated as remaining risk |
+| 11 | Turn with a report while a link closes, or while `connect()` runs and then fails | No position is sent with the picture from before it. The second part fails today (KI-65). |
 
-**Condition for real input at a position.** All of these: the backend reads the orientation, W4 passed for this orientation, the backend reports `GeometryChanged`, and a test shows how late the report is. The time between a turn and its report is the time in which a position can be wrong.
+**Condition for real input at a position.** All of these: the backend reads the orientation, W4 passed for this orientation, the backend reports `GeometryChanged`, and a test shows how late the report is, and KI-65 is fixed. The time between a turn and its report is the time in which a position can be wrong.
 
 **Without that proof:**
 

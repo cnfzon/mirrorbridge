@@ -55,7 +55,7 @@ Some changes do not alter the picture of the phone. The barrier may then complet
 |---|---|
 | 1 | The acknowledgement names the current session, stream epoch, control epoch and geometry epoch. |
 | 2 | Its frame is complete, `Valid`, and from the current stream epoch and geometry revision. It is the requested frame or a newer one, because the UI may already show a newer one on a moving picture. |
-| 3 | If any change since the last commit needed a new frame, the frame was received after that change. **A later resize, DPI change or reconnect does not remove this requirement.** |
+| 3 | If any change since the last commit needed a new frame, the frame was received after that change. It counts as "after" only if it arrived after the state had heard of the change ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). **A later resize, DPI change or reconnect does not remove this requirement.** |
 | 4 | The stream eligibility is `Full`. `Limited` keeps the rule of three new frames (ADR-0002, point 9). |
 | 5 | The viewport can hold the picture. A minimized window cannot. |
 | 6 | In a mode that needs a transform: metrics from the current control epoch, and two equal orientation readings taken after the change, one before and one after the presentation (ADR-0005, checks 2 and 5). `Unknown` stays `Ambiguous`. |
@@ -120,7 +120,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 
 | Error of `release_all()` | Control state | Reconnect |
 |---|---|---|
-| `Timeout`, `Transient`, `TransportLost`, `Cancelled`, `Internal` | `Recovering` | Needed |
+| `Timeout`, `Transient`, `TransportLost`, `Cancelled`, `Internal` | `Recovering` | Needed. Exception since 2027-01-01: if the phone is locked for certain and the connection will report the unlock, `Timeout`, `Transient` and `Cancelled` wait for it on the same connection ([ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md)). |
 | Kinds that `release_all()` cannot cause, such as `InvalidArgument` | `Recovering`, reported as an internal defect | Needed |
 | `DeviceLocked` | `Recovering`, reason "waiting for unlock" | Needed after the unlock. Waiting uses no attempt. |
 | `AuthExpired` | `Unauthorized` | None. The user authorizes again. |
@@ -134,6 +134,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 | 1 | `Ready`, gate open | Invalidation | `Ready` | Added | Same | P1B-2 |
 | 2 | Cleanup pending | Success of the newest attempt | `Ready` | Removed | Same | P1B-2 |
 | 3 | Cleanup pending | Failure, reconnect allowed | `Recovering`, one reconnect needed | Stays | **Same** | P1B-2 |
+| 3a | Cleanup pending, the phone is locked for certain | `Timeout`, `Transient` or `Cancelled` | `Recovering`, waits for the unlock on the same connection. After it: the same request, its next attempt, then a check. At most two repetitions for each connection. | Stays | Same | P1B-3, ADR-0031 |
 | 4 | Cleanup pending | Failure, reconnect not allowed | As in the table above | Stays | Same | P1B-2 |
 | 5 | Reconnect needed | Another failure signal of the same connection | No change, still one reconnect | Stays | Same | P1B-2 |
 | 6 | Reconnect needed | Delay, window and cooldown have passed | `Recovering`, new control epoch | Stays | **+1** | P1B-3 |
@@ -143,6 +144,7 @@ After an exit, a crash or a reboot, the doubt is lost, and a second instance of 
 | 10 | Tenth start failed | — | `Failed` until the user retries | Stays | — | P1B-3 |
 | 11 | Any | Result of an older session, epoch, ID or attempt | No change, counted as `REC-002` | Stays | Same | P1B-2 |
 | 12 | In doubt | The first cleanup fails | Unchanged. ADR-0004 decides when the connection is rebuilt, and that start counts once. | Stays | Same | P1B-3 |
+| 12a | In doubt, and the end was reported on this connection | The release after the report fails with `Timeout`, `Transient`, `Cancelled` or `DeviceLocked` | Unchanged. After a new good check or a reported unlock: the same request, its next attempt, then a check. At most two repetitions for each connection, together with row 3a. | Stays | Same | P1B-3, ADR-0033 |
 
 P1B-2 only records that one reconnect is needed. The scheduler of P1B-3 starts it, and the start is the only place that increases `n`. Without the scheduler, control simply stays closed.
 

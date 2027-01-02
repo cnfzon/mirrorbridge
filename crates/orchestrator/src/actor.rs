@@ -67,10 +67,11 @@ const MAX_LOOKS: u8 = 4;
 /// Turns without a pause. After that, the actor wakes itself and lets others run.
 const MAX_TURNS: u32 = 8;
 /// Results that can wait for one turn. After a turn, a receiver was started late, a command in
-/// its place can go back without a start, and the running call can be given up. Nothing new
-/// begins before the next turn has taken all three. Otherwise there is only one: a call that
-/// ended, or one that nobody can make any more.
-const MAX_ANSWERS: usize = 3;
+/// its place can go back without a start, and the running call can be given up. If that closes the
+/// link, the last report of its channel is a fourth one. Nothing new begins before the next turn
+/// has taken all of them. Otherwise there are at most two: a call that ended, or one that nobody
+/// can make any more, and that report.
+const MAX_ANSWERS: usize = 4;
 /// The most that one turn can collect: the inbox, one command, one read of the channel, the
 /// results, the stop that follows the last sender, and the time. The rest up to the limit
 /// of a batch is a reserve.
@@ -178,6 +179,7 @@ impl<C: Clock, T: Timer, P: Ports> Actor<C, T, P> {
                 check: None,
                 link: None,
                 may_hold_link: false,
+                is_broken: false,
                 answers: Vec::new(),
                 batch: Vec::new(),
                 turns: 0,
@@ -273,8 +275,6 @@ struct Current {
     longest_us: Option<u64>,
     /// The state gave up on the command.
     is_dropped: bool,
-    /// The backend did not even close its link in time. It is not used again.
-    is_broken: bool,
 }
 
 /// A health check that has ended, while its metrics are read.
@@ -303,6 +303,10 @@ struct Core<C, T, P> {
     link: Option<Link>,
     /// The backend was called to connect, and nobody has closed that since.
     may_hold_link: bool,
+    /// The backend did not close its link: it returned an error, or nothing in time. Nobody knows
+    /// what it still holds, so its object goes as soon as the call is gone, and the next
+    /// connection gets a new one. That is no proof that the phone released anything (ADR-0030).
+    is_broken: bool,
 
     /// Results of calls that the state does not know yet. They come before anything new
     /// starts.
@@ -811,7 +815,6 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             until_us,
             longest_us: longest.and_then(|(_, longest_us)| longest_us),
             is_dropped: false,
-            is_broken: false,
         });
         command
     }
@@ -858,9 +861,7 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             }
             Purpose::Disconnect { .. } => {
                 self.disconnected(purpose);
-                if let Some(current) = &mut self.current {
-                    current.is_broken = true;
-                }
+                self.is_broken = true;
             }
             // The backend may hold half a link. The state closes it after a timeout, and whatever
             // else ends the attempt comes with a disconnect.
@@ -891,7 +892,8 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
 
     /// The future of the call is gone. Returns whether the backend has to go too.
     fn end(&mut self) -> bool {
-        self.current.take().is_some_and(|current| current.is_broken)
+        self.current = None;
+        std::mem::take(&mut self.is_broken)
     }
 
     /// The call returned by itself.
@@ -901,7 +903,10 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
             (Purpose::Release { .. }, Answer::Released(result)) => {
                 self.released(purpose, began_us, result);
             }
-            (Purpose::Disconnect { .. }, Answer::Disconnected) => self.disconnected(purpose),
+            (Purpose::Disconnect { .. }, Answer::Disconnected(result)) => {
+                self.is_broken = result.is_err();
+                self.disconnected(purpose);
+            }
             (Purpose::Connect { link, .. }, Answer::Connected(Ok(connection))) => {
                 let Connection {
                     capabilities,
@@ -1098,7 +1103,14 @@ impl<C: Clock, T: Timer, P: Ports> Core<C, T, P> {
     fn disconnected(&mut self, purpose: Purpose) {
         self.link = None;
         self.may_hold_link = false;
-        self.events = None;
+        // Nobody has read what the backend reported in the last moment of the call. The next
+        // connection sees the same phone, so a turn counts for it too.
+        if let Some((link, mut events)) = self.events.take() {
+            let snapshot = events.read();
+            if snapshot.last_sequence != self.seen_sequence {
+                self.answers.push(observed(link, snapshot));
+            }
+        }
         if let Purpose::Disconnect { link } = purpose {
             self.answers.push(control(link, ControlEvent::Disconnected));
         }
@@ -1218,7 +1230,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use mirrorbridge_contracts::{BackendKind, ControlCommand};
+    use mirrorbridge_contracts::{BackendEventKind, BackendKind, ControlCommand};
 
     use super::*;
     use crate::event::{SenderAppearance, StreamEvent};
@@ -1325,7 +1337,46 @@ mod tests {
         assert!(core.places.is_empty());
     }
 
-    /// Whatever the old connection still reports is of no use (ADR-0004, point 6).
+    /// The state hears what the backend reported in the last moment of a link, and once (CR-70). It
+    /// does not matter whether `disconnect()` has answered or nobody waits for it any more.
+    #[test]
+    fn a_link_that_is_closed_has_a_last_word() {
+        for (was_read, hangs) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_sender, mut core) = core();
+            let (events, receiver) = mirrorbridge_control::backend_events(7, 3);
+            core.events = Some(((7, 3), receiver));
+            events.send(BackendEventKind::GeometryChanged, 5);
+            if was_read {
+                core.read_channel(&mut Vec::new());
+            }
+            let purpose = Purpose::Disconnect { link: (7, 3) };
+            if hangs {
+                core.may_hold_link = true;
+                core.begin(purpose, None);
+                core.current.as_mut().expect("it runs").until_us = 0;
+                assert!(core.gives_up());
+            } else {
+                core.disconnected(purpose);
+            }
+            let closed = control((7, 3), ControlEvent::Disconnected);
+            assert_eq!(core.answers.last(), Some(&closed));
+            let news = core.answers.iter().filter_map(|answer| match answer {
+                Event::Control {
+                    event: ControlEvent::Observed(snapshot),
+                    ..
+                } => Some(snapshot.geometry.new_events),
+                _ => None,
+            });
+            assert_eq!(
+                news.collect::<Vec<_>>(),
+                if was_read { vec![] } else { vec![1] }
+            );
+            assert!(core.events.is_none());
+        }
+    }
+
+    /// Before a new connection begins, the link of the old one is closed, and its last report was
+    /// read. Whatever comes after that has no number that still counts (ADR-0004, point 6).
     #[test]
     fn a_new_connection_gives_up_the_old_channel() {
         let (_sender, mut core) = core();
@@ -1487,7 +1538,7 @@ mod tests {
     }
 
     /// The largest batch, built and not only calculated: the full inbox, one command, one read
-    /// of the channel, three results, the stop after the last sender, and a deadline that passed.
+    /// of the channel, four results, the stop after the last sender, and a deadline that passed.
     #[test]
     fn the_largest_batch_is_smaller_than_the_limit() {
         let (sender, inbox) = crate::inbox::tests::crowded();
@@ -1523,13 +1574,13 @@ mod tests {
         events.report_lost(1);
         core.events = Some(((1, 1), receiver));
         core.answers
-            .extend([receiver_started(1), not_sent(1), not_sent(2)]);
+            .extend([receiver_started(1), not_sent(1), not_sent(2), not_sent(3)]);
         drop(sender);
         assert!(core.is_ready(&mut Context::from_waker(Waker::noop())));
         let batch = core.collect();
         core.turn(batch);
         assert_eq!(core.ports.1, [MOST_EVENTS]);
-        assert_eq!(MOST_EVENTS, 89);
+        assert_eq!(MOST_EVENTS, 90);
         assert!(core.state.live_session().is_some(), "the new one waits");
     }
 

@@ -100,7 +100,8 @@ pub enum Obstacle {
     Locked,
     /// A release or a check of the connection has not ended.
     Checking,
-    /// The backend that pressed it could not release it. Its next connection tries again.
+    /// The backend that pressed it could not release it. It tries again later, on this connection or
+    /// on its next one.
     ReleaseFailed,
     /// No iPhone sends a picture.
     NoPicture,
@@ -137,6 +138,11 @@ pub struct RecoveryStatus {
     /// It is a chance and no promise. The backend may never report it, or another report may
     /// have taken its place before anybody read it (ADR-0004, point 7).
     pub hears_end: bool,
+    /// The end was reported on this connection, and the release that has to follow has not worked.
+    /// It runs, it waits for its next attempt, or its attempts are used up, see
+    /// [`doubt`](Self::doubt). Like `hears_end`, this is lost with the connection, and the two are
+    /// never true together.
+    pub awaits_release_after_end: bool,
     /// What the user is asked now.
     pub question: Option<RecoveryQuestion>,
 }
@@ -345,6 +351,15 @@ impl Recovery {
             is_users && clearing.released_us.is_some_and(|at_us| began_us >= at_us)
         })
     }
+
+    /// Only a good check is missing for path A: the end was reported on this connection, and the
+    /// release after that has worked. Then this connection is worth more than any other one
+    /// (ADR-0028 and ADR-0032).
+    pub fn completes_path_a(&self) -> bool {
+        self.clearing.is_some_and(|clearing| {
+            clearing.doubt == Some(Path::ReportedEnd) && clearing.released_us.is_some()
+        })
+    }
 }
 
 /// The doubt began on the connection that exists now, so only this one can report its end.
@@ -365,6 +380,18 @@ pub(crate) fn hears_end(core: &Core, s: &Session) -> bool {
         && control.reports_events
         && control.can_be_checked()
         && !core.exhausted
+}
+
+/// The end was reported on this connection, and the release after it has not worked yet. Nothing
+/// else is missing for path A but a check after that release (ADR-0033).
+pub(crate) fn awaits_release_after_end(core: &Core, s: &Session) -> bool {
+    proof(core, s) == Some(Path::ReportedEnd) && !s.recovery.completes_path_a()
+}
+
+/// That release has failed, and its next attempt comes by itself: with the next good check, or with
+/// the unlock. If the backend asked to wait for longer, the user can be faster.
+fn repeats_soon(core: &Core, s: &Session) -> bool {
+    awaits_release_after_end(core, s) && s.control.repeats.is_soon(core.now_us)
 }
 
 /// The operation in doubt cannot reach a new connection to this target (path B). Both ends need
@@ -462,6 +489,14 @@ pub(crate) fn way_of_doubt(core: &Core, session: Option<&Session>) -> Option<Way
     if let Some(path) = s.recovery.clearing.and_then(|clearing| clearing.doubt) {
         return Some(Way::InProgress(path));
     }
+    let is_repeating = awaits_release_after_end(core, s) && s.cleanup.is_calling();
+    if is_repeating || repeats_soon(core, s) {
+        return Some(if s.control.locked && !is_repeating {
+            Way::Unavailable(Obstacle::Locked)
+        } else {
+            Way::InProgress(Path::ReportedEnd)
+        });
+    }
     if is_original(core, s) && core.now_us < doubt.waits_until_us() {
         return Some(Way::Unavailable(Obstacle::WaitsForEnd));
     }
@@ -499,7 +534,7 @@ pub(crate) fn way_of_release(core: &Core, session: Option<&Session>) -> Option<W
     let obstacle = obstacle(core, s);
     if obligation.origin.is_same(origin) {
         // Its own backend releases it. That is better evidence than what anybody says.
-        if s.cleanup.is_calling() {
+        if s.cleanup.is_calling() || (repeats_soon(core, s) && !s.control.locked) {
             return Some(Way::InProgress(Path::Release));
         }
         // Nobody asks the user about it, so neither a picture nor a look at it would help.

@@ -183,6 +183,10 @@ impl Step<'_> {
         let clearing = &mut self.s.recovery.clearing;
         if let Some(path) = proof {
             clearing.get_or_insert_default().doubt = Some(path);
+            // A repetition comes long after the report, and the check that it asked for has ended.
+            if path == Path::ReportedEnd {
+                self.s.control.need_proof();
+            }
         }
         if let Some(clearing) = clearing {
             clearing.released_us = Some(now_us);

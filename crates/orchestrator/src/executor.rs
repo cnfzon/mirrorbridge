@@ -9,7 +9,7 @@
 //! | Call | Its place is cleared by | It is given up when | The state hears |
 //! |---|---|---|---|
 //! | Release | A newer release | 1,000 ms passed, its link has to close or is gone | `CleanupFinished` |
-//! | Disconnect | A newer disconnect | 800 ms passed | `Disconnected`, at once if nobody called `connect` since the last one |
+//! | Disconnect | A newer disconnect | 800 ms passed | The last report of the link if nobody has read it, then `Disconnected`, at once if nobody called `connect` since the last one |
 //! | Connect | A newer connect, a disconnect, a stop | 5,000 ms passed, or one of these | `Connected`; `ConnectFailed` if it failed by itself or in time; `ConnectWithheld` if it was not made (CR-54) |
 //! | Execute | `DropCommand`, closed input, news before the start | `DropCommand` | `CommandFinished`, always |
 //! | Reads | A newer read, a new link, a stop | 1,500 ms passed, any other call waits, or its link is gone | The reading or an error; nothing if it begins again or its link is gone |
@@ -246,8 +246,9 @@ pub(crate) struct Connection {
 /// What a call returned.
 pub(crate) enum Answer {
     Released(Result<(), Failure>),
-    /// Whether it worked or not, the link is not used again.
-    Disconnected,
+    /// Whether it worked or not, the link is not used again. If it did not, neither is the backend
+    /// object (ADR-0030).
+    Disconnected(Result<(), Failure>),
     Connected(Result<Connection, Failure>),
     Executed(Result<CommandAck, ControlError>),
     /// Boxed, because the abilities are large.
@@ -271,8 +272,8 @@ pub(crate) async fn perform(
             Answer::Released(result.map_err(|error| Failure::from(&error)))
         }
         Purpose::Disconnect { .. } => {
-            let _ = backend.disconnect().await;
-            Answer::Disconnected
+            let result = backend.disconnect().await;
+            Answer::Disconnected(result.map_err(|error| Failure::from(&error)))
         }
         Purpose::Connect { link, .. } => {
             let context = ConnectContext {

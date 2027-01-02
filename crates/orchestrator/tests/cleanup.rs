@@ -451,7 +451,7 @@ fn p1b2_p08_01_the_kind_of_a_failed_cleanup_decides_what_follows() {
 }
 
 /// The heartbeat itself belongs to P1B-3. Here, a failed read of the state stands
-/// for it.
+/// for it. The backend reports the end of the link, or only its channel ends (ADR-0030).
 #[test]
 fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
     let orders = [
@@ -462,8 +462,9 @@ fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
         [2, 0, 1],
         [2, 1, 0],
     ];
-    for reading in [false, true] {
+    for (reading, is_reported) in [(false, true), (false, false), (true, true), (true, false)] {
         for order in orders {
+            let context = format!("reading: {reading}, reported: {is_reported}, {order:?}");
             let mut sim = pending();
             let sequence_before = sim.sequence;
             if reading {
@@ -492,7 +493,11 @@ fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
                         });
                     }
                     _ => {
-                        let mut ended = snapshot(&sim, &[]);
+                        let events: &[_] = match is_reported {
+                            true => &[BackendEventKind::Disconnected],
+                            false => &[],
+                        };
+                        let mut ended = snapshot(&sim, events);
                         ended.closed = true;
                         sim.observe(ended);
                     }
@@ -500,16 +505,16 @@ fn p1b2_p08_02_several_failure_signals_ask_for_one_reconnect() {
                 needed.extend(sim.state.needed_attempt(Subsystem::Control));
             }
             needed.dedup();
-            assert_eq!(needed.len(), 1, "reading: {reading}, {order:?}");
+            assert_eq!(needed.len(), 1, "{context}");
             assert_eq!(sim.view().control.state, ControlState::Recovering);
             assert_eq!(sim.state.automatic_starts(Subsystem::Control), 0);
             assert_eq!(sim.sequence, sequence_before);
             let closes = |e: &Effect| matches!(e, Effect::Disconnect { .. });
-            // A link that is gone already needs no request.
+            // A link that is reported as gone already needs no request. Any other is closed once.
             let place = |signal| order.iter().position(|s| *s == signal);
             let ends = if reading { place(1) } else { place(0) };
-            let is_open_yet = usize::from(ends < place(2));
-            assert_eq!(sim.count(closes), is_open_yet, "{reading} {order:?}");
+            let is_open_yet = usize::from(!is_reported || ends < place(2));
+            assert_eq!(sim.count(closes), is_open_yet, "{context}");
             assert_eq!(sim.log.len(), is_open_yet, "nothing is sent: {:?}", sim.log);
         }
     }

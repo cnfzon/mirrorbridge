@@ -98,6 +98,7 @@ mod pace;
 mod queue;
 mod recovery;
 mod reducer;
+mod repeat;
 mod retry;
 mod session;
 mod state;

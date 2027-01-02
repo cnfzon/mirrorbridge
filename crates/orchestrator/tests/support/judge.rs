@@ -1,4 +1,4 @@
-//! What ADR-0006, ADR-0014 and ADR-0024 to ADR-0027 demand, written down a second time.
+//! What ADR-0006, ADR-0014, ADR-0024 to ADR-0027 and ADR-0031 demand, written down a second time.
 //!
 //! A judge hears what happened and sees the effects. It calculates when the next automatic
 //! start has to come, to the microsecond, and refuses every other one. It uses no code and no
@@ -71,6 +71,7 @@ pub enum Fact {
     LinkClosed,
     CommandEnded,
     /// The time that the report has.
+    Locked(u64),
     Unlocked(u64),
     EventsLost,
     AuthorizationLost,
@@ -120,8 +121,25 @@ struct Wait {
     hinted: Option<u64>,
 }
 
+/// A release failed on a phone that is locked for certain, and the connection stays for the next
+/// attempt (ADR-0031).
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    failed: u64,
+    /// For the next start, if the connection ends before the next attempt.
+    pace: Option<Pace>,
+    hinted: Option<u64>,
+    /// The phone is not locked any more.
+    is_allowed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Connection {
+    /// When this connection said that the phone is locked, if no event is missing since then.
+    locked: Option<u64>,
+    hold: Option<Hold>,
+    /// The releases that it repeated since the last one that worked.
+    repeats: u32,
     /// The first release has not returned.
     is_new: bool,
     has_released: bool,
@@ -171,6 +189,11 @@ pub struct ControlJudge {
     /// The last reported unlock, and the last report that events are missing.
     unlocked: Option<u64>,
     lost: Option<u64>,
+    /// An unlock from then on ends the lock that is known.
+    lock_ends_from: Option<u64>,
+    /// How often a release waited for the unlock, and how often it was repeated after it.
+    pub holds: u32,
+    pub repeated: u32,
     /// The epoch of the link that the backend holds.
     link: Option<u64>,
     in_doubt: bool,
@@ -210,6 +233,9 @@ impl ControlJudge {
             release_began: None,
             unlocked: None,
             lost: None,
+            lock_ends_from: None,
+            holds: 0,
+            repeated: 0,
             link: None,
             in_doubt: false,
             is_commanding: false,
@@ -362,9 +388,99 @@ impl ControlJudge {
         }
     }
 
-    /// A check that began then says so. It counts like a report.
+    /// The release waits for the unlock on its own connection. An attempt has its result, and the
+    /// wait costs nothing more.
+    fn hold(&mut self, now: u64, hint: Option<u64>) {
+        self.charge(now);
+        self.clock = None;
+        self.holds += 1;
+        let pace = Pace {
+            until: now + 30 * S,
+            called: self.release_began.unwrap_or(now),
+        };
+        if let Some(connection) = &mut self.connection {
+            connection.hold = Some(Hold {
+                failed: now,
+                pace: Some(pace),
+                hinted: wait_end(now, hint),
+                is_allowed: false,
+            });
+        }
+    }
+
+    /// Something shows that the phone is not locked any more, or that it is locked again.
+    fn allow(&mut self, now: u64, is_allowed: bool) {
+        let connection = self.connection.as_mut();
+        let Some(hold) = connection.and_then(|connection| connection.hold.as_mut()) else {
+            return;
+        };
+        hold.is_allowed = is_allowed;
+        if !is_allowed {
+            self.clock = None;
+        } else if !self.refusals.is_empty() {
+            self.clock.get_or_insert(now);
+        }
+    }
+
+    /// The connection ends during such a wait, or nobody would hear of the unlock any more.
+    fn end_hold(&mut self, now: u64, failed: u64, hint: Option<u64>) {
+        let hold = self.connection.take().and_then(|own| own.hold);
+        if hold.is_some() && !self.refusals.is_empty() {
+            self.clock.get_or_insert(now);
+        }
+        let hinted = hint.max(hold.and_then(|hold| hold.hinted));
+        self.fail(now, failed, hinted, hold.and_then(|hold| hold.pace));
+    }
+
+    /// The phone was unlocked then. That ends the pace of a call that had begun before, whether
+    /// anybody still waited for it or not.
+    fn end_pace(&mut self, at: u64) {
+        let hold = self.connection.as_mut().and_then(|own| own.hold.as_mut());
+        let hold = hold.map(|hold| &mut hold.pace);
+        for pace in hold
+            .into_iter()
+            .chain(self.rest.as_mut().map(|rest| &mut rest.pace))
+        {
+            pace.take_if(|pace| at >= pace.called);
+        }
+    }
+
+    fn is_locked_for_certain(&self) -> bool {
+        let locked = self.connection.as_ref().and_then(|own| own.locked);
+        let is_newer = |at| self.unlocked.is_none_or(|unlocked| unlocked < at);
+        self.reports_events && self.is_locked && locked.is_some_and(is_newer)
+    }
+
+    /// The good answer to a check that began then. It counts like a report.
     pub fn phone_was_unlocked(&mut self, began: u64) {
         self.unlocked = self.unlocked.max(Some(began));
+        if !self.is_locked {
+            self.lock_ends_from = None;
+            self.end_pace(began);
+        }
+    }
+
+    /// The check that control waited for began then, and the phone was locked.
+    pub fn phone_was_locked(&mut self, now: u64, began: u64) {
+        self.lock_ends_from = self.lock_ends_from.max(Some(now + 1));
+        if let Some(connection) = &mut self.connection {
+            connection.locked = connection.locked.max(Some(began));
+        }
+        self.allow(now, false);
+    }
+
+    /// A good check has answered during the wait. What follows from it?
+    pub fn was_checked(&mut self, now: u64, began: u64) {
+        let hold = self.connection.as_ref().and_then(|own| own.hold);
+        let Some(hold) = hold else { return };
+        if !self.is_locked {
+            if began >= hold.failed {
+                self.allow(now, true);
+            }
+        } else if !self.is_locked_for_certain() {
+            // It cannot tell, so nobody waits any longer.
+            self.end_hold(now, hold.failed, None);
+        }
     }
 
     /// The backend was called later than the state asked for it. Every limit counts from the call
@@ -446,32 +562,49 @@ impl ControlJudge {
             Fact::Gone => {
                 self.is_closing = false;
                 self.is_releasing = false;
-                if self.waits.is_some() {
+                let hint = self.connection.as_ref().and_then(|link| link.hint);
+                if self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|own| own.hold.is_some())
+                {
+                    self.end_hold(now, now, hint);
+                } else if self.waits.is_some() {
                     // The end of the link is a failure of its own.
                     self.end_wait(now, now);
                 } else if self.attempt.is_some() || self.connection.is_some() {
                     // The failure that made the link useless counts with its hint.
-                    let hint = self.connection.as_ref().and_then(|link| link.hint);
                     self.charge(now);
                     self.fail(now, now, hint, None);
                 }
             }
             Fact::LinkClosed => self.is_closing = false,
             Fact::CommandEnded => self.is_commanding = false,
+            Fact::Locked(at) => {
+                self.lock_ends_from = self.lock_ends_from.max(Some(at));
+                if let Some(connection) = &mut self.connection {
+                    connection.locked = connection.locked.max(Some(at));
+                }
+                if now >= at + S {
+                    self.events_lost(now);
+                }
+                self.allow(now, false);
+            }
             Fact::Unlocked(at) => {
                 self.unlocked = self.unlocked.max(Some(at));
                 if now >= at + S {
                     // Nobody read the channel for a second, so something else can be missing.
-                    self.lost = Some(now);
+                    self.events_lost(now);
+                }
+                // Only the first report after a lock says something new.
+                if self.lock_ends_from.take_if(|from| at >= *from).is_some() {
+                    self.allow(now, true);
                 }
                 self.end_wait(now, 0);
-                // It counts by its own time, whether anybody still waited for it or not.
-                if let Some(rest) = &mut self.rest {
-                    rest.pace.take_if(|pace| at >= pace.called);
-                }
+                self.end_pace(at);
             }
             Fact::EventsLost => {
-                self.lost = Some(now);
+                self.events_lost(now);
                 self.end_wait(now, 0);
             }
             // After a choice of the user it is about a backend that no longer matters.
@@ -496,6 +629,13 @@ impl ControlJudge {
         }
     }
 
+    fn events_lost(&mut self, now: u64) {
+        self.lost = Some(now);
+        if let Some(connection) = &mut self.connection {
+            connection.locked = None;
+        }
+    }
+
     fn released(&mut self, now: u64, result: Result<(), Refusal>, in_doubt: bool) {
         self.is_releasing = false;
         let Some(connection) = &mut self.connection else {
@@ -503,15 +643,28 @@ impl ControlJudge {
         };
         connection.is_new = false;
         connection.has_released = result.is_ok();
-        let Err((kind, hint)) = result else { return };
+        let Err((kind, hint)) = result else {
+            connection.repeats = 0;
+            return;
+        };
         connection.proofs.clear();
         connection.own_hint = wait_end(now, hint);
         if is_final(kind) {
             return self.give_up();
         }
         // Whether the link failed before the release did, nobody has to ask the lock.
-        if kind == ErrorKind::DeviceLocked && !in_doubt && connection.hint.is_none() {
-            self.refuse(now, hint, true);
+        let is_working = !in_doubt && connection.hint.is_none();
+        if kind == ErrorKind::DeviceLocked && is_working {
+            return self.refuse(now, hint, true);
+        }
+        let is_passing = matches!(
+            kind,
+            ErrorKind::Transient | ErrorKind::Timeout | ErrorKind::Cancelled
+        );
+        let is_bounded = connection.repeats < 2 && hint.is_none_or(|ms| ms <= 300_000);
+        let may_wait = is_passing && is_working && is_bounded;
+        if may_wait && self.is_locked_for_certain() && !self.pauses(now) {
+            self.hold(now, hint);
         }
     }
 
@@ -599,24 +752,40 @@ impl ControlJudge {
                     "{now}: a closed link during the wait for the unlock"
                 ));
             }
-            if let Some(connection) = self.connection.take() {
+            if let Some(connection) = &self.connection {
+                let hint = connection.hint.max(connection.own_hint);
                 self.charge(now);
-                self.fail(now, now, connection.hint.max(connection.own_hint), None);
+                self.end_hold(now, now, hint);
             }
         } else if let Some(connection) = &mut self.connection {
             connection.own_hint = None;
         }
         let expected = self.expected();
         let is_paused = self.rest.is_some() && self.pauses(now);
+        let hold = self.connection.as_ref().and_then(|own| own.hold);
+        let is_allowed = hold
+            .is_some_and(|hold| hold.is_allowed && hold.hinted.is_none_or(|hinted| now >= hinted));
+        let releases = |effect: &Effect| matches!(effect, Effect::Release { .. });
+        let releases = effects.iter().filter(|effect| releases(effect)).count();
+        if let (Some(hold), Some(connection)) = (hold, &mut self.connection) {
+            if releases > usize::from(is_allowed) {
+                return Err(format!("{now}: a release too early, {hold:?}"));
+            }
+            if releases == 1 {
+                connection.hold = None;
+                connection.repeats += 1;
+                self.repeated += 1;
+            } else if is_allowed && !self.is_held() {
+                return Err(format!("{now}: no release, {hold:?}"));
+            }
+        }
         let mut connects = 0;
-        let mut closes_now = false;
         for effect in effects {
             match effect {
                 Effect::Connect { control_epoch, .. } => {
                     connects += 1;
-                    // The user need not wait: the old link is closed first in the same moment.
-                    let is_closing = self.is_closing && !(self.by_user && closes_now);
-                    if self.is_releasing || self.is_commanding || is_closing {
+                    // Nobody begins before the old link is closed, also not for the user (CR-70).
+                    if self.is_releasing || self.is_commanding || self.is_closing {
                         return Err(format!("{now}: a connection too early"));
                     }
                     self.link = Some(*control_epoch);
@@ -628,7 +797,6 @@ impl ControlJudge {
                     self.last_closed = Some(*control_epoch);
                     self.is_closing = true;
                     self.link = None;
-                    closes_now = true;
                 }
                 // The end of the link can be in the same batch.
                 Effect::Release { control_epoch, .. } if self.link == Some(*control_epoch) => {

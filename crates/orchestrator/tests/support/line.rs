@@ -273,21 +273,22 @@ const fn was_called(event: &Event) -> Option<u64> {
     }
 }
 
-/// When a check began that found the phone not locked.
-fn saw_no_lock(event: &Event) -> Option<u64> {
+/// When a check began, and what it said about the lock.
+fn saw(event: &Event) -> Option<(u64, Option<bool>)> {
     let Event::Control {
-        event:
-            ControlEvent::StateRead {
-                began_us,
-                result: Ok(reading),
-                ..
-            },
+        event: ControlEvent::StateRead {
+            began_us, result, ..
+        },
         ..
     } = event
     else {
         return None;
     };
-    (reading.health.device_locked == Some(false)).then_some(*began_us)
+    let is_locked = match result {
+        Ok(reading) => reading.health.device_locked,
+        Err(failure) => (failure.kind == ErrorKind::DeviceLocked).then_some(true),
+    };
+    Some((*began_us, is_locked))
 }
 
 const fn is_of_user(event: &Event) -> bool {
@@ -800,8 +801,17 @@ impl Line {
                 self.control.was_called(called_us);
             }
             self.control.hear(self.now, *fact, is_locked, in_doubt);
-            if let (Some(Fact::Checked(Ok(_))), Some(began_us)) = (fact, saw_no_lock(event)) {
-                self.control.phone_was_unlocked(began_us);
+            let Some((began_us, is_locked)) = saw(event).filter(|_| fact.is_some()) else {
+                continue;
+            };
+            if is_locked == Some(true) {
+                self.control.phone_was_locked(self.now, began_us);
+            }
+            if matches!(fact, Some(Fact::Checked(Ok(_)))) {
+                if is_locked == Some(false) {
+                    self.control.phone_was_unlocked(began_us);
+                }
+                self.control.was_checked(self.now, began_us);
             }
         }
         self.control.look(self.now, &effects)?;
@@ -914,6 +924,14 @@ impl Line {
             return None;
         }
         match event {
+            // The user gave this attempt up, and its link closes. Nobody waits for the result.
+            ControlEvent::Connected { .. }
+            | ControlEvent::ConnectFailed { .. }
+            | ControlEvent::ConnectWithheld
+                if self.closing == Some(*control_epoch) =>
+            {
+                None
+            }
             ControlEvent::Connected { .. } => {
                 self.is_connecting = false;
                 Some(Fact::Connected)
@@ -1301,7 +1319,9 @@ impl Line {
         let Some((sender, receiver)) = &mut self.channel else {
             return Ok(());
         };
-        self.brings_doubt |= matches!(kind, None | Some(BackendEventKind::DeviceLocked));
+        // A report that nobody read for a second means that others may be missing.
+        let is_old = at_us + 1_000 * MS <= self.now;
+        self.brings_doubt |= is_old || matches!(kind, None | Some(BackendEventKind::DeviceLocked));
         match kind {
             Some(kind) => sender.send(kind, at_us),
             None => sender.report_lost(1),
@@ -1317,6 +1337,7 @@ impl Line {
                 self.link = None;
                 Some(Fact::Gone)
             }
+            Some(BackendEventKind::DeviceLocked) => Some(Fact::Locked(at_us)),
             Some(BackendEventKind::DeviceUnlocked) => Some(Fact::Unlocked(at_us)),
             Some(BackendEventKind::AuthorizationLost) => Some(Fact::AuthorizationLost),
             Some(_) => None,

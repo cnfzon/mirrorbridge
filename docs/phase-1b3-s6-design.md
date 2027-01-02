@@ -79,7 +79,7 @@ No event ends a doubt or an obligation by accident. This is the whole table:
 | Later | Nobody can tell | One more attempt with the same ID. The old one does not count. |
 | After the release has succeeded or failed | No | One more attempt with the same ID (KI-38) |
 
-**A report counts once.** A backend that says it again starts nothing new. **It stays true, though:** if the release after it fails, the end is still reported, and the next release of this connection that works is enough. No release is repeated by itself, because a failed release in doubt starts nothing (P1B2-P08-04).
+**A report counts once.** A backend that says it again starts nothing new. **It stays true, though:** if the release after it fails, the end is still reported, and the next release of this connection that works is enough. A failed release in doubt starts nothing by itself (P1B2-P08-04). Exception since 2027-01-01: after a reported end, this connection repeats it at most twice, each time only after a new good check or a reported unlock ([ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md)).
 
 **Not used as evidence:**
 
@@ -145,7 +145,7 @@ A look at the phone counts from the moment when a sender is connected, also if n
 
 **After a rebuild the gate opens without a new confirmation by the user,** if path A or B ended the doubt and no other cause is left. That is ADR-0004: the evidence comes from the backend. The confirmation of the target is still valid, because target and picture are the same.
 
-`hears_end` says whether path A can still come on this connection, so that a window can warn before a retry gives that up. **It is a chance and no promise:** a backend need not report an end, and a report can be lost.
+`hears_end` says whether path A can still come on this connection, so that a window can warn before a retry gives that up. `awaits_release_after_end` says that it has come and that only its release is missing ([ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md)). **It is a chance and no promise:** a backend need not report an end, and a report can be lost.
 
 ## 5. Bounds
 
@@ -156,7 +156,7 @@ A look at the phone counts from the moment when a sender is connected, also if n
 | Rebuilds for one doubt on its original connection | One |
 | Effects of an hour in doubt | One check per second and nothing else |
 | Deadlines | Two at most: the 2,000 ms, and the limit. None of them is in the past, so nothing wakes the actor again and again. |
-| Largest batch of the actor | 89 events of 92. The inbox has one more place for each of its three sessions: the answer of the user. |
+| Largest batch of the actor | 89 events of 92. The inbox has one more place for each of its three sessions: the answer of the user. 90 since [CR-70](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves), with the last report of a link that was closed. |
 | Numbers of questions and selections | From the counters of the process. If one runs out, the state stops asking and says that the user has to act. |
 
 ## 6. Tests

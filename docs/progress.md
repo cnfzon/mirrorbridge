@@ -9,7 +9,7 @@ Last updated: 2027-01-01
 | P1A | Done | Coordinate mapping, [pull request 3](https://github.com/cnfzon/mirrorbridge/pull/3). Tap accuracy on an iPhone is `UNVERIFIED`. |
 | P1B-1 | Done | Control contracts, backend events and mock, [pull request 5](https://github.com/cnfzon/mirrorbridge/pull/5). Tested with the mock only. |
 | P1B-2 | Done, with one accepted exception | Deterministic session logic, [pull request 6](https://github.com/cnfzon/mirrorbridge/pull/6). Tested with virtual time and the mock only. P1B2-P08-02 was `PARTIAL` until step S5 of P1B-3. Two findings of the review after the merge, CR-10 and CR-11, are [fixed](#phase-1b-2). |
-| P1B-3 | All six steps merged. The [integration review](#integration-review) found defects that are not fixed. | [Probes and stream deadlines](#step-s1), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). [Command queue and dispatch policy](#step-s2), [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). [Actor and executor](#step-s3), [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). [Heartbeat and recovery of the metrics](#step-s4), [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). [Retries and reconnects](#step-s5), [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). [Recovery from an unknown command](#step-s6), [pull request 14](https://github.com/cnfzon/mirrorbridge/pull/14). See the [plan](phase-1b3-plan.md). |
+| P1B-3 | All six steps merged. The [integration review](#integration-review) found 12 defects and gaps. Seven findings are [corrected](#corrections-after-the-integration-review), **in review**. | [Probes and stream deadlines](#step-s1), [pull request 8](https://github.com/cnfzon/mirrorbridge/pull/8). [Command queue and dispatch policy](#step-s2), [pull request 9](https://github.com/cnfzon/mirrorbridge/pull/9). [Actor and executor](#step-s3), [pull request 10](https://github.com/cnfzon/mirrorbridge/pull/10). [Heartbeat and recovery of the metrics](#step-s4), [pull request 11](https://github.com/cnfzon/mirrorbridge/pull/11). [Retries and reconnects](#step-s5), [pull request 13](https://github.com/cnfzon/mirrorbridge/pull/13). [Recovery from an unknown command](#step-s6), [pull request 14](https://github.com/cnfzon/mirrorbridge/pull/14). See the [plan](phase-1b3-plan.md). |
 | P1B-4 | Planned, not started and not authorized | Integrated fault injection and diagnostics. See the [plan](phase-1b4-plan.md) with its entry conditions. |
 | E1 | Scheduled, not started | [BLE HID prototype](experiments/ble-hid-feasibility.md). The plan and its place after P1 are approved. The implementation is not. |
 | P2 to P7 | Not started | See the [roadmap](roadmap.md). |
@@ -227,23 +227,42 @@ Merged with [pull request 14](https://github.com/cnfzon/mirrorbridge/pull/14) on
 
 ### Integration review
 
-In review. Authorized by Master Task 007.6.2 on 2026-12-31. **No product code changed.** All results come from virtual time, the mock and reading.
+Merged with [pull request 15](https://github.com/cnfzon/mirrorbridge/pull/15) on 2027-01-01 (`36eee6d`). Authorized by Master Task 007.6.2 on 2026-12-31. **No product code changed.** All results come from virtual time, the mock and reading.
 
 | Item | Status | Evidence |
 |---|---|---|
 | Windows CI in parallel jobs (A5) | PASS | [Comparison](testing.md#with-the-windows-split). Every command, test and check is the same. |
 | Review of S1 to S6 by five independent AI contexts | Done | It is no human review. No P0. [12 findings](phase-1b3-integration-review.md#findings), CR-56 to CR-67. |
-| Reproductions | 17 tests FAIL, as intended | `open_findings.rs`, `#[ignore]`d |
+| Reproductions | 17 tests failed, as intended. 8 of them still do. | `open_findings.rs`, `#[ignore]`d |
 | Audit of the 122 contracts by three more AI contexts | Done | [Audit](testing-matrix-audit.md): 101 PASS, 2 PARTIAL (RT-02-05, RT-04-30) and 19 not implemented. 102 had been claimed. |
 | Missing tests | 11 added, PASS | [Tests](testing.md#tests-of-the-integration-review) |
 | KI-44 (A3) | Proposed only | [ADR-0029](adr/0029-confirmation-needs-a-presented-picture.md) |
 | KI-17, KI-40 to KI-43 (A2, A4) | Open | [Known issues](known-issues.md) |
 | Plan of P1B-4 (A6) | Done. **Not ready to start.** | [Plan](phase-1b4-plan.md) |
-| Correction of the findings | Not started | Needs the decision of the maintainer |
+| Correction of the findings | Partly done | See below |
+
+### Corrections after the integration review
+
+**In review.** Authorized by Master Task 007.6.3 on 2027-01-01 with the rulings B1 to B6, and corrected once more before the merge under Master Task 007.6.3.1. P1B-3 is not declared finished. All results come from virtual time and the mock. The [record](phase-1b3-corrections.md) has the 17 tests one by one, the older tests that changed, the bounds, the mutants and the reviews.
+
+| Item | Status | Evidence |
+|---|---|---|
+| B1: CR-57, who owes a release after a refused `Up` | PASS | `release_owner.rs` |
+| B2: CR-61, an old link is really closed | PASS | [ADR-0030](adr/0030-close-the-old-control-link.md), `old_link.rs` |
+| B3: CR-58, a release without an answer waits for the unlock | PASS | [ADR-0031](adr/0031-wait-for-the-unlock-with-a-pending-release.md), `lock_wait.rs`, P21 in `retry_properties.rs` |
+| B4: CR-56, the check that completes path A | PASS | [ADR-0032](adr/0032-the-check-that-completes-path-a.md), `path_a_checks.rs` |
+| B5: KI-42 and CR-63, a release after a reported end | PASS | [ADR-0033](adr/0033-repeat-a-release-after-a-reported-end.md), `release_retries.rs` |
+| B6: CR-67, the picture of a turn | **Withdrawn.** RT-02-05 is `PARTIAL`. | It sent a tap to the wrong end after a half turn that nobody reports. [ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md) supersedes [ADR-0034](adr/0034-evidence-of-a-turn.md), and the rule of `main` holds again. `stale_picture.rs`, `mode_changes.rs`, `turn_evidence.rs`, `turn_properties.rs`, `turn_once_properties.rs` |
+| CR-70, a turn that the old link reports while the user leaves it | PASS | Found on the way and older, but B3 made it reachable in one more situation. [Record](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves), `stale_picture.rs`, `old_link.rs` |
+| CR-71, a turn that is reported during a `connect()` that fails | **Open**, as on `main` | [KI-65](known-issues.md). Outside of the authorization, a condition for real input at a position |
+| Independent reviews | Done, **AI only** | It is no human review. [Rounds](phase-1b3-corrections.md#7-reviews) |
+| CR-65, CR-60, CR-62, CR-68 and the supplement of ADR-0029 | Design only | [Designs](phase-1b3-corrections.md#8-design-for-the-next-round). Nothing is implemented. |
+| 8 of the 17 reproductions | FAIL, as intended | `#[ignore]`d as before. `cr_58_the_unlock_brings_control_back` was removed with the consent of the maintainer. |
+| Any behavior with a real receiver, backend or iPhone | UNVERIFIED | |
 
 ## Decisions waiting for the maintainer
 
-1. The [seven questions of the integration review](phase-1b3-integration-review.md#decisions-for-the-maintainer): a correction of CR-56, CR-57, CR-61 and CR-67, the rule for a locked phone (CR-58), ADR-0029 with KI-44, and the smaller ones. Then the [questions of P1B-4](phase-1b4-plan.md#decisions-for-the-maintainer), which needs its own authorization. Before a real backend: [KI-41](known-issues.md) and [KI-42](known-issues.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
+1. The review of the [corrections](phase-1b3-corrections.md#10-corrections-before-the-merge-master-task-007631): whether the whole rule of CR-67 stays withdrawn, and whether the correction of CR-70 stays with it. Then the authorization of Master Task 007.6.4 (CR-65, CR-68, CR-62 in this order, and whether CR-71 joins CR-68), with the [questions that are still open](phase-1b3-corrections.md#9-proposal-for-master-task-00764). Then the [questions of P1B-4](phase-1b4-plan.md#decisions-for-the-maintainer), which needs its own authorization. Before a real backend: [KI-41](known-issues.md). [ADR-0008](adr/0008-unknown-operation-persistence.md) stays proposed.
 2. Before E1: approve its implementation.
 3. Before P2: evaluate ADR-0007 again.
 4. Before the first test with a device: [ADR-0022](adr/0022-gesture-that-never-ends.md) (a gesture that never ends), KI-30 and KI-32. Before a real backend: [ADR-0023](adr/0023-evidence-heard-late.md) together with [KI-37](known-issues.md), KI-27 to KI-29 and KI-33. The directions are set, and the [plan](pre-device-safety.md) has the designs.

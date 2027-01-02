@@ -127,7 +127,8 @@ Vectors, in microseconds, calculated by a separate program in another language:
 
 - One `Disconnect` goes out for each epoch at most, also with a stop or a retry during `Closing`.
 - An automatic start waits until `Disconnected` has come. The 800 ms of the call are the limit.
-- **The user need not wait for the state:** `RetryControl` returns `Connect` at once. The actor makes one call at a time, so it calls the backend only after `disconnect()` has returned.
+- **A connection that the user wants waits for it too.** `RetryControl` and `SelectControl` return `Disconnect`, and `Connect` with the next epoch follows after `Disconnected`. Until 2027-01-01, both came at once. The actor makes one call at a time, so the backend was called at the same moment as now. But the state had left the old epoch already, and dropped a turn that the old link reported in between (CR-70, [record](phase-1b3-corrections.md#cr-70-a-report-of-the-link-that-the-user-leaves)).
+- When `disconnect()` has answered or is given up, the actor reads the channel once more, and the state hears that report before `Disconnected`.
 - A stop during `Closing` waits for the same answer, within its own 2,000 ms.
 - The stream does not wait at all.
 - `Disconnect` clears neither `ReleasePending` nor `Unknown`.

@@ -2,6 +2,7 @@
 
 mod dispatch;
 mod recovery;
+mod repeat;
 
 use mirrorbridge_contracts::{
     CommandEnvelope, ControlState, CoordinateMode, Counter, Delivery, DeviceMetrics, ErrorKind,
@@ -29,6 +30,7 @@ use crate::heartbeat::CHECK_LIMIT_US;
 use crate::liveness::{Frame, Liveness, RecoveryTarget};
 use crate::queue::{CommandOutcome, CommandQueue, CommandResult, InputIdentity, Rules};
 use crate::recovery::{self as past, Recovery};
+use crate::repeat::Repeats;
 use crate::retry::{PROOF_GAP_US, STALL_US};
 use crate::state::{
     Core, EndedSession, EventCounters, Output, Session, State, Stream, StreamPhase, Teardown,
@@ -322,7 +324,9 @@ fn deadline(state: &State, command_ended: bool) -> Option<u64> {
         let stream = &session.stream;
         let first_frame = stream.show_until_us.into_iter();
         let own = stream.retry.deadlines().chain(first_frame);
-        own.chain(session.control.retry.deadlines())
+        let control = &session.control;
+        let repeat = control.repeats.due_us();
+        own.chain(control.retry.deadlines()).chain(repeat)
     });
     teardown
         .chain(heartbeat)
@@ -1155,7 +1159,7 @@ impl Step<'_> {
                 }
                 let is_locked = failure.kind == ErrorKind::DeviceLocked;
                 let refusal = is_locked.then(|| {
-                    self.device_locked();
+                    self.device_locked(None);
                     let control = &self.s.control;
                     let began_us = control.retry.trial_began_us();
                     let called_us = began_us.unwrap_or(self.core.now_us);
@@ -1293,7 +1297,10 @@ impl Step<'_> {
                     teardown.disconnected = true;
                 }
             }
-            ControlEvent::Disconnected => self.connection_ended(),
+            ControlEvent::Disconnected => {
+                self.s.control.link = Link::Closed;
+                self.connection_ended();
+            }
         }
     }
 
@@ -1324,16 +1331,21 @@ impl Step<'_> {
                 let is_good = !is_useless && self.is_fresh(&reading.health, began_us);
                 // Whatever else is wrong with the connection, the phone is locked.
                 if reading.health.device_locked == Some(true) {
-                    self.locked_by_answer(began_us, saw_unlock);
+                    let is_certain = self.is_fresh(&reading.health, began_us);
+                    self.locked_by_answer(began_us, saw_unlock, is_certain);
                 }
                 self.state_read(*reading, began_us, is_proof, is_good);
             }
             Err(failure) => {
                 if failure.kind == ErrorKind::DeviceLocked {
                     // The connection works, and the next check finds out.
-                    self.s.control.owes_proof = is_proof;
-                    self.s.control.retry.charge();
-                    self.locked_by_answer(began_us, saw_unlock);
+                    let control = &mut self.s.control;
+                    control.owes_proof = is_proof;
+                    control.retry.charge();
+                    if control.since_loss(began_us).is_some() {
+                        control.repeats.check_answered();
+                    }
+                    self.locked_by_answer(began_us, saw_unlock, true);
                     return;
                 }
                 if is_proof && failure.kind == ErrorKind::CapabilityChanged {
@@ -1352,7 +1364,8 @@ impl Step<'_> {
     fn command_failed(&mut self, failure: Failure) {
         let is_leaving = self.s.control.is_leaving();
         match failure.kind {
-            ErrorKind::DeviceLocked => self.device_locked(),
+            // Nobody knows when its call began, so it is no better than any report before.
+            ErrorKind::DeviceLocked => self.device_locked(self.s.control.since_loss(0)),
             ErrorKind::AuthExpired => self.authorization_lost(),
             ErrorKind::TransportLost => {
                 self.hear_hint(Some(failure));
@@ -1445,7 +1458,7 @@ impl Step<'_> {
         }
     }
 
-    /// Replaces the connection, if there is one, by a new one to the target.
+    /// Opens a new connection to the target. The link of the old one is closed by then.
     fn connect(&mut self) {
         let Some(target) = self.s.control.target else {
             return;
@@ -1455,12 +1468,6 @@ impl Step<'_> {
             return;
         };
         self.abandon_command();
-        if self.s.control.link == Link::Open {
-            self.effects.push(Effect::Disconnect {
-                session_id: self.s.id,
-                control_epoch: self.s.control.epoch,
-            });
-        }
         self.s.cleanup.connection_lost();
         self.s.control.begin_connection(epoch);
         self.restart_geometry();
@@ -1567,6 +1574,9 @@ impl Step<'_> {
                 Some(_) => {}
             }
         }
+        if self.s.control.repeats.is_owed() {
+            self.s.control.retry.restart_lock_clock(self.core.now_us);
+        }
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
         if self.s.control.is_leaving() {
@@ -1620,20 +1630,23 @@ impl Step<'_> {
     fn needs_user(&mut self, state: ControlState) {
         let control = &mut self.s.control;
         control.retry.cancel();
+        control.repeats.withdraw();
         control.validation = Validation::NotNeeded;
         if control.state != ControlState::Unauthorized {
             control.set(state, None);
         }
     }
 
-    /// An answer says now that the phone is locked. It is not exact about its time, so an
-    /// unlock from the same moment may be older.
-    fn device_locked(&mut self) {
-        self.locked_since(self.core.now_us.saturating_add(1));
+    /// An answer says now that the phone is locked. It is not exact about its time, so an unlock
+    /// from the same moment may be older.
+    fn device_locked(&mut self, seen_us: Option<u64>) {
+        self.locked_since(self.core.now_us.saturating_add(1), seen_us);
     }
 
     /// The phone was locked at `at_us` or later. An unlock that was seen then or later ends it.
-    fn locked_since(&mut self, at_us: u64) {
+    /// `seen_us` is the earliest time at which somebody can have seen the lock. `None` if events
+    /// may have been lost after that.
+    fn locked_since(&mut self, at_us: u64, seen_us: Option<u64>) {
         if !self.s.control.locked {
             self.report(Report::DeviceLocked);
         }
@@ -1641,16 +1654,23 @@ impl Step<'_> {
         control.locked = true;
         control.awaits_unlock = true;
         control.unlock_from_us = control.unlock_from_us.max(Some(at_us));
+        if control.connected {
+            // A time from the future comes from another clock, so it is no better than now.
+            let seen_us = seen_us.map(|seen_us| seen_us.min(self.core.now_us));
+            control.lock_seen_us = control.lock_seen_us.max(seen_us);
+        }
         // A check that already runs may have seen the time before the lock.
         control.void_check();
+        self.lock_holds_release();
     }
 
-    /// The link is gone.
+    /// The connection is over. Its link is gone too, or [`Link::Open`] says that it may still
+    /// live. Then it is closed like the link of any other connection that failed (ADR-0030).
     fn connection_ended(&mut self) {
-        self.s.control.link = Link::Closed;
         self.s.control.end_connection();
         self.s.cleanup.connection_lost();
-        if let Some(teardown) = &mut self.s.teardown {
+        let is_gone = self.s.control.link == Link::Closed;
+        if let Some(teardown) = self.s.teardown.as_mut().filter(|_| is_gone) {
             teardown.disconnect_requested = true;
             teardown.disconnected = true;
         }
@@ -1679,14 +1699,14 @@ impl Step<'_> {
 
         // Nobody knows what is missing. It may have been a lock or a disconnect.
         self.is_urgent |= news.lost_events > 0;
-        if news.events_lost {
-            self.s.control.lost_us = Some(now_us);
-        }
 
         self.end_reported(news.end);
         // The channel keeps the order, so an unlock after a lock can have the same time.
         if let Some(at_us) = news.locked_us {
-            self.locked_since(at_us);
+            self.locked_since(at_us, Some(at_us));
+        }
+        if news.events_lost {
+            self.s.control.events_lost(now_us);
         }
         if let Some(at_us) = news.unlocked_us {
             self.device_unlocked(at_us);
@@ -1701,6 +1721,9 @@ impl Step<'_> {
         if news.ended {
             // A repeated read of the same end changes nothing.
             if self.s.control.link == Link::Open {
+                if !news.is_silent {
+                    self.s.control.link = Link::Closed;
+                }
                 self.connection_ended();
             }
             return;
@@ -1708,9 +1731,13 @@ impl Step<'_> {
         // The unlock may be among the lost events, and then no other report of it follows.
         if news.events_lost
             && self.is_running()
+            && !self.s.control.connected
             && self.s.control.recovery == Some(RecoveryReason::WaitingForUnlock)
         {
             self.end_unlock_wait();
+        }
+        if news.events_lost && self.is_running() {
+            self.losses_end_wait();
         }
         if !self.s.control.connected || !self.is_running() {
             return;
@@ -1769,7 +1796,12 @@ impl Step<'_> {
         if !running {
             return;
         }
-        if control.recovery == Some(RecoveryReason::WaitingForUnlock) {
+        // A repeated report ends no lock, so it is no new evidence.
+        if control.connected && old.1.is_some() && control.unlock_from_us.is_none() {
+            self.unlock_allows_release(observed_us);
+        }
+        let control = &mut self.s.control;
+        if !control.connected && control.recovery == Some(RecoveryReason::WaitingForUnlock) {
             self.end_unlock_wait();
         } else if control.locked
             && control.connected
@@ -1849,7 +1881,8 @@ impl Step<'_> {
             // The check itself is not older than this lock.
             let validation = self.s.control.validation;
             let saw_unlock = self.s.control.saw_unlock();
-            if !self.locked_by_answer(began_us, saw_unlock) {
+            let is_certain = self.is_fresh(health, began_us);
+            if !self.locked_by_answer(began_us, saw_unlock, is_certain) {
                 self.s.control.validation = validation;
             }
         }
@@ -1900,8 +1933,11 @@ impl Step<'_> {
     /// An answer to a call that began at this time says that the phone is locked. Returns
     /// whether an unlock that was reported during the call may be the newer one. No other one has
     /// to follow then, so nobody waits for it, and a new check finds out.
-    fn locked_by_answer(&mut self, began_us: u64, saw_unlock: bool) -> bool {
-        self.device_locked();
+    ///
+    /// `is_certain` is for the answer to the check that the state waits for, from the time of that
+    /// check. It began after the last loss of events, because a loss asks for another check.
+    fn locked_by_answer(&mut self, began_us: u64, saw_unlock: bool, is_certain: bool) -> bool {
+        self.device_locked(is_certain.then_some(began_us));
         let control = &mut self.s.control;
         let is_unclear = saw_unlock && control.was_unlocked_since(began_us);
         if is_unclear {
@@ -1924,7 +1960,7 @@ impl Step<'_> {
     /// Bad news about the lock or the link count, whoever asked and whatever else is awaited.
     fn late_news(&mut self, event: &ControlEvent, began_us: u64) {
         if event.shows_lock() {
-            self.locked_by_answer(began_us, true);
+            self.locked_by_answer(began_us, true, false);
         }
         if !self.is_running() {
             return;
@@ -1946,12 +1982,17 @@ impl Step<'_> {
 
     /// A check gave no usable answer.
     ///
-    /// If it had to prove something, one failure is enough. A heartbeat may fail twice in a
-    /// row, unless the error itself says what is wrong: then it means the same as the error of
-    /// a command.
+    /// If it had to prove something, one failure is enough. Only the check that completes path A
+    /// may fail like a heartbeat, because no other connection could complete it (ADR-0032). A
+    /// heartbeat may fail twice in a row, unless the error itself says what is wrong: then it
+    /// means the same as the error of a command.
     fn check_failed(&mut self, failure: Failure, is_proof: bool) {
         self.s.control.retry.end_span();
         if is_proof {
+            if repeat::is_passing(failure.kind) && self.s.recovery.completes_path_a() {
+                self.s.control.owes_proof = true;
+                return self.heartbeat_failed(failure);
+            }
             return self.control_failed(failure, Failed::Read, None);
         }
         match failure.kind {
@@ -1977,8 +2018,10 @@ impl Step<'_> {
     }
 
     /// One more check in a row without an answer. Only the last one ends the connection, so only
-    /// its hint counts.
+    /// its hint counts. A release that waits needs new evidence, because the older one does not hold
+    /// any more.
     fn heartbeat_failed(&mut self, failure: Failure) {
+        self.s.control.repeats.hold();
         if self.s.control.heartbeat.failed() {
             self.hear_hint(Some(failure));
             self.connection_failed();
@@ -2061,6 +2104,9 @@ impl Step<'_> {
         }
         self.renew_if_healthy();
 
+        if self.check_allows_release(began_us, health.device_locked == Some(false)) {
+            return;
+        }
         let metrics_needed = mode.accepts_absolute() && !mode.accepts_relative();
         if !metrics_needed || metrics.is_some() {
             self.nothing_is_left(began_us);
@@ -2108,6 +2154,16 @@ impl Step<'_> {
 
     // --- Cleanup ------------------------------------------------------------
 
+    /// Input was open and closes now. Every way on which that happens comes here, exactly once.
+    ///
+    /// Whoever pressed something is written down first, and only then anything can change about
+    /// the connection or the target. Otherwise the release of another phone could pay the debt of
+    /// this one (ADR-0012, CR-57).
+    fn end_input(&mut self) {
+        self.owe_release();
+        self.begin_cleanup();
+    }
+
     /// Starts a request, because the gate closed or a new connection opened.
     fn begin_cleanup(&mut self) {
         let control = &mut self.s.control;
@@ -2115,6 +2171,7 @@ impl Step<'_> {
             validator.released();
         }
         control.keys.clear();
+        control.repeats.withdraw();
         // The release interrupts a check that has waited for too long already. So input opens
         // again only after that check. Otherwise, closing and opening again and again could hold
         // it back for ever (ADR-0016).
@@ -2154,7 +2211,7 @@ impl Step<'_> {
         }) = &mut result
         {
             // Also if only the next attempt counts, or if the link has ended.
-            self.device_locked();
+            self.device_locked(self.s.control.since_loss(began_us));
             // Perhaps an unlock was the newer one, and no other one follows. A dead link reports
             // none either. So nobody waits for it, and the next connection finds out.
             let control = &self.s.control;
@@ -2185,6 +2242,7 @@ impl Step<'_> {
         match self.s.cleanup.returned(result.is_ok()) {
             Returned::Released => {
                 self.s.control.has_released = true;
+                self.s.control.repeats = Repeats::NONE;
                 self.released();
             }
             Returned::Failed => {
@@ -2192,7 +2250,10 @@ impl Step<'_> {
                 self.s.control.retry.end_span();
                 self.release_was_refused();
                 let failure = result.err().unwrap_or(ErrorKind::Internal.into());
-                self.control_failed(failure, Failed::Cleanup, refusal);
+                self.owes_path_a(failure, began_us);
+                if refusal.is_some() || !self.waits_for_unlock(failure, began_us) {
+                    self.control_failed(failure, Failed::Cleanup, refusal);
+                }
             }
             Returned::Superseded(call) => {
                 let late = self
@@ -2221,9 +2282,9 @@ impl Step<'_> {
         self.assign_causes();
         self.expire_commands();
         self.limit_command(moment);
-        if was_open && (!self.s.is_open() || self.needs_cleanup) {
-            self.owe_release();
-            self.begin_cleanup();
+        let has_ended = was_open && (!self.s.is_open() || self.needs_cleanup);
+        if has_ended {
+            self.end_input();
         }
         self.end_was_known();
         if self.is_running() {
@@ -2232,6 +2293,11 @@ impl Step<'_> {
         self.advance_recovery(moment);
         self.stop_if_exhausted();
         self.assign_causes();
+        if was_open && !has_ended && !self.s.is_open() {
+            // The last number of a counter was used up only now.
+            self.end_input();
+            self.assign_causes();
+        }
         if !was_open && self.s.is_open() {
             self.s.opened_us = self.core.now_us;
         }
@@ -2525,12 +2591,32 @@ impl Step<'_> {
             && !control.connecting
             && control.recovery != Some(RecoveryReason::WaitingForUnlock);
         if control.link == Link::Open && is_useless {
-            control.link = Link::Closing;
-            self.effects.push(Effect::Disconnect {
-                session_id: self.s.id,
-                control_epoch: self.s.control.epoch,
-            });
+            self.close_link();
         }
+    }
+
+    fn close_link(&mut self) {
+        self.s.control.link = Link::Closing;
+        self.effects.push(Effect::Disconnect {
+            session_id: self.s.id,
+            control_epoch: self.s.control.epoch,
+        });
+    }
+
+    /// Before a connection that the user wants. The old link is closed first, and until that is
+    /// done the state keeps the epoch of it. What the backend still reports about the phone would
+    /// be an event of an old epoch otherwise, and a turn of the phone would be lost (CR-70).
+    fn leaves_old_link(&mut self) -> bool {
+        if self.s.control.link != Link::Open {
+            return false;
+        }
+        self.s.control.end_connection();
+        self.s.cleanup.connection_lost();
+        // `connect()` does that too. Without it here, the end of a release would take back
+        // `GeometryPending` in between, for the snapshot of a backend that the user has given up.
+        self.restart_geometry();
+        self.close_link();
+        true
     }
 
     /// Connects, replaces the backend or checks the connection, if it is time.
@@ -2549,11 +2635,12 @@ impl Step<'_> {
         if let Some(next) = control.replacement {
             // Whatever else is in the batch is about the old connection, and it can still show
             // something that the next one has to know: a locked phone, or one that turned.
-            if may_connect {
+            if may_connect && !self.leaves_old_link() {
                 let Some(selection) = self.core.identifiers.selection.advance() else {
                     self.core.exhausted = true;
                     return;
                 };
+                let control = &mut self.s.control;
                 control.change_target(next, selection, now_us);
                 control.retry.begin_first(now_us);
                 self.connect();
@@ -2581,10 +2668,14 @@ impl Step<'_> {
         }
         if let Some(request) = control.retry.request() {
             let by_user = request.by_user;
-            // The user need not wait: the actor closes the old link first. An automatic start
-            // counts from its connection on, so it begins only then.
-            let may_connect = may_connect && (by_user || control.link == Link::Closed);
-            if may_connect && control.retry.is_due(now_us) {
+            // A start counts from its connection on, so it begins only when the old link is closed.
+            // The user need not wait for anything else.
+            let may_connect = may_connect && control.retry.is_due(now_us);
+            if may_connect && by_user && self.leaves_old_link() {
+                return;
+            }
+            let control = &mut self.s.control;
+            if may_connect && control.link == Link::Closed {
                 self.core.exhausted |= !control.retry.start(now_us);
                 if !by_user {
                     let reason = self.recovery_reason();
@@ -2595,6 +2686,9 @@ impl Step<'_> {
             return;
         }
         if may_connect && self.rebuild_for_isolation() {
+            return;
+        }
+        if !is_busy && moment.is_last && self.repeat_release() {
             return;
         }
         let control = &mut self.s.control;

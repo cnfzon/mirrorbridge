@@ -765,8 +765,8 @@ fn a_disconnect_ends_every_schedule() {
 }
 
 /// P1B2-P08-02 with a real loss of the heartbeat: the third check in a row fails while a release
-/// is pending, the release fails, and the channel closes. In every order, alone or in one turn,
-/// they ask for one reconnect.
+/// is pending, the release fails, and the channel closes, with a report of the end or without one
+/// (ADR-0030). In every order, alone or in one turn, they ask for one reconnect.
 #[test]
 fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_reconnect() {
     let orders = [
@@ -779,8 +779,10 @@ fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_re
     ];
     for mode in MODES {
         for order in orders {
-            for in_one_batch in [false, true] {
-                let context = format!("{mode:?} {order:?} {in_one_batch}");
+            for (in_one_batch, is_reported) in
+                [(false, true), (true, true), (false, false), (true, false)]
+            {
+                let context = format!("{mode:?} {order:?} {in_one_batch} {is_reported}");
                 let (mut sim, first) = checking(mode);
                 fail(&mut sim, first, ErrorKind::Timeout);
                 let second = next_check(&mut sim);
@@ -795,7 +797,11 @@ fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_re
                 let (epoch, cleanup_id, attempt) = sim.release();
                 let (sequence, stream) = (sim.sequence, sim.view().presentation.stream);
                 sim.clear();
-                let (_, mut channel) = backend_events(sim.session, sim.control_epoch());
+                let (sender, mut channel) = backend_events(sim.session, sim.control_epoch());
+                if is_reported {
+                    sender.send(BackendEventKind::Disconnected, sim.now);
+                }
+                drop(sender);
                 let signals = order.map(|signal| Event::Control {
                     session_id: sim.session,
                     control_epoch: epoch,
@@ -840,9 +846,10 @@ fn p1b2_p08_02_a_lost_heartbeat_a_failed_release_and_a_disconnect_ask_for_one_re
                 );
                 let closes = |e: &Effect| matches!(e, Effect::Disconnect { .. });
                 // The failed release ends the connection, and the old link is closed for it. A
-                // link that is gone already needs no request.
+                // link that is reported as gone already needs no request. Any other is closed
+                // once.
                 let place = |signal| order.iter().position(|s| *s == signal);
-                let is_open_yet = !in_one_batch && place(0) < place(2);
+                let is_open_yet = !is_reported || (!in_one_batch && place(0) < place(2));
                 assert_eq!(sim.count(closes), usize::from(is_open_yet), "{context}");
                 assert_eq!(
                     sim.log.len(),

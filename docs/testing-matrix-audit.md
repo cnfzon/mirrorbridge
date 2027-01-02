@@ -6,14 +6,14 @@ The full table is [testing-matrix-audit.csv](testing-matrix-audit.csv): one row 
 
 ## Result
 
-| | Claimed | At `5429b51` | Now |
-|---|---|---|---|
-| `PASS` | 102 | 95 | **101** |
-| Partly | 1 | 8 | **2** |
-| Not implemented | 19 | 19 | **19** |
-| Together | 122 | 122 | 122 |
+| | Claimed | At `5429b51` | After the review (`36eee6d`) | After the [corrections](phase-1b3-corrections.md) |
+|---|---|---|---|---|
+| `PASS` | 102 | 95 | 101 | **101** |
+| Partly | 1 | 8 | 2 | **2** |
+| Not implemented | 19 | 19 | 19 | **19** |
+| Together | 122 | 122 | 122 | 122 |
 
-- **RT-02-05 is not `PASS` any more.** The order of events in its test is right. If the report of the turn is heard together with its picture, input stays closed, which the contract does not allow. That is a defect of the product, [CR-67](phase-1b3-integration-review.md#cr-67-a-turn-heard-together-with-its-picture).
+- **RT-02-05 was not `PASS` any more.** The order of events in its test is right. If the report of the turn is heard together with its picture, input stays closed, which the contract does not allow. That is a defect of the product, [CR-67](phase-1b3-integration-review.md#cr-67-a-turn-heard-together-with-its-picture). Master Task 007.6.3 corrected it, and this page said `PASS` for a while. **That was withdrawn** in Master Task 007.6.3.1: the correction let a tap go to the wrong end of the phone after a half turn that nobody reports ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). So the contract is `PARTIAL`, now by a decision and not by mistake.
 - **Six contracts were `PASS` too early:** RT-04-14, RT-05-05, RT-05-30, RT-06-06, RT-06-08 and RT-06-10. The product was right, and a part of the contract had no test. They have one now.
 - RT-04-30 is partly done, as the matrix said: a real adapter does not exist.
 - No contract rests only on the hash of a trace. Each of the four hashes only says that a replay gives the same result, and a judge checks the same run.

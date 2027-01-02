@@ -1551,6 +1551,19 @@ fn check_recovery(before: &State, after: &State, effects: &[Effect]) -> Result<(
         "only the open question is withdrawn",
     )?;
     let status = after.recovery();
+    let flags = status.as_ref();
+    let flags = flags.map(|status| (status.hears_end, status.awaits_release_after_end));
+    ensure(
+        flags != Some((true, true)),
+        "an end cannot come after it came",
+    )?;
+    let now = after.snapshot().map(|view| view.session_id);
+    let now = now.zip(after.control_epoch());
+    let began = doubt(after).map(|command| (command.session_id, command.control_epoch));
+    ensure(
+        flags.is_none_or(|flags| flags == (false, false)) || (began.is_some() && began == now),
+        "only the connection of the doubt knows its end",
+    )?;
     let is_right = status.as_ref().is_none_or(|status| {
         let offers = |way| way == Some(Way::Offered);
         let question = status.question.as_ref();
@@ -1621,6 +1634,12 @@ pub fn check_transition(
     if old.session_id != new.session_id {
         return Ok(());
     }
+    ensure(
+        old.control.gate != InputGate::Open
+            || new.control.gate == InputGate::Open
+            || after.release_owner().is_some(),
+        "whoever could press something owes a release after input closed",
+    )?;
     ensure(
         new.control.state != ControlState::Ready
             || count(|e| matches!(e, Effect::Connect { .. } | Effect::Disconnect { .. })) == 0

@@ -33,6 +33,8 @@ use mirrorbridge_orchestrator::{
     UserEvent,
 };
 
+#[path = "again.rs"]
+pub mod again;
 #[path = "past.rs"]
 pub mod past;
 
@@ -266,6 +268,8 @@ pub struct Stage {
     pub calls: Vec<(u64, Method, Mark)>,
     /// What the judge of the past needs beside the journal.
     pub past: Vec<past::Entry>,
+    /// The books about releases that are repeated on their own connection.
+    pub again: again::Book,
     turn_count: usize,
     /// The rig began with a state that already had a past.
     pub is_resumed: bool,
@@ -310,6 +314,9 @@ pub struct Stage {
     pub stuck: Stuck,
     /// How long a call of `disconnect` takes at least.
     pub disconnect_us: u64,
+    /// What the phone reports in the moment in which the next `disconnect` ends. The call is over
+    /// when the actor looks at the channel again.
+    pub last_words: Option<Fault>,
     /// How long these calls take before the mock answers.
     pub health_us: u64,
     pub metrics_us: u64,
@@ -329,6 +336,9 @@ pub struct Stage {
     pub metrics_fail: Option<Result<(), ErrorKind>>,
     /// The metrics that every read finds instead of those of the mock, without any event.
     pub metrics_are: Option<DeviceMetrics>,
+    /// The abilities that the backend has from now on by its own word, without any event. The
+    /// mock counts the revision up with every change, so it cannot contradict itself (CR-57).
+    pub abilities_are: Option<Capabilities>,
     /// What the backend declares from now on instead of the word of its script. One object can
     /// serve several connections.
     pub isolation_is: Option<OperationIsolation>,
@@ -350,7 +360,11 @@ pub struct Stage {
     pub probe_latency: Option<u64>,
     pub orientation: Option<Orientation>,
     pub scripts: VecDeque<MockScript>,
+    /// One entry for each backend object, also if several belong to the same phone.
     pub phones: Vec<MockHandle>,
+    /// The next backend objects belong to the phone that is there already. Otherwise each one
+    /// has a phone of its own, and nothing is pressed on that.
+    pub is_same_phone: bool,
     /// Submitted ends that have no result yet, with their gestures.
     ends_of: Ends,
     /// The gestures of the submitted movements.
@@ -542,8 +556,14 @@ impl Visit {
             let began_us = (stage.turned_us, now);
             match method {
                 Method::Health => stage.began_us[0] = began_us,
-                Method::Release => stage.began_us[1] = began_us,
-                Method::Connect => stage.connected_us = (now, stage.hook.is_none()),
+                Method::Release => {
+                    stage.began_us[1] = began_us;
+                    stage.again.releasing(now);
+                }
+                Method::Connect => {
+                    stage.connected_us = (now, stage.hook.is_none());
+                    stage.again.connecting();
+                }
                 _ => {}
             }
         }
@@ -648,8 +668,11 @@ impl ControlBackend for Watched {
     }
 
     fn capabilities(&self) -> Capabilities {
-        enter(&self.shared).getters += 1;
-        self.inner.capabilities()
+        let mut stage = enter(&self.shared);
+        stage.getters += 1;
+        let other = stage.abilities_are.clone();
+        drop(stage);
+        other.unwrap_or_else(|| self.inner.capabilities())
     }
 
     async fn connect(&mut self, context: ConnectContext) -> Result<Capabilities, ControlError> {
@@ -745,7 +768,17 @@ impl ControlBackend for Watched {
         visit!(self, Method::Disconnect, |s| s.disconnect, async {
             let duration = enter(&self.shared).disconnect_us;
             self.clock.sleep(duration).await;
-            self.inner.disconnect().await
+            let (shared, mut closing) = (&self.shared, self.inner.disconnect());
+            // The mock answers after its latency, so this poll is the last one.
+            let (clock, latency_us) = (&self.clock, MockScript::default().latency_us);
+            let ends_us = clock.now_us().saturating_add(latency_us);
+            poll_fn(|cx| {
+                if clock.now_us() >= ends_us {
+                    last_words(shared);
+                }
+                closing.as_mut().poll(cx)
+            })
+            .await
         })
     }
 
@@ -776,6 +809,16 @@ impl ControlBackend for Watched {
             || self.inner.longest_operation(command),
             |limit_of| limit_of(command),
         )
+    }
+}
+
+fn last_words(shared: &Shared) {
+    let (words, phone) = {
+        let mut stage = enter(shared);
+        (stage.last_words.take(), stage.phones.last().cloned())
+    };
+    if let Some((fault, phone)) = words.zip(phone) {
+        phone.inject(fault);
     }
 }
 
@@ -986,6 +1029,15 @@ impl Ports for Desk {
             return Err(kind);
         }
         stage.fact(self.clock.now_us(), Fact::Backend(*target));
+        if let Some(phone) = stage.phones.last().filter(|_| stage.is_same_phone).cloned() {
+            stage.phones.push(phone.clone());
+            drop(stage);
+            return Ok(Box::new(Watched {
+                inner: phone.another_backend(),
+                clock: self.clock.clone(),
+                shared: Arc::clone(&self.shared),
+            }));
+        }
         let script = stage.scripts.pop_front().unwrap_or(MockScript {
             capabilities: capabilities(self.mode),
             ..MockScript::default()
@@ -1105,6 +1157,7 @@ impl Ports for Desk {
             }
             stage.turned_us = now_us;
             for event in events {
+                stage.again.hear(event, now_us);
                 if let Some((call, began_us)) = answers_a_call(event) {
                     let (first, last) = stage.began_us[call];
                     let is_right = first <= began_us && began_us <= last;
@@ -1217,6 +1270,9 @@ impl Ports for Desk {
         let open = is_open(state);
         if std::mem::replace(&mut stage.was_open, open) != open {
             stage.gates.push((turn.now_us, open));
+            if open {
+                stage.again.opened();
+            }
             stage.journal.push((turn.now_us, Note::Gate(open)));
         }
         if doubts.1.is_some() && doubts.0 != doubts.1 {
@@ -1707,6 +1763,13 @@ impl Rig {
     pub fn stall(&mut self, duration: u64) {
         self.clock.advance_by(duration);
         self.settle();
+    }
+
+    /// The world goes on, and the actor hears nothing of it yet. So it hears everything until the
+    /// next [`settle`](Self::settle) in one turn of its loop.
+    #[allow(dead_code)] // Not every test binary uses it.
+    pub fn sleep(&mut self, duration: u64) {
+        self.clock.advance_by(duration);
     }
 
     // --- Events -------------------------------------------------------------

@@ -1,9 +1,12 @@
 //! Open findings of the integration review of P1B-3 (`docs/phase-1b3-integration-review.md`).
 //!
 //! Every test asserts what the contract asks for or, where two rules disagree, what the review
-//! recommends. So **it fails today, on purpose**. All of them are ignored: they wait for a decision
-//! of the maintainer and are never counted as passed. A fix that follows the recommendation
-//! removes the `#[ignore]` of its test and changes nothing else in it.
+//! recommended. A correction removes the `#[ignore]` of its test and changes nothing else in it, and
+//! from then on the test runs with all the others.
+//!
+//! Whatever is still ignored **fails today, on purpose**. It waits for a decision of the maintainer
+//! and is never counted as passed. The test of CR-67 is not ignored and expects its own failure,
+//! because one half of what it asks for is given up on purpose (ADR-0035).
 //!
 //! ```sh
 //! cargo test -p mirrorbridge-orchestrator --test open_findings --locked -- --ignored
@@ -127,7 +130,6 @@ fn answer_probe(sim: &mut Sim) {
 /// The end is reported and the release after it worked. The check loses one answer, and the next
 /// one would be good. ADR-0028 keeps this connection, because only it can prove the end.
 #[test]
-#[ignore = "CR-56, waits for a decision of the maintainer"]
 fn cr_56_one_lost_answer_does_not_give_up_path_a() {
     let mut rig = in_doubt(None, vec![]);
     rig.run(500 * MS);
@@ -150,7 +152,6 @@ fn cr_56_one_lost_answer_does_not_give_up_path_a() {
 /// new revision of the abilities. The specification (2.2, rule 5) forbids that to a backend, but
 /// the button is still down. ADR-0012 says that another backend cannot let go of it.
 #[test]
-#[ignore = "CR-57, waits for a decision of the maintainer"]
 fn cr_57_a_refusal_at_its_place_still_owes_the_release() {
     let mut sim = open_sim(CoordinateMode::Relative);
     sim.backend_us = None;
@@ -198,7 +199,6 @@ fn cr_57_a_refusal_at_its_place_still_owes_the_release() {
 /// RT-X-03: the phone locks while a release is pending, and the release fails. "The rebuild waits
 /// for the unlock, and waiting uses no retry." Here the release times out instead of being refused.
 #[test]
-#[ignore = "CR-58, waits for a decision of the maintainer"]
 fn cr_58_a_release_that_times_out_on_a_locked_phone_uses_no_retry() {
     let mut rig = Rig::active(CoordinateMode::Both, |script| {
         script.cleanups = [vec![Outcome::Succeed], vec![Outcome::Hang; 20]]
@@ -216,26 +216,9 @@ fn cr_58_a_release_that_times_out_on_a_locked_phone_uses_no_retry() {
     assert_eq!(rig.calls(Method::Connect), 0, "the phone is still locked");
 }
 
-/// The same, and what the user sees: control has given up, and the unlock changes nothing.
-#[test]
-#[ignore = "CR-58, waits for a decision of the maintainer"]
-fn cr_58_the_unlock_brings_control_back() {
-    let mut rig = Rig::active(CoordinateMode::Both, |script| {
-        script.cleanups = [vec![Outcome::Succeed], vec![Outcome::Hang; 20]]
-            .concat()
-            .into();
-    });
-    rig.begin(None, key(true));
-    rig.run(50 * MS);
-    rig.ui(UiEvent::DpiChanged(dpi(144)));
-    rig.run(100 * MS);
-    rig.fault(Fault::DeviceLocked);
-    rig.run(200 * S);
-    rig.fault(Fault::DeviceUnlocked);
-    rig.run(600 * S);
-    let state = rig.state().snapshot().expect("a session").control.state;
-    assert_ne!(state, ControlState::Failed, "only the lock was in the way");
-}
+// What happens after the unlock is in `lock_wait.rs`: a fault that ends with the lock costs nothing,
+// and one that outlives it uses up the normal limit (ADR-0031). A test that mixed the two was removed
+// with the consent of the maintainer, see `docs/phase-1b3-corrections.md`.
 
 // --- CR-59 -----------------------------------------------------------------------------------
 
@@ -289,7 +272,6 @@ fn cr_60_one_lost_probe_request_does_not_end_all_probes() {
 /// The event channel closes, and the link does not. ADR-0004 treats that as `Disconnected`, but
 /// nobody has told the backend. The key stays down, and no later `connect` can work.
 #[test]
-#[ignore = "CR-61, waits for a decision of the maintainer"]
 fn cr_61_a_link_with_a_closed_channel_is_disconnected() {
     let mut rig = Rig::active(CoordinateMode::Both, |_| {});
     rig.begin(None, key(true));
@@ -305,7 +287,6 @@ fn cr_61_a_link_with_a_closed_channel_is_disconnected() {
 
 /// `disconnect()` fails once. The state counts the link as closed, and the backend does not.
 #[test]
-#[ignore = "CR-61, waits for a decision of the maintainer"]
 fn cr_61_a_disconnect_that_fails_once_does_not_end_control() {
     let mut rig = Rig::active(CoordinateMode::Both, |_| {});
     let error = || Err(ControlError::not_sent(ErrorKind::Timeout));
@@ -423,8 +404,14 @@ fn cr_66_a_late_loop_does_not_blame_a_probe_that_was_never_sent() {
 /// RT-02-05: a turn, one picture of it, and then a static screen. The phone turned 20 ms before the
 /// picture came, and the backend says so, but the state hears both in the same moment. ADR-0005
 /// asks for a picture from after the change. It compares with the time of hearing instead.
+///
+/// **Not met in any mode.** Input waits for the next picture, because a half turn that nobody reports
+/// would look the same (CR-67A). ADR-0034 met this contract, and ADR-0035 withdrew it, for relative
+/// input too (CR-67B). So this test has to fail, at its first mode. It is no proof that RT-02-05 is
+/// met, and it turns red as soon as somebody opens input there again. The safety that took its place
+/// is in `stale_picture.rs`, for every mode.
 #[test]
-#[ignore = "CR-67, waits for a decision of the maintainer"]
+#[should_panic(expected = "Relative: {GeometryPending}")]
 fn cr_67_the_picture_of_a_turn_counts_when_the_report_is_heard_with_it() {
     for mode in [CoordinateMode::Relative, CoordinateMode::Both] {
         let mut sim = Sim::active(mode);
@@ -447,7 +434,6 @@ fn cr_67_the_picture_of_a_turn_counts_when_the_report_is_heard_with_it() {
 /// KI-42 with a key that the operation pressed late. The release after the end fails once. The
 /// phone, the connection and the backend work, and nobody ever releases the key.
 #[test]
-#[ignore = "KI-42, stays open by ruling A4 of Master Task 007.6.2"]
 fn ki_42_a_key_is_not_held_for_ever_after_one_failed_release() {
     let transient = Outcome::Fail(ErrorKind::Transient);
     let cleanups = vec![Outcome::Succeed, Outcome::Succeed, transient];
@@ -458,7 +444,6 @@ fn ki_42_a_key_is_not_held_for_ever_after_one_failed_release() {
 
 /// KI-42 with a locked phone that refuses the release. The unlock is reported, and nothing follows.
 #[test]
-#[ignore = "KI-42, stays open by ruling A4 of Master Task 007.6.2"]
 fn ki_42_the_unlock_starts_the_release_again() {
     let locked = Outcome::Fail(ErrorKind::DeviceLocked);
     let mut rig = in_doubt(None, vec![Outcome::Succeed, Outcome::Succeed, locked]);

@@ -260,6 +260,60 @@ fn release_case() -> impl Strategy<Value = Case> {
         .prop_map(case)
 }
 
+/// The phone locks while a release runs, and the release fails. Most of the time the phone is
+/// unlocked later, and it can lock again (ADR-0031).
+fn waiting_case() -> impl Strategy<Value = Case> {
+    let passing = select(vec![
+        ErrorKind::Timeout,
+        ErrorKind::Transient,
+        ErrorKind::Cancelled,
+    ]);
+    let passing = (passing, hint()).prop_map(|(kind, hint_ms)| Error { kind, hint_ms });
+    let fails = prop_oneof![8 => passing, 1 => error(4)];
+    let act = prop_oneof![
+        5 => Just(Act::Unlock),
+        2 => Just(Act::Lock),
+        1 => Just(Act::LoseEvents),
+        1 => (0..2 * S).prop_map(Act::LateUnlock),
+        2 => one_act(),
+    ];
+    // The last ones come first.
+    let crossing = select(vec![Act::Lock, Act::Lock, Act::Unlock, Act::LoseEvents]);
+    let crossing = prop::collection::vec(crossing, 0..4);
+    (
+        (any::<u64>(), prop::bool::weighted(0.9), S..3 * S),
+        prop::collection::vec(one_try(8), 0..4),
+        prop::collection::vec((3 * S..80 * S, act), 1..6),
+        prop::collection::vec(fails, 1..6),
+        crossing,
+        (select(vec![MS, 900 * MS]), lateness(), late_call()),
+    )
+        .prop_map(|(start, tries, mut acts, later, mut crossing, times)| {
+            let (seed, reports_events, loses_us) = start;
+            acts.push((loses_us, Act::Release));
+            crossing.push(Act::Lock);
+            let tries = [vec![Try::GOOD], tries].concat();
+            let parts = (
+                seed,
+                tries,
+                vec![Look::GOOD],
+                acts,
+                reports_events,
+                MS,
+                100 * S,
+            );
+            let (release_us, late_us, call_us) = times;
+            Case {
+                release_us,
+                later: later.into_iter().map(Err).collect(),
+                crossing,
+                late_us,
+                call_us,
+                ..case(parts)
+            }
+        })
+}
+
 /// Short connections around one that fills the budget again, so that the window counts.
 fn window_case() -> impl Strategy<Value = Case> {
     let quick = || prop::collection::vec((0..300 * MS).prop_map(Look::lasts), 2..5);
@@ -976,6 +1030,12 @@ fn count_what_happened(line: &Line, counts: &Counts) {
     }
     counts.count("a gap between two reports", line.control.gaps > 0);
     counts.count("a hint for a planned start", line.control.late_hints > 0);
+    counts.count("a release waited for the unlock", line.control.holds > 0);
+    counts.count(
+        "a release was repeated after the unlock",
+        line.control.repeated > 0,
+    );
+    counts.count("a release was repeated twice", line.control.repeated > 1);
     counts.count("a long stall", line.stream.stalls > 0);
 }
 
@@ -1034,8 +1094,22 @@ fn p2_p3_p4_p7_p8_p10_to_p18_control_keeps_its_budget() {
         ("a release that fails: a loss", 2_000),
         ("a release that fails: an unlock", 2_000),
         ("a release that fails: the link ends", 800),
+        ("a release waited for the unlock", 150),
     ];
     check("control", LATE, any_control_case, test, &least);
+}
+
+/// The same properties for a release that fails on a locked phone. The judge knows when such a
+/// release waits, what the wait costs, what allows the next attempt, and when that has to come.
+#[test]
+fn p21_a_release_that_waits_for_the_unlock_keeps_the_budget() {
+    let test = |case: Case, counts: &Counts| every_property(&play(&case)?, counts);
+    let least = [
+        ("a release waited for the unlock", 50_000),
+        ("a release was repeated after the unlock", 35_000),
+        ("a release was repeated twice", 5_000),
+    ];
+    check("waiting", 0, waiting_case, test, &least);
 }
 
 #[test]
@@ -1395,7 +1469,7 @@ fn an_hour_of_mixed_faults() {
     let report = long("an hour of faults", line, HOUR);
     assert!(report.connections > 200 && report.receivers > 5);
     // The same on Linux and Windows. A change of the rules may change it on purpose.
-    assert_eq!(report.trace, 0xF891_F6C5_4D70_50B1, "{:#x}", report.trace);
+    assert_eq!(report.trace, 0xC086_C677_6615_D87B, "{:#x}", report.trace);
 }
 
 /// The phone locks and refuses for hours. Without the user, control ends after 11 refusals.

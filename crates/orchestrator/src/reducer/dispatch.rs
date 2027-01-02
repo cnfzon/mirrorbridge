@@ -785,7 +785,7 @@ impl Step<'_> {
 
     /// Closes the gate after the consequences of the event were settled.
     fn close_input(&mut self) {
-        self.begin_cleanup();
+        self.end_input();
         self.stop_if_exhausted();
         self.assign_causes();
         self.empty_queue();

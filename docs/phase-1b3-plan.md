@@ -155,7 +155,7 @@ The table at the end says where each one stands.
 | 6 | Met. The audit found 11 more surviving changes, and all are caught now. | [Mutation tests](testing.md#mutation-tests-of-the-orchestrator), [audit](testing-matrix-audit.md#changes-that-the-tests-let-through) |
 | 7 | Met | `scripts/check-production-isolation.sh`, the replays |
 
-The criteria are met, and the [integration review](phase-1b3-integration-review.md#exit-verdict) still advises to correct or decide five findings (CR-56, CR-57, CR-58, CR-61, CR-67) before P1B-4 builds on this code. Whether P1B-3 is finished is for the maintainer to say.
+The criteria are met, and the [integration review](phase-1b3-integration-review.md#exit-verdict) still advises to correct or decide five findings (CR-56, CR-57, CR-58, CR-61, CR-67) before P1B-4 builds on this code. That happened in Master Task 007.6.3, see the [corrections](phase-1b3-corrections.md), but not for CR-67: its correction was unsafe and was withdrawn in Master Task 007.6.3.1 ([ADR-0035](adr/0035-no-input-from-a-picture-before-the-report.md)). Whether P1B-3 is finished is for the maintainer to say.
 
 ## Needed from the maintainer
 
